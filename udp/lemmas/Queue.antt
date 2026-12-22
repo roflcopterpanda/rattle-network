@@ -1,0 +1,309 @@
+-- SPDX-License-Identifier: MIT
+
+-- The queue's datagrams stay apart, through each call.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.udp.specs.Queue use
+    Commits, Datagram, Holds, IsAt, IsFirst, IsFree, Lends, Pops, SameSize, Sound, datagram, end, entry, no_datagram,
+    no_entry, start, wrap
+from Rattle.udp.types use queue-Entry as Entry, queue-Path as Path, queue-Queue as Queue
+from native.List use
+    drop, ext_get_or, get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-set-ne,
+    get_or-set_same, get_or-take, length, length-append, length-drop, length-set, length-take_of_le, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+wrap-low : (size index : ℕ) → index < size → wrap size index ≡ index
+wrap-low size index lt = grind
+
+wrap-high : (size index : ℕ) → size ≤ index → wrap size index ≡ index - size
+wrap-high size index le = grind
+
+wrap-lt : (size index : ℕ) → index < size + size → wrap size index < size
+wrap-lt size index lt = grind
+
+wrap-first : (size first k : ℕ) → first < size → k + 1 < size + 1
+    → wrap size (wrap size (first + 1) + k) ≡ wrap size (first + (k + 1))
+wrap-first size first k lt small = grind
+
+wrap-ne : (size first j k : ℕ) → first < size → j < k → k < size → wrap size (first + j) ≢ wrap size (first + k)
+wrap-ne size first j k lt less small = grind
+
+pub first-entry : (q : Queue) (e : Entry) → Sound q → get_elem? q.entries q.first ≡ some e → entry q 0 ≡ e
+first-entry q e sound is =
+  let here : wrap (length q.entries) (q.first + 0) ≡ q.first = wrap-low (length q.entries) (q.first + 0) (omega sound.first) ∙ omega in
+  grind_qf only (here, is, get_elem?-eq-get_or q.entries no_entry sound.first)
+
+-- ---- Free bytes are nobody's
+
+pub apart : (q : Queue) (at len k : ℕ) → Sound q → IsFree q at len → k < q.count
+    → (end q k ≤ at) ⊎ (at + len ≤ start q k)
+apart q at len zero sound free lt = grind_qf (sound.before_tail 0 lt, sound.uppers 0 0, sound.upper lt, free.where_to)
+apart q at len (suc k) sound free lt =
+  grind_qf (sound.before_tail (suc k) lt, sound.uppers 0 (suc k), sound.upper, free.where_to)
+
+-- ---- The free bytes, lent out
+
+abbrev pub over : (bytes : List ℕ) (at : ℕ) (text : List ℕ) → List ℕ
+over bytes at text = take at bytes ++ (text ++ drop (at + length text) bytes)
+
+length-over : (bytes : List ℕ) (at : ℕ) (text : List ℕ) → at + length text ≤ length bytes
+    → length (over bytes at text) ≡ length bytes
+length-over bytes at text fits = grind (length-append, length-drop, length-take_of_le)
+
+over-inside : (bytes : List ℕ) (at : ℕ) (text : List ℕ) → at + length text ≤ length bytes → IsAt (over bytes at text) at text
+over-inside bytes at text fits = record
+  { same = λ i lt. grind (get_or-append, get_or-append_right, length-take_of_le) }
+
+over-outside : (bytes : List ℕ) (at : ℕ) (text : List ℕ) (j : ℕ) → at + length text ≤ length bytes
+    → (j < at) ⊎ (at + length text ≤ j) → get_or (over bytes at text) j 0 ≡ get_or bytes j 0
+over-outside bytes at text j fits (inl lt) = grind (get_or-append, get_or-take, length-take_of_le)
+over-outside bytes at text j fits (inr le) = grind (get_or-append_right, get_or-drop, length-take_of_le)
+
+abbrev pub with_bytes : Queue → List ℕ → Queue
+with_bytes q bytes = record
+  { entries = q.entries; bytes = bytes; first = q.first; count = q.count; upper = q.upper; tail = q.tail }
+
+pub lends : (q : Queue) (at len : ℕ) (text : List ℕ) → Sound q → IsFree q at len → length text ≡ len
+    → Lends q (with_bytes q (over q.bytes at text)) at len text
+lends q at len text sound free is = record
+  { sound = record
+      { entries = sound.entries
+      ; bytes = grind_qf only (size, sound.bytes)
+      ; first = sound.first
+      ; count = sound.count
+      ; upper = sound.upper
+      ; tail = grind_qf only (size, sound.tail)
+      ; inside = λ k lt. grind_qf only (size, sound.inside k lt)
+      ; uppers = sound.uppers
+      ; lowers = sound.lowers
+      ; before_tail = sound.before_tail
+      ; behind_tail = sound.behind_tail
+      }
+  ; size = record { entries = refl; bytes = size }
+  ; free = record { entry = free.entry; inside = grind_qf only (size, free.inside); where_to = free.where_to }
+  ; whole = is
+  ; written = over-inside q.bytes at text fits
+  ; holds = λ waiting holds. record
+      { count = holds.count
+      ; path = holds.path
+      ; len = holds.len
+      ; bytes = λ k lt. record { same = λ i less.
+          let away : (start q k + i < at) ⊎ (at + length text ≤ start q k + i) =
+              omega (apart q at len k sound free lt, holds.len k lt, less, is) in
+          over-outside q.bytes at text (start q k + i) fits away ∙ (holds.bytes k lt).same i less }
+      }
+  }
+  where
+    fits : at + length text ≤ length q.bytes
+    fits = omega (free.inside, is)
+    size : length (over q.bytes at text) ≡ length q.bytes
+    size = length-over q.bytes at text fits
+
+-- ---- A datagram more
+
+pub record Added (old new : Queue) (path : Path) (at len : ℕ) : Type 0 where
+  pub entries : new.entries
+      ≡ set old.entries (wrap (length old.entries) (old.first + old.count)) (record { path = path; at = at; len = len })
+  pub bytes : new.bytes ≡ old.bytes
+  pub first : new.first ≡ old.first
+  pub count : new.count ≡ old.count + 1
+  pub tail : new.tail ≡ at + len
+  pub upper : ((old.count ≡ 0) × (new.upper ≡ 1))
+      ⊎ ((0 < old.count) × (old.upper ≡ old.count) × (old.tail ≤ at) × (new.upper ≡ old.upper + 1))
+      ⊎ ((0 < old.count) × (old.upper ≡ old.count) × (at < old.tail) × (new.upper ≡ old.upper))
+      ⊎ ((0 < old.count) × (old.upper ≢ old.count) × (new.upper ≡ old.upper))
+
+mod _ (old new : Queue) (path : Path) (at len : ℕ) (sound : Sound old) (free : IsFree old at len)
+    (added : Added old new path at len) where
+  abbrev added-entry : Entry
+  added-entry = record { path = path; at = at; len = len }
+
+  size : length new.entries ≡ length old.entries
+  size = ap length added.entries ∙ length-set old.entries (wrap (length old.entries) (old.first + old.count)) added-entry
+
+  index : (k : ℕ) → wrap (length new.entries) (new.first + k) ≡ wrap (length old.entries) (old.first + k)
+  index k = grind_qf only (size, added.first)
+
+  pub kept : (k : ℕ) → k < old.count → entry new k ≡ entry old k
+  kept k lt =
+    ap (λ i. get_or new.entries i no_entry) (index k)
+    ∙ ap (λ l. get_or l (wrap (length old.entries) (old.first + k)) no_entry) added.entries
+    ∙ get_or-set-ne old.entries (wrap (length old.entries) (old.first + old.count))
+        (wrap (length old.entries) (old.first + k)) added-entry no_entry
+        (λ same. wrap-ne (length old.entries) old.first k old.count sound.first lt free.entry (sym same))
+
+  pub last : entry new old.count ≡ added-entry
+  last =
+    ap (λ i. get_or new.entries i no_entry) (index old.count)
+    ∙ ap (λ l. get_or l (wrap (length old.entries) (old.first + old.count)) no_entry) added.entries
+    ∙ get_or-set_same old.entries (wrap (length old.entries) (old.first + old.count)) added-entry no_entry
+        (wrap-lt (length old.entries) (old.first + old.count) (omega (sound.first, free.entry)))
+
+  before : (waiting : List Datagram) (payload : List ℕ) → Holds old waiting → (k : ℕ) → k < old.count
+      → get_or (waiting ++ [ datagram path payload ]) k no_datagram ≡ get_or waiting k no_datagram
+  before waiting payload holds k lt =
+    get_or-append waiting [ datagram path payload ] no_datagram k (omega (holds.count, lt))
+
+  after : (waiting : List Datagram) (payload : List ℕ) → Holds old waiting
+      → get_or (waiting ++ [ datagram path payload ]) old.count no_datagram ≡ datagram path payload
+  after waiting payload holds =
+    get_or-append_right waiting [ datagram path payload ] no_datagram old.count (omega holds.count)
+    ∙ at_zero (omega holds.count)
+    where
+      at_zero : {i : ℕ} → i ≡ 0 → get_or [ datagram path payload ] i no_datagram ≡ datagram path payload
+      at_zero is = ap (λ i. get_or [ datagram path payload ] i no_datagram) is
+
+  either : (k : ℕ) → k < new.count → (k < old.count) ⊎ (k ≡ old.count)
+  either k lt = omega (added.count, lt)
+
+  -- The last goes behind the upper ones only if all are upper ones.
+  behind : (j k : ℕ) → j < k → k ≡ old.count → k < new.upper → end old j ≤ at
+  behind j k less is lt = omega (sound.before_tail j (omega (less, is)) (inl (omega (added.upper, is, lt, sound.count))),
+      added.upper, is, lt, less, sound.count)
+
+  low_behind : (j : ℕ) → new.upper ≤ j → j < old.count → end old j ≤ at
+  low_behind j from lt = omega (sound.before_tail j lt (inr (omega (added.upper, from, lt, sound.count))),
+      added.upper, from, lt, sound.count, free.where_to)
+
+  ends : (k : ℕ) → k < old.count → (new.upper ≡ new.count) ⊎ (new.upper ≤ k) → end old k ≤ at + len
+  ends k lt which = omega (sound.before_tail k lt (omega (added.upper, added.count, which, lt, sound.count)),
+      added.upper, added.count, which, lt, sound.count, free.where_to)
+
+  front : new.upper < new.count → at + len ≤ start old 0
+  front lower = omega (added.upper, added.count, lower, sound.count, free.where_to)
+
+  pub commits : Commits old new path at len
+  commits = record
+    { sound = record
+        { entries = grind_qf only (size, sound.entries)
+        ; bytes = grind_qf only (added.bytes, sound.bytes)
+        ; first = grind_qf only (size, added.first, sound.first)
+        ; count = omega (size, added.count, added.upper, free.entry, sound.count)
+        ; upper = λ _. grind_qf only (added.upper, added.count, sound.upper)
+        ; tail = grind_qf only (added.bytes, added.tail, free.inside)
+        ; inside = λ k lt. elim (either k lt) [
+            | inl low ↦ grind_qf only (kept k low, added.bytes, sound.inside k low)
+            | inr is ↦ grind_qf only (last, is, added.bytes, free.inside)
+          ]
+        ; uppers = λ j k less lt. elim (either k (omega (lt, added.upper, added.count, sound.count))) [
+            | inl low ↦ grind_qf only (kept k low, kept j (omega (less, low)), sound.uppers j k less (omega (lt, low, added.upper)))
+            | inr is ↦ grind_qf only (last, is, kept j (omega (less, is)), behind j k less is lt)
+          ]
+        ; lowers = λ j k from less lt. elim (either k lt) [
+            | inl low ↦ grind_qf only (kept k low, kept j (omega (less, low)), sound.lowers j k (omega (from, added.upper, less, low)) less low)
+            | inr is ↦ grind_qf only (last, is, kept j (omega (less, is)), low_behind j from (omega (less, is)))
+          ]
+        ; before_tail = λ k lt which. elim (either k lt) [
+            | inl low ↦ grind_qf only (kept k low, added.tail, ends k low which)
+            | inr is ↦ grind_qf only (last, is, added.tail)
+          ]
+        ; behind_tail = λ lower. grind_qf only (kept 0 (omega (lower, added.upper, added.count)), added.tail, front lower)
+        }
+    ; size = record { entries = size; bytes = ap length added.bytes }
+    ; holds = λ waiting payload is written holds. record
+        { count = grind_qf only (length-append waiting [ datagram path payload ], added.count, holds.count)
+        ; path = λ k lt. elim (either k lt) [
+            | inl low ↦ grind_qf only (kept k low, before waiting payload holds k low, holds.path k low)
+            | inr is ↦ grind_qf only (last, is, after waiting payload holds)
+          ]
+        ; len = λ k lt. elim (either k lt) [
+            | inl low ↦ grind_qf only (kept k low, before waiting payload holds k low, holds.len k low)
+            | inr same ↦ grind_qf only (last, same, after waiting payload holds, is)
+          ]
+        ; bytes = λ k lt. elim (either k lt) [
+            | inl low ↦ rw (before waiting payload holds k low) (rw (kept k low) (rw added.bytes (holds.bytes k low)))
+            | inr same ↦ rw same (rw (after waiting payload holds) (rw last (rw added.bytes written)))
+          ]
+        }
+    }
+
+-- ---- One datagram less
+
+pub record Removed (old new : Queue) : Type 0 where
+  pub entries : new.entries ≡ old.entries
+  pub bytes : new.bytes ≡ old.bytes
+  pub first : new.first ≡ wrap (length old.entries) (old.first + 1)
+  pub count : new.count + 1 ≡ old.count
+  pub tail : new.tail ≡ old.tail
+  pub upper : ((old.upper ≡ 1) × (new.upper ≡ new.count)) ⊎ ((1 < old.upper) × (new.upper + 1 ≡ old.upper))
+
+tail-at : (first : Datagram) (rest : List Datagram) (k : ℕ)
+    → get_or (first ∷ rest) (k + 1) no_datagram ≡ get_or rest k no_datagram
+tail-at first rest k = let less : k + 1 - 1 ≡ k = omega in
+    get_or-append_right [ first ] rest no_datagram (k + 1) omega
+    ∙ ap (λ i. get_or rest i no_datagram) less
+
+mod _ (old new : Queue) (sound : Sound old) (removed : Removed old new) where
+  next : (k : ℕ) → k < new.count → entry new k ≡ entry old (k + 1)
+  next k lt =
+    ap (λ l. get_or l (wrap (length l) (new.first + k)) no_entry) removed.entries
+    ∙ ap (λ i. get_or old.entries i no_entry)
+        (ap (λ i. wrap (length old.entries) (i + k)) removed.first
+          ∙ wrap-first (length old.entries) old.first k sound.first (omega (lt, removed.count, sound.count)))
+
+  some_upper : 0 < old.upper
+  some_upper = sound.upper (omega removed.count)
+
+  pub pops : Pops old new
+  pops = record
+    { sound = record
+        { entries = grind_qf only (removed.entries, sound.entries)
+        ; bytes = grind_qf only (removed.bytes, sound.bytes)
+        ; first = grind_qf only (removed.entries, removed.first,
+            wrap-lt (length old.entries) (old.first + 1) (omega (sound.first, sound.entries)))
+        ; count = grind_qf only (removed.entries, removed.count, removed.upper, sound.count)
+        ; upper = λ some. omega (removed.upper, some)
+        ; tail = grind_qf only (removed.bytes, removed.tail, sound.tail)
+        ; inside = λ k lt. grind_qf only (next k lt, removed.bytes, sound.inside (k + 1) (omega (lt, removed.count)))
+        ; uppers = λ j k less lt.
+            let low : k < new.count = omega (lt, removed.upper, removed.count, sound.count) in
+            grind_qf only (next k low, next j (omega (less, low)), shifted j k less low lt)
+        ; lowers = λ j k from less lt.
+            grind_qf only (next k lt, next j (omega (less, lt)),
+              sound.lowers (j + 1) (k + 1) (omega (from, removed.upper, less, lt)) (omega less) (omega (lt, removed.count)))
+        ; before_tail = λ k lt which.
+            grind_qf only (next k lt, removed.tail,
+              sound.before_tail (k + 1) (omega (lt, removed.count)) (omega (which, removed.upper, removed.count)))
+        ; behind_tail = λ lower.
+            grind_qf only (next 0 (omega lower), removed.tail,
+              sound.behind_tail (omega (lower, removed.upper, removed.count)),
+              sound.uppers 0 1 omega (omega (lower, removed.upper)))
+        }
+    ; size = record { entries = ap length removed.entries; bytes = ap length removed.bytes }
+    ; holds = λ first rest holds. record
+        { count = omega (holds.count, removed.count)
+        ; path = λ k lt. grind_qf only (next k lt, holds.path (k + 1) (omega (lt, removed.count)))
+        ; len = λ k lt. grind_qf only (next k lt, holds.len (k + 1) (omega (lt, removed.count)))
+        ; bytes = λ k lt. rw (next k lt) (rw removed.bytes (rw (sym (tail-at first rest k)) (holds.bytes (k + 1) (omega (lt, removed.count)))))
+        }
+    }
+    where
+      shifted : (j k : ℕ) → j < k → k < new.count → k < new.upper → end old (j + 1) ≤ start old (k + 1)
+      shifted j k less low lt = elim removed.upper [
+        | inl all ↦ sound.lowers (j + 1) (k + 1) (omega all) (omega less) (omega (low, removed.count))
+        | inr more ↦ sound.uppers (j + 1) (k + 1) (omega less) (omega (lt, more))
+      ]
+
+-- ---- The first datagram
+
+pub is-first : (q : Queue) (e : Entry) → Sound q → 0 < q.count → entry q 0 ≡ e
+    → IsFirst q e.path (take e.len (drop e.at q.bytes))
+is-first q e sound lt is [] holds = absurd (omega (holds.count, lt))
+is-first q e sound lt is (d ∷ rest) holds = (rest, ap (λ d. d ∷ rest) same)
+  where
+    len : e.len ≡ length d.payload
+    len = ap (λ e. e.len) (sym is) ∙ holds.len 0 lt
+    fits : e.at + e.len ≤ length q.bytes
+    fits = grind_qf only (is, sound.inside 0 lt)
+    size : length (take e.len (drop e.at q.bytes)) ≡ e.len
+    size = grind (length-take_of_le, length-drop)
+    text : d.payload ≡ take e.len (drop e.at q.bytes)
+    text = ext_get_or 0 d.payload (take e.len (drop e.at q.bytes)) (sym len ∙ sym size) λ i less.
+        sym ((holds.bytes 0 lt).same i less)
+        ∙ ap (λ e. get_or q.bytes (e.at + i) 0) is
+        ∙ sym (get_or-take e.len (drop e.at q.bytes) i 0 (omega (len, less)) ∙ get_or-drop e.at q.bytes i 0)
+    same : d ≡ datagram e.path (take e.len (drop e.at q.bytes))
+    same = ap₂ datagram (sym (holds.path 0 lt) ∙ ap (λ e. e.path) is) text

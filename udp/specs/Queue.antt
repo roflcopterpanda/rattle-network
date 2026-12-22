@@ -1,0 +1,129 @@
+-- SPDX-License-Identifier: MIT
+
+-- A queue of whole datagrams.
+--
+-- `Holds q waiting` says that the queue has exactly these datagrams, in this order. All else about it, such as where
+-- their bytes are, only matters to `Sound`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ◌⊎◌
+from Rattle.udp.types use queue-Entry as Entry, queue-Path as Path, queue-Queue as Queue
+from Rattle.wire.types use V4
+from native.Bool use leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Datagram : Type 0 where
+  pub path : Path
+  pub payload : List ℕ
+
+abbrev pub no_path : Path
+no_path = record { addresses = V4 0 0; source_port = 0; destination_port = 0 }
+
+abbrev pub no_datagram : Datagram
+no_datagram = record { path = no_path; payload = [] }
+
+abbrev pub no_entry : Entry
+no_entry = record { path = no_path; at = 0; len = 0 }
+
+abbrev pub wrap : (size index : ℕ) → ℕ
+wrap size index = cond (leb size index) (index - size) index
+
+-- The entry of the datagram that `k` others are before.
+abbrev pub entry : Queue → ℕ → Entry
+entry q k = get_or q.entries (wrap (length q.entries) (q.first + k)) no_entry
+
+abbrev pub start : Queue → ℕ → ℕ
+start q k = (entry q k).at
+
+abbrev pub end : Queue → ℕ → ℕ
+end q k = (entry q k).at + (entry q k).len
+
+-- ---- What the queue has
+
+pub record IsAt (bytes : List ℕ) (at : ℕ) (payload : List ℕ) : Type 0 where
+  pub same : (i : ℕ) → i < length payload → get_or bytes (at + i) 0 ≡ get_or payload i 0
+
+pub record Holds (q : Queue) (waiting : List Datagram) : Type 0 where
+  pub count : length waiting ≡ q.count
+  pub path : (k : ℕ) → k < q.count → (entry q k).path ≡ (get_or waiting k no_datagram).path
+  pub len : (k : ℕ) → k < q.count → (entry q k).len ≡ length (get_or waiting k no_datagram).payload
+  pub bytes : (k : ℕ) → k < q.count → IsAt q.bytes (start q k) (get_or waiting k no_datagram).payload
+
+-- ---- What is well formed: no two datagrams share a byte, and where the free ones are is known.
+
+pub record Sound (q : Queue) : Type 0 where
+  pub entries : (0 < length q.entries) × (length q.entries ≤ 1073741824)
+  pub bytes : length q.bytes ≤ 1073741824
+  pub first : q.first < length q.entries
+  pub count : (q.count ≤ length q.entries) × (q.upper ≤ q.count)
+  pub upper : 0 < q.count → 0 < q.upper
+  pub tail : q.tail ≤ length q.bytes
+  pub inside : (k : ℕ) → k < q.count → end q k ≤ length q.bytes
+  pub uppers : (j k : ℕ) → j < k → k < q.upper → end q j ≤ start q k
+  pub lowers : (j k : ℕ) → q.upper ≤ j → j < k → k < q.count → end q j ≤ start q k
+  pub before_tail : (k : ℕ) → k < q.count → (q.upper ≡ q.count) ⊎ (q.upper ≤ k) → end q k ≤ q.tail
+  pub behind_tail : q.upper < q.count → q.tail ≤ start q 0
+
+-- ---- The calls
+
+-- Room for `len` bytes and an entry.
+pub record IsFree (q : Queue) (at len : ℕ) : Type 0 where
+  pub entry : q.count < length q.entries
+  pub inside : at + len ≤ length q.bytes
+  pub where_to : (q.count ≡ 0)
+      ⊎ ((q.upper ≡ q.count) × (at ≡ q.tail))
+      ⊎ ((q.upper ≡ q.count) × (at ≡ 0) × (len ≤ start q 0))
+      ⊎ ((q.upper < q.count) × (at ≡ q.tail) × (at + len ≤ start q 0))
+
+-- Why nothing more is taken: the room is one piece, behind the last datagram or, around the end, before the first.
+pub record IsFull (q : Queue) (len : ℕ) : Type 0 where
+  pub why : (q.count ≡ length q.entries)
+      ⊎ ((q.count ≡ 0) × (length q.bytes < len))
+      ⊎ ((0 < q.count) × (q.upper ≡ q.count) × (length q.bytes - q.tail < len) × (start q 0 < len))
+      ⊎ ((q.upper < q.count) × (start q 0 - q.tail < len))
+
+abbrev pub Places : Queue → (len : ℕ) → Option ℕ → Type 0
+Places q len none = IsFull q len
+Places q len (some at) = IsFree q at len
+
+pub record SameSize (old new : Queue) : Type 0 where
+  pub entries : length new.entries ≡ length old.entries
+  pub bytes : length new.bytes ≡ length old.bytes
+
+abbrev pub datagram : Path → List ℕ → Datagram
+datagram path payload = record { path = path; payload = payload }
+
+-- The free bytes that `place` found are lent out, and in the end have `text`.
+pub record Lends (old new : Queue) (at len : ℕ) (text : List ℕ) : Type 0 where
+  pub sound : Sound new
+  pub size : SameSize old new
+  pub free : IsFree new at len
+  pub whole : length text ≡ len
+  pub written : IsAt new.bytes at text
+  pub holds : (waiting : List Datagram) → Holds old waiting → Holds new waiting
+
+pub record Commits (old new : Queue) (path : Path) (at len : ℕ) : Type 0 where
+  pub sound : Sound new
+  pub size : SameSize old new
+  pub holds : (waiting : List Datagram) (payload : List ℕ) → length payload ≡ len → IsAt old.bytes at payload
+    → Holds old waiting → Holds new (waiting ++ [ datagram path payload ])
+
+-- A datagram is taken whole, or else nothing changes.
+pub record Pushes (old new : Queue) (path : Path) (payload : List ℕ) (result : Bool) : Type 0 where
+  pub sound : Sound new
+  pub size : SameSize old new
+  pub taken : result ≡ true → (waiting : List Datagram) → Holds old waiting → Holds new (waiting ++ [ datagram path payload ])
+  pub left : result ≡ false → (new ≡ old) × IsFull old (length payload)
+
+abbrev pub IsFirst : Queue → Path → List ℕ → Type 0
+IsFirst q path payload =
+    (waiting : List Datagram) → Holds q waiting → (rest : List Datagram) × (waiting ≡ datagram path payload ∷ rest)
+
+pub record Pops (old new : Queue) : Type 0 where
+  pub sound : Sound new
+  pub size : SameSize old new
+  pub holds : (first : Datagram) (rest : List Datagram) → Holds old (first ∷ rest) → Holds new rest
