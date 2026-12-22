@@ -70,8 +70,23 @@ impl Groups {
         requires own { spec.MaySpeak own6 }
         ensures sound { spec.Sound result }
         ensures same { (result.interface ≡ interface) × (result.sockets ≡ sockets) × (result.mtu ≡ mtu) }
+        ensures queriers { querier_spec.IsNew result.four × querier_spec.IsNew result.six }
     {
         Groups { interface, sockets, four: Querier::new(), six: Querier::new(), own4, own6, mtu, outgoing, had_report: false, changes: 0 }
+    }
+
+    /// Whoever asks, we always talk as IGMPv3 and MLDv2. This can only be chosen at the beginning.
+    ///
+    /// Otherwise a single forged question of an older version keeps all reports from naming sources for more than four
+    /// minutes. So choose it if all routers and switches know IGMPv3, or MLDv2. An old router can't read such reports.
+    pub fn disable_old_modes(&mut self)
+        requires sound { spec.Sound self.old }
+        requires new { querier_spec.IsNew self.old.four × querier_spec.IsNew self.old.six }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.without_old_modes self.old }
+    {
+        self.four.disable_old_modes();
+        self.six.disable_old_modes();
     }
 
     // ---- What comes

@@ -113,7 +113,7 @@ def read_igmp(frame):
 class Ours:
     """Our program, on the device or behind this script's switch."""
 
-    def __init__(self, wire):
+    def __init__(self, wire, *options):
         program = os.path.join(os.path.dirname(__file__), "../bazel-bin/examples/groups/groups")
         self.end, inside = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         inside.setblocking(False)
@@ -121,7 +121,7 @@ class Ours:
             one.setsockopt(socket.SOL_SOCKET, 32, 1 << 24)  # SO_SNDBUFFORCE
         read, self.commands = os.pipe()
         os.set_blocking(read, False)
-        self.program = subprocess.Popen([program, str(inside.fileno()), OURS + "/24", "::"], stdin=read,
+        self.program = subprocess.Popen([program, str(inside.fileno()), OURS + "/24", "::", *options], stdin=read,
                                         stdout=subprocess.PIPE, text=True, errors="replace", pass_fds=[inside.fileno()])
         os.close(read)
         inside.close()
@@ -313,9 +313,9 @@ def receiver(group, port, source=None):
 CHECKS = []
 
 
-def check(name):
+def check(name, *options):
     def add(function):
-        CHECKS.append((name, function))
+        CHECKS.append((name, function, options))
         return function
     return add
 
@@ -706,6 +706,42 @@ def times(wire):
     need(ours.said(since) == [("IS_EX", "239.1.1.1", ())], f"{ours.said(since)}")
 
 
+def forged(wire, version, is_new):
+    ours = wire.ours
+    ours.do("bind 0 5000")
+    ours.do("bind 1 5000")
+    ours.do("join 0 239.1.1.1")
+    ours.do(f"join 1 232.1.1.1 {LINUX}")
+    time.sleep(2.3)
+    groups = ("232.1.1.1", "239.1.1.1")
+    new = [("IS_IN", "232.1.1.1", (LINUX,)), ("IS_EX", "239.1.1.1", ())]
+    old = [("OLDEST" if version == 1 else "OLD", it, ()) for it in groups]
+    since = time.monotonic()
+    ours.hear(query(version, 5))
+    time.sleep(10.3 if version == 1 else 0.8)
+    need(sorted(ours.said(since), key=lambda it: it[1]) == (new if is_new else old), f"{ours.said(since)}")
+    since = time.monotonic()
+    ours.hear(query(3, 5))
+    time.sleep(0.8)
+    need(sorted(ours.said(since), key=lambda it: it[1]) == (new if is_new else old), f"{ours.said(since)}")
+    since = time.monotonic()
+    ours.do(f"join 1 232.1.1.1 {OTHER}")
+    time.sleep(0.1)
+    said = ours.said(since)
+    if is_new:
+        need(said and said[0] == ("ALLOW", "232.1.1.1", (OTHER,)), f"{said}")
+    else:
+        need(not any(sources for _, _, sources in said), f"{said}")
+
+
+for one in (1, 2):
+    check(f"hostile: a forged IGMPv{one} question, with old modes")(lambda wire, one=one: forged(wire, one, False))
+    check(f"hostile: a forged IGMPv{one} question, without old modes", "new")(lambda wire, one=one: forged(wire, one, True))
+
+
+check("switch: IGMPv3, every second report lost, without old modes", "new")(lambda wire: feed(wire, 3))
+
+
 @check("hostile: others' reports change nothing")
 def reports(wire):
     ours = wire.ours
@@ -731,11 +767,11 @@ def main():
         os.environ["MULTICAST"] = "1"
         os.execvp("unshare", ["unshare", "--net", "--mount", sys.executable, *sys.argv])
     wire, failed = Wire(), 0
-    for name, function in CHECKS:
+    for name, function, options in CHECKS:
         if sys.argv[1:] and not any(word in name for word in sys.argv[1:]):
             continue
         wire.switch, wire.is_apart, wire.from_linux[:] = None, False, []
-        ours = wire.ours = Ours(wire)
+        ours = wire.ours = Ours(wire, *options)
         try:
             function(wire)
             wire.ours = None

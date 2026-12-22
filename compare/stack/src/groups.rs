@@ -25,6 +25,7 @@ unsafe extern "C" {
 struct Calls {
     open: unsafe extern "C" fn(usize, usize, usize, u64) -> Raw,
     close: unsafe extern "C" fn(Raw),
+    disable_old_modes: unsafe extern "C" fn(Raw),
     bind: unsafe extern "C" fn(Raw, usize, u16) -> bool,
     join: unsafe extern "C" fn(Raw, u64, usize, *const u8, usize, *const u8, usize) -> u32,
     leave: unsafe extern "C" fn(Raw, u64, usize, *const u8, usize, *const u8, usize) -> bool,
@@ -50,6 +51,7 @@ impl Calls {
             Calls {
                 open: transmute(find("open")),
                 close: transmute(find("close")),
+                disable_old_modes: transmute(find("disable_old_modes")),
                 bind: transmute(find("bind")),
                 join: transmute(find("join")),
                 leave: transmute(find("leave")),
@@ -353,6 +355,7 @@ fn hear(router: &mut State, it: &Record) {
 struct World {
     ours: Ours,
     six: bool,
+    has_old_modes: bool,
     sockets: Vec<(u16, State)>,
     router: State,
     now: u64,
@@ -363,12 +366,15 @@ const GROUPS: usize = 12;
 const SECOND: u64 = 1_000_000;
 
 impl World {
-    fn new(calls: Calls, six: bool, seed: u64) -> World {
+    fn new(calls: Calls, six: bool, has_old_modes: bool, seed: u64) -> World {
         let mut ours = Ours::new(calls, 16, 16, 4, seed);
+        if !has_old_modes {
+            unsafe { (calls.disable_old_modes)(ours.it) }
+        }
         let ports = [5000, 5000, 5001, 5000];
         ports.iter().enumerate().for_each(|(i, port)| ours.bind(i, *port));
         let sockets = ports.map(|port| (port, State::new())).to_vec();
-        World { ours, six, sockets, router: State::new(), now: SECOND, sent: vec![] }
+        World { ours, six, has_old_modes, sockets, router: State::new(), now: SECOND, sent: vec![] }
     }
 
     /// The first 4 want sources. The last is one that is never reported.
@@ -404,6 +410,7 @@ impl World {
     fn transmit(&mut self) {
         for frame in self.ours.all(self.now) {
             for it in read(&frame) {
+                assert!(self.has_old_modes || it.kind < 100, "it talks to an old router: {it:?}");
                 hear(&mut self.router, &it);
                 self.sent.push((self.now, it));
             }
@@ -486,7 +493,7 @@ impl World {
         let start = self.now;
         self.wait(longest);
         // An old question about one group changes nothing (RFC 9776, 7.2.1), so the answer is in the new format.
-        let all = if old && group.is_none() { unqualified(self.merged()) } else { self.merged() };
+        let all = if old && group.is_none() && self.has_old_modes { unqualified(self.merged()) } else { self.merged() };
         let mut told = State::new();
         for (when, it) in &self.sent {
             assert!(*when > start && *when <= start + longest && matches!(it.kind, 1 | 2 | 101), "{it:?}");
@@ -510,7 +517,7 @@ fn unqualified(state: State) -> State {
 fn model(calls: Calls) {
     let mut random = Random(0x1234_5678_9abc);
     for round in 0..600 {
-        let mut world = World::new(calls, round % 2 == 1, random.next());
+        let mut world = World::new(calls, round % 2 == 1, round % 4 < 2, random.next());
         for _ in 0..40 {
             match random.below(10) {
                 0..5 => world.change(&mut random),
@@ -528,8 +535,9 @@ fn model(calls: Calls) {
         if round % 3 == 0 {
             world.ask(&mut random, true);
             world.change(&mut random);
-            // Until the old router is forgotten. Then the router hears all of it in the new format.
-            world.wait(400 * SECOND);
+            // Until the old router is forgotten. Then the router hears all of it in the new format. Without old modes there is
+            // nothing to forget.
+            world.wait(if world.has_old_modes { 400 } else { 5 } * SECOND);
             world.sent.clear();
             world.ask(&mut random, false);
         }
@@ -542,7 +550,7 @@ fn noise(calls: Calls) {
     let mut random = Random(77);
     for round in 0..200 {
         let six = round % 2 == 1;
-        let mut world = World::new(calls, six, random.next());
+        let mut world = World::new(calls, six, round % 4 < 2, random.next());
         (0..20).for_each(|_| world.change(&mut random));
         world.wait(5 * SECOND);
         world.sent.clear();
@@ -575,7 +583,7 @@ fn noise(calls: Calls) {
         let merged = world.merged();
         (0..20).for_each(|_| world.data(&mut random));
         // An old router is believed for 250 seconds and ten times its answers' time (RFC 9776, 8.12).
-        world.wait(1000 * SECOND);
+        world.wait(if world.has_old_modes { 1000 } else { 5 } * SECOND);
         world.router.clear();
         world.ours.receive(world.now, &query(six, false, 10, None, &[]));
         world.wait(2 * SECOND);
@@ -621,6 +629,35 @@ impl Device for Port {
     }
 }
 
+/// One old question that anybody on the link can forge, with old modes and without. We are in a group for any source, and in
+/// one for a single source.
+fn forged(calls: Calls) {
+    for (six, has_old_modes, oldest) in
+        [(false, true, false), (false, true, true), (false, false, false), (false, false, true), (true, true, false), (true, false, false)]
+    {
+        let mut world = World::new(calls, six, has_old_modes, 9);
+        let (any, one, source) = (world.group(5), world.group(1), world.source(1));
+        assert_eq!((world.ours.join(world.now, 0, any, None), world.ours.join(world.now, 1, one, Some(source))), (0, 0));
+        world.wait(5 * SECOND);
+        world.sent.clear();
+        // An IGMPv1 question has a time of 0, which means 10 seconds (RFC 9776, 7.2.1), and the others here one second.
+        let time = if oldest { 0 } else if six { 1000 } else { 10 };
+        world.ours.receive(world.now, &query(six, true, time, None, &[]));
+        world.wait(if oldest { 10 } else { 1 } * SECOND);
+        let answers = |world: &World| world.sent.iter().map(|it| (it.1.group, (it.1.kind, it.1.sources.clone()))).collect::<BTreeMap<_, _>>();
+        let new = BTreeMap::from([(any, (2, BTreeSet::new())), (one, (1, BTreeSet::from([source])))]);
+        let old = BTreeMap::from([(any, (101, BTreeSet::new())), (one, (101, BTreeSet::new()))]);
+        assert_eq!((answers(&world), world.sent.len()), (if has_old_modes { old.clone() } else { new.clone() }, 2), "{six} {oldest}");
+        // Four minutes later a right question comes.
+        world.wait(240 * SECOND);
+        world.sent.clear();
+        world.ours.receive(world.now, &query(six, false, if six { 1000 } else { 10 }, None, &[]));
+        world.wait(SECOND);
+        assert_eq!((answers(&world), world.sent.len()), (if has_old_modes { old } else { new }, 2), "{six} {oldest}");
+    }
+    println!("ok    groups: a forged old question silences sources for 4 minutes, and does nothing without old modes");
+}
+
 /// smoltcp's questions are answered, and each side's datagrams arrive at the other.
 fn both(calls: Calls) {
     for six in [false, true] {
@@ -632,7 +669,7 @@ fn both(calls: Calls) {
         let [rx, tx] = [0, 0].map(|_| udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 1 << 16]));
         let handle = sockets.add(udp::Socket::new(rx, tx));
         sockets.get_mut::<udp::Socket>(handle).bind(5000).unwrap();
-        let mut world = World::new(calls, six, 5);
+        let mut world = World::new(calls, six, true, 5);
         let group = world.group(5);
         assert_eq!(world.ours.join(world.now, 0, group, None), 0);
         iface.join_multicast_group(group).unwrap();
@@ -700,5 +737,6 @@ pub fn run() {
     both(calls);
     model(calls);
     noise(calls);
+    forged(calls);
     theirs();
 }

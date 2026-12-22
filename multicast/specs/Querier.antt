@@ -20,12 +20,20 @@ is_old q now = ltb now q.old_until || ltb now q.oldest_until
 -- Either nothing is to be answered, or it has a time that
 -- is kept if we are asked for a frame at `general_at`.
 pub record Sound (q : Querier) : Type 0 where
+  pub never_old : q.has_old_modes ≡ false → (q.old_until ≡ 0) × (q.oldest_until ≡ 0)
   pub times : ((q.general_at ≡ never) × (q.general_until ≡ never)) ⊎ ((q.general_at ≤ q.general_until) × (q.general_until < 2 ^ 63 + 2 ^ 43))
 
 pub record IsNew (q : Querier) : Type 0 where
   pub sound : Sound q
-  pub new_mode : (now : ℕ) → is_old q now ≡ false
+  pub new_mode : (q.old_until ≡ 0) × (q.oldest_until ≡ 0)
+  -- "This configuration option SHOULD be disabled by default" (RFC 9776, 7.2.1, and RFC 9777, 8.2.1), so there are old modes.
+  pub compatible : q.has_old_modes ≡ true
   pub nothing : q.general_at ≡ never
+
+abbrev pub without_old_modes : Querier → Querier
+without_old_modes q = record {
+  has_old_modes = false; old_until = q.old_until; oldest_until = q.oldest_until; general_at = q.general_at;
+  general_until = q.general_until; general_from = q.general_from }
 
 -- "IGMPv1-Querier-Present Timer is set to [Older Version Querier Present Interval] seconds whenever an IGMPv1 Membership
 -- Query is received. IGMPv2-Querier-Present Timer is set to [Older Version Querier Present Interval] seconds whenever an
@@ -36,10 +44,18 @@ pub record IsNew (q : Querier) : Type 0 where
 abbrev pub stay : (six : Bool) (wait : ℕ) → ℕ
 stay six wait = 250000000 + cond six 1 10 * (wait * 1000)
 
-pub record Modes (old new : Querier) (now version stay : ℕ) : Type 0 where
+pub record Follows (old new : Querier) (now version stay : ℕ) : Type 0 where
   pub oldest : version ≡ 1 → new.oldest_until ≡ now + stay
   pub older : version ≡ 2 → new.old_until ≡ now + stay
   pub others : (version ≢ 1 → new.oldest_until ≡ old.oldest_until) × (version ≢ 2 → new.old_until ≡ old.old_until)
+
+-- "It is RECOMMENDED that implementations provide a configuration option to disable use of the Host Compatibility Mode to
+-- allow networks to operate only in SSM mode" (RFC 9776, 7.2.1; for MLD in the same way in RFC 9777, 8.2.1). Then no
+-- question changes how we talk. Neither RFC says what an old one does then. For us it is one like any other.
+pub record Modes (old new : Querier) (now version stay : ℕ) : Type 0 where
+  pub setting : new.has_old_modes ≡ old.has_old_modes
+  pub follows : old.has_old_modes ≡ true → Follows old new now version stay
+  pub ignores : old.has_old_modes ≡ false → (new.old_until ≡ old.old_until) × (new.oldest_until ≡ old.oldest_until)
 
 -- "When a Query with the Router Alert option arrives on an interface, provided the system has state to report, a delay for a
 -- response is randomly selected in the range (0, [Max Response Time])" (RFC 9776, 5.2). An answer that is planned already
@@ -59,7 +75,7 @@ pub record Fired (old new : Querier) (now spread : ℕ) : Type 0 where
   pub in_time : (spread ≡ 0) ⊎ (now + spread ≡ old.general_until)
   pub nothing : (new.general_at ≡ never) × (new.general_until ≡ never)
   pub pause : new.general_from ≡ now + 100000
-  pub modes : (new.old_until ≡ old.old_until) × (new.oldest_until ≡ old.oldest_until)
+  pub modes : (new.has_old_modes ≡ old.has_old_modes) × (new.old_until ≡ old.old_until) × (new.oldest_until ≡ old.oldest_until)
   pub short : now + spread < 2 ^ 64
 
 abbrev pub Fires : (old new : Querier) (now : ℕ) → Option ℕ → Type 0

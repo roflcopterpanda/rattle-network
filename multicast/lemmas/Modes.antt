@@ -1,0 +1,221 @@
+-- SPDX-License-Identifier: MIT
+
+-- Without old modes, no packet ever changes how we talk.
+--
+-- `TalksNew g` says that both kinds of old modes are off, and that no router is believed to be old. The theorems are:
+--
+-- * `begins`: it holds after `disable_old_modes`.
+-- * `receives`, `transmits` and `same`: it holds after everything else that happens to `Groups`, whatever comes, and
+--   `station-receives` and `station-transmits` say it of a whole station.
+-- * `never-old`: as long as it holds, we talk as IGMPv3 and MLDv2, at any time.
+-- * `tells-new`: so each packet that `transmit` sends is a datagram, or a report of IGMPv3 or MLDv2.
+--
+-- That an old question is answered in time even so is in `Owed.antt`, which holds with old modes and without.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.multicast.specs.Groups use
+    AsksAbout, Does, IsReport, Reports, ReportsFrom, SameButInterface, Sound, Stirs,
+    Transmits, TransmitsDatagram, TransmitsReport, querier, with_querier, without_old_modes
+from Rattle.multicast.specs.Groups use Receives as Groups-receives
+from Rattle.multicast.specs.Groups.Sent use by_turn, nothing_due, nothing_told, report as report-sent
+from Rattle.multicast.specs.Querier use is_old
+from Rattle.multicast.specs.Station use FromGroup, FromGroups, FromOthers, Joins, Leaves, is_left, is_ours, with_link
+from Rattle.multicast.specs.Station use Receives as Station-receives, Transmits as Station-transmits
+from Rattle.multicast.specs.Station.Transmits use first_groups, first_link, then_groups, then_link
+from Rattle.multicast.types use
+    groups-Groups as Groups, look-Asked as Asked, look-Seen as Seen, querier-Querier as Querier, station-Got as Got, station-Station as Station
+from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other, Unjoined
+from Rattle.multicast.types.station-Got use Group, Link, Part
+from Rattle.net.types use routes-Routes as Routes
+from Rattle.wire.types use pseudo-Address as Address
+from RattleGenerated.Prelude use inl, inr, ⊤, ◌≢◌, ◌⊎◌
+from native.List use drop, length, take
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- What it means
+
+pub record IsNew (q : Querier) : Type 0 where
+  pub no_old_modes : q.has_old_modes ≡ false
+  pub none_heard : (q.old_until ≡ 0) × (q.oldest_until ≡ 0)
+
+pub record TalksNew (g : Groups) : Type 0 where
+  pub all : (six : Bool) → IsNew (querier g six)
+
+pub begins : (old new : Groups) → Sound new → new ≡ without_old_modes old → TalksNew new
+begins old new s is = record { all = by }
+  where
+    by : (six : Bool) → IsNew (querier new six)
+    by false = (let off : new.four.has_old_modes ≡ false = rw is refl in record { no_old_modes = off; none_heard = s.queriers.0.never_old off })
+    by true = (let off : new.six.has_old_modes ≡ false = rw is refl in record { no_old_modes = off; none_heard = s.queriers.1.never_old off })
+
+pub never-old : (g : Groups) (six : Bool) (now : ℕ) → TalksNew g → is_old (querier g six) now ≡ false
+never-old g six now n = by (querier g six) (n.all six).none_heard
+  where
+    by : (q : Querier) → (q.old_until ≡ 0) × (q.oldest_until ≡ 0) → is_old q now ≡ false
+    by q (a, b) = grind only (a, b)
+
+-- ---- It stays so
+
+-- What we know of routers is only changed by what they ask, and by our answers. So this is for `bind`, `tune`, `join`,
+-- `leave`, `close`, `take` and `send`.
+pub same : (a b : Groups) → b.four ≡ a.four → b.six ≡ a.six → TalksNew a → TalksNew b
+same a b four six n = record { all = by }
+  where
+    by : (v : Bool) → IsNew (querier b v)
+    by false = rw four (n.all false)
+    by true = rw six (n.all true)
+
+all-same : (a b : Groups) → b ≡ a → TalksNew a → TalksNew b
+all-same a b is = same a b (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+
+but-interface : (a b : Groups) → SameButInterface a b → TalksNew a → TalksNew b
+but-interface a b is = same a b (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+
+-- One of the two has changed, and it is still new.
+one-more : (a b : Groups) (six : Bool) (x : Querier) → b.four ≡ (with_querier a six x).four → b.six ≡ (with_querier a six x).six → IsNew x
+    → TalksNew a → TalksNew b
+one-more a b false x four six new n = record { all = by }
+  where
+    by : (v : Bool) → IsNew (querier b v)
+    by false = rw four new
+    by true = rw six (n.all true)
+one-more a b true x four six new n = record { all = by }
+  where
+    by : (v : Bool) → IsNew (querier b v)
+    by false = rw four (n.all false)
+    by true = rw six new
+
+pub receives : (old new : Groups) (now time : ℕ) (r : Routes) (packet : List ℕ) (seen : Seen) → Groups-receives old new now time r packet seen
+    → TalksNew old → TalksNew new
+receives old new now time routes packet seen r n = by seen r.does
+  where
+    asked : (q : Asked) (group : Option Address) → AsksAbout old new now q group → TalksNew new
+    asked q none (is, hears) =
+      let was = n.all q.is_v6 in
+      let kept = hears.modes.ignores was.no_old_modes in
+      one-more old new q.is_v6 (querier new q.is_v6) (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+        record { no_old_modes = hears.modes.setting ∙ was.no_old_modes; none_heard = (kept.0 ∙ was.none_heard.0, kept.1 ∙ was.none_heard.1) } n
+    asked q (some group) (inl a) = but-interface old new a.rest n
+    asked q (some group) (inr (is, _)) = all-same old new is n
+    by : (seen : Seen) → Does old new now time packet seen → TalksNew new
+    by (Data d) (is, _) = same old new (ap (λ g. g.four) is) (ap (λ g. g.six) is) n
+    by (Question q) a = asked q q.group a
+    by Unjoined is = all-same old new is n
+    by Broken is = all-same old new is n
+    by Other is = all-same old new is n
+
+stirs : (a b : Groups) (six : Bool) (now : ℕ) → Stirs a b six now → TalksNew a → TalksNew b
+stirs a b six now (inl (is, _)) n = all-same a b is n
+stirs a b six now (inr s) n =
+  let was = n.all six in
+  let kept = s.fired.modes in
+  one-more a b six (querier b six) (ap (λ g. g.four) s.rest) (ap (λ g. g.six) s.rest)
+    record { no_old_modes = kept.0 ∙ was.no_old_modes; none_heard = (kept.1 ∙ was.none_heard.0, kept.2 ∙ was.none_heard.1) } n
+
+-- ---- What we send
+
+-- A datagram, or a report that names sources.
+pub data IsNewPacket (out : List ℕ) (len : ℕ) : Type 0 where
+  a_datagram : (a b : Groups) → TransmitsDatagram a b out len → IsNewPacket out len
+  a_report : (a b : Groups) (six : Bool) (now : ℕ) → IsReport a b six now out len → IsNewPacket out len
+
+abbrev pub AllNew : (out : List ℕ) → Option ℕ → Type 0
+AllNew out none = ⊤
+AllNew out (some len) = IsNewPacket out len
+
+one-report : (a b : Groups) (six : Bool) (now len : ℕ) (out : List ℕ) → Reports a b six now out (some len) → TalksNew a → IsNewPacket out len
+one-report a b six now len out r n = a_report a b six now (r.newest (never-old a six now n))
+
+report : (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → TransmitsReport old new now out result → TalksNew old
+    → TalksNew new × AllNew out result
+report old new now out result t n = by result t.reports
+  where
+    second : TalksNew t.second
+    second = stirs t.first t.second true now t.stirs.1 (stirs old t.first false now t.stirs.0 n)
+    by : (result : Option ℕ) → ReportsFrom t.second new now out result → TalksNew new × AllNew out result
+    by none (mid, last, o, a, b, rest, rests) =
+      (but-interface last new rest (but-interface mid last b.rest (but-interface t.second mid a.rest second)), tt)
+    by (some len) (inl r) = (but-interface t.second new r.rest second, one-report t.second new false now len out r second)
+    by (some len) (inr (mid, o, a, r)) =
+      let m = but-interface t.second mid a.rest second in
+      (but-interface mid new r.rest m, one-report mid new true now len out r m)
+
+datagram : (a b : Groups) (out : List ℕ) (len : ℕ) → TransmitsDatagram a b out len → TalksNew a → TalksNew b × IsNewPacket out len
+datagram a b out len d n = (same a b (ap (λ g. g.four) d.rest) (ap (λ g. g.six) d.rest) n, a_datagram a b d)
+
+sent : (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Transmits old new now out result → TalksNew old
+    → TalksNew new × AllNew out result
+sent old new now out none (_, inl (is, _)) n = (all-same old new is n, tt)
+sent old new now out none (_, inr t) n = report old new now out none t n
+sent old new now out (some len) (by_turn _ d) n =
+  ( same old new (ap (λ g. g.four) d.rest) (ap (λ g. g.six) d.rest) n, a_datagram _ new d )
+sent old new now out (some len) (nothing_due _ d) n = datagram old new out len d n
+sent old new now out (some len) (report-sent mid _ t is) n =
+  let x = report old mid now out (some len) t n in
+  (same mid new (ap (λ g. g.four) is) (ap (λ g. g.six) is) x.0, x.1)
+sent old new now out (some len) (nothing_told mid o _ t d) n = datagram mid new out len d (report old mid now o none t n).0
+
+pub transmits : (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Transmits old new now out result → TalksNew old → TalksNew new
+transmits old new now out result t n = (sent old new now out result t n).0
+
+pub tells-new : (old new : Groups) (now len : ℕ) (out : List ℕ) → Transmits old new now out (some len) → TalksNew old → IsNewPacket out len
+tells-new old new now len out t n = (sent old new now out (some len) t n).1
+
+-- ---- A whole station
+
+short_or_not : (a b : ℕ) → (a ≤ b) ⊎ (b < a)
+short_or_not a b = grind
+
+pub station-receives : (old new : Station) (now time random : ℕ) (frame : List ℕ) (result : Got) → Station-receives old new now time random frame result
+    → TalksNew old.groups → TalksNew new.groups
+station-receives old new now time random frame result r n = by (is_ours frame) refl
+  where
+    is : (b : Groups) → b ≡ old.groups → TalksNew b
+    is b e = all-same old.groups b e n
+    joins : (result : Got) → Joins old new now time (drop 14 frame) result → TalksNew new.groups
+    joins (Link got) x = absurd x
+    joins (Group seen) (inl (e, _, _)) = is new.groups (ap (λ s. s.groups) e)
+    joins (Group seen) (inr (_, start, end, _, _, hear, _)) =
+      receives old.groups new.groups now time old.link.host.ip.routes (drop start (take end new.parts.whole)) seen hear n
+    joins Part (_, _, _, _, _, e, _) = is new.groups e
+    leaves : (x : FromOthers old new now time random frame result) (result : Got)
+        → Leaves (with_link old x.link) new now time (drop 14 frame) x.got result → TalksNew new.groups
+    leaves x (Link got) (e, _, _) = is new.groups (ap (λ s. s.groups) e)
+    leaves x (Group seen) (_, hear, _) = receives old.groups new.groups now time x.link.host.ip.routes (drop 14 frame) seen hear n
+    leaves x Part y = absurd y
+    left : (x : FromOthers old new now time random frame result) (b : Bool) → is_left x.got ≡ b → 14 ≤ length frame → TalksNew new.groups
+    left x false k _ = is new.groups (ap (λ s. s.groups) (x.used k).0)
+    left x true k long = leaves x result (x.left k long)
+    by : (ours : Bool) → is_ours frame ≡ ours → TalksNew new.groups
+    by false e = elim (short_or_not 14 (length frame)) [
+        | inr short ↦ is new.groups (ap (λ s. s.groups) ((r.others e).short short).0)
+        | inl long ↦ left (r.others e) (is_left (r.others e).got) refl long ]
+    by true e = found (r.group e).seen refl
+      where
+        x : FromGroup old new now time frame result
+        x = r.group e
+        used : x.seen ≢ Other → TalksNew new.groups
+        used n' = same x.groups new.groups (ap (λ g. g.four) (x.used n').0) (ap (λ g. g.six) (x.used n').0)
+          (receives old.groups x.groups now time old.link.host.ip.routes (drop 14 frame) x.seen x.hears n)
+        found : (seen : Seen) → x.seen ≡ seen → TalksNew new.groups
+        found (Data d) s = used (λ o. absurd (grind only (s, o)))
+        found (Question q) s = used (λ o. absurd (grind only (s, o)))
+        found Unjoined s = used (λ o. absurd (grind only (s, o)))
+        found Broken s = used (λ o. absurd (grind only (s, o)))
+        found Other s = joins result (x.other s)
+
+pub station-transmits : (old new : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Station-transmits old new now out result
+    → TalksNew old.groups → TalksNew new.groups
+station-transmits old new now out result t n = by t
+  where
+    groups : (a b : Station) (o : List ℕ) (r : Option ℕ) → FromGroups a b now o r → TalksNew a.groups → TalksNew b.groups
+    groups a b o none f m = transmits a.groups b.groups now (drop 14 o) none f.does.0 m
+    groups a b o (some len) f m = transmits a.groups b.groups now (drop 14 o) (some f.does.0.packet_len) f.does.0.sends m
+    by : Station-transmits old new now out result → TalksNew new.groups
+    by (first_groups _ f _) = groups old new out result f n
+    by (then_link mid o _ f l) = all-same mid.groups new.groups l.rest.0 (groups old mid o none f n)
+    by (first_link _ l _) = all-same old.groups new.groups l.rest.0 n
+    by (then_groups mid o _ l f) = groups mid new out result f (all-same old.groups mid.groups l.rest.0 n)

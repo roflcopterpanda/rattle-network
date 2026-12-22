@@ -3,7 +3,8 @@
 //! Sockets in multicast groups on a TAP device, told what to do line by line. `tools/multicast.py` tests with it.
 //!
 //! The arguments are the descriptor of the open device, our addresses, each with the length of its prefix, and the
-//! link-local address that MLD reports come from, or `::`. Neither the device nor the standard input should block.
+//! link-local address that MLD reports come from, or `::`. With `new` as a fourth we talk as IGMPv3 and MLDv2 even if
+//! an old router asks. Neither the device nor the standard input should block.
 //! Then each line of the standard input is a command:
 //!
 //!   bind SOCKET PORT | join SOCKET GROUP [SOURCE] | leave SOCKET GROUP [SOURCE] | close SOCKET | quit |
@@ -108,7 +109,7 @@ fn speaker(own6: [u8; 16]) -> [u8; 16]
 }
 
 #[unconfined]
-fn start(routes: Routes, mac: [u8; 6], own4: u32, own6: [u8; 16]) -> Station
+fn start(routes: Routes, mac: [u8; 6], own4: u32, own6: [u8; 16], has_old_modes: bool) -> Station
     requires { routes_spec.Sound routes }
     ensures { spec.Sound result }
 {
@@ -122,7 +123,11 @@ fn start(routes: Routes, mac: [u8; 6], own4: u32, own6: [u8; 16]) -> Station
         groups: 1024, members: 64, sockets: SOCKETS, datagrams: 1024, bytes: 1 << 20, outgoing: 64, outgoing_bytes: 1 << 17,
         parts: 4, part_bytes: 65535,
     };
-    station(link, own4, speaker(own6), seed(), &sizes)
+    let mut it = station(link, own4, speaker(own6), seed(), &sizes);
+    if !has_old_modes {
+        it.groups.disable_old_modes();
+    }
+    it
 }
 
 fn why(it: &JoinError) -> &'static str {
@@ -254,11 +259,11 @@ fn main() {
     let (Ok(device), Some(routes), Some(Address::V4(own4)), Some(Address::V6(own6))) =
         (arg(1).parse::<u32>(), routes(arg(2)), own, address(arg(3)))
     else {
-        println!("usage: groups DEVICE ADDRESS4/PREFIX[,…] ADDRESS6");
+        println!("usage: groups DEVICE ADDRESS4/PREFIX[,…] ADDRESS6 [new]");
         std::process::exit(2);
     };
     let start_time = Instant::now();
-    let mut it = start(routes, [2, 0, 0, 0, 0, 2], own4, own6);
+    let mut it = start(routes, [2, 0, 0, 0, 0, 2], own4, own6, arg(4) != "new");
     let mut buffer: Vec<u8> = vec![0; 1 << 16];
     let mut input: Vec<u8> = vec![0; 1 << 16];
     let mut lines: Vec<u8> = Vec::new();

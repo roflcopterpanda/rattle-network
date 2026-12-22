@@ -654,6 +654,9 @@ It is made for who receives market data: many groups, one or a few sockets, smal
 - Strangers' fragments take no room: a fragment is kept only if some socket wants its source and group.
 - Our reports have TTL 1, a Router Alert, and a link-local source for MLD, or `::`. No datagram is sent with a TTL of 0.
 - While an older router is heard, its version is spoken, for the time that RFC 9776 (8.12) and RFC 9777 (9.12) give.
+- **After `disable_old_modes`, nothing that comes ever changes how we talk:** each report is one of IGMPv3 or MLDv2 (`lemmas/Modes.antt`,
+  for `Groups` and for a whole `Station`). An old question is then answered like any other, in time and with a pause of 100 ms. All
+  other promises hold with old modes and without.
 - 224.0.0.1, ff02::1 and groups of scope 0 and 1 are never reported.
 - `Station` keeps all that `link` promises. A frame that `link` has a use for is handled as before.
 - Reports and datagrams take turns, and so do groups and all else, so neither holds up the other for more than one packet.
@@ -676,6 +679,13 @@ It is made for who receives market data: many groups, one or a few sockets, smal
   (RFC 9776, 2), so choose 64 for `Sizes::members`. Fewer save memory, if you know that they are enough.
 - A socket that has a group for any source can't also join it for one, and the other way round (`IsMember`).
 - A socket needs a source for 232.0.0.0/8 and ff3x::/32 (RFC 4607, 4604). An old router is told of these as of any group, though, for it has no other words.
+- **Old modes are on by default, and trading networks should turn them off** if all their routers and switches know IGMPv3 or MLDv2. A
+  single forged question of IGMPv1, IGMPv2 or MLDv1 otherwise keeps us from naming any source for more than four minutes. Both RFCs recommend "a configuration option to disable" these modes, that "SHOULD be
+  disabled by default" (RFC 9776, 7.2.1, and RFC 9777, 8.2.1). It is `Groups::disable_old_modes`: one switch for IPv4 and IPv6, and the
+  contract only lets it be called before anything has come. Neither RFC says what a host then does with an old question. We
+  answer it in the new format, since a right router can read that, and silence could cut off a feed. A router that really is old can't
+  read it.
+- We have no log, so an old question isn't logged either. Both RFCs say that a host that knows SSM "SHOULD log an error" then.
 - A question about sources is answered with the group's whole state, and not only with the sources that it names (RFC 9776, 5.2). It is never less than what was asked.
 - Who hears another's report doesn't keep silent for it. With IGMPv2 that would be allowed, and with IGMPv3 there is no such rule.
 - Leaving isn't told to an IGMPv1 router, which has no message for it.
@@ -689,11 +699,13 @@ It is made for who receives market data: many groups, one or a few sockets, smal
   about a group. Over nine intervals not one datagram in six groups was missing. With all reports lost it cut off all of them, so it does look.
 - Linux and our side answer the same questions with the same records. Both sides' datagrams arrive.
 - 500 groups are all told within the second that the question gives.
+- One forged question of IGMPv1 or IGMPv2, with old modes and without: with them, sources are named no more, and without them all goes on.
 - Two sockets in a group, sources that aren't wanted, groups that share a MAC, fragments among 10,000 of strangers, a full queue, wrong
   and hostile messages, and 200,000 questions a second.
 
 `tools/compare.sh test` runs 600 random histories over both IP versions next to a model of a router, that knows only our reports and must always know who is in which
-group. Then it changes bytes of right frames at random, 400,000 times.
+group. Then it changes bytes of right frames at random, 400,000 times. Half of both run without old modes. It also forges an old question of each
+kind, MLDv1's too, and looks at the answers to it and to a right one four minutes later.
 
 **A bug in smoltcp 0.14.0** that the tests showed: over IPv6 it reports "change to include" of no source when it joins, and "change to exclude" when it
 leaves. That is the wrong way round (RFC 9777, 5.2.13), so a router takes a join for a leave.

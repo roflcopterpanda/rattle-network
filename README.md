@@ -74,6 +74,9 @@ switch that cuts off a group that isn't reported in time. If you use `multicast`
 
 - our own sockets don't get what we send to a group, unless `Groups::tune` says so (Linux does it by default),
 - a datagram to a group that is longer than the MTU is refused with `TooLong`, while longer ones are received,
-- a socket can name the sources that it wants, but not those that it doesn't want.
+- a socket can name the sources that it wants, but not those that it doesn't want,
+- anybody on the link can forge an old router's question, and then no source is named for more than four minutes. If all your
+  routers and switches know IGMPv3 (or MLDv2 for IPv6), as a trading network's should, call `Groups::disable_old_modes` right after
+  the setup. By default we do as an old router needs it, which is what the RFCs want.
 
 License: MIT.

@@ -13,6 +13,8 @@ pub const PRESENT: u64 = 250_000_000;
 
 #[derive(Clone, Copy)]
 pub struct Querier {
+    /// Whether we talk as IGMPv2, IGMPv1 or MLDv1 while a router of that kind is there.
+    pub has_old_modes: bool,
     /// Until then we talk as IGMPv2, or as MLDv1.
     pub old_until: u64,
     /// Until then we talk as IGMPv1.
@@ -29,7 +31,16 @@ impl Querier {
     pub fn new() -> Querier
         ensures { spec.IsNew result }
     {
-        Querier { old_until: 0, oldest_until: 0, general_at: NEVER, general_until: NEVER, general_from: 0 }
+        Querier { has_old_modes: true, old_until: 0, oldest_until: 0, general_at: NEVER, general_until: NEVER, general_from: 0 }
+    }
+
+    /// From now on, whoever asks, we talk as IGMPv3 or MLDv2.
+    pub fn disable_old_modes(&mut self)
+        requires new { spec.IsNew self.old }
+        ensures sound { spec.Sound self.new }
+        ensures { self.new ≡ spec.without_old_modes self.old }
+    {
+        self.has_old_modes = false;
     }
 
     #[inline(always)]
@@ -55,10 +66,12 @@ impl Querier {
         ensures { spec.Hears self.old self.new now version most stay }
     {
         let until = now + stay;
-        if version == 1 {
-            self.oldest_until = until;
-        } else if version == 2 {
-            self.old_until = until;
+        if self.has_old_modes {
+            if version == 1 {
+                self.oldest_until = until;
+            } else if version == 2 {
+                self.old_until = until;
+            }
         }
         // Old messages are about one group each, so they need time to spread.
         let first = if self.is_old(now) { most / 2 } else { most };

@@ -17,6 +17,7 @@ ghost { use Rattle.link.specs.Station as link_spec };
 ghost { use Rattle.multicast.specs.Groups as groups_spec };
 ghost { use Rattle.multicast.specs.Interface as interface_spec };
 ghost { use Rattle.multicast.specs.Lemmas.Setup as spec };
+ghost { use Rattle.multicast.specs.Querier as querier_spec };
 ghost { use Rattle.multicast.specs.Sockets as sockets_spec };
 ghost { use Rattle.multicast.specs.Station as station_spec };
 
@@ -63,7 +64,8 @@ fn all_sockets(sizes: &Sizes) -> Vec<Socket>
 }
 
 /// The groups of an interface, which is in none yet. Reports come from `own4` and `own6`. `seed` should be hard to guess,
-/// so that nobody can choose groups that the table is slow for.
+/// so that nobody can choose groups that the table is slow for. If all routers and switches know IGMPv3 or MLDv2, call
+/// `disable_old_modes` before anything else.
 pub fn groups(mtu: usize, own4: u32, own6: [u8; 16], seed: Seed, sizes: &Sizes) -> Groups
     requires mtu { (1280 ≤ mtu) × (mtu ≤ 65535) }
     requires own { groups_spec.MaySpeak own6 }
@@ -72,6 +74,7 @@ pub fn groups(mtu: usize, own4: u32, own6: [u8; 16], seed: Seed, sizes: &Sizes) 
     ensures groups { spec.AreFresh result.interface.groups × (length result.interface.groups ≡ sizes.now.groups) }
     ensures sockets { spec.AreNew result.sockets × (length result.sockets ≡ sizes.now.sockets) }
     ensures mtu { result.mtu ≡ mtu }
+    ensures queriers { querier_spec.IsNew result.four × querier_spec.IsNew result.six }
 {
     let interface = Interface::new(all_groups(sizes), table(seed, sizes.groups));
     Groups::new(interface, all_sockets(sizes), own4, own6, mtu, queue(sizes.outgoing, sizes.outgoing_bytes))
@@ -88,6 +91,7 @@ pub fn station(link: station::Station, own4: u32, own6: [u8; 16], seed: Seed, si
     ensures groups { spec.AreFresh result.groups.interface.groups × (length result.groups.interface.groups ≡ sizes.now.groups) }
     ensures sockets { spec.AreNew result.groups.sockets × (length result.groups.sockets ≡ sizes.now.sockets) }
     ensures mtu { result.groups.mtu ≡ link.host.ip.mtu }
+    ensures queriers { querier_spec.IsNew result.groups.four × querier_spec.IsNew result.groups.six }
 {
     let groups = groups(link.host.ip.mtu, own4, own6, seed, sizes);
     Station::new(link, groups, parts(sizes.parts, sizes.part_bytes))
