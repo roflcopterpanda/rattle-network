@@ -101,12 +101,12 @@ endpoint-impl-Endpoint-connect-start-requires-clause-tcb known =
   (opened iss.0 known.size.result known.offer.result, known.open.ensures.value iss.0 iss.1 iss.2)
 
 pub endpoint-impl-Endpoint-connect-returns {𝓁} : endpoint-impl-Endpoint-connect-returns-goal {𝓁}
-endpoint-impl-Endpoint-connect-returns known = λ at late is.
+endpoint-impl-Endpoint-connect-returns known = (known.start.ensures.keeps.1, λ at late is.
   let t = opened at known.size.result known.offer.result in
   let begins = known.start.ensures.value known.args.incoming t known.requires.size (known.open.ensures.value at late is) (record {
         state = inl refl; sent = (refl, refl, refl, is); received = ap (λ n. min n largest_window) known.size.is
       }) in
-  (t, begins, refl, refl, refl)
+  (t, begins, refl, refl, refl))
 
 pub endpoint-impl-Endpoint-accept-start-endpoint-requires-clause-tcb {𝓁} : endpoint-impl-Endpoint-accept-start-endpoint-requires-clause-tcb-goal {𝓁}
 endpoint-impl-Endpoint-accept-start-endpoint-requires-clause-tcb known =
@@ -122,7 +122,7 @@ endpoint-impl-Endpoint-accept-start-endpoint-requires-clause-tcb known =
 pub endpoint-impl-Endpoint-accept-returns {𝓁} : endpoint-impl-Endpoint-accept-returns-goal {𝓁}
 endpoint-impl-Endpoint-accept-returns known = elim known.match-listen.branch [
     | inl way ↦ rw way.value-is (refused way.refusal.result way.refusal.ensures.reset)
-    | inr way ↦ rw way.value-is λ iss late is seq late-seq is-seq.
+    | inr way ↦ rw way.value-is (grind only (way.learned-stamps.ensures.value, way.start-endpoint.ensures.keeps), λ iss late is seq late-seq is-seq.
         let listens = known.listen.ensures.value iss late is seq late-seq is-seq known.args.header.now.acknowledgment
             (omega known.ranges.header-acknowledgment) in
         let at = heard known.size.result known.args.iss known.offer.result way.in-Ok.field-0 iss
@@ -137,10 +137,10 @@ endpoint-impl-Endpoint-accept-returns known = elim known.match-listen.branch [
         (at.flags.0, at.flags.1, at.flags.2, (at.tcb,
           stamped known.args.config.now known.args.incoming way.start-endpoint.result way.learned-stamps.result at.tcb begins
             (rw at.is.terms at on-only),
-          at.numbers.0, at.state, at.numbers.1))
+          at.numbers.0, at.state, at.numbers.1)))
   ]
   where
-    refused : (r : Option Segment) → ((s : Segment) → r ≡ some s → IsReset s) → Accepts known.args.config.now known.args.incoming known.args.iss known.args.header.now (Err r)
+    refused : (r : Option Segment) → ((s : Segment) → r ≡ some s → IsReset s) → Accepts known.args.config.now known.args.incoming known.args.iss known.args.base known.args.header.now (Err r)
     refused none is = tt
     refused (some s) is = is s refl
 

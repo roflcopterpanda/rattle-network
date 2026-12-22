@@ -119,6 +119,8 @@ impl Streams {
         requires ready { ready_spec.Sound (length connections) ready × ready_spec.Sound (length connections) over }
         ensures sound { spec.Sound result }
         ensures value { (result.connections ≡ connections) × (result.listeners ≡ listeners) × (result.mtu ≡ mtu) }
+        ensures tables { (result.known ≡ known) × (result.listening ≡ listening) }
+        ensures configs { (result.config4 ≡ config4) × (result.config6 ≡ config6) }
     {
         Streams {
             mtu, config4, config6, connections, listeners, known, listening, ready, refusal: None, was_refusal: false, over,
@@ -269,7 +271,7 @@ impl Streams {
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Connected self.old self.new now addresses.now port remote_port (spec.iss_of random) result }
+        ensures done { spec.Connected self.old self.new now addresses.now port remote_port random result }
         ensures turn { (i : ℕ) → result ≡ Ok i → spec.HasTurn self.old self.new i }
     {
         if port == 0 || remote_port == 0 {
@@ -296,7 +298,7 @@ impl Streams {
     /// A port of ours that has no connection to the peer's yet, by RFC 6056, 3.3.1. `random` should be hard to guess.
     pub fn free_port(&self, addresses: &Addresses, remote_port: u16, random: u64) -> Option<u16>
         requires { spec.Sound self.now }
-        ensures { spec.IsFreePort self.now addresses.now remote_port result }
+        ensures { spec.IsFreePort self.now addresses.now remote_port random result }
     {
         let from = swapped(addresses);
         let first = (random % 16384) as u16;

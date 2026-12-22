@@ -50,7 +50,7 @@ pub fn repeat<T: Copy>(value: T, count: usize) -> Vec<T>
 /// It is never more than half full.
 fn table(seed: Seed, count: usize) -> Table
     requires { count ≤ 268435456 }
-    ensures { table_spec.IsNew result × (count < length result.slots) }
+    ensures { table_spec.IsNew result × (result.seed ≡ seed) × (count < length result.slots) }
 {
     Table::new(seed, repeat(Slot::Empty, 2 * count + 2))
 }
@@ -104,6 +104,9 @@ pub fn interface(
     ensures sound { spec.Sound result }
     ensures routes { result.routes ≡ routes }
     ensures sizes { setup_spec.HasRoom sizes.now result }
+    ensures configs { (result.streams.config4 ≡ config4) × (result.streams.config6 ≡ config6) }
+    // Each table has a seed of its own.
+    ensures seeds { seeds ≡ result.datagrams.table.seed ∷ result.streams.known.seed ∷ result.streams.listening.seed ∷ [] }
 {
     let [first, second, third] = seeds;
     let sockets = sockets(sizes);

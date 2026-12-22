@@ -303,6 +303,7 @@ mod _ (t : Table) (key : Key) (value i at : ℕ) (sound : Sound t) (new : (v : �
   pub inserts : Inserts t (with_slots t after) key value true
   inserts = record
     { full = λ no. absurd (true≢false no)
+    ; seed = refl
     ; done = λ _. (sound_after, size, λ k v. (forth k v, back k v))
     }
     where
@@ -322,6 +323,7 @@ is-full t key value at clear = record
       | inl empty ↦ absurd (clear p lt ne empty)
       | inr live ↦ live
     ] })
+  ; seed = refl
   ; done = λ yes. absurd (true≢false (sym yes))
   }
 
@@ -341,6 +343,7 @@ pub record HasBut (slots : List Slot) (but : ℕ) (key : Key) (value : ℕ) : Ty
 -- The key at `from` is gone, and all others are somewhere.
 pub record Closes (old new : Table) (from : ℕ) : Type 0 where
   pub sound : Sound new
+  pub seed : new.seed ≡ old.seed
   pub size : length new.slots ≡ length old.slots
   pub has : (k : Key) (v : ℕ) → Has new k v ↔ HasBut old.slots from k v
   pub room : ¬ IsFull new
@@ -349,6 +352,7 @@ pub removes : (old new : Table) (key : Key) (value from : ℕ) → Sound old →
     → from < length old.slots → slot old.slots from ≡ Live key value → Removes old new key
 removes old new key value from sound closes lt live = record
   { sound = closes.sound
+  ; seed = closes.seed
   ; size = closes.size
   ; has = λ k v. (forth k v, back k v)
   ; room = λ _ _. closes.room
@@ -366,6 +370,7 @@ removes old new key value from sound closes lt live = record
 pub removes-none : (t : Table) (key : Key) → Sound t → ((v : ℕ) → ¬ Has t key v) → Removes t t key
 removes-none t key sound none_has = record
   { sound = sound
+  ; seed = refl
   ; size = refl
   ; room = λ v has. absurd (none_has v has)
   ; has = λ k v. (λ has. (has, λ is. none_has v (rw (sym is) has)), λ has. has.0)
@@ -566,7 +571,8 @@ mod _ (t : Table) (from : ℕ) (slots : List Slot) (hole at i : ℕ) (sound : So
   -- At an empty slot.
   pub closed : slot slots at ≡ Empty → Closes t (with_slots t (set slots hole Empty)) from
   closed empty = record
-    { sound = record
+    { seed = refl
+    ; sound = record
         { size = omega (same_size, closing.size, sound.size)
         ; ends = record { at = hole; inside = omega (where_is.1, same_size, closing.size); empty = here }
         ; reached = λ p k v low live.

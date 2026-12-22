@@ -683,24 +683,26 @@ abbrev pub HasPatience : Config → (is_ours : Bool) → (now : ℕ) → Endpoin
 HasPatience c is_ours now e =
     (e.timer.give_up_at ≡ opening_end c.timers is_ours now) × (e.timer.at ≡ now + e.timer.timeout) × (e.timer.timeout ≡ max c.timers.min_timeout 1000000)
 
--- OPEN.
-abbrev pub Connects : Config → (incoming iss : ℕ) → Endpoint → Type 0
-Connects c incoming iss e =
+-- OPEN. Both `iss` and `base`, which our timestamps count from, are the caller's, and nothing here may put another in their
+-- place: whoever knows the one can forge segments (RFC 6528), and whoever knows the other forges what gets past PAWS, and
+-- learns when we were started (RFC 7323, 5.4 and 7.1).
+abbrev pub Connects : Config → (incoming iss base : ℕ) → Endpoint → Type 0
+Connects c incoming iss base e = (e.stamps.base ≡ base) × (
     (at : ℕ) → 2147483648 ≤ at → at % 4294967296 ≡ iss
-    → (t : Tcb) × Begins c incoming e t × (t.iss ≡ at) × (t.state ≡ SynSent) × (t.rcv ≡ 4294967296)
+    → (t : Tcb) × Begins c incoming e t × (t.iss ≡ at) × (t.state ≡ SynSent) × (t.rcv ≡ 4294967296))
 
 -- A listener takes a SYN without an ACK. `Declined` says what it does with others.
 abbrev pub Declines : Header → (len : ℕ) → Option Segment → Type 0
 Declines h len answer = (reply : Reply) × Declined h len reply × (answer ≡ refusal_of reply)
 
-abbrev pub Accepts : Config → (incoming iss : ℕ) → Header → Result Endpoint (Option Segment) → Type 0
-Accepts c incoming iss h (Err none) = ⊤
-Accepts c incoming iss h (Err (some s)) = IsReset s
-Accepts c incoming iss h (Ok e) =
+abbrev pub Accepts : Config → (incoming iss base : ℕ) → Header → Result Endpoint (Option Segment) → Type 0
+Accepts c incoming iss base h (Err none) = ⊤
+Accepts c incoming iss base h (Err (some s)) = IsReset s
+Accepts c incoming iss base h (Ok e) = (e.stamps.base ≡ base) × (
     (at : ℕ) → 2147483648 ≤ at → at % 4294967296 ≡ iss
     → (seq : ℕ) → 2147483648 ≤ seq → seq % 4294967296 ≡ h.sequence
     → (h.syn ≡ true) × (h.ack ≡ false) × (h.rst ≡ false)
-      × ((t : Tcb) × Begins c incoming e t × (t.iss ≡ at) × (t.state ≡ SynReceived) × (t.rcv ≡ seq + 1))
+      × ((t : Tcb) × Begins c incoming e t × (t.iss ≡ at) × (t.state ≡ SynReceived) × (t.rcv ≡ seq + 1)))
 
 -- ---- The wire
 

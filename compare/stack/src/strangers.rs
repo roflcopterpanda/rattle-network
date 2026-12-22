@@ -81,6 +81,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("a segment that is dropped leaves nothing behind", test_dropped_leaves_nothing),
     ("connect finds a place in a SYN flood", test_connect_in_flood),
     ("SYN-ACKs to one address come to an end", test_syn_acks_end),
+    ("what we make up is random", test_random),
     ("TIME-WAIT gives way", test_time_wait_gives_way),
 ];
 
@@ -147,6 +148,30 @@ fn opens_and_ends(host: &mut Host, now: u64, from: &[u8], port: u16, first: bool
         drain(host, now);
     }
     i
+}
+
+/// The first sequence number, the first timestamp and the port come of the caller's random numbers, each of bits of its own.
+fn test_random(calls: Calls) {
+    let peer = [10, 0, 0, 2];
+    let seen = |packet: &[u8]| {
+        let segment = inside(packet);
+        let options = &segment[20..usize::from(segment[12] / 16) * 4];
+        let at = options.windows(2).position(|w| w == [8, 10]).expect("timestamps");
+        [&segment[4..8], &options[at + 2..at + 6]].map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+    };
+    for random in [0, 1, 1 << 31, 1 << 32, 1 << 63, 0x0123_4567_89ab_cdef, u64::MAX] {
+        let mut host = listening(calls, 2);
+        let syn = stamped(&peer, 1000, 80, [5, 0], SYN, Some([1000, 0]), b"");
+        assert_eq!(host.receive(0, random, &syn), BEGAN);
+        let i = unsafe { (calls.connect)(host.it, 0, peer.as_ptr(), 4, 50_000, 80, random) };
+        assert_eq!(i, 1);
+        let sent = drain(&mut host, 0);
+        assert_eq!(sent.iter().map(|p| seen(p)).collect::<Vec<_>>(), [[random as u32, (random >> 32) as u32]; 2]);
+        for to in [&peer[..], &[]] {
+            let port = unsafe { (calls.port)(host.it, to.as_ptr(), to.len(), 81, random) };
+            assert_eq!(u64::from(port), 49152 + random % 16384);
+        }
+    }
 }
 
 /// RFC 9293, 3.6.1 has whoever ends first wait. One client that ends many connections had all others wait too.

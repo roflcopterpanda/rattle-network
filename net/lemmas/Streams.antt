@@ -15,7 +15,7 @@ from Rattle.net.specs.Ready use at as at_ready
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
 from Rattle.net.specs.Streams use
     Arrived, Asked, Asks, Begun, Changed, Evicts, GivesWay, IsFirst, Joins, NoneIs, IsPlace, began, waits_until, IsQuiet, NoPlace, SendsRefusal, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
-    StaysOrQuiets, Transmits, Unknown, Wakes, binding_of, config_for, config_of, conn, iss_of, key_of, listener_at, listeners_of,
+    StaysOrQuiets, Transmits, Unknown, Wakes, binding_of, config_for, config_of, conn, base_of, iss_of, key_of, listener_at, listeners_of,
     no_listener, refused, refusing, reply_to
 from Rattle.net.specs.Table use Finds, Has, Inserts, IsFull, Removes
 from Rattle.net.specs.Table use Sound as Table-is-sound
@@ -594,16 +594,16 @@ small s i c sound here =
 iss-at : (iss : ℕ) → iss < 4294967296 → (iss + 4294967296) % 4294967296 ≡ iss
 iss-at iss lt = omega lt
 
-pub connects-well : (g : Config) (c : Connection) (iss : ℕ) (e : Endpoint) → iss < 4294967296 → IsSize (length c.outgoing)
-    → Connects g (length c.incoming) iss e → StartsWell g c e
-connects-well g c iss e lt size connects =
-  let (t, begins, _, _, _) = connects (iss + 4294967296) omega (iss-at iss lt) in
+pub connects-well : (g : Config) (c : Connection) (iss base : ℕ) (e : Endpoint) → iss < 4294967296 → IsSize (length c.outgoing)
+    → Connects g (length c.incoming) iss base e → StartsWell g c e
+connects-well g c iss base e lt size connects =
+  let (t, begins, _, _, _) = connects.1 (iss + 4294967296) omega (iss-at iss lt) in
   record { end = (t, begins.sound (length c.outgoing) size) }
 
-pub accepts-well : (g : Config) (c : Connection) (iss : ℕ) (h : Header) (e : Endpoint) → iss < 4294967296 → h.sequence < 4294967296
-    → IsSize (length c.outgoing) → Accepts g (length c.incoming) iss h (Ok e) → StartsWell g c e
-accepts-well g c iss h e lt small_seq size accepts =
-  let (_, _, _, there) = accepts (iss + 4294967296) omega (iss-at iss lt) (h.sequence + 4294967296) omega (iss-at h.sequence small_seq) in
+pub accepts-well : (g : Config) (c : Connection) (iss base : ℕ) (h : Header) (e : Endpoint) → iss < 4294967296 → h.sequence < 4294967296
+    → IsSize (length c.outgoing) → Accepts g (length c.incoming) iss base h (Ok e) → StartsWell g c e
+accepts-well g c iss base h e lt small_seq size accepts =
+  let (_, _, _, there) = accepts.1 (iss + 4294967296) omega (iss-at iss lt) (h.sequence + 4294967296) omega (iss-at h.sequence small_seq) in
   let (t, begins, _, _, _) = there in
   record { end = (t, begins.sound (length c.outgoing) size) }
 
@@ -863,11 +863,11 @@ unknown-is old mid new now random a h bytes len (Began i) same reads none_for le
     configs_are : family mid.config4 mid.config6 a ≡ family old.config4 old.config6 a
     configs_are = ap₂ (λ x y. family x y a) same.setup.configs.0 same.setup.configs.1
     starts-as : (from : Streams) → Begun from new i (swapped a) h.destination_port h.source_port true now
-          (λ incoming e. Accepts (family mid.config4 mid.config6 a) incoming (iss_of random) h (Ok e))
+          (λ incoming e. Accepts (family mid.config4 mid.config6 a) incoming (iss_of random) (base_of random) h (Ok e))
         → Begun from new i (swapped a) h.destination_port h.source_port true now
-          (λ incoming e. Accepts (family old.config4 old.config6 a) incoming (iss_of random) h (Ok e))
+          (λ incoming e. Accepts (family old.config4 old.config6 a) incoming (iss_of random) (base_of random) h (Ok e))
     starts-as from b = subst (λ g. Begun from new i (swapped a) h.destination_port h.source_port true now
-        (λ incoming e. Accepts g incoming (iss_of random) h (Ok e))) configs_are b
+        (λ incoming e. Accepts g incoming (iss_of random) (base_of random) h (Ok e))) configs_are b
 unknown-is old mid new now random a h bytes len Unowned same reads none_for len_is r =
   (h, reads, none_for, record
     { setup = both-setups old mid new same.setup r.setup
