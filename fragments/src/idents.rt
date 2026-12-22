@@ -16,16 +16,34 @@ pub struct Idents {
     pub is_odd: bool,
 }
 
-/// Hashes one half to a number below `size`.
+/// Hashes one half to a number below `size`, with the rounds of Widynski's generator "Squares" (arXiv 2004.06278). They
+/// are not linear, as one multiplication would be: then the numbers' differences would soon give the next one.
 #[inline(always)]
 fn mix(key: u64, half: u32, size: u32) -> u32
     requires { (size ≡ 256) ⊎ (size ≡ 65536) }
     ensures value { result ≡ spec.mix key half size }
     ensures small { result < size }
 {
-    let first = key.wrapping_add(half as u64).wrapping_mul(spread(key));
-    let second = (first / 4294967296).wrapping_add(key).wrapping_mul(11400714819323198485);
-    (second / 281474976710656) as u32 % size
+    let key = spread(key);
+    let start = key.wrapping_mul(half as u64);
+    let first = swap(square(start, start));
+    let second = swap(square(first, start.wrapping_add(key)));
+    (square(second, start) / 281474976710656) as u32 % size
+}
+
+#[inline(always)]
+fn square(x: u64, more: u64) -> u64
+    ensures { result ≡ spec.square x more }
+{
+    x.wrapping_mul(x).wrapping_add(more)
+}
+
+/// The two halves of the bits change places.
+#[inline(always)]
+fn swap(x: u64) -> u64
+    ensures { result ≡ spec.swap x }
+{
+    x % 4294967296 * 4294967296 + x / 4294967296
 }
 
 #[inline(always)]

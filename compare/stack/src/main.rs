@@ -6,6 +6,8 @@
 //! waiting or reading it, and a time here is the work of both hosts.
 
 #[cfg(feature = "frames")]
+mod fragments;
+#[cfg(feature = "frames")]
 mod frames;
 mod tests;
 
@@ -473,6 +475,10 @@ fn main() {
     #[cfg(feature = "frames")]
     if std::env::args().nth(1).as_deref() == Some("frames") {
         return frames::run();
+    }
+    #[cfg(feature = "frames")]
+    if std::env::args().nth(1).as_deref() == Some("fragments") {
+        return fragments::run();
     }
     let calls = Calls::load();
     let ours = if calls.is_some() || std::env::var("RATTLE_WHOLE").is_ok() { "ours" } else { "" };
