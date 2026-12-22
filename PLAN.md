@@ -793,10 +793,31 @@ longer than through `link`'s for IPv4, and 4 ns for IPv6.
 | A call or an assignment left out | 120 | 0 |
 | Bugs by hand | 57 | 1 |
 
-What is accepted: `mix` may give 0 for every group (counted twice), and with an old router a general question may use its whole time for the first step, and not half. Both
-change only how evenly answers are spread, and never whether they are in time. For 66 of the calls left out and 20 of the bugs by hand, the prover only said that an answer in `proofs/` didn't fit any more.
+What was accepted: `mix` could give 0 for every group (counted twice), and with an old router a general question could use its whole time for the first step, and not half. Both
+change only how evenly answers are spread, and never whether they are in time, and both are refused by now. For 66 of the calls left out and 20 of the bugs by hand, the prover only said that an answer in `proofs/` didn't fit any more.
 Of those 20, `tools/compare.sh test` finds 9, and for the other 11 we found the line of the contract that forbids it. For the 66 we didn't look one by one.
 
 The setting without old modes came later, with 22 more bugs by hand: the setting is ignored, always or for one version, time or random number; a question
 or an answer turns it on again; only one IP version follows it; old questions are ignored, or answered too often or too late. None is accepted, and
 the contract itself forbids each. Receiving isn't slower than before it: 59 against 60 ns over IPv4, and 64 against 64 over IPv6.
+
+**A security review** then broke `setup` and the constructors in seven ways that the contracts accepted: a stack that never answers, or that has no room, still passed. It also
+found that one packet from the internet could switch the mode for minutes, that under many old questions high slots and all of IPv6 were never told, that a change could be repeated after 1 us,
+and that a full table refused a new group for up to a second after a leave. All of it is fixed as said above, first in the contracts. 49 bugs by hand
+against the new clauses, the seven among them, gave: 29 refused, and for 20 an answer in `proofs/` didn't fit any more. For 19 of these the contract has
+a line that forbids it. The other is a cap of 65 members in place of 64, which no proved caller can meet, and which a test finds.
+`tools/compare.sh test` has the attacks as tests now (`compare/stack/src/groups/attacks.rs`).
+
+**Changing groups,** median of 20,001 changes on the same machine, each with a clock read of about 20 ns in it. In the table's first rows every slot that `Sizes` asked for is in use:
+
+| Slots asked for, groups that we are in | `join` | `leave` | `leave`, `join` and the frame that tells both |
+|---|---|---|---|
+| 1, 1 | 63 ns | 48 ns | 0.24 us |
+| 256, 256 | 155 ns | 52 ns | 0.86 us |
+| 1024, 1024 | 420 ns | 64 ns | 3.3 us |
+| 2048, 1 | 82 ns | 67 ns | 2.9 us |
+| 2048, 256 | 192 ns | 74 ns | 3.4 us |
+| 2048, 1024 | 444 ns | 86 ns | 4.7 us |
+
+A `join` looks for a free slot from the first on, and a report looks at all slots, so don't ask for many more than you need. How long the router or
+switch then takes to send the new group is up to it.
