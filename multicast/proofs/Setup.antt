@@ -3,23 +3,33 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Setup ⦃this_target : ThisTarget⦄ where
 
-from Rattle.multicast.crate.needs use setup-all_groups-loop-sizes-preserved-goal, setup-all_sockets-loop-sizes-preserved-goal
+from Rattle.multicast.crate.needs use setup-all_groups-loop-all-preserved-goal, setup-all_sockets-loop-sizes-preserved-goal
 from Rattle.multicast.specs.Lemmas.Setup use fresh-more, new-more
 from Rattle.net.specs.Lemmas.Lists use next-is
 from Prim.Native.Nat use ◌≤◌
 from native.List use length
+from RattleGenerated.Prelude use inl, inr
 from RattleLanguage.Target use address_space
+from std.Path use ap, ◌∙◌, ◌≡◌
 
-pub setup-all_groups-loop-sizes-preserved {𝓁} : setup-all_groups-loop-sizes-preserved-goal {𝓁}
-setup-all_groups-loop-sizes-preserved known =
+pub setup-all_groups-loop-all-preserved {𝓁} : setup-all_groups-loop-all-preserved-goal {𝓁}
+setup-all_groups-loop-all-preserved known =
   let v = known.new.ensures.value in
-  let few : length known.new.result.members ≤ 64 = (let m = known.requires.members in let n = known.repeat.ensures.value.1 in rw v.3 (omega (m, n))) in
-  let more = fresh-more known.loop-sizes.all known.borrow-push.new known.new.result known.loop-sizes.for-counter
-      known.loop-sizes.invariant known.push.ensures.value record { sound = known.new.ensures.sound; free = (v.0, v.1, v.2); members = few } in
-  rw (next-is known.loop-sizes.for-counter (address_space known.target) (omega (known.loop-sizes-test.is, known.requires.groups)) known.wide_words.address_space) more
+  let m = known.requires.members in
+  let all_members : known.if-members-lt64.members ≡ known.args.sizes.now.members = elim known.if-members-lt64.branch [
+      | inl way ↦ way.members-is
+      | inr way ↦ (let a = way.members-is in let b = way.if-members-lt64.is in omega (a, b, m)) ] in
+  let room : length known.new.result.members ≡ known.args.sizes.now.members = ap length v.3 ∙ known.repeat.ensures.value.1 ∙ all_members in
+  let few : length known.new.result.members ≤ 64 = omega (m, room) in
+  let more = fresh-more known.loop-all.all known.borrow-push.new known.new.result known.args.sizes.now.members known.loop-all.for-counter
+      known.loop-all.invariant known.push.ensures.value
+      (record { sound = known.new.ensures.sound; free = (v.0, v.1, v.2); members = few; pause = known.new.ensures.pause }, room) in
+  rw (next-is known.loop-all.for-counter (address_space known.target) (omega (known.loop-all-test.is, known.requires.groups)) known.wide_words.address_space) more
 
 pub setup-all_sockets-loop-sizes-preserved {𝓁} : setup-all_sockets-loop-sizes-preserved-goal {𝓁}
 setup-all_sockets-loop-sizes-preserved known =
-  let more = new-more known.loop-sizes.all known.borrow-push.new known.new.result known.loop-sizes.for-counter
-      known.loop-sizes.invariant known.push.ensures.value known.new.ensures.value in
+  let is = known.new.ensures.room in
+  let more = new-more known.loop-sizes.all known.borrow-push.new known.new.result known.args.sizes.now.datagrams known.args.sizes.now.bytes known.loop-sizes.for-counter
+      known.loop-sizes.invariant known.push.ensures.value
+      (known.new.ensures.new, record { entries = ap (λ q. length q.entries) is ∙ known.queue.ensures.size.entries; bytes = ap (λ q. length q.bytes) is ∙ known.queue.ensures.size.bytes }) in
   rw (next-is known.loop-sizes.for-counter (address_space known.target) (omega (known.loop-sizes-test.is, known.requires.sockets)) known.wide_words.address_space) more

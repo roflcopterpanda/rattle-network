@@ -43,18 +43,20 @@ pub struct Sizes {
 
 fn all_groups(sizes: &Sizes) -> Vec<Group>
     requires { spec.Fit sizes.now }
-    ensures { spec.AreFresh result × (length result ≡ sizes.now.groups) }
+    ensures { spec.AreFresh sizes.now.members result × (length result ≡ sizes.now.groups) }
 {
+    // A report has no room for more, and nobody proves that every caller asks for no more.
+    let members = if sizes.members < 64 { sizes.members } else { 64 };
     let mut all = Vec::new();
     for _ in 0..sizes.groups {
-        all.push(Group::new(repeat(Member { socket: 0, source: None }, sizes.members)));
+        all.push(Group::new(repeat(Member { socket: 0, source: None }, members)));
     }
     all
 }
 
 fn all_sockets(sizes: &Sizes) -> Vec<Socket>
     requires { spec.Fit sizes.now }
-    ensures { spec.AreNew result × (length result ≡ sizes.now.sockets) }
+    ensures { spec.AreNew sizes.now.datagrams sizes.now.bytes result × (length result ≡ sizes.now.sockets) }
 {
     let mut all = Vec::new();
     for _ in 0..sizes.sockets {
@@ -71,8 +73,8 @@ pub fn groups(mtu: usize, own4: u32, own6: [u8; 16], seed: Seed, sizes: &Sizes) 
     requires own { groups_spec.MaySpeak own6 }
     requires sizes { spec.Fit sizes.now }
     ensures sound { groups_spec.Sound result }
-    ensures groups { spec.AreFresh result.interface.groups × (length result.interface.groups ≡ sizes.now.groups) }
-    ensures sockets { spec.AreNew result.sockets × (length result.sockets ≡ sizes.now.sockets) }
+    ensures room { spec.HasRoom sizes.now result }
+    ensures own { (result.own4 ≡ own4) × (result.own6 ≡ own6) }
     ensures mtu { result.mtu ≡ mtu }
     ensures queriers { querier_spec.IsNew result.four × querier_spec.IsNew result.six }
 {
@@ -88,8 +90,8 @@ pub fn station(link: station::Station, own4: u32, own6: [u8; 16], seed: Seed, si
     requires sizes { spec.Fit sizes.now }
     ensures sound { station_spec.Sound result }
     ensures link { result.link ≡ link }
-    ensures groups { spec.AreFresh result.groups.interface.groups × (length result.groups.interface.groups ≡ sizes.now.groups) }
-    ensures sockets { spec.AreNew result.groups.sockets × (length result.groups.sockets ≡ sizes.now.sockets) }
+    ensures room { spec.HasRoom sizes.now result.groups × spec.HasParts sizes.now result.parts × (result.had_group ≡ false) }
+    ensures own { (result.groups.own4 ≡ own4) × (result.groups.own6 ≡ own6) }
     ensures mtu { result.groups.mtu ≡ link.host.ip.mtu }
     ensures queriers { querier_spec.IsNew result.groups.four × querier_spec.IsNew result.groups.six }
 {
