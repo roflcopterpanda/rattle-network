@@ -9,6 +9,10 @@ Packet formats, so far:
 | `ipv6` | The fixed IPv6 header (RFC 8200). Extension headers are not walked: the caller sees `next_header` |
 | `udp` | The UDP header (RFC 768), over IPv4 and IPv6 |
 | `tcp` | The TCP header (RFC 9293), with MSS, window scale, SACK-permitted, SACK and timestamps (RFC 7323, RFC 2018) |
+| `ethernet` | The Ethernet II header (RFC 894, RFC 2464) |
+| `arp` | ARP for IPv4 over Ethernet (RFC 826) |
+| `icmp` | The first 8 bytes of ICMP (RFC 792) and ICMPv6 (RFC 4443), with the checksum of the message |
+| `ndp` | The bodies and options of IPv6 neighbor discovery (RFC 4861) |
 
 | Folder | Contents | Checked by |
 |---|---|---|
@@ -58,6 +62,8 @@ The specs say these too, each at its place.
   and the caller decides, where RFC 9293 (MUST-7) suggests to reset the connection. A known option with a wrong length
   counts as malformed, an unknown one is skipped, and of two of a kind the later counts. The reserved bits are ignored.
   `emit` fills up each option to whole words with No-Operations in front of it.
+- **Neighbor discovery:** a link-layer address, prefix or MTU option of a wrong length spoils the message, and other
+  options are skipped. Of two of a kind the later counts.
 
 ## Differences from smoltcp 0.14.0
 
@@ -71,6 +77,9 @@ The specs say these too, each at its place.
 | Malformed TCP options | the segment is refused by `TcpRepr` | the segment is read, with `options: None` |
 | A timestamp option of a wrong length | skipped | malformed |
 | A fourth SACK block | dropped | kept |
+| Neighbor discovery with a malformed redirect option | refused | the option is skipped (RFC 4861, 7.1.1) |
+| A link-layer address option that is longer than Ethernet's | cut | the message is refused |
+| An MTU or prefix option of a wrong length | the option is skipped | the message is refused |
 | Traffic class and flow label of IPv6 | not in `Ipv6Repr` | read and written |
 
 ## Speed
