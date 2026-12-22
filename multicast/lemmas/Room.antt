@@ -1,0 +1,94 @@
+-- SPDX-License-Identifier: MIT
+
+-- A table with more slots than there are groups has always room for another one. So nobody is refused for it.
+
+mod Room where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.net.specs.Owners use Binding, Keeps, binding_key
+from Rattle.net.specs.Table use Has, IsFull, slot
+from Rattle.net.types use key-Key as Key, table-Slot as Slot, table-Table as Table
+from Rattle.net.types.table-Slot use Empty, Live
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.List use length
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+before : (i j : ℕ) → (i < j) ⊎ (j ≤ i)
+before i j = grind
+
+-- Without numbers for all, two have the same.
+pigeons : (n m : ℕ) (f : ℕ → ℕ) → n < m → ((i : ℕ) → i < m → f i < n) → ((i j : ℕ) → i < j → j < m → f i ≢ f j) → ⊥
+pigeons zero m f less low apart = absurd (omega (low 0 less))
+pigeons (suc n) zero f less low apart = absurd (omega less)
+pigeons (suc n) (suc m) f less low apart = pigeons n m g (omega less) small differ
+  where
+    g : ℕ → ℕ
+    g i = elim (same_or_not (f i) n) [ | inl _ ↦ f m | inr _ ↦ f i ]
+    small : (i : ℕ) → i < m → g i < n
+    small i lt = by (same_or_not (f i) n)
+      where
+        by : (w : (f i ≡ n) ⊎ (f i ≢ n)) → elim w [ | inl _ ↦ f m | inr _ ↦ f i ] < n
+        by (inl is) = let last = low m omega in let ne = apart i m lt omega in grind only (last, ne, is)
+        by (inr ne) = let l = low i (omega lt) in grind only (l, ne)
+    differ : (i j : ℕ) → i < j → j < m → g i ≢ g j
+    differ i j less lt = by (same_or_not (f i) n) (same_or_not (f j) n)
+      where
+        one : f i ≢ f j
+        one = apart i j less (omega lt)
+        by : (w : (f i ≡ n) ⊎ (f i ≢ n)) (v : (f j ≡ n) ⊎ (f j ≢ n)) → elim w [ | inl _ ↦ f m | inr _ ↦ f i ] ≢ elim v [ | inl _ ↦ f m | inr _ ↦ f j ]
+        by (inl a) (inl b) = absurd (one (a ∙ sym b))
+        by (inl a) (inr b) = λ is. apart j m lt omega (sym is)
+        by (inr a) (inl b) = apart i m (omega (less, lt)) omega
+        by (inr a) (inr b) = one
+
+-- The `i`th slot but the last.
+abbrev skip : (i : ℕ) {last : ℕ} → (i < last) ⊎ (last ≤ i) → ℕ
+skip i (inl _) = i
+skip i (inr _) = i + 1
+
+pub never-full : (t : Table) (n : ℕ) (bindings : ℕ → Binding) → Keeps t n bindings → n + 1 < length t.slots → ¬ IsFull t
+never-full t n bindings k room full = pigeons n (n + 1) f omega low apart
+  where
+    -- The slots without the last one.
+    place : ℕ → ℕ
+    place i = skip i (before i full.last)
+    value : Slot → ℕ
+    value Empty = 0
+    value (Live _ v) = v
+    f : ℕ → ℕ
+    f i = value (slot t.slots (place i))
+    places : (i : ℕ) → (place i ≢ full.last) × (i ≤ place i) × (place i ≤ i + 1)
+    places i = by (before i full.last)
+      where
+        by : (w : (i < full.last) ⊎ (full.last ≤ i)) → (skip i w ≢ full.last) × (i ≤ skip i w) × (skip i w ≤ i + 1)
+        by (inl lt) = (λ is. absurd (omega (is, lt)), omega, omega)
+        by (inr le) = (λ is. absurd (omega (is, le)), omega, omega)
+    rises : (i j : ℕ) → i < j → place i < place j
+    rises i j less = by (before i full.last) (before j full.last)
+      where
+        by : (w : (i < full.last) ⊎ (full.last ≤ i)) (v : (j < full.last) ⊎ (full.last ≤ j))
+            → skip i w < skip j v
+        by (inl a) (inl b) = less
+        by (inl a) (inr b) = omega less
+        by (inr a) (inl b) = absurd (omega (less, a, b))
+        by (inr a) (inr b) = omega less
+    inside : (i : ℕ) → i < n + 1 → place i < length t.slots
+    inside i lt = let (_, _, high) = places i in omega (high, lt, room)
+    there : (i : ℕ) → i < n + 1 → (key : Key) × Has t key (f i) × (slot t.slots (place i) ≡ Live key (f i))
+    there i lt =
+      let (away, _, _) = places i in
+      let (key, v, is) = full.others (place i) (inside i lt) away in
+      let same : f i ≡ v = ap value is in
+      (key, record { at = place i; inside = inside i lt; live = is ∙ ap (Live key) (sym same) }, is ∙ ap (Live key) (sym same))
+    low : (i : ℕ) → i < n + 1 → f i < n
+    low i lt = let (key, has, _) = there i lt in (k.only key (f i) has).0
+    apart : (i j : ℕ) → i < j → j < n + 1 → f i ≢ f j
+    apart i j less lt same =
+      let (key, has, at_i) = there i (omega (less, lt)) in
+      let (other, has', at_j) = there j lt in
+      let keys : key ≡ other = (k.only key (f i) has).2 ∙ ap (λ v. binding_key (bindings v)) same ∙ sym (k.only other (f j) has').2 in
+      let one = k.sound.unique (place i) (place j) key (f i) (f j) (inside i (omega (less, lt))) (inside j lt) at_i (at_j ∙ ap (λ o. Live o (f j)) (sym keys)) in
+      absurd (omega (rises i j less, one))

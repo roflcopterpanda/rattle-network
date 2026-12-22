@@ -44,10 +44,12 @@ fn source_of(address: &Address, source: &Option<Address>) -> Result<Option<u128>
 }
 
 impl Interface {
-    /// The groups have to be fresh. The table should have twice as many slots as there are groups, or more.
+    /// The groups have to be fresh. The table should have twice as many slots as there are groups, or more. It has to have
+    /// two more.
     pub fn new(groups: Vec<Group>, table: Table) -> Interface
         requires groups { (i : ℕ) → i < length groups → spec.IsFresh (spec.at_list groups i) }
         requires count { length groups ≤ 1073741824 }
+        requires room { length groups + 1 < length table.slots }
         requires table { table_spec.IsNew table }
         ensures sound { spec.Sound result }
         ensures value { result.groups ≡ groups }
@@ -67,23 +69,26 @@ impl Interface {
         }
     }
 
-    /// A slot that nobody needs. If each has still something to tell, it is one whose group has told once that we left.
+    /// A slot whose group nobody is in, and by whose loss the routers miss least.
     fn spare(&self) -> Option<usize>
         requires { spec.Sound self.now }
         ensures { spec.FindsSpare self.now result }
     {
-        let mut spare = None;
+        let mut best = 0;
+        let mut least = 3;
         let mut i = 0;
         while i < self.groups.len() {
-            if self.groups[i].is_idle() {
+            let loss = self.groups[i].loss();
+            if loss == 0 {
                 return Some(i);
             }
-            if spare.is_none() && self.groups[i].is_spare() {
-                spare = Some(i);
+            if loss < least {
+                best = i;
+                least = loss;
             }
             i += 1;
         }
-        spare
+        if least == 3 { None } else { Some(best) }
     }
 
     /// Finds a slot for a new group.

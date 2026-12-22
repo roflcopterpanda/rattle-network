@@ -9,7 +9,7 @@
 -- and else INCLUDE of all the sources that sockets name. Here it isn't stored but read from the members, by `IsAny` and
 -- `Lists`, so it can't differ from them.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.multicast.specs.Address use is_silent
 from Rattle.multicast.specs.Address use is_v6 as is_v6_address
 from Rattle.multicast.types use group-Change as Change, group-Group as Group, group-JoinError as JoinError, group-Member as Member
@@ -116,10 +116,17 @@ pub record IsIdle (g : Group) : Type 0 where
   pub nobody : g.count ≡ 0
   pub told : g.left ≡ 0
 
--- Nobody is in it, and that has been told once, if it had to be told.
+-- Nobody is in it. It may still have to tell that.
 pub record IsSpare (g : Group) : Type 0 where
   pub nobody : g.count ≡ 0
-  pub told_once : g.left ≤ 1
+
+-- How many of the two reports that we left are still to be told, or 3 if somebody is in it.
+abbrev pub loss_of : (count left : ℕ) → ℕ
+loss_of zero left = left
+loss_of (suc _) left = 3
+
+abbrev pub loss : Group → ℕ
+loss g = loss_of g.count g.left
 
 pub record Opens (old new : Group) (address : Address) : Type 0 where
   pub used : new.is_used ≡ true

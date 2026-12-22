@@ -62,9 +62,8 @@ pub enum JoinError {
     IsMember,
     /// The group has no room for another member.
     ManyMembers,
-    /// There is no room for another group. A group that all sockets have left keeps its slot until one packet has
-    /// said so, for which `transmit` has to be called. So `Sizes::groups` should be more than are joined at a time, by as many
-    /// as are left for others before that: after `close` that may be all groups of a socket.
+    /// Somebody is in the group of every slot. A group that all sockets have left never keeps another one out: its slot can
+    /// be taken at once, also before `transmit` has told that it was left. `setup::LEFT` says what may be lost by that.
     ManyGroups,
 }
 
@@ -140,11 +139,12 @@ impl Group {
         self.count == 0 && self.left == 0
     }
 
-    /// Whether nobody is in it, and that has been told at least once.
-    pub fn is_spare(&self) -> bool
-        ensures { result ≡ true ↔ spec.IsSpare self.now }
+    /// What is lost if the slot is taken for another group: nothing, the repeat of the report that we left, or both reports.
+    /// It is 3 if somebody is in the group, and then it can't be taken.
+    pub fn loss(&self) -> u8
+        ensures { result ≡ spec.loss self.now }
     {
-        self.count == 0 && self.left <= 1
+        if self.count == 0 { self.left } else { 3 }
     }
 
     /// Which member it is, or `count` if it is none.

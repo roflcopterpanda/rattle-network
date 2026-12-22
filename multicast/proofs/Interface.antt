@@ -17,7 +17,9 @@ from Rattle.multicast.crate.needs use
     interface-impl-Interface-free-returns-then-not-is_used-clause-done-goal,
     interface-impl-Interface-spare-loop-i-preserved-goal,
     interface-impl-Interface-spare-returns-goal,
-    interface-impl-Interface-spare-returns-then-is_idle-goal,
+    interface-impl-Interface-spare-returns-then-loss-eq0-goal,
+    interface-impl-Interface-spare-loop-i-init-goal,
+    interface-impl-Interface-claim-returns-then-not-insert-clause-done-goal,
     interface-impl-Interface-join-returns-clause-done-goal,
     interface-impl-Interface-join_at-join-requires-clause-fits-goal,
     interface-impl-Interface-join_at-join-requires-clause-sound-goal,
@@ -31,12 +33,13 @@ from Rattle.multicast.crate.needs use
     interface-impl-Interface-leave_at-returns-clause-same-goal,
     interface-impl-Interface-leave_at-returns-clause-sound-goal,
     interface-impl-Interface-new-returns-clause-sound-goal
-from Rattle.multicast.specs.Group use Clears as Group-clears, IsIdle, IsSpare, Joined as Group-joined, Left as Group-left, Opens, never
-from Rattle.multicast.specs.Interface use Asks, Claims, Finds, FindsSpare, Sound, at, no_group
+from Rattle.multicast.specs.Group use Clears as Group-clears, IsIdle, IsSpare, Joined as Group-joined, Left as Group-left, Opens, loss, never
+from Rattle.multicast.specs.Interface use Asks, Claims, Finds, FindsSpare, Sound, at, bindings, no_group
 from Rattle.net.specs.Lemmas.Datagrams use set-same
 from Rattle.multicast.specs.Lemmas.Group use up-to
+from Rattle.multicast.specs.Lemmas.Room use never-full
 from Rattle.multicast.specs.Lemmas.Interface use
-    Changed, ClearedTo, Start, at-is, claimed, cleared-all, cleared-more, cleared-setup, freed, join-done, joined-setup, kept, leave-done, left-setup, new-sound, now-at, others, spare-found, spare-same, took, SpareSoFar
+    Changed, ClearedTo, Start, at-is, claimed, cleared-all, cleared-more, cleared-setup, freed, join-done, joined-setup, kept, leave-done, left-setup, new-sound, now-at, others, SpareSoFar, spare-by, spare-found, spare-more, spare-none, took, SpareSoFar
 from Rattle.multicast.types use group-Group as Group
 from RattleGenerated.Prelude use inl, inr
 from native.List use length, set
@@ -45,43 +48,49 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub interface-impl-Interface-new-returns-clause-sound {𝓁} : interface-impl-Interface-new-returns-clause-sound-goal {𝓁}
 interface-impl-Interface-new-returns-clause-sound known =
-  new-sound known.args.groups known.args.table known.requires.groups known.requires.count known.requires.table
+  new-sound known.args.groups known.args.table known.requires.groups known.requires.count known.requires.room known.requires.table
 
-pub interface-impl-Interface-spare-returns-then-is_idle {𝓁} : interface-impl-Interface-spare-returns-then-is_idle-goal {𝓁}
-interface-impl-Interface-spare-returns-then-is_idle known =
+pub interface-impl-Interface-spare-loop-i-init {𝓁} : interface-impl-Interface-spare-loop-i-init-goal {𝓁}
+interface-impl-Interface-spare-loop-i-init known = (omega, (omega, (λ j lt. absurd (omega lt)), inl refl))
+
+pub interface-impl-Interface-spare-returns-then-loss-eq0 {𝓁} : interface-impl-Interface-spare-returns-then-loss-eq0-goal {𝓁}
+interface-impl-Interface-spare-returns-then-loss-eq0 known =
   let n = known.args.self.now in
   let i = known.loop-i.i in
   let here : at n i ≡ known.element-value.value = at-is n i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
-  let idle : IsIdle (at n i) = rw here (known.is_idle.ensures.value.0 known.if-is_idle.is) in
-  (rw (sym known.len.ensures.value) known.loop-i-test.is, record { nobody = idle.nobody; told_once = let t = idle.told in omega t }, inl idle)
+  let nothing : loss (at n i) ≡ 0 = ap loss here ∙ sym known.loss-loss.ensures.value ∙ known.if-loss-eq0.is in
+  (rw (sym known.len.ensures.value) known.loop-i-test.is, spare-by (at n i) (omega nothing), λ j lt. omega nothing)
 
 pub interface-impl-Interface-spare-loop-i-preserved {𝓁} : interface-impl-Interface-spare-loop-i-preserved-goal {𝓁}
 interface-impl-Interface-spare-loop-i-preserved known =
   let n = known.args.self.now in
   let i = known.loop-i.i in
   let here : at n i ≡ known.element-value.value = at-is n i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
-  let (_, busy, so_far) = known.loop-i.invariant in
-  let none_is = known.is_none.ensures.value in
+  let is : known.loss-loss.result ≡ loss (at n i) = known.loss-loss.ensures.value ∙ ap loss (sym here) in
+  let (_, so_far) = known.loop-i.invariant in
   let inside : i < length n.groups = rw (sym known.len.ensures.value) known.loop-i-test.is in
   rw known.i.is
     ( omega inside
-    , up-to i (λ k. ¬ IsIdle (at n k)) busy (λ idle. let is = known.is_idle.ensures.value.1 (rw (sym here) idle) in grind_qf only (is, known.if-is_idle.is))
-    , elim known.after-if-is_none.branch [
-        | inl way ↦
-            let there : at n i ≡ way.element-value-2.value = at-is n i way.deref-then-is_none.result.now way.element-value-2.value grind_qf way.element-value-2.is in
-            rw way.spare-is (inside, rw there (way.is_spare.ensures.value.0 way.if-is_spare.is))
-        | inr way ↦ rw way.spare-is (spare-same n i known.loop-i.spare so_far (elim way.not-then-is_none.branch [
-            | inl some_is ↦ inl (λ is. absurd (grind only (is, none_is, some_is.if-is_none.is)))
-            | inr busy_one ↦ inr (λ spare.
-                let there : at n i ≡ busy_one.element-value-2.value = at-is n i busy_one.deref-then-is_none.result.now busy_one.element-value-2.value grind_qf busy_one.element-value-2.is in
-                let is = busy_one.is_spare.ensures.value.1 (rw (sym there) spare) in grind_qf only (is, busy_one.if-is_spare.is)) ])) ] )
+    , spare-more n i known.loop-i.best known.loop-i.least known.if-loss-least.best known.if-loss-least.least inside so_far (elim known.if-loss-least.branch [
+        | inl way ↦ inl (subst (λ l. l < known.loop-i.least) is way.if-loss-least.is, way.best-is, way.least-is ∙ is)
+        | inr way ↦ inr (subst (λ l. known.loop-i.least ≤ l) is way.if-loss-least.is, way.best-is, way.least-is) ]) )
 
 pub interface-impl-Interface-spare-returns {𝓁} : interface-impl-Interface-spare-returns-goal {𝓁}
 interface-impl-Interface-spare-returns known =
   let n = known.args.self.now in
-  let (le, busy, so_far) = known.loop-i.invariant in
+  let (le, so_far) = known.loop-i.invariant in
   let all : known.loop-i.i ≡ length n.groups = omega (le, known.loop-i-test.is, known.len.ensures.value) in
-  spare-found n known.loop-i.spare (subst (λ m. (k : ℕ) → k < m → ¬ IsIdle (at n k)) all busy) (subst (λ m. SpareSoFar n m known.loop-i.spare) all so_far)
+  let found = subst (λ m. SpareSoFar n m known.loop-i.best known.loop-i.least) all so_far in
+  elim known.if-least-eq3.branch [
+    | inl way ↦ rw way.value-is (spare-none n known.loop-i.best known.requires (subst (SpareSoFar n (length n.groups) known.loop-i.best) way.if-least-eq3.is found))
+    | inr way ↦ rw way.value-is (spare-found n known.loop-i.best known.loop-i.least way.if-least-eq3.is found) ]
+
+-- The table has always room.
+pub interface-impl-Interface-claim-returns-then-not-insert-clause-done {𝓁} : interface-impl-Interface-claim-returns-then-not-insert-clause-done-goal {𝓁}
+interface-impl-Interface-claim-returns-then-not-insert-clause-done known =
+  let mid = known.borrow-free.new in
+  let sound = known.free.ensures.sound in
+  absurd (never-full mid.table (length mid.groups) (bindings mid) sound.table sound.room (known.insert.ensures.value.full known.if-not-insert.is).1)
 
 pub interface-impl-Interface-free-returns-then-not-is_used-clause-done {𝓁} : interface-impl-Interface-free-returns-then-not-is_used-clause-done-goal {𝓁}
 interface-impl-Interface-free-returns-then-not-is_used-clause-done known =

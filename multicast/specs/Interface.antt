@@ -7,14 +7,13 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.multicast.specs.Address use is_group, is_ssm, is_v6, number
-from Rattle.multicast.specs.Group use Has, HasClash, IsIdle, IsSpare, never
+from Rattle.multicast.specs.Group use Has, HasClash, IsIdle, IsSpare, loss, never
 from Rattle.multicast.specs.Group use Clears as Group-clears, Joined as Group-joined, Joins as Group-joins, Leaves as Group-leaves, Left as Group-left, Sound as Group-is-sound
 from Rattle.multicast.types use group-Group as Group, group-JoinError as JoinError, group-Member as Member, interface-Interface as Interface
 from Rattle.multicast.types.group-Change use Whole
 from Rattle.multicast.types.group-JoinError use BadSource, IsMember, ManyGroups, ManyMembers, NeedsSource, NoGroup
 from Rattle.net.specs.Key use IsUnicast
 from Rattle.net.specs.Owners use Binding, Keeps
-from Rattle.net.specs.Table use IsFull
 from Rattle.wire.types use pseudo-Address as Address
 from Rattle.wire.types.pseudo-Address use V4
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌↔◌, ◌≢◌, ◌⊎◌
@@ -76,6 +75,7 @@ pub record Sound (n : Interface) : Type 0 where
   pub count : length n.groups ≤ 1073741824
   pub groups : (i : ℕ) → i < length n.groups → IsFine n.wake (at n i)
   pub table : Keeps n.table (length n.groups) (bindings n)
+  pub room : length n.groups + 1 < length n.table.slots
   pub small : n.change_wake ≤ never
   pub changes : (i : ℕ) → i < length n.groups → n.change_wake ≤ (at n i).change_at
 
@@ -83,14 +83,14 @@ abbrev pub Finds : Interface → Address → Option ℕ → Type 0
 Finds n address none = (i : ℕ) → ¬ Is n i address
 Finds n address (some i) = Is n i address
 
-abbrev pub NoneIdle : Interface → Type 0
-NoneIdle n = (i : ℕ) → i < length n.groups → ¬ IsIdle (at n i)
+-- By another slot no less would be lost. A group that we left tells it twice, for if the first report is lost: "It is
+-- retransmitted [Robustness Variable] - 1 more times" (RFC 9776, 5.1). What isn't told, routers find out by asking.
+abbrev pub LeastLoss : Interface → ℕ → Type 0
+LeastLoss n i = (j : ℕ) → j < length n.groups → loss (at n i) ≤ loss (at n j)
 
--- "It is retransmitted [Robustness Variable] - 1 more times" (RFC 9776, 5.1), and only if there is no other slot, a group
--- that we left gives this up for a new one. If its report is lost, routers notice it by their next questions.
 abbrev pub FindsSpare : Interface → Option ℕ → Type 0
 FindsSpare n none = (i : ℕ) → i < length n.groups → ¬ IsSpare (at n i)
-FindsSpare n (some i) = (i < length n.groups) × IsSpare (at n i) × (IsIdle (at n i) ⊎ NoneIdle n)
+FindsSpare n (some i) = (i < length n.groups) × IsSpare (at n i) × LeastLoss n i
 
 -- ---- Joining
 
@@ -125,7 +125,7 @@ pub record Took (old new : Interface) (address : Address) (i : ℕ) : Type 0 whe
   pub is : Is new i address
   pub others : Others old new i
   pub idle : IsSpare (at old i) × IsIdle (at new i)
-  pub needed : IsIdle (at old i) ⊎ NoneIdle old
+  pub needed : LeastLoss old i
   pub pause : (at new i).answer_from ≡ (at old i).answer_from
 
 -- Nothing is different, but that a slot which nobody needed may have been taken from its group.
@@ -134,13 +134,12 @@ Undone old new = (length new.groups ≡ length old.groups) × ((i : ℕ) →
     (at new i ≡ at old i)
     ⊎ (IsSpare (at old i) × IsIdle (at new i) × ((at new i).answer_from ≡ (at old i).answer_from)))
 
-pub record NoRoom (old new : Interface) : Type 0 where
-  pub why : ((i : ℕ) → i < length old.groups → ¬ IsSpare (at old i)) ⊎ IsFull new.table
-  pub undone : Undone old new
-  pub same : (socket : ℕ) (address : Address) (source : Option ℕ) → Wants new socket address source ↔ Wants old socket address source
+-- Somebody is in the group of each slot. A slot whose group nobody is in can be taken at once, whatever it has to tell.
+abbrev pub NoRoom : Interface → Type 0
+NoRoom n = (i : ℕ) → i < length n.groups → (at n i).count ≢ 0
 
 abbrev pub Claims : (old new : Interface) → Address → Option ℕ → Type 0
-Claims old new address none = NoRoom old new
+Claims old new address none = (new ≡ old) × NoRoom old
 Claims old new address (some i) = Took old new address i
 
 pub record JoinedAt (old new : Interface) (now i : ℕ) (m : Member) (result : Result ⊤ JoinError) : Type 0 where
@@ -157,7 +156,7 @@ pub record Joins (old new : Interface) (now socket : ℕ) (address : Address) (s
   pub before : Group
   pub was : (Is old slot address × (before ≡ at old slot)) ⊎ (((i : ℕ) → ¬ Is old i address) × IsIdle before
       × IsSpare (at old slot) × (before.answer_from ≡ (at old slot).answer_from))
-  pub needed : Is old slot address ⊎ IsIdle (at old slot) ⊎ NoneIdle old
+  pub needed : Is old slot address ⊎ LeastLoss old slot
   pub told : Group-joins before (at new slot) now record { socket = socket; source = source }
   pub others : Others old new slot
 
@@ -178,7 +177,7 @@ CantJoin old new socket address (some source) BadSource = IsBadSource address so
 CantJoin old new socket address none IsMember = Overlaps old socket address none
 CantJoin old new socket address (some source) IsMember = Overlaps old socket address (some (number source))
 CantJoin old new socket address source ManyMembers = (i : ℕ) × Is new i address × ((at new i).count ≡ length (at new i).members)
-CantJoin old new socket address source ManyGroups = NoRoom old new
+CantJoin old new socket address source ManyGroups = NoRoom old
 
 abbrev pub Joined : (old new : Interface) (now socket : ℕ) → Address → Option Address → Result ⊤ JoinError → Type 0
 Joined old new now socket address none (Ok _) = Joins old new now socket address none

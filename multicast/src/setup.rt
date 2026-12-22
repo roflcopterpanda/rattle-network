@@ -23,7 +23,7 @@ ghost { use Rattle.multicast.specs.Station as station_spec };
 
 #[derive(Clone, Copy)]
 pub struct Sizes {
-    /// How many groups we can be in.
+    /// How many groups we can be in. There are `LEFT` slots more, for groups that we left and that have still to tell it.
     pub groups: usize,
     /// How many members a group can have, up to 64. A socket is one for each source that it names, or one for any
     /// source. The RFC wants room for 64 sources: "that limit MUST NOT be less than 64 addresses per list" (RFC 9776, 2).
@@ -41,14 +41,21 @@ pub struct Sizes {
     pub part_bytes: usize,
 }
 
+/// So many groups can still have to tell that we left them while we are in as many as `Sizes` allows. If more do, a new group
+/// takes the slot of one of them, and what that one has still to tell isn't told. Then routers go on sending that group
+/// until they have asked for it in vain, which takes minutes. It is best taken from one that has told it once: that report
+/// is only repeated in case it was lost. Any `transmit` tells it for all groups that fit into a packet, so this needs
+/// more leaves between two calls of `transmit` than there are slots.
+pub const LEFT: usize = 32;
+
 fn all_groups(sizes: &Sizes) -> Vec<Group>
     requires { spec.Fit sizes.now }
-    ensures { spec.AreFresh sizes.now.members result × (length result ≡ sizes.now.groups) }
+    ensures { spec.AreFresh sizes.now.members result × (length result ≡ sizes.now.groups + 32) }
 {
     // A report has no room for more, and nobody proves that every caller asks for no more.
     let members = if sizes.members < 64 { sizes.members } else { 64 };
     let mut all = Vec::new();
-    for _ in 0..sizes.groups {
+    for _ in 0..sizes.groups + LEFT {
         all.push(Group::new(repeat(Member { socket: 0, source: None }, members)));
     }
     all
@@ -78,7 +85,7 @@ pub fn groups(mtu: usize, own4: u32, own6: [u8; 16], seed: Seed, sizes: &Sizes) 
     ensures mtu { result.mtu ≡ mtu }
     ensures queriers { querier_spec.IsNew result.four × querier_spec.IsNew result.six }
 {
-    let interface = Interface::new(all_groups(sizes), table(seed, sizes.groups));
+    let interface = Interface::new(all_groups(sizes), table(seed, sizes.groups + LEFT));
     Groups::new(interface, all_sockets(sizes), own4, own6, mtu, queue(sizes.outgoing, sizes.outgoing_bytes))
 }
 
