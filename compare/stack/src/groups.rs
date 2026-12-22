@@ -741,5 +741,6 @@ pub fn run() {
     model(calls);
     noise(calls);
     forged(calls);
+    attacks::test(calls);
     theirs();
 }

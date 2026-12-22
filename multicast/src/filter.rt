@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-//! What a driver may let in, so that nothing else costs us anything.
+//! What a driver has to let in for groups, so that nothing else costs us anything.
 //!
-//! This is all that a driver needs. It reads the group of each slot from 0 up to `slots`, with the Ethernet address of
-//! its frames, and the port of each socket. It does so again when `Groups.changes` isn't what it was then. More than
-//! that may come in: we look at each packet ourselves, and 32 IPv4 groups share one Ethernet address (RFC 1112, 6.4).
+//! It reads the group of each slot from 0 up to `slots`, with the Ethernet address of its frames, and the port of each
+//! socket. It does so again when `Groups.changes` isn't what it was then. More than that may come in: we look at each
+//! packet ourselves, and 32 IPv4 groups share one Ethernet address (RFC 1112, 6.4).
 //!
-//! Besides the groups that sockets are in, 224.0.0.1 and ff02::1 have to come in, for what routers ask.
+//! **A driver that only looks at groups** lets in the frames for each group's address, whatever is in them, and those for
+//! 224.0.0.1 and ff02::1, where routers ask about all groups.
+//!
+//! **A driver that also looks at ports** must let in these too, for they have no port, or it isn't where it usually is:
+//!
+//! - IGMP, which is IPv4's protocol 2, to 224.0.0.1, to each group, and to our own addresses. Its IP header has options, so a
+//!   port isn't at a fixed place in any IPv4 packet: read the header's length.
+//! - MLD to ff02::1, to each group, and to our own addresses. It comes behind a hop-by-hop header, so IPv6's next header is 0.
+//! - Fragments to each group: of IPv4 all packets with "more fragments" or an offset, and of IPv6 those whose next header
+//!   is 44. Only a datagram's first fragment has the port.
+//!
+//! Without the questions we go on until a router or switch forgets us, minutes later, and then no more datagrams come. All else
+//! that comes for our own station is for `link`, and nothing here says what that needs.
 
 use crate::address::mac;
 use crate::groups::Groups;

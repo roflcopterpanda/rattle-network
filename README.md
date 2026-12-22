@@ -75,7 +75,13 @@ switch that cuts off a group that isn't reported in time. If you use `multicast`
 - our own sockets don't get what we send to a group, unless `Groups::tune` says so (Linux does it by default),
 - a datagram to a group that is longer than the MTU is refused with `TooLong`, while longer ones are received,
 - a socket can name the sources that it wants, but not those that it doesn't want,
-- anybody on the link can forge an old router's question, and then no source is named for more than four minutes. If all your
+- to change groups quickly, call `leave`, `join` and then `transmit`. That works with a full table too, and what you join is told before anything else, but for one
+  datagram. Up to 32 groups can be left between two calls of `transmit`. If the table is full and it is more, some leaves aren't told, and these groups go on
+  coming for minutes,
+- `random` really has to be random at each call of `receive` and `transmit`: when reports are sent depends on nothing else,
+- if a driver filters by port, it has to let IGMP, MLD and fragments in as well (`multicast/src/filter.rt`),
+- `receive` gives `Got::Joined` for a datagram that came in fragments. Its bytes are in `parts.whole`, and not in the frame,
+- anybody on the link (but nobody beyond it) can forge an old router's question, and then no source is named for more than four minutes. If all your
   routers and switches know IGMPv3 (or MLDv2 for IPv6), as a trading network's should, call `Groups::disable_old_modes` right after
   the setup. By default we do as an old router needs it, which is what the RFCs want.
 

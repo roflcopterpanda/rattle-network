@@ -106,7 +106,11 @@ impl Groups {
 
     // ---- What comes
 
-    /// A packet has come to a group, or a question to one of our addresses, which are in `routes`. `time` is what each socket gets with a datagram, such as the driver's clock.
+    /// A packet has come to a group, or a question to one of our addresses, which are in `routes`. `time` is what each socket
+    /// gets with a datagram, such as the driver's clock.
+    ///
+    /// `random` has to be another random number at each call, here and in `transmit`. When we answer, and when a change is told
+    /// again, is drawn from it. Were it always the same, all hosts that a router asks could answer at the same moment.
     #[inline(always)]
     pub fn receive(&mut self, now: u64, time: u64, random: u64, routes: &Routes, packet: &[u8]) -> Seen
         requires sound { spec.Sound self.old }
@@ -216,7 +220,9 @@ impl Groups {
         Ok(())
     }
 
-    /// Takes a socket out of a group, for one source or for any, as it has joined. No datagram comes from then on.
+    /// Takes a socket out of a group, for one source or for any, as it has joined. Nothing that comes after this gets to it,
+    /// but what is in its queue already stays there. Only `close` drops that. The next `transmit` that isn't a datagram's turn
+    /// tells routers, and so for `join`.
     pub fn leave(&mut self, now: u64, socket: usize, group: &Address, source: &Option<Address>) -> bool
         requires sound { spec.Sound self.old }
         requires inside { socket < length self.old.sockets }
@@ -325,7 +331,8 @@ impl Groups {
         }
     }
 
-    /// Writes the next packet at the start of `out`, and gives its length. Its destination is a group.
+    /// Writes the next packet at the start of `out`, and gives its length. Its destination is a group. What we joined or left
+    /// goes before all answers. `random` has to be another random number at each call, as for `receive`.
     #[inline(always)]
     pub fn transmit(&mut self, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
         requires sound { spec.Sound self.old }

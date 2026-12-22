@@ -628,14 +628,29 @@ It is made for who receives market data: many groups, one or a few sockets, smal
 
 - **Who gets a datagram.** Every socket that has the datagram's port, and joined its group for any source or for this one, gets it once,
   unchanged, with its source and time. If its queue is full it doesn't, and then its `dropped` goes up by one. No other socket changes
-  in any way, and none does from the call of `leave` or `close` on.
-- A datagram to a group is dropped only if nobody is in the group, the length or checksum is wrong, or the source can't be one.
+  in any way. What comes after a call of `leave` or `close` doesn't get to the socket. What is in its queue by then stays there after
+  `leave`, and `close` drops it.
+- A datagram to a group is dropped only if nobody is in the group, the length or checksum is wrong, the source can't be one, or something
+  is between the IPv6 header and UDP: with other extension headers than a fragment's it is dropped (RFC 8200 wants them to be read).
+  Between fragments it may also be lost, see below.
+- **Who gets the result of `receive` is told if a datagram was put together** (`Got::Joined`): then its bytes are in `parts.whole`, and not in the frame.
 - **What the network is told is the merge of all sockets** (RFC 9776, 3.2), also what a driver lets in (`complete` in
   `lemmas/Filter.antt`: a socket is in a group exactly if a slot of the filter has it). If a socket joins or leaves and the merge
-  stays the same, nothing is reported. Else it is told twice, the second time within a second (RFC 9776, 5.1).
-- **A question about a group that we are in is answered before its time is up, if `transmit` is called when `deadline`
-  says so.** `lemmas/Owed.antt` follows the debt through every call: `question` makes it, `transmit` keeps or pays it, and
-  `deadline` isn't later than it. A question's time below 100 ms counts as 100 ms.
+  stays the same, nothing is reported. Else it is told twice (RFC 9776, 5.1), the second time 0.1 to 1 seconds later. When exactly is
+  drawn from the caller's `random`, so it is as random as that.
+- **With a full table, a group can be joined right after another was left** (`room-after` in `lemmas/Interface.antt`), also if `transmit` wasn't
+  called between the two. For the leaves that have still to be told there are 32 slots more than `Sizes::groups` (`setup::LEFT`). While these
+  suffice, every leave is told twice. If more groups are left before a `transmit`, a new one takes the slot of a group whose leave was told
+  once, if there is any, or else of one whose leave then isn't told at all. Routers go on sending that one until they ask for it in vain.
+- **What was joined or left is told before all answers** (`ReportsAll`), with the next `transmit` that isn't a datagram's turn.
+- **No group waits for ever** (`within` in `lemmas/Turns.antt`). With n slots, a change is told by one of the next 2n reports, whatever is asked
+  meanwhile. An answer that is due is told by one of the next 2n reports that aren't about changes. IPv4 and IPv6 take turns, and each report goes
+  on behind the last group told.
+- **A question about a group that we are in is answered before its time is up** (`lemmas/Owed.antt`), if `transmit` is called when `deadline`
+  says so, and then again until it has nothing: one call is one packet, and with a thousand groups and an old router the answer is a thousand
+  packets. `question` makes the debt, `transmit` keeps or pays it, and `deadline` isn't later than it. The times that this needs hold from the
+  setup on (`timely` in `lemmas/Setup.antt`). A question's time below 100 ms counts as 100 ms, and after an answer a group is silent for 100 ms, so who asks more
+  often gets one answer for all.
 - **Every question is heard unless the specification has a reason to ignore it** (`heard` and `ignored` in `lemmas/Look.antt`), and
   these are all:
 
@@ -646,6 +661,7 @@ It is made for who receives market data: many groups, one or a few sockets, smal
   | the MLD source isn't link-local | 9777, 6.2 |
   | the checksum, length or type is wrong | 9776, 4.1.2, 4 and 7.1; 9777, 5.1.2, 5 and 8.1 |
   | it was sent neither to us, nor to all systems, nor to a group that we are in | 9776, 4.1.12; 9777, 5.1.15 |
+  | its source can't be a host: a group, a broadcast address, loopback, or ourselves. 0.0.0.0 is accepted for IPv4, since switches use it | none, see below |
   | it is a general one for IPv4 and was sent to a group | 9776, 9.1 ("SHOULD") |
 
   One to our own unicast address is accepted, as both RFCs demand, and some switches send them (`alone` in `lemmas/Station.antt`).
@@ -653,18 +669,25 @@ It is made for who receives market data: many groups, one or a few sockets, smal
   questions come, a group is told of at most once in 100 ms, but for its own changes.
 - Strangers' fragments take no room: a fragment is kept only if some socket wants its source and group.
 - Our reports have TTL 1, a Router Alert, and a link-local source for MLD, or `::`. No datagram is sent with a TTL of 0.
-- While an older router is heard, its version is spoken, for the time that RFC 9776 (8.12) and RFC 9777 (9.12) give.
+- While an older router is heard, its version is spoken, for the time that RFC 9776 (8.12) and RFC 9777 (9.12) give. **Only a general question
+  to 224.0.0.1 or ff02::1 counts for this,** since no router forwards those (`strangers` in `lemmas/Modes.antt`).
 - **After `disable_old_modes`, nothing that comes ever changes how we talk:** each report is one of IGMPv3 or MLDv2 (`lemmas/Modes.antt`,
   for `Groups` and for a whole `Station`). An old question is then answered like any other, in time and with a pause of 100 ms. All
   other promises hold with old modes and without.
 - 224.0.0.1, ff02::1 and groups of scope 0 and 1 are never reported.
 - `Station` keeps all that `link` promises. A frame that `link` has a use for is handled as before.
-- Reports and datagrams take turns, and so do groups and all else, so neither holds up the other for more than one packet.
+- Reports and datagrams take turns, and so do groups and all else, so neither holds up the other for more than one packet. IPv4's and
+  IPv6's reports take turns too, but one that is about changes comes before all answers of both.
+- **Setup gives what `Sizes` says:** so many slots, members, sockets, places in queues and places for fragments, and nothing is owed yet.
 
 **What isn't proved.**
 
-- That answers are spread evenly. The specification only bounds the time, so an answer that always came at the same moment would pass. `mix`,
-  which gives each group another random number, has no contract.
+- That answers are spread evenly. When a change is repeated follows from `random` in the contract of `transmit`, and when a general question is answered
+  follows from it in `Querier`'s. But when each group answers within that is only bounded in the contracts of `Groups`, so there an answer that
+  always came at the same moment would pass. And nothing says that the caller's `random` is random.
+- What is lost while more than `parts` datagrams come in fragments at a time: see "Where we had to choose".
+- How often `transmit` has to be called, and what is late if it isn't: the bounds are numbers of reports, and not times.
+- That a driver's filter lets the questions and fragments in. `filter.rt` lists what it needs, and only the groups in it are proved.
 - That `Got` and the other results of `receive` are fast, or what the driver does with the filter.
 - That a network card or switch follows. `tools/multicast.py` tests one that does.
 - That no ICMP error is sent about a datagram to a group. It follows from `link`'s contract, and is tested, but isn't stated for `Station`.
@@ -674,6 +697,22 @@ It is made for who receives market data: many groups, one or a few sockets, smal
 - **Loopback is off by default,** as in smoltcp, and unlike Linux. `tune` turns it on for a socket: then what it sends also goes to all
   our own sockets in the group.
 - **A datagram for a group that is longer than the MTU isn't sent** (`TooLong`). Joining works for up to 65,507 bytes.
+- **An old question to one of our own addresses changes no mode.** RFC 9776 (4.1.12) says that "a system MUST accept and process any Query whose
+  IP Destination Address field contains any of the addresses (unicast or multicast) assigned to the interface". We answer it, but as
+  IGMPv3 or MLDv2, and that is less than the RFC wants. A TTL of 1 doesn't show that a packet is from the link: who is n routers away sends it with n + 1.
+  So otherwise anybody on the internet could keep us from naming sources for minutes, with 28 bytes.
+- **A question whose source can't be a host is ignored,** which no RFC says. Sources outside our nets are accepted, since such queriers exist, and
+  to ignore one would cut us off.
+- **The pause before a change is told again is at least 100 ms.** The RFC wants a time "chosen at random from the range (0, [Unsolicited Report Interval])", but
+  two reports that follow each other at once are lost together.
+- **A leave may stay untold** if more than 32 groups are left and others joined in a full table before a `transmit`. The new groups count more. Call
+  `transmit` after 32, or ask for more `Sizes::groups` than you need.
+- **One question of 52 bytes can draw 1.1 MB of reports** if we are in 1000 IPv6 groups with 64 sources each, and again after 100 ms. It has to come from the
+  link, and it costs that link more than us. A pause that grows with the size of the answer would help, but a right router might ask again within it.
+- **Four small fragments can push out a feed's datagram** if `parts` is 4: the one that began first makes room. They have to be for a group that we are in, and from a source
+  that a socket wants, so name sources, or ask for more `parts`. The port doesn't count, for only the first fragment has it.
+- Unicast to a port that only a socket in `groups` has gets "port unreachable", since such sockets only get what goes to a group. For both, bind
+  one in `link` too.
 - **Sockets name only the sources that they want,** and none that they don't (RFC 5790 has the same subset). So a group is told as "any", or as a list.
 - One group has room for 64 members at most, that is pairs of socket and source. A limit on sources "MUST NOT be less than 64 addresses per list"
   (RFC 9776, 2), so choose 64 for `Sizes::members`. Fewer save memory, if you know that they are enough.
