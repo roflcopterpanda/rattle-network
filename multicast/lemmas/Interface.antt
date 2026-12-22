@@ -1,0 +1,479 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.multicast.specs.Address use is_group, is_ssm, is_v6, number
+from Rattle.multicast.specs.Group use Clash, Has, HasClash, IsIdle, Meet, member, never
+from Rattle.multicast.specs.Group use
+    CantJoin as Group-cant-join, Clears as Group-clears, Joined as Group-joined, Joins as Group-joins, Leaves as Group-leaves, Left as Group-left, Opens,
+    SameSetup, Sound as Group-is-sound, ToldInTurn
+from Rattle.multicast.specs.Interface use
+    Asks, CantJoin, Clears, ClearsAt, Claims, Finds, Frees, Is, IsFine, IsFresh, Joined, JoinedAt, Joins, Leaves, Left, LeftAt, NoRoom, Others, Overlaps, Same,
+    Sound, Took, Wants, at, at_list, binding, bindings, no_group, number_of
+from Rattle.multicast.types use group-Group as Group, group-JoinError as JoinError, group-Member as Member, interface-Interface as Interface
+from Rattle.multicast.types.group-JoinError use BadSource, IsMember, ManyGroups, ManyMembers, NeedsSource, NoGroup
+from Rattle.net.specs.Key use IsAddress, bound_key
+from Rattle.net.specs.Lemmas.Lists use item-is
+from Rattle.net.specs.Lemmas.Owners use binds, local-same, unbinds
+from Rattle.net.specs.Owners use Binding, Keeps
+from Rattle.net.specs.Table use Inserts, IsNew, Removes
+from Rattle.net.specs.Table use Finds as Table-finds, Has as Table-has
+from Rattle.net.types use table-Table as Table
+from Rattle.wire.types use pseudo-Address as Address
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+pub at-is : (n : Interface) (i : ℕ) (l : List Group) (g : Group) → l ≡ n.groups → get_elem? l i ≡ some g → at n i ≡ g
+at-is n i l g same is = item-is n.groups i no_group g (ap (λ l. get_elem? l i) (sym same) ∙ is)
+
+-- ---- One group changes
+
+pub record Changed (old new : Interface) (i : ℕ) (g : Group) : Type 0 where
+  pub inside : i < length old.groups
+  pub groups : new.groups ≡ set old.groups i g
+
+pub now-at : (old new : Interface) (i : ℕ) (g : Group) → Changed old new i g → at new i ≡ g
+now-at old new i g c = ap (λ l. at_list l i) c.groups ∙ get_or-set_same old.groups i g no_group c.inside
+
+pub others : (old new : Interface) (i : ℕ) (g : Group) → Changed old new i g → Others old new i
+others old new i g c = record
+  { count = ap length c.groups ∙ length-set old.groups i g
+  ; same = λ j ne. ap (λ l. at_list l j) c.groups ∙ get_or-set-ne old.groups i j g no_group (λ same. ne (sym same))
+  }
+
+pub each : (old new : Interface) (i : ℕ) (g : Group) (P Q : Group → Type 0) → Changed old new i g → Q g
+    → ((g : Group) → P g → Q g) → ((j : ℕ) → j < length old.groups → P (at old j)) → (j : ℕ) → j < length new.groups → Q (at new j)
+each old new i g P Q c here weaker rest j lt = elim (same_or_not j i) [
+    | inl is ↦ rw is (rw (now-at old new i g c) here)
+    | inr ne ↦ rw ((others old new i g c).same j ne) (weaker (at old j) (rest j (rw (sym (others old new i g c).count) lt)))
+  ]
+
+pub earlier : (w w' : ℕ) → w' ≤ w → (g : Group) → IsFine w g → IsFine w' g
+earlier w w' le g f = record { sound = f.sound; free = f.free; members = f.members; later = (let a = f.later in omega (a, le), let a = f.later in omega (a, le)) }
+
+all : (f g : ℕ → Binding) → ((i : ℕ) → f i ≡ g i) → f ≡ g
+all f g same = λ i n. same n i
+
+pub bindings-same : (old new : Interface) (i : ℕ) (g : Group) → Changed old new i g → binding g ≡ binding (at old i) → bindings new ≡ bindings old
+bindings-same old new i g c same = all (bindings new) (bindings old) (λ j. elim (same_or_not j i) [
+    | inl is ↦ ap (bindings new) is ∙ ap binding (now-at old new i g c) ∙ same ∙ ap (bindings old) (sym is)
+    | inr ne ↦ ap binding ((others old new i g c).same j ne)
+  ])
+
+pub setup-binding : (a b : Group) → SameSetup a b → binding b ≡ binding a
+setup-binding a b s = λ i. record { local = some (s.setup.1 i); port = cond (s.setup.0 i) 1 0 }
+
+-- One group changes, and stays the same group.
+pub kept : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → SameSetup (at old i) g → Group-is-sound g
+    → (g.is_used ≡ false → IsIdle g) → (new.wake ≤ old.wake) × (new.wake ≤ g.change_at) × (new.wake ≤ g.answer_at) → new.table ≡ old.table → Sound new
+kept old new i g sound c setup right free wake table = record
+  { count = rw (others old new i g c).count sound.count
+  ; groups = each old new i g (IsFine old.wake) (IsFine new.wake) c
+      record { sound = right; free = free; members = rw setup.setup.2 (sound.groups i c.inside).members; later = (wake.1, wake.2) }
+      (earlier old.wake new.wake wake.0) sound.groups
+  ; table = rw table (rw (others old new i g c).count (rw (bindings-same old new i g c (setup-binding (at old i) g setup)) sound.table))
+  }
+
+-- ---- Finding
+
+pub port-used : (g : Group) → g.is_used ≡ true → (binding g).port ≡ 1
+port-used g is = rw is refl
+
+pub port-free : (g : Group) → g.is_used ≡ false → (binding g).port ≡ 0
+port-free g is = rw is refl
+
+used-port : (g : Group) → (binding g).port ≢ 0 → g.is_used ≡ true
+used-port g ne = by g.is_used refl
+  where
+    by : (b : Bool) → g.is_used ≡ b → g.is_used ≡ true
+    by true is = is
+    by false is = absurd (ne (port-free g is))
+
+some-same : (a b : Address) → some a ≡ some b → a ≡ b
+some-same a b is = ap (λ x. elim x [ | some c ↦ c | none ↦ a ]) is
+
+pub found : (n : Interface) (address : Address) (i : ℕ) → Sound n → IsAddress address → Table-has n.table (bound_key address 1) i → Is n i address
+found n address i sound valid has =
+  let (inside, bound, key) = sound.table.only (bound_key address 1) i has in
+  let used = used-port (at n i) bound in
+  let (small, there) = sound.table.valid i inside in
+  let (same, _) = local-same (some address) (some (at n i).address) valid there 1 (bindings n i).port omega small key in
+  record { inside = inside; used = used; address_is = some-same (at n i).address address (sym same) }
+
+pub known : (n : Interface) (address : Address) (i : ℕ) → Sound n → Is n i address → Table-has n.table (bound_key address 1) i
+known n address i sound is =
+  let port = port-used (at n i) is.used in
+  let has = sound.table.known i is.inside (λ zero. absurd (omega (port, zero))) in
+  subst (λ p. Table-has n.table (bound_key address p) i) port (subst (λ a. Table-has n.table (bound_key a (bindings n i).port) i) is.address_is has)
+
+pub finds : (n : Interface) (address : Address) (r : Option ℕ) → Sound n → IsAddress address → Table-finds n.table (bound_key address 1) r → Finds n address r
+finds n address none sound valid missing = λ i is. missing i (known n address i sound is)
+finds n address (some i) sound valid has = found n address i sound valid has
+
+pub is-address : (n : Interface) (address : Address) (i : ℕ) → Sound n → Is n i address → IsAddress address
+is-address n address i sound is = rw (sym is.address_is) (sound.table.valid i is.inside).1
+
+-- A group has one slot.
+pub one-slot : (n : Interface) (address : Address) (i j : ℕ) → Sound n → Is n i address → Is n j address → i ≡ j
+one-slot n address i j sound a b =
+  let hi = known n address i sound a in
+  let hj = known n address j sound b in
+  let same = sound.table.sound.unique hi.at hj.at (bound_key address 1) i j hi.inside hj.inside hi.live hj.live in
+  grind_qf only (same, hi.live, hj.live)
+
+pub is-other : (old new : Interface) (i j : ℕ) (a : Address) → Others old new i → j ≢ i → Is old j a ↔ Is new j a
+is-other old new i j a o ne =
+  ( (λ h. record { inside = rw o.count h.inside; used = rw (o.same j ne) h.used; address_is = rw (o.same j ne) h.address_is })
+  , (λ h. record { inside = rw (sym o.count) h.inside; used = rw (sym (o.same j ne)) h.used; address_is = rw (sym (o.same j ne)) h.address_is }) )
+
+no-one : (g : Group) (x : Member) → IsIdle g → ¬ Has g x
+no-one g x idle h = let lt = h.inside in absurd (omega (lt, idle.nobody))
+
+-- ---- What sockets want, if one slot changes
+
+pub idle-same : (old new : Interface) (i : ℕ) → Others old new i → IsIdle (at old i) → IsIdle (at new i) → Same old new
+idle-same old new i o was is k a s =
+  ( (λ w. elim (same_or_not w.slot i) [
+      | inl same ↦ absurd (no-one (at new i) record { socket = k; source = s } is (rw (sym same) w.has))
+      | inr ne ↦ record { slot = w.slot; is = (is-other old new i w.slot a o ne).1 w.is; has = subst (λ g. Has g record { socket = k; source = s }) (o.same w.slot ne) w.has }
+    ])
+  , (λ w. elim (same_or_not w.slot i) [
+      | inl same ↦ absurd (no-one (at old i) record { socket = k; source = s } was (rw (sym same) w.has))
+      | inr ne ↦ record { slot = w.slot; is = (is-other old new i w.slot a o ne).0 w.is; has = subst (λ g. Has g record { socket = k; source = s }) (sym (o.same w.slot ne)) w.has }
+    ]) )
+
+pub record ClearedTo (n : ℕ) (old new : Interface) (now socket : ℕ) : Type 0 where
+  pub sound : Sound new
+  pub count : length new.groups ≡ length old.groups
+  pub inside : n ≤ length old.groups
+  pub before : (i : ℕ) → i < n → Group-clears (at old i) (at new i) now socket
+  pub behind : (i : ℕ) → n ≤ i → at new i ≡ at old i
+
+-- One group changes, whose members were `P` of what they were.
+only-there : (old new : Interface) (i : ℕ) (address : Address) (P : Member → Type 0) → Others old new i → Is old i address → Is new i address
+    → ((x : Member) → Has (at new i) x → P x) → ((x : Member) → P x → Has (at new i) x)
+    → (k : ℕ) (a : Address) (s : Option ℕ)
+    → Wants new k a s ↔ (((a ≡ address) × P record { socket = k; source = s }) ⊎ ((w : Wants old k a s) × (w.slot ≢ i)))
+only-there old new i address P o is_old is_new out back k a s =
+  ( (λ w. elim (same_or_not w.slot i) [
+      | inl same ↦ inl (sym (subst (λ j. Is new j a) same w.is).address_is ∙ is_new.address_is, out record { socket = k; source = s } (subst (λ j. Has (at new j) record { socket = k; source = s }) same w.has))
+      | inr ne ↦ inr (record { slot = w.slot; is = (is-other old new i w.slot a o ne).1 w.is; has = subst (λ g. Has g record { socket = k; source = s }) (o.same w.slot ne) w.has }, ne)
+    ])
+  , elim [
+      | inl (here, p) ↦ record { slot = i; is = subst (Is new i) (sym here) is_new; has = back record { socket = k; source = s } p }
+      | inr (w, ne) ↦ record { slot = w.slot; is = (is-other old new i w.slot a o ne).0 w.is; has = subst (λ g. Has g record { socket = k; source = s }) (sym (o.same w.slot ne)) w.has }
+    ] )
+
+-- What is wanted of a group is in its slot.
+in-slot : (n : Interface) (i : ℕ) (address : Address) → Sound n → Is n i address → (k : ℕ) (a : Address) (s : Option ℕ) → (w : Wants n k a s)
+    → ((a ≡ address) × Has (at n i) record { socket = k; source = s }) ⊎ (w.slot ≢ i)
+in-slot n i address sound is k a s w = elim (same_or_not w.slot i) [
+    | inl same ↦ inl (sym (subst (λ j. Is n j a) same w.is).address_is ∙ is.address_is, subst (λ j. Has (at n j) record { socket = k; source = s }) same w.has)
+    | inr ne ↦ inr ne
+  ]
+
+still : (old new : Interface) (i : ℕ) (address : Address) → Others old new i → SameSetup (at old i) (at new i) → Is old i address → Is new i address
+still old new i address o s is = record
+  { inside = rw o.count is.inside; used = s.setup.0 ∙ is.used; address_is = s.setup.1 ∙ is.address_is }
+
+pub joins-wants : (old new : Interface) (i now socket : ℕ) (address : Address) (source : Option ℕ) → Sound old → Is old i address → Others old new i
+    → Group-joins (at old i) (at new i) now record { socket = socket; source = source }
+    → (k : ℕ) (a : Address) (s : Option ℕ) → Wants new k a s ↔ (Wants old k a s ⊎ ((k ≡ socket) × (a ≡ address) × (s ≡ source)))
+joins-wants old new i now socket address source sound is o j k a s =
+  let split = only-there old new i address (λ x. Has (at old i) x ⊎ (x ≡ record { socket = socket; source = source })) o is
+      (still old new i address o j.same is) (λ x. (j.has x).0) (λ x. (j.has x).1) k a s in
+  ( (λ w. elim (split.0 w) [
+      | inl (here, h) ↦ elim h [
+          | inl was ↦ inl record { slot = i; is = subst (Is old i) (sym here) is; has = was }
+          | inr same ↦ inr (ap (λ m. m.socket) same, here, ap (λ m. m.source) same)
+        ]
+      | inr (w, _) ↦ inl w
+    ])
+  , elim [
+      | inl w ↦ split.1 (elim (in-slot old i address sound is k a s w) [ | inl (here, h) ↦ inl (here, inl h) | inr ne ↦ inr (w, ne) ])
+      | inr (one, here, two) ↦ split.1 (inl (here, inr (λ i. record { socket = one i; source = two i })))
+    ] )
+
+pub leaves-wants : (old new : Interface) (i now socket : ℕ) (address : Address) (source : Option ℕ) → Sound old → Is old i address → Others old new i
+    → Group-leaves (at old i) (at new i) now record { socket = socket; source = source }
+    → (k : ℕ) (a : Address) (s : Option ℕ) → Wants new k a s ↔ (Wants old k a s × ¬ ((k ≡ socket) × (a ≡ address) × (s ≡ source)))
+leaves-wants old new i now socket address source sound is o j k a s =
+  let split = only-there old new i address (λ x. Has (at old i) x × (x ≢ record { socket = socket; source = source })) o is
+      (still old new i address o j.same is) (λ x. (j.has x).0) (λ x. (j.has x).1) k a s in
+  ( (λ w. elim (split.0 w) [
+      | inl (here, (was, ne)) ↦
+          ( record { slot = i; is = subst (Is old i) (sym here) is; has = was }
+          , λ (one, _, two). ne (λ i. record { socket = one i; source = two i }) )
+      | inr (w, ne) ↦ (w, λ (_, here, _). ne (one-slot old address w.slot i sound (subst (Is old w.slot) here w.is) is))
+    ])
+  , (λ (w, ne). split.1 (elim (in-slot old i address sound is k a s w) [
+      | inl (here, h) ↦ inl (here, (h, λ same. ne (ap (λ m. m.socket) same, here, ap (λ m. m.source) same)))
+      | inr other ↦ inr (w, other)
+    ])) )
+
+-- ---- Joining
+
+pub record Start (old mid : Interface) (address : Address) (i : ℕ) : Type 0 where
+  pub is : Is mid i address
+  pub way : (mid ≡ old) ⊎ (Took old mid address i × ((j : ℕ) → ¬ Is old j address))
+
+start-same : (old mid : Interface) (address : Address) (i : ℕ) → Start old mid address i → Same old mid
+start-same old mid address i s = elim s.way [
+    | inl same ↦ rw same (λ k a t. ((λ w. w), (λ w. w)))
+    | inr (took, _) ↦ idle-same old mid i took.others took.idle.0 took.idle.1
+  ]
+
+others-then : (old mid new : Interface) (i : ℕ) → Others old mid i → Others mid new i → Others old new i
+others-then old mid new i a b = record { count = b.count ∙ a.count; same = λ j ne. b.same j ne ∙ a.same j ne }
+
+no-change : (old new : Interface) (i : ℕ) → Others old new i → at new i ≡ at old i → Same old new
+no-change old new i o here k a s =
+  let same : (j : ℕ) → at new j ≡ at old j = λ j. elim (same_or_not j i) [ | inl is ↦ rw is here | inr ne ↦ o.same j ne ] in
+  ( (λ w. record
+      { slot = w.slot
+      ; is = record { inside = rw (sym o.count) w.is.inside; used = rw (sym (same w.slot)) w.is.used; address_is = rw (sym (same w.slot)) w.is.address_is }
+      ; has = subst (λ g. Has g record { socket = k; source = s }) (same w.slot) w.has })
+  , (λ w. record
+      { slot = w.slot
+      ; is = record { inside = rw o.count w.is.inside; used = rw (same w.slot) w.is.used; address_is = rw (same w.slot) w.is.address_is }
+      ; has = subst (λ g. Has g record { socket = k; source = s }) (sym (same w.slot)) w.has }) )
+
+same-then : (old mid new : Interface) → Same old mid → Same mid new → Same old new
+same-then old mid new a b k x s = ((λ w. (a k x s).0 ((b k x s).0 w)), (λ w. (b k x s).1 ((a k x s).1 w)))
+
+meets : (a b : Option ℕ) → Meet a b → (a ≡ none) ⊎ (b ≡ none) ⊎ (a ≡ b)
+meets none b m = inl refl
+meets (some a) none m = inr (inl refl)
+meets (some a) (some b) m = inr (inr (ap some m))
+
+overlaps : (old mid : Interface) (address : Address) (i socket : ℕ) (source : Option ℕ) → Start old mid address i
+    → HasClash (at mid i) record { socket = socket; source = source } → Overlaps old socket address source
+overlaps old mid address i socket source s h =
+  let m = member (at mid i) h.at in
+  let there : Has (at mid i) m = record { at = h.at; inside = h.inside; is = refl } in
+  let w : Wants mid socket address m.source = record { slot = i; is = s.is
+        ; has = subst (Has (at mid i)) (λ j. record { socket = h.is.socket j; source = m.source }) there } in
+  record { other = m.source; wants = (start-same old mid address i s socket address m.source).0 w; why = meets m.source source h.is.source }
+
+pub join-done : (old mid new : Interface) (now socket : ℕ) (address : Address) (source : Option Address) (r : Option ℕ) (i : ℕ) (result : Result ⊤ JoinError)
+    → Asks address source (Ok r) → Sound mid → Start old mid address i
+    → JoinedAt mid new now i record { socket = socket; source = r } result → Joined old new now socket address source result
+join-done old mid new now socket address source r i result asks sound start at_i = by source r result asks refl at_i.joined
+  where
+    joins : (r' : Option ℕ) → Group-joins (at mid i) (at new i) now record { socket = socket; source = r' } → Joins old new now socket address r'
+    joins r' j = record
+      { wants = λ k a s.
+          let step = joins-wants mid new i now socket address r' sound start.is at_i.others j k a s in
+          let before = start-same old mid address i start k a s in
+          ( (λ w. elim (step.0 w) [ | inl was ↦ inl (before.0 was) | inr is ↦ inr is ])
+          , elim [ | inl was ↦ step.1 (inl (before.1 was)) | inr is ↦ step.1 (inr is) ] )
+      ; slot = i
+      ; is = still mid new i address at_i.others j.same start.is
+      ; before = at mid i
+      ; was = elim start.way [
+          | inl same ↦ inl (subst (λ n. Is n i address) same start.is, ap (λ n. at n i) same)
+          | inr (took, missing) ↦ inr (missing, took.idle.1)
+        ]
+      ; told = j
+      ; others = elim start.way [
+          | inl same ↦ subst (λ n. Others n new i) same at_i.others
+          | inr (took, _) ↦ others-then old mid new i took.others at_i.others
+        ]
+      }
+    unchanged : at new i ≡ at mid i → Same old new
+    unchanged same = same-then old mid new (start-same old mid address i start) (no-change mid new i at_i.others same)
+    many : at new i ≡ at mid i → (at mid i).count ≡ length (at mid i).members → (j : ℕ) × Is new j address × ((at new j).count ≡ length (at new j).members)
+    many same full = (i, record { inside = rw at_i.others.count start.is.inside; used = rw same start.is.used; address_is = rw same start.is.address_is }, rw same full)
+    by : (source : Option Address) (r' : Option ℕ) (result : Result ⊤ JoinError) → Asks address source (Ok r') → r ≡ r'
+        → Group-joined (at mid i) (at new i) now record { socket = socket; source = r } result → Joined old new now socket address source result
+    by none none (Ok _) a is j = joins none (subst (λ r. Group-joins (at mid i) (at new i) now record { socket = socket; source = r }) is j)
+    by none (some s) result a is j = absurd a
+    by (some x) none result a is j = absurd a
+    by (some x) (some s) (Ok _) a is j =
+      joins (some (number x)) (subst (λ r. Group-joins (at mid i) (at new i) now record { socket = socket; source = r }) (is ∙ ap some a.2) j)
+    by none none (Err IsMember) a is (same, h) = (unchanged same, overlaps old mid address i socket none start (subst (λ r. HasClash (at mid i) record { socket = socket; source = r }) is h))
+    by (some x) (some s) (Err IsMember) a is (same, h) =
+      (unchanged same, overlaps old mid address i socket (some (number x)) start (subst (λ r. HasClash (at mid i) record { socket = socket; source = r }) (is ∙ ap some a.2) h))
+    by none none (Err ManyMembers) a is (same, h) = (unchanged same, many same h)
+    by (some x) (some s) (Err ManyMembers) a is (same, h) = (unchanged same, many same h)
+    by none none (Err NoGroup) a is (same, h) = absurd h
+    by none none (Err NeedsSource) a is (same, h) = absurd h
+    by none none (Err BadSource) a is (same, h) = absurd h
+    by none none (Err ManyGroups) a is (same, h) = absurd h
+    by (some x) (some s) (Err NoGroup) a is (same, h) = absurd h
+    by (some x) (some s) (Err NeedsSource) a is (same, h) = absurd h
+    by (some x) (some s) (Err BadSource) a is (same, h) = absurd h
+    by (some x) (some s) (Err ManyGroups) a is (same, h) = absurd h
+
+pub leave-done : (old new : Interface) (now socket : ℕ) (address : Address) (source : Option Address) (r : Option ℕ) (i : ℕ) (result : Bool)
+    → Asks address source (Ok r) → Sound old → Is old i address → (result ≡ false → at new i ≡ at old i → new ≡ old)
+    → LeftAt old new now i record { socket = socket; source = r } result → Left old new now socket address source result
+leave-done old new now socket address source r i result asks sound is unchanged at_i = by source r result asks refl refl at_i.left
+  where
+    leaves : (r' : Option ℕ) → Group-leaves (at old i) (at new i) now record { socket = socket; source = r' } → Leaves old new now socket address r'
+    leaves r' l = record
+      { wants = leaves-wants old new i now socket address r' sound is at_i.others l
+      ; slot = i; is = is; told = l; others = at_i.others }
+    missing : (r' : Option ℕ) → ¬ Has (at old i) record { socket = socket; source = r' } → ¬ Wants old socket address r'
+    missing r' not_there w = not_there (subst (λ j. Has (at old j) record { socket = socket; source = r' }) (one-slot old address w.slot i sound w.is is) w.has)
+    by : (source : Option Address) (r' : Option ℕ) (b : Bool) → Asks address source (Ok r') → r ≡ r' → result ≡ b
+        → Group-left (at old i) (at new i) now record { socket = socket; source = r } b → Left old new now socket address source b
+    by none none true a is_r is_b l = leaves none (subst (λ r. Group-leaves (at old i) (at new i) now record { socket = socket; source = r }) is_r l)
+    by none none false a is_r is_b (same, h) =
+      (unchanged is_b same, inl (missing none (subst (λ r. ¬ Has (at old i) record { socket = socket; source = r }) is_r h)))
+    by none (some s) b a is_r is_b l = absurd a
+    by (some x) none b a is_r is_b l = absurd a
+    by (some x) (some s) true a is_r is_b l =
+      leaves (some (number x)) (subst (λ r. Group-leaves (at old i) (at new i) now record { socket = socket; source = r }) (is_r ∙ ap some a.2) l)
+    by (some x) (some s) false a is_r is_b (same, h) =
+      (unchanged is_b same, inl (missing (some (number x)) (subst (λ r. ¬ Has (at old i) record { socket = socket; source = r }) (is_r ∙ ap some a.2) h)))
+
+-- ---- Taking a socket out of all
+
+pub cleared-more : (n : ℕ) (old mid new : Interface) (now socket : ℕ) → ClearedTo n old mid now socket → n < length old.groups → Sound new
+    → ClearsAt mid new now n socket → ClearedTo (n + 1) old new now socket
+cleared-more n old mid new now socket c lt sound step = record
+  { sound = sound
+  ; count = step.others.count ∙ c.count
+  ; inside = omega lt
+  ; before = λ i less. elim (let e : (i < n) ⊎ (i ≡ n) = omega less in e) [
+      | inl low ↦ rw (step.others.same i (λ same. omega (same, low))) (c.before i low)
+      | inr is ↦ rw is (subst (λ g. Group-clears g (at new n) now socket) (c.behind n omega) step.cleared)
+    ]
+  ; behind = λ i le. step.others.same i (λ same. omega (same, le)) ∙ c.behind i (omega le)
+  }
+
+pub cleared-all : (old new : Interface) (now socket : ℕ) → ClearedTo (length old.groups) old new now socket → Clears old new now socket
+cleared-all old new now socket c = record
+  { count = c.count
+  ; each = c.before
+  ; wants = λ k a s.
+      ( (λ w.
+          let inside : w.slot < length old.groups = rw (sym c.count) w.is.inside in
+          let g = c.before w.slot inside in
+          let (was, ne) = (g.has record { socket = k; source = s }).0 w.has in
+          ( record
+              { slot = w.slot
+              ; is = record { inside = inside; used = sym g.same.setup.0 ∙ w.is.used; address_is = sym g.same.setup.1 ∙ w.is.address_is }
+              ; has = was }
+          , ne ))
+      , (λ (w, ne).
+          let g = c.before w.slot w.is.inside in
+          record
+            { slot = w.slot
+            ; is = record { inside = rw c.count w.is.inside; used = g.same.setup.0 ∙ w.is.used; address_is = g.same.setup.1 ∙ w.is.address_is }
+            ; has = (g.has record { socket = k; source = s }).1 (w.has, ne) }) )
+  }
+
+-- ---- Taking slots
+
+pub new-sound : (groups : List Group) (table : Table) → ((i : ℕ) → i < length groups → IsFresh (at_list groups i)) → length groups ≤ 1073741824
+    → IsNew table → Sound record { groups = groups; table = table; wake = never }
+new-sound groups table fresh count t = record
+  { count = count
+  ; groups = λ i lt. let f = fresh i lt in record
+      { sound = f.sound; free = λ _. f.free.1; members = f.members
+      ; later = (rw (f.sound.change f.free.1.told) omega, rw (f.sound.nobody f.free.1.nobody) omega) }
+  ; table = record
+      { sound = t.sound
+      ; known = λ i lt there. absurd (there (port-free (at_list groups i) (fresh i lt).free.0))
+      ; only = λ key i has. absurd (t.none_has key i has)
+      ; valid = λ i lt. (rw (port-free (at_list groups i) (fresh i lt).free.0) omega, rw (fresh i lt).free.2 omega)
+      }
+  }
+
+-- A slot is taken from a group that nobody is in.
+pub freed : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → IsIdle (at old i) → (at old i).is_used ≡ true
+    → g ≡ record (at old i) { is_used = false } → Group-is-sound g → new.wake ≡ old.wake → Removes old.table new.table (bound_key (at old i).address 1)
+    → Sound new
+freed old new i g sound c idle used is right wake removes = record
+  { count = rw (others old new i g c).count sound.count
+  ; groups = each old new i g (IsFine old.wake) (IsFine new.wake) c
+      record { sound = right; free = λ _. rw is record { nobody = idle.nobody; told = idle.told }; members = rw is f.members; later = rw (wake, is) f.later }
+      (λ g f. rw wake f) sound.groups
+  ; table = rw (others old new i g c).count (unbinds old.table new.table (length old.groups) (bindings old) (bindings new) i sound.table c.inside
+      (λ zero. absurd (omega (port, zero))) (ap (λ g. (binding g).port) (now-at old new i g c) ∙ rw is refl)
+      (rw (now-at old new i g c) (rw is (sound.table.valid i c.inside).1))
+      (λ j ne. ap binding ((others old new i g c).same j ne))
+      (subst (λ p. Removes old.table new.table (bound_key (at old i).address p)) (sym port) removes))
+  }
+  where
+    f : IsFine old.wake (at old i)
+    f = sound.groups i c.inside
+    port : (bindings old i).port ≡ 1
+    port = port-used (at old i) used
+
+pub claimed : (old new : Interface) (i : ℕ) (g : Group) (address : Address) → Sound old → Changed old new i g → (at old i).is_used ≡ false
+    → Opens (at old i) g address → Group-is-sound g → new.wake ≡ old.wake → IsAddress address → Inserts old.table new.table (bound_key address 1) i true
+    → Sound new
+claimed old new i g address sound c free opens right wake valid inserts = record
+  { count = rw (others old new i g c).count sound.count
+  ; groups = each old new i g (IsFine old.wake) (IsFine new.wake) c
+      record { sound = right; free = λ no_use. true-false (sym opens.used ∙ no_use); members = rw opens.members.0 f.members
+             ; later = rw (wake, opens.nothing_due.1, opens.nothing_due.2) f.later }
+      (λ g f. rw wake f) sound.groups
+  ; table = rw (others old new i g c).count (binds old.table new.table (length old.groups) (bindings old) (bindings new) i sound.table c.inside
+      (port-free (at old i) free) (λ zero. absurd (omega (port, zero))) (rw port omega) (rw (now-at old new i g c) (rw opens.address_is valid))
+      (λ j ne. ap binding ((others old new i g c).same j ne))
+      (rw (here, port) inserts))
+  }
+  where
+    f : IsFine old.wake (at old i)
+    f = sound.groups i c.inside
+    there : at new i ≡ g
+    there = now-at old new i g c
+    port : (bindings new i).port ≡ 1
+    port = ap (λ g. (binding g).port) there ∙ port-used g opens.used
+    here : (at new i).address ≡ address
+    here = ap (λ g. g.address) there ∙ opens.address_is
+    true-false : {A : Type 0} → true ≡ false → A
+    true-false is = absurd (grind only is)
+
+opened-idle : (a b : Group) (address : Address) → Opens a b address → IsIdle a → IsIdle b
+opened-idle a b address o i = record { nobody = o.members.1 ∙ i.nobody; told = o.nothing_due.0 ∙ i.told }
+
+pub took : (old mid new : Interface) (i : ℕ) (g : Group) (address : Address) → Frees old mid i → Changed mid new i g → Opens (at mid i) g address
+    → Took old new address i
+took old mid new i g address f c opens = record
+  { is = record { inside = rw (others mid new i g c).count c.inside; used = ap (λ g. g.is_used) there ∙ opens.used; address_is = ap (λ g. g.address) there ∙ opens.address_is }
+  ; others = others-then old mid new i f.others (others mid new i g c)
+  ; idle = (f.idle.0, rw there (opened-idle (at mid i) g address opens f.idle.1))
+  }
+  where
+    there : at new i ≡ g
+    there = now-at mid new i g c
+
+-- ---- What a call on a group leaves as it was
+
+-- The group is still in use if it was, and an answer isn't earlier.
+abbrev pub Stays : (a b : Group) (wake : ℕ) → Type 0
+Stays a b wake = SameSetup a b × (b.is_used ≡ false → IsIdle b) × (wake ≤ b.answer_at)
+
+free-same : (a b : Group) (w : ℕ) → IsFine w a → b ≡ a → Stays a b w
+free-same a b w f is = rw is (record { setup = (refl, refl, refl); answer_from = refl }, f.free, f.later.1)
+
+still-used : (a b : Group) → SameSetup a b → a.is_used ≡ true → b.is_used ≡ false → IsIdle b
+still-used a b s used free = absurd (grind only (s.setup.0, used, free))
+
+pub joined-setup : (a b : Group) (w now : ℕ) (m : Member) (r : Result ⊤ JoinError) → IsFine w a → a.is_used ≡ true → Group-joined a b now m r → Stays a b w
+joined-setup a b w now m (Ok _) f used j = (j.same, still-used a b j.same used, rw j.answers f.later.1)
+joined-setup a b w now m (Err e) f used (same, _) = free-same a b w f same
+
+pub left-setup : (a b : Group) (w now : ℕ) (m : Member) (r : Bool) → IsFine w a → a.is_used ≡ true → w ≤ never → Group-left a b now m r → Stays a b w
+left-setup a b w now m true f used small j = (j.same, still-used a b j.same used, elim j.answers [
+    | inl (_, same) ↦ rw same f.later.1
+    | inr (_, gone) ↦ rw gone small
+  ])
+left-setup a b w now m false f used small (same, _) = free-same a b w f same
+
+pub cleared-setup : (a b : Group) (w now socket : ℕ) → IsFine w a → w ≤ never → Group-clears a b now socket → Stays a b w
+cleared-setup a b w now socket f small c =
+  ( c.same
+  , (λ free. let idle = f.free (sym c.same.setup.0 ∙ free) in rw (c.idle idle) idle)
+  , elim c.answers [ | inl same ↦ rw same f.later.1 | inr gone ↦ rw gone small ])

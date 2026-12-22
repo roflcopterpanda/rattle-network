@@ -1,0 +1,199 @@
+-- SPDX-License-Identifier: MIT
+
+-- The groups that an interface is in.
+--
+-- `Wants n socket address source` says that a socket is in a group, for a source or for any. All calls are said by it, and
+-- where a group is kept only matters to `Sound`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.multicast.specs.Address use is_group, is_ssm, is_v6, number
+from Rattle.multicast.specs.Group use Has, HasClash, IsIdle, never
+from Rattle.multicast.specs.Group use Clears as Group-clears, Joined as Group-joined, Joins as Group-joins, Leaves as Group-leaves, Left as Group-left, Sound as Group-is-sound
+from Rattle.multicast.types use group-Group as Group, group-JoinError as JoinError, group-Member as Member, interface-Interface as Interface
+from Rattle.multicast.types.group-Change use Whole
+from Rattle.multicast.types.group-JoinError use BadSource, IsMember, ManyGroups, ManyMembers, NeedsSource, NoGroup
+from Rattle.net.specs.Key use IsUnicast
+from Rattle.net.specs.Owners use Binding, Keeps
+from Rattle.net.specs.Table use IsFull
+from Rattle.wire.types use pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌↔◌, ◌≢◌, ◌⊎◌
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub no_group : Group
+no_group = record { is_used = false; address = V4 0; members = []; count = 0; change = Whole; left = 0; change_at = never; answer_at = never; answer_from = 0 }
+
+abbrev pub at_list : List Group → ℕ → Group
+at_list groups i = get_or groups i no_group
+
+abbrev pub at : Interface → ℕ → Group
+at n i = at_list n.groups i
+
+-- ---- Who is in what
+
+pub record Is (n : Interface) (i : ℕ) (address : Address) : Type 0 where
+  pub inside : i < length n.groups
+  pub used : (at n i).is_used ≡ true
+  pub address_is : (at n i).address ≡ address
+
+pub record Wants (n : Interface) (socket : ℕ) (address : Address) (source : Option ℕ) : Type 0 where
+  pub slot : ℕ
+  pub is : Is n slot address
+  pub has : Has (at n slot) record { socket = socket; source = source }
+
+-- ---- What is well formed
+
+-- `net`'s table keeps what is bound to an address and a port. A group is bound to its address, and to the port 1.
+abbrev pub binding : Group → Binding
+binding g = record { local = some g.address; port = cond g.is_used 1 0 }
+
+abbrev pub bindings : Interface → ℕ → Binding
+bindings n i = binding (at n i)
+
+-- The most members of a group, so that a report about it fits every link: 64 IPv6 sources have 1024 bytes.
+abbrev pub width : ℕ
+width = 64
+
+pub record IsFresh (g : Group) : Type 0 where
+  pub sound : Group-is-sound g
+  pub free : (g.is_used ≡ false) × IsIdle g × (g.address ≡ V4 0)
+  pub members : length g.members ≤ width
+
+pub record IsFine (wake : ℕ) (g : Group) : Type 0 where
+  pub sound : Group-is-sound g
+  pub free : g.is_used ≡ false → IsIdle g
+  pub members : length g.members ≤ width
+  -- Nothing is due before the interface wakes up.
+  pub later : (wake ≤ g.change_at) × (wake ≤ g.answer_at)
+
+pub record Sound (n : Interface) : Type 0 where
+  pub count : length n.groups ≤ 1073741824
+  pub groups : (i : ℕ) → i < length n.groups → IsFine n.wake (at n i)
+  pub table : Keeps n.table (length n.groups) (bindings n)
+
+abbrev pub Finds : Interface → Address → Option ℕ → Type 0
+Finds n address none = (i : ℕ) → ¬ Is n i address
+Finds n address (some i) = Is n i address
+
+abbrev pub FindsIdle : Interface → Option ℕ → Type 0
+FindsIdle n none = (i : ℕ) → i < length n.groups → ¬ IsIdle (at n i)
+FindsIdle n (some i) = (i < length n.groups) × IsIdle (at n i)
+
+-- ---- Joining
+
+abbrev pub IsBadSource : (address source : Address) → Type 0
+IsBadSource address source = (is_v6 source ≢ is_v6 address) ⊎ ¬ IsUnicast source
+
+abbrev pub Asks : Address → Option Address → Result (Option ℕ) JoinError → Type 0
+Asks address none (Ok none) = (is_group address ≡ true) × (is_ssm address ≡ false)
+Asks address none (Ok (some _)) = ⊥
+Asks address (some source) (Ok none) = ⊥
+Asks address (some source) (Ok (some s)) = (is_group address ≡ true) × ¬ IsBadSource address source × (s ≡ number source)
+Asks address source (Err NoGroup) = is_group address ≡ false
+Asks address source (Err NeedsSource) = (is_ssm address ≡ true) × (source ≡ none)
+Asks address (some source) (Err BadSource) = IsBadSource address source
+Asks address none (Err BadSource) = ⊥
+Asks address source (Err IsMember) = ⊥
+Asks address source (Err ManyMembers) = ⊥
+Asks address source (Err ManyGroups) = ⊥
+
+pub record Others (old new : Interface) (i : ℕ) : Type 0 where
+  pub count : length new.groups ≡ length old.groups
+  pub same : (j : ℕ) → j ≢ i → at new j ≡ at old j
+
+-- A slot whose group has no members is taken from it.
+pub record Frees (old new : Interface) (i : ℕ) : Type 0 where
+  pub others : Others old new i
+  pub free : (at new i).is_used ≡ false
+  pub idle : IsIdle (at old i) × IsIdle (at new i)
+
+pub record Took (old new : Interface) (address : Address) (i : ℕ) : Type 0 where
+  pub is : Is new i address
+  pub others : Others old new i
+  pub idle : IsIdle (at old i) × IsIdle (at new i)
+
+pub record NoRoom (old new : Interface) : Type 0 where
+  pub why : ((i : ℕ) → i < length old.groups → ¬ IsIdle (at old i)) ⊎ IsFull new.table
+  pub same : (socket : ℕ) (address : Address) (source : Option ℕ) → Wants new socket address source ↔ Wants old socket address source
+
+abbrev pub Claims : (old new : Interface) → Address → Option ℕ → Type 0
+Claims old new address none = NoRoom old new
+Claims old new address (some i) = Took old new address i
+
+pub record JoinedAt (old new : Interface) (now i : ℕ) (m : Member) (result : Result ⊤ JoinError) : Type 0 where
+  pub others : Others old new i
+  pub joined : Group-joined (at old i) (at new i) now m result
+
+-- A socket wants a group, or a source of it, and all else is as it was.
+pub record Joins (old new : Interface) (now socket : ℕ) (address : Address) (source : Option ℕ) : Type 0 where
+  pub wants : (k : ℕ) (a : Address) (s : Option ℕ)
+    → Wants new k a s ↔ (Wants old k a s ⊎ ((k ≡ socket) × (a ≡ address) × (s ≡ source)))
+  -- What this changes for the interface is told: `told` says to whom and when.
+  pub slot : ℕ
+  pub is : Is new slot address
+  pub before : Group
+  pub was : (Is old slot address × (before ≡ at old slot)) ⊎ (((i : ℕ) → ¬ Is old i address) × IsIdle before)
+  pub told : Group-joins before (at new slot) now record { socket = socket; source = source }
+  pub others : Others old new slot
+
+abbrev pub Same : (old new : Interface) → Type 0
+Same old new = (socket : ℕ) (address : Address) (source : Option ℕ) → Wants new socket address source ↔ Wants old socket address source
+
+-- The socket gets already what it asks for, or a part of that.
+pub record Overlaps (n : Interface) (socket : ℕ) (address : Address) (source : Option ℕ) : Type 0 where
+  pub other : Option ℕ
+  pub wants : Wants n socket address other
+  pub why : (other ≡ none) ⊎ (source ≡ none) ⊎ (other ≡ source)
+
+abbrev pub CantJoin : (old new : Interface) (socket : ℕ) → Address → Option Address → JoinError → Type 0
+CantJoin old new socket address source NoGroup = is_group address ≡ false
+CantJoin old new socket address source NeedsSource = (is_ssm address ≡ true) × (source ≡ none)
+CantJoin old new socket address none BadSource = ⊥
+CantJoin old new socket address (some source) BadSource = IsBadSource address source
+CantJoin old new socket address none IsMember = Overlaps old socket address none
+CantJoin old new socket address (some source) IsMember = Overlaps old socket address (some (number source))
+CantJoin old new socket address source ManyMembers = (i : ℕ) × Is new i address × ((at new i).count ≡ length (at new i).members)
+CantJoin old new socket address source ManyGroups = NoRoom old new
+
+abbrev pub Joined : (old new : Interface) (now socket : ℕ) → Address → Option Address → Result ⊤ JoinError → Type 0
+Joined old new now socket address none (Ok _) = Joins old new now socket address none
+Joined old new now socket address (some source) (Ok _) = Joins old new now socket address (some (number source))
+Joined old new now socket address source (Err e) = Same old new × CantJoin old new socket address source e
+
+-- ---- Leaving
+
+pub record LeftAt (old new : Interface) (now i : ℕ) (m : Member) (result : Bool) : Type 0 where
+  pub others : Others old new i
+  pub left : Group-left (at old i) (at new i) now m result
+
+pub record Leaves (old new : Interface) (now socket : ℕ) (address : Address) (source : Option ℕ) : Type 0 where
+  pub wants : (k : ℕ) (a : Address) (s : Option ℕ)
+    → Wants new k a s ↔ (Wants old k a s × ¬ ((k ≡ socket) × (a ≡ address) × (s ≡ source)))
+  pub slot : ℕ
+  pub is : Is old slot address
+  pub told : Group-leaves (at old slot) (at new slot) now record { socket = socket; source = source }
+  pub others : Others old new slot
+
+abbrev pub number_of : Option Address → Option ℕ
+number_of none = none
+number_of (some a) = some (number a)
+
+-- It didn't ask for that, or asked for what nobody can join.
+abbrev pub Left : (old new : Interface) (now socket : ℕ) → Address → Option Address → Bool → Type 0
+Left old new now socket address source true = Leaves old new now socket address (number_of source)
+Left old new now socket address source false = (new ≡ old)
+    × (¬ Wants old socket address (number_of source) ⊎ ((e : JoinError) × Asks address source (Err e)))
+
+pub record ClearsAt (old new : Interface) (now i socket : ℕ) : Type 0 where
+  pub others : Others old new i
+  pub cleared : Group-clears (at old i) (at new i) now socket
+
+-- A socket has left all groups.
+pub record Clears (old new : Interface) (now socket : ℕ) : Type 0 where
+  pub count : length new.groups ≡ length old.groups
+  pub each : (i : ℕ) → i < length old.groups → Group-clears (at old i) (at new i) now socket
+  pub wants : (k : ℕ) (a : Address) (s : Option ℕ) → Wants new k a s ↔ (Wants old k a s × (k ≢ socket))
