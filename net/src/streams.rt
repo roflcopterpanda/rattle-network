@@ -191,9 +191,9 @@ impl Streams {
         let mut first = 0;
         for i in 0..self.connections.len() {
             let it = &self.connections[i];
-            if it.is_new && it.is_known && (oldest.is_none() || it.end.timer.give_up_at < first) {
+            if it.is_new && it.is_known && (oldest.is_none() || it.began_at < first) {
                 oldest = Some(i);
-                first = it.end.timer.give_up_at;
+                first = it.began_at;
             }
         }
         oldest
@@ -217,7 +217,8 @@ impl Streams {
 
     /// Puts a new connection in a free place, unless the table is full.
     fn begin(
-        &mut self, i: usize, key: &Key, end: Endpoint, addresses: &Addresses, port: u16, remote_port: u16, is_new: bool,
+        &mut self, now: u64, i: usize, key: &Key, end: Endpoint, addresses: &Addresses, port: u16, remote_port: u16,
+        is_new: bool,
     ) -> bool
         requires sound { spec.Sound self.old }
         requires free { (c : _) × (spec.conn self.old i ≡ Some c) × (c.is_used ≡ false) × connection_spec.StartsWell (spec.config_for self.old addresses.now) c end }
@@ -225,7 +226,7 @@ impl Streams {
         requires pair { connection_spec.ArePair addresses.now }
         requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
         ensures sound { spec.Sound self.new }
-        ensures begun { result ≡ true → spec.Begun self.old self.new i addresses.now port remote_port is_new (λ _ e. e ≡ end) }
+        ensures begun { result ≡ true → spec.Begun self.old self.new i addresses.now port remote_port is_new now (λ _ e. e ≡ end) }
         ensures full { result ≡ false → (self.new ≡ self.old) × table_spec.IsFull self.old.known }
         ensures turn { result ≡ true → spec.HasTurn self.old self.new i }
     {
@@ -237,6 +238,7 @@ impl Streams {
         it.is_used = true;
         it.is_known = true;
         it.is_new = is_new;
+        it.began_at = now;
         it.is_left = false;
         it.leave_at = NEVER;
         it.reason = None;
@@ -253,7 +255,7 @@ impl Streams {
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Connected self.old self.new addresses.now port remote_port (spec.iss_of random) result }
+        ensures done { spec.Connected self.old self.new now addresses.now port remote_port (spec.iss_of random) result }
         ensures turn { (i : ℕ) → result ≡ Ok i → spec.HasTurn self.old self.new i }
     {
         if port == 0 || remote_port == 0 {
@@ -273,7 +275,7 @@ impl Streams {
         let config = family(&self.config4, &self.config6, addresses);
         let size = self.connections[i].incoming.len();
         let end = Endpoint::connect(config, now, size, (random % 4294967296) as u32, (random / 4294967296) as u32);
-        if self.begin(i, &key, end, addresses, port, remote_port, false) { Ok(i) } else { Err(ConnectError::NoRoom) }
+        if self.begin(now, i, &key, end, addresses, port, remote_port, false) { Ok(i) } else { Err(ConnectError::NoRoom) }
     }
 
     /// A port of ours that has no connection to the peer's yet, by RFC 6056, 3.3.1. `random` should be hard to guess.
@@ -343,7 +345,7 @@ impl Streams {
         requires pair { connection_spec.ArePair addresses.now }
         requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Unknown self.old self.new random addresses.now header.now len result }
+        ensures done { spec.Unknown self.old self.new now random addresses.now header.now len result }
         ensures turn { spec.TurnAfter self.old self.new result }
     {
         // A listener has no use for an ACK either (RFC 9293, 3.10.7.2), and its sender hears so even if we are full.
@@ -367,7 +369,7 @@ impl Streams {
                 if self.connections[i].is_used {
                     self.evict(i);
                 }
-                if self.begin(i, key, end, &swapped(addresses), header.destination_port, header.source_port, true) {
+                if self.begin(now, i, key, end, &swapped(addresses), header.destination_port, header.source_port, true) {
                     Event::Began(i)
                 } else {
                     Event::Full

@@ -146,6 +146,18 @@ override = 200000
 abbrev pub opening : ℕ
 opening = 180000000
 
+-- When a handshake is given up. Without a user timeout it is never, as for all that we send.
+abbrev pub opening_end : Settings → (now : ℕ) → ℕ
+opening_end s now = elim s.user_timeout [ none ↦ never | some delay ↦ now + max opening delay ]
+
+-- What smoltcp 0.14.0 does unless it is told otherwise.
+pub record IsUsual (s : Settings) : Type 0 where
+  pub min_timeout : s.min_timeout ≡ 1000000
+  pub ack_delay : s.ack_delay ≡ 10000
+  pub time_wait : s.time_wait ≡ 10000000
+  pub user_timeout : s.user_timeout ≡ none
+  pub keep_alive : s.keep_alive ≡ none
+
 -- When what we wait for has to come, if the wait starts now. RFC 6298, 5.1: "start it running so that it will expire
 -- after RTO seconds". RFC 9293, 3.8.6.1: "the first zero-window probe when a zero window has existed for the RTO".
 abbrev pub deadline_of : Settings → (now timeout : ℕ) → Wait → ℕ
@@ -172,13 +184,13 @@ pub record StartsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : 
   pub same : SameRtt old new × SameTiming old new × SameAck old new × (new.sent_at ≡ old.sent_at)
       × (new.challenge_at ≡ old.challenge_at)
 
--- A handshake always comes to an end, so that nobody can leave us with half-open connections for ever.
+-- With a user timeout a handshake comes to an end. Without one a half-open connection lasts until its place is needed
+-- (`Evicts` in net), so nobody can fill all places for good in either case.
 pub record OpensFor (s : Settings) (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
   pub sound : Sound s new
   pub wait : new.wait ≡ Flight
   pub at : new.at ≡ now + old.timeout
-  pub long : now + opening ≤ new.give_up_at
-  pub short : new.give_up_at ≤ now + max opening (elim s.user_timeout [ none ↦ 0 | some delay ↦ delay ])
+  pub ends : new.give_up_at ≡ opening_end s now
   pub rest : (new.ack_at ≡ old.ack_at) × (new.challenge_at ≡ old.challenge_at) × (new.is_timing ≡ old.is_timing)
 
 -- A timer that is running for the same reason goes on, so that nothing can put a deadline off for ever.

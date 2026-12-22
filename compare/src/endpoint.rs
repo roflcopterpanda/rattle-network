@@ -424,25 +424,32 @@ fn test_opening() {
     p.put(syn());
     p.expect("A", L, R, b"");
     p.quiet();
-    // [connect_timeout, listen_timeout]: a handshake has 3 minutes, as RFC 9293, MUST-23, wants it, and more only if the
-    // user timeout is longer. In smoltcp it has the user timeout, or no end.
+    // [connect_timeout, listen_timeout]: with a user timeout, a handshake has that or 3 minutes (RFC 9293, MUST-23),
+    // whichever is longer. Without one it goes on, and the SYN is sent again every minute in the end.
     for connects in [true, false] {
-        for (user_timeout, sent, end) in [(5_000, 8, 180_000), (NEVER, 8, 180_000), (200_000, 9, 200_000)] {
+        for (user_timeout, sent, end) in [(5_000, 8, 180_000), (NEVER, 65, 3_600_000), (200_000, 9, 200_000)] {
             let timeout = if user_timeout == NEVER { NEVER } else { user_timeout * MS };
             let mut p = Play::new([1000 * MS, 10 * MS, 10_000 * MS, timeout, NEVER, 1460, 536, 0, 0, 1], 64, 64, connects);
             if !connects {
                 p.put(syn());
             }
             let mut syns = 0;
+            let mut ended = 0;
             while p.end.state() != Closed {
                 while let Some(s) = p.maybe() {
                     syns += s.flags.contains('S') as usize;
                 }
+                ended = p.now;
                 if p.end.state() != Closed {
+                    if p.end.deadline() > 3_600_000 * MS {
+                        ended = 3_600_000 * MS;
+                        break;
+                    }
                     p.alarm();
                 }
             }
-            assert_eq!((syns, p.now), (sent, end * MS), "{connects} {user_timeout}");
+            assert_eq!((syns, ended), (sent, end * MS), "{connects} {user_timeout}");
+            assert_eq!(p.end.state() == Closed, user_timeout != NEVER);
         }
     }
 }

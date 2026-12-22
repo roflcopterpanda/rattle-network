@@ -215,7 +215,9 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
   the flight once more from SND.UNA, as cwnd allows, and what the peer acknowledges meanwhile is skipped.
 - A window of 0 is probed on the persist timer also while something is in flight.
 - The user timeout counts from the peer's last progress, or its last answer to a probe. An idle connection has none.
-- A handshake ends after 180 s, or after the user timeout if that is longer (RFC 9293, 3.8.3 wants at least 180 s for a SYN).
+- With a user timeout, a handshake ends after it or after 180 s, whichever is longer (RFC 9293, 3.8.3 wants at least 180 s
+  for a SYN). Without one it goes on, until a listener needs its place.
+- The defaults are smoltcp's: no user timeout, no keep-alive, 10 s of TIME-WAIT, ACKs delayed by 10 ms.
 - Limited transmit (RFC 3042), SACK and undoing a spurious timeout are still missing.
 
 **Where `endpoint` had to choose.**
@@ -294,8 +296,9 @@ the application can write and read in place.
 **What the caller has to do.**
 - Give `random` and the seeds from a good source. Initial sequence numbers, ports and the tables' hash rest on them.
 - Set `usual_mss` to 536 for IPv4 and to 1220 for IPv6 (RFC 9293, 3.7.1), and `mss` to what fits its MTU.
-- Set the user timeout. `Settings::usual` has 15 minutes. With `None` a silent peer keeps a connection for good, unless it
-  is released. An idle one has no limit in any case, unless keep-alive is on, which is off by default (MUST-25).
+- Set a user timeout if peers may fall silent, as servers should. `Settings::usual` has none, like smoltcp, so an
+  established connection to a silent peer stays until it is released. An idle one has no limit in any case, unless
+  keep-alive is on, which is off by default (MUST-25).
 - Call `transmit` until it gives nothing, and again at `deadline`.
 - `release` every connection that it connected, or that a listener got and that was established.
 
@@ -306,7 +309,8 @@ the application can write and read in place.
 | MUST-8, clock-driven ISN | The caller gives 32 random bits | A place is used again after TIME-WAIT, so an old segment meets a new connection only by a random hit. RFC 6528's clock and hash would need a keyed hash in the proof |
 | MUST-21 and MUST-24, the user timeout and keep-alive for each connection | One setting of each for each IP version, in the configuration | Nothing here needs it yet. A connection would keep its own `Settings` |
 | MUST-20 (b) and SHLD-9, notices at R1 | None | IP has no use for the advice, as routes are fixed. The application hears only of the end, by `ended` |
-| SHLD-10, SHLD-11, R1 and R2 | R2 is the user timeout: 15 minutes as usual, and a caller can set less than 100 s | Tests need short ones |
+| MUST-20 (c), SHLD-10, SHLD-11, R1 and R2 | R2 is the user timeout, which is off by default, and a caller can set less than 100 s | As smoltcp. Tests need short ones |
+| MUST-13, TIME-WAIT of 2 MSL (4 minutes) | 10 s by default | As smoltcp. Linux has 60 s |
 | SHLD-1, ISN by a keyed hash | See MUST-8 | |
 | MUST-48, MUST-49, SHLD-22, DiffServ and TTL | Always 0 and 64 | Nothing here needs it yet. 64 is IANA's recommended default |
 | MUST-51 to MUST-53, source routes | Not supported, and IPv4 options are skipped | RFC 7126 has routers drop them, and Linux ignores them by default |

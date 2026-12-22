@@ -16,7 +16,11 @@ use core::slice::{from_raw_parts, from_raw_parts_mut};
 use wire::pseudo::{Address, Addresses};
 
 pub(crate) fn config(mss: usize) -> Config {
-    let timers = Settings { min_timeout: 200_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout: Some(900_000_000), keep_alive: None };
+    config_with(mss, None)
+}
+
+fn config_with(mss: usize, user_timeout: Option<u64>) -> Config {
+    let timers = Settings { min_timeout: 200_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout, keep_alive: None };
     Config { timers, mss: (mss % 65536) as u16, usual_mss: 536, timestamps: true, is_congestion_on: true, nagle: true }
 }
 
@@ -37,15 +41,16 @@ pub(crate) unsafe fn address(start: *const u8, len: usize) -> Address {
 }
 
 /// `own` is our address. The sizes are UDP's sockets, the datagrams in each queue and their bytes, and TCP's
-/// connections, their buffers and the listeners.
+/// connections, their buffers and the listeners. There is no user timeout if it is 0.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rattle_host_open(own: *const u8, own_len: usize, mtu: usize, sizes: *const [usize; 6]) -> *mut Interface {
+pub unsafe extern "C" fn rattle_host_open(own: *const u8, own_len: usize, mtu: usize, sizes: *const [usize; 6], user_timeout: u64) -> *mut Interface {
+    let ends = if user_timeout == 0 { None } else { Some(user_timeout) };
     let [sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners] = unsafe { *sizes };
     let mut routes = Routes::new(1, 0);
     routes.add_own(&unsafe { address(own, own_len) }, if own_len == 4 { 24 } else { 64 });
     let sizes = Sizes { sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners };
     let seeds = [seed(5), seed(6), seed(7)];
-    Box::leak(Box::new(interface(mtu, routes, config(mtu - 40), config(mtu - 60), seeds, &sizes)))
+    Box::leak(Box::new(interface(mtu, routes, config_with(mtu - 40, ends), config_with(mtu - 60, ends), seeds, &sizes)))
 }
 
 #[unsafe(no_mangle)]
