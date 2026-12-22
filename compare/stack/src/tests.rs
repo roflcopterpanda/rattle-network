@@ -14,6 +14,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::transmute;
 
+#[path = "attacks.rs"]
+pub mod attacks;
+
 pub struct Random(pub u64);
 
 impl Random {
