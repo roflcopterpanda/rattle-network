@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+
+//! Which UDP socket or TCP listener a packet is for.
+
+use crate::key::Key;
+use crate::table::Table;
+use wire::pseudo::{Address, Addresses};
+
+ghost { use Rattle.net.specs.Key as key_spec };
+ghost { use Rattle.net.specs.Owners as spec };
+ghost { use Rattle.net.specs.Table as table_spec };
+
+#[inline(always)]
+pub fn source(addresses: &Addresses) -> Address
+    ensures { result ≡ key_spec.source addresses.now }
+{
+    match addresses {
+        Addresses::V4(source, _) => Address::V4(*source),
+        Addresses::V6(source, _) => Address::V6(*source),
+    }
+}
+
+#[inline(always)]
+pub fn destination(addresses: &Addresses) -> Address
+    ensures { result ≡ key_spec.destination addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, destination) => Address::V4(*destination),
+        Addresses::V6(_, destination) => Address::V6(*destination),
+    }
+}
+
+/// The key of a socket that is bound to a port, and maybe to an address.
+#[inline(always)]
+pub fn local_key(local: &Option<Address>, port: u16) -> Key
+    ensures value { result ≡ spec.local_key local.now port }
+    ensures valid { spec.IsLocal local.now }
+{
+    match local {
+        None => Key::any(port),
+        Some(address) => Key::bound(address, port),
+    }
+}
+
+/// The socket for what comes to an address and port. One that is bound to the address goes before one that takes any.
+#[inline(always)]
+pub fn owner(table: &Table, to: &Address, port: u16) -> Option<u32>
+    requires { table_spec.Sound table.now }
+    ensures { (count : ℕ) (bindings : ℕ → spec.Binding) → spec.Keeps table.now count bindings → spec.Owns count bindings to.now port result }
+{
+    let bound = table.find(&Key::bound(to, port));
+    if bound.is_some() {
+        return bound;
+    }
+    table.find(&Key::any(port))
+}

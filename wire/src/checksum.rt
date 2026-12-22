@@ -2,6 +2,8 @@
 
 //! The internet checksum of RFC 1071.
 
+use crate::copying::AHEAD;
+use core::hint::black_box;
 use core::simd::ToBytes;
 use core::simd::prelude::{SimdUint, u8x32, u64x4};
 
@@ -31,10 +33,15 @@ pub fn copy(out: &mut [u8], bytes: &[u8]) -> u16
     let mut rest = bytes;
     let mut at = 0;
     let mut total: u64 = 0;
+    let mut seen = 0;
     if 64 <= rest.len() {
         // Two chains of additions, since each has to wait for its last.
         let (mut even, mut odd) = (u64x4::splat(0), u64x4::splat(0));
         'blocks: while 64 <= rest.len() {
+            // See `copying`.
+            if at + AHEAD < out.len() {
+                seen = seen ^ out[at + AHEAD];
+            }
             let (block, after) = rest.split_at(64);
             out[at..at + 64].copy_from_slice(block);
             let (first, second) = block.split_at(32);
@@ -45,6 +52,7 @@ pub fn copy(out: &mut [u8], bytes: &[u8]) -> u16
         }
         total = (even + odd).reduce_sum();
     }
+    black_box(seen);
     out[at..].copy_from_slice(rest);
     sum_from(total, rest)
 }

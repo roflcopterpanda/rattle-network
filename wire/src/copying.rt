@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT
+
+//! Copies of any length.
+
+use core::hint::black_box;
+
+ghost { from native.List use length };
+
+/// How far ahead of the copying the target's lines are asked for.
+pub(crate) const AHEAD: usize = 2048;
+
+/// Like `copy_from_slice`, and faster if the target isn't in the cache.
+#[inline(always)]
+pub fn copy(out: &mut [u8], bytes: &[u8])
+    requires { length out.old ≡ length bytes.now }
+    ensures { out.new ≡ bytes.now }
+{
+    if bytes.len() < 2 * AHEAD { out.copy_from_slice(bytes) } else { copy_long(out, bytes) }
+}
+
+/// A store to a line that isn't in the cache waits for it, and only a few can wait. So this reads a byte of each line
+/// well before it writes there. `black_box` keeps the reads, which nothing else needs.
+#[inline(never)]
+fn copy_long(out: &mut [u8], bytes: &[u8])
+    requires { length out.old ≡ length bytes.now }
+    ensures { out.new ≡ bytes.now }
+{
+    let mut rest = bytes;
+    let mut at = 0;
+    let mut seen = 0;
+    'blocks: while AHEAD + 128 <= rest.len() {
+        seen = seen ^ out[at + AHEAD] ^ out[at + AHEAD + 64];
+        let (block, after) = rest.split_at(128);
+        out[at..at + 128].copy_from_slice(block);
+        at += 128;
+        rest = after;
+    }
+    black_box(seen);
+    out[at..].copy_from_slice(rest);
+}

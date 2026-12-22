@@ -1,0 +1,64 @@
+-- SPDX-License-Identifier: MIT
+
+-- Whole IP packets. The formats of the headers are in wire's specs.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌
+from Rattle.net.types use packet-Opened as Opened
+from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use ipv4-Header, ipv6-Header, pseudo-Addresses as Addresses, udp-Header
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+use Rattle.wire.specs.Ipv4 as ipv4
+use Rattle.wire.specs.Ipv6 as ipv6
+use Rattle.wire.specs.Udp as udp
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, ◌++◌
+from std.Option use Option, none, some
+
+abbrev pub is_fragment : ipv4-Header → Bool
+is_fragment h = h.more_fragments || cond (eqb h.fragment_offset 0) false true
+
+abbrev pub open4 : Option ipv4-Header → Option Opened
+open4 none = none
+open4 (some h) = cond (is_fragment h) none (some record {
+    addresses = V4 h.source h.destination; protocol = h.protocol; start = h.header_len; end = h.total_len })
+
+abbrev pub open6 : Option ipv6-Header → Option Opened
+open6 none = none
+open6 (some h) = some record {
+    addresses = V6 h.source h.destination; protocol = h.next_header; start = 40; end = 40 + h.payload_len }
+
+-- What a packet is for, and where its payload is. A fragment is no packet, and an IPv6 extension header is a protocol
+-- that nobody waits for.
+abbrev pub opened : List ℕ → Option Opened
+opened packet = cond (eqb (u8_at packet 0 / 16) 4) (open4 (ipv4.decode packet)) (open6 (ipv6.decode packet))
+
+abbrev pub payload : List ℕ → Opened → List ℕ
+payload packet o = drop o.start (take o.end packet)
+
+-- ---- Writing
+
+abbrev pub head_len : Addresses → ℕ
+head_len (V4 _ _) = 20
+head_len (V6 _ _) = 40
+
+-- The header in front of `len` bytes. Nobody may split the packet.
+abbrev pub head : Addresses → (protocol hop_limit len : ℕ) → List ℕ
+head (V4 source destination) protocol hop_limit len = ipv4.encode record {
+    header_len = 20; traffic_class = 0; total_len = 20 + len; identification = 0; dont_fragment = true;
+    more_fragments = false; fragment_offset = 0; ttl = hop_limit; protocol = protocol; source = source;
+    destination = destination }
+head (V6 source destination) protocol hop_limit len = ipv6.encode record {
+    traffic_class = 0; flow_label = 0; payload_len = len; next_header = protocol; hop_limit = hop_limit;
+    source = source; destination = destination }
+
+abbrev pub udp_header : Path → (payload : List ℕ) → udp-Header
+udp_header path payload =
+    record { source_port = path.source_port; destination_port = path.destination_port; len = 8 + length payload }
+
+abbrev pub udp_packet : Path → (hop_limit : ℕ) → (payload : List ℕ) → List ℕ
+udp_packet path hop_limit payload =
+    head path.addresses 17 hop_limit (8 + length payload)
+    ++ (udp.encode path.addresses (udp_header path payload) payload ++ payload)

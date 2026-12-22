@@ -1,0 +1,52 @@
+-- SPDX-License-Identifier: MIT
+
+-- The numbers that sockets are found by. Different addresses or ports have different keys.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌, ◌<◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.net.types use key-Key as Key, key-Seed as Seed
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from native.List use get_or
+from std.List use List
+from std.Path use ◌≡◌
+
+-- An IPv6 address has 16 bytes.
+abbrev pub IsAddress : Address → Type 0
+IsAddress (V4 a) = a < 2 ^ 32
+IsAddress (V6 a) = big_endian 16 (of_big_endian a) ≡ a
+
+abbrev pub any_key : (port : ℕ) → Key
+any_key port = record { local = 0; remote = 0; ports = port }
+
+abbrev pub bound_key : Address → (port : ℕ) → Key
+bound_key (V4 a) port = record { local = a; remote = 0; ports = port + 4294967296 }
+bound_key (V6 a) port = record { local = of_big_endian a; remote = 0; ports = port + 8589934592 }
+
+abbrev pub source : Addresses → Address
+source (Both4 a _) = V4 a
+source (Both6 a _) = V6 a
+
+abbrev pub destination : Addresses → Address
+destination (Both4 _ a) = V4 a
+destination (Both6 _ a) = V6 a
+
+-- `from` are the addresses of the packets that come, so the peer's is the first.
+abbrev pub exact_key : (from : Addresses) (remote_port port : ℕ) → Key
+exact_key (Both4 remote local) remote_port port =
+    record { local = local; remote = remote; ports = port + remote_port * 65536 + 12884901888 }
+exact_key (Both6 remote local) remote_port port =
+    record { local = of_big_endian local; remote = of_big_endian remote; ports = port + remote_port * 65536 + 17179869184 }
+
+-- What it is matters only to how fast a table is.
+abbrev pub added : (a b : ℕ) → ℕ
+added a b = (a + b) % 2 ^ 64
+
+unfoldable pub hash : Seed → Key → ℕ
+hash s k =
+    let word : ℕ → ℕ = λ i. get_or s.words i 0 in
+    let a = added (k.local % 2 ^ 64) (word 0) * added (k.remote % 2 ^ 64) (word 1) in
+    let b = added (k.local / 2 ^ 64) (word 2) * added (k.remote / 2 ^ 64) (word 3) in
+    let c = added k.ports (word 4) * word 5 in
+    ((a + b) % 2 ^ 128 + c) % 2 ^ 128 * s.last % 2 ^ 128 / 2 ^ 96

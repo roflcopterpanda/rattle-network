@@ -1,0 +1,57 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Ready ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.net.crate.needs use
+    ready-impl-Ready-new-returns-clause-sound-goal, ready-impl-Ready-pop-in_bounds-value-2-goal,
+    ready-impl-Ready-pop-returns-goal, ready-impl-Ready-push-overflow_add-count-goal, ready-impl-Ready-push-returns-goal,
+    ready-impl-Ready-push-returns-then-deref-goal
+from Rattle.net.specs.Lemmas.Lists use item-is
+from Rattle.net.specs.Lemmas.Ready use empty, first-is, pops, pushes, pushes-none, trues-le
+from native.List use get_or, length
+from std.Bool use false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ready-impl-Ready-new-returns-clause-sound {𝓁} : ready-impl-Ready-new-returns-clause-sound-goal {𝓁}
+ready-impl-Ready-new-returns-clause-sound known =
+  empty known.args.is_in known.args.line known.requires.size.0 known.requires.size.1 known.requires.empty
+
+pub ready-impl-Ready-push-returns-then-deref {𝓁} : ready-impl-Ready-push-returns-then-deref-goal {𝓁}
+ready-impl-Ready-push-returns-then-deref known =
+  let old = known.args.self.old in
+  let flag : get_or old.is_in known.args.socket false ≡ true =
+      item-is old.is_in known.args.socket false true (grind_qf only (known.deref.ensures, known.element-value.is, known.if-deref.is)) in
+  rw known.end-self (pushes-none (length old.is_in) old known.args.socket known.requires.sound flag)
+
+pub ready-impl-Ready-push-overflow_add-count {𝓁} : ready-impl-Ready-push-overflow_add-count-goal {𝓁}
+ready-impl-Ready-push-overflow_add-count known =
+  let sound = known.requires.sound in
+  grind_qf (sound.count, sound.flags, sound.size, trues-le known.args.self.old.is_in)
+
+pub ready-impl-Ready-push-returns {𝓁} : ready-impl-Ready-push-returns-goal {𝓁}
+ready-impl-Ready-push-returns known =
+  let old = known.args.self.old in
+  let free : get_or old.is_in known.args.socket false ≡ false =
+      item-is old.is_in known.args.socket false false (grind_qf only (known.deref.ensures, known.element-value.is, known.if-deref.is)) in
+  pushes (length old.is_in) old known.args.self.new known.args.socket known.requires.sound known.requires.inside free
+    record { is_in = grind_qf; line = grind_qf; first = grind_qf; count = grind_qf }
+
+pub ready-impl-Ready-pop-in_bounds-value-2 {𝓁} : ready-impl-Ready-pop-in_bounds-value-2-goal {𝓁}
+ready-impl-Ready-pop-in_bounds-value-2 known =
+  let old = known.args.self.old in
+  let sound = known.requires.sound in
+  let socket = item-is old.line old.first 0 known.element-value.value
+      (grind_qf only (known.deref-socket.ensures, known.element-value.is)) in
+  let front = first-is (length old.is_in) old sound known.requires.some in
+  grind_qf only (known.deref_mut.ensures, socket, front, sound.inside 0 known.requires.some, sound.flags)
+
+pub ready-impl-Ready-pop-returns {𝓁} : ready-impl-Ready-pop-returns-goal {𝓁}
+ready-impl-Ready-pop-returns known =
+  let old = known.args.self.old in
+  let socket : known.element-value.value ≡ get_or old.line old.first 0 =
+      sym (item-is old.line old.first 0 known.element-value.value (grind_qf only (known.deref-socket.ensures, known.element-value.is))) in
+  pops (length old.is_in) old known.args.self.new known.element-value.value known.requires.sound
+    record { socket_is = socket; is_in = grind_qf; line = grind_qf; first = grind_qf; count = grind_qf }

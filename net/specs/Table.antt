@@ -1,0 +1,70 @@
+-- SPDX-License-Identifier: MIT
+
+-- A table is a finite map from keys to numbers, by `Has`. Where it keeps them only matters to `Sound`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.net.specs.Key use hash
+from Rattle.net.types use key-Key as Key, table-Slot as Slot, table-Table as Table
+from Rattle.net.types.table-Slot use Empty, Gone, Live
+from RattleGenerated.Prelude use ◌↔◌, ◌≢◌, ◌⊎◌
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub slot : List Slot → ℕ → Slot
+slot slots i = get_or slots i Empty
+
+pub record Has (t : Table) (key : Key) (value : ℕ) : Type 0 where
+  pub at : ℕ
+  pub inside : at < length t.slots
+  pub live : slot t.slots at ≡ Live key value
+
+-- ---- The slots where a key is looked for, in turn
+
+abbrev pub home : (size hash : ℕ) → ℕ
+home size hash = hash * size / 4294967296
+
+abbrev pub place : (size start step : ℕ) → ℕ
+place size start step = cond (ltb (start + step) size) (start + step) (start + step - size)
+
+abbrev pub start : Table → Key → ℕ
+start t key = home (length t.slots) (hash t.seed key)
+
+-- No empty slot is on the way to a key.
+pub record Reached (slots : List Slot) (start at : ℕ) : Type 0 where
+  pub steps : ℕ
+  pub inside : steps < length slots
+  pub is : at ≡ place (length slots) start steps
+  pub way : (i : ℕ) → i < steps → slot slots (place (length slots) start i) ≢ Empty
+
+pub record Sound (t : Table) : Type 0 where
+  pub size : length t.slots ≤ 1073741824
+  pub reached : (at : ℕ) (key : Key) (value : ℕ) → at < length t.slots → slot t.slots at ≡ Live key value
+    → Reached t.slots (start t key) at
+  pub unique : (one other : ℕ) (key : Key) (value more : ℕ) → one < length t.slots → other < length t.slots
+    → slot t.slots one ≡ Live key value → slot t.slots other ≡ Live key more → one ≡ other
+
+-- ---- The calls
+
+pub record IsNew (t : Table) : Type 0 where
+  pub sound : Sound t
+  pub none_has : (key : Key) (value : ℕ) → ¬ Has t key value
+
+abbrev pub Finds : Table → Key → Option ℕ → Type 0
+Finds t key none = (value : ℕ) → ¬ Has t key value
+Finds t key (some value) = Has t key value
+
+-- It gives false only if every slot is in use.
+pub record Inserts (old new : Table) (key : Key) (value : ℕ) (result : Bool) : Type 0 where
+  pub full : result ≡ false → (new ≡ old)
+      × ((at : ℕ) → at < length old.slots → (k : Key) × (v : ℕ) × (slot old.slots at ≡ Live k v))
+  pub done : result ≡ true → Sound new × (length new.slots ≡ length old.slots)
+      × ((k : Key) (v : ℕ) → Has new k v ↔ (Has old k v ⊎ ((k ≡ key) × (v ≡ value))))
+
+pub record Removes (old new : Table) (key : Key) : Type 0 where
+  pub sound : Sound new
+  pub size : length new.slots ≡ length old.slots
+  pub has : (k : Key) (v : ℕ) → Has new k v ↔ (Has old k v × (k ≢ key))

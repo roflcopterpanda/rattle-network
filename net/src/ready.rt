@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT
+
+//! The sockets that may have something to send, in the order in which they get their turns.
+
+ghost { use Rattle.net.specs.Ready as spec };
+ghost { from native.List use get_or };
+
+#[derive(Drop)]
+pub struct Ready {
+    /// Which sockets are waiting.
+    pub is_in: Vec<bool>,
+    /// The `count` from `first` on, around the end.
+    pub line: Vec<u32>,
+    pub first: usize,
+    pub count: usize,
+}
+
+impl Ready {
+    /// Both have one element for each socket, and `is_in` has false in all.
+    pub fn new(is_in: Vec<bool>, line: Vec<u32>) -> Ready
+        requires size { (length line ≡ length is_in) × (length line ≤ 1073741824) }
+        requires empty { (i : ℕ) → i < length is_in → get_or is_in i false ≡ false }
+        ensures sound { spec.Sound (length is_in) result }
+        ensures nobody { result.count ≡ 0 }
+    {
+        Ready { is_in, line, first: 0, count: 0 }
+    }
+
+    /// Puts a socket at the end, unless it is waiting already.
+    #[inline(always)]
+    pub fn push(&mut self, socket: u32)
+        requires sound { spec.Sound (length self.old.is_in) self.old }
+        requires inside { socket < length self.old.is_in }
+        ensures { spec.Pushes (length self.old.is_in) self.old self.new socket }
+    {
+        if self.is_in[socket as usize] {
+            return;
+        }
+        self.is_in[socket as usize] = true;
+        let size = self.line.len();
+        let at = self.first + self.count;
+        self.line[if at >= size { at - size } else { at }] = socket;
+        self.count += 1;
+    }
+
+    /// Takes the first.
+    #[inline(always)]
+    pub fn pop(&mut self) -> u32
+        requires sound { spec.Sound (length self.old.is_in) self.old }
+        requires some { 0 < self.old.count }
+        ensures { spec.Pops (length self.old.is_in) self.old self.new result }
+    {
+        let socket = self.line[self.first];
+        self.is_in[socket as usize] = false;
+        self.first = if self.first + 1 == self.line.len() { 0 } else { self.first + 1 };
+        self.count -= 1;
+        socket
+    }
+}

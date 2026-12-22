@@ -1,0 +1,301 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.net.specs.Datagrams use
+    AllFit, IsFresh, IsLine, IsTaken, LastIsRight, Others, Sound, at, at_list, binding, bindings, no_socket, packet_len, unsent, unsent_count
+from Rattle.net.specs.Key use IsAddress, any_key, destination, exact_key
+from Rattle.net.specs.Lemmas.Lists use item-is
+from Rattle.net.specs.Lemmas.Owners use local-same
+from Rattle.net.specs.Owners use Binding, IsLocal, Keeps, Owns, binding_key, local_key, unbound
+from Rattle.net.specs.Ready use Pops, Pushes, Waits
+from Rattle.net.specs.Ready use at as at_ready
+from Rattle.net.specs.Ready use Sound as Ready-is-sound
+from Rattle.net.specs.Table use Has
+from Rattle.net.specs.Table use Sound as Table-is-sound
+from Rattle.net.types use datagrams-Datagrams as Datagrams, key-Key as Key, ready-Ready as Ready, table-Table as Table
+from Rattle.udp.specs.Lemmas.Queue use waiting-length
+from Rattle.udp.specs.Queue use Datagram, waiting
+from Rattle.udp.specs.Queue use Sound as Queue-is-sound
+from Rattle.udp.specs.Socket use Sound as Socket-is-sound
+from Rattle.udp.types use queue-Queue as Queue, socket-Socket as Socket
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.Bool use eqb
+from std.Bool use cond
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.wire.types.pseudo-Address use V4 as One4, V6 as One6
+
+same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+-- ---- The sockets, of which one changes
+
+pub set-same : {A : Type 0} (l : List A) (i : ℕ) (d : A) → set l i (get_or l i d) ≡ l
+set-same [] i d = refl
+set-same (x ∷ l) zero d = refl
+set-same (x ∷ l) (suc i) d = ap (λ l. x ∷ l) (set-same l i d)
+
+pub at-is : (d : Datagrams) (i : ℕ) (l : List Socket) (s : Socket) → l ≡ d.sockets → get_elem? l i ≡ some s → at d i ≡ s
+at-is d i l s same is = item-is d.sockets i no_socket s (ap (λ l. get_elem? l i) (sym same) ∙ is)
+
+pub record Changed (old new : Datagrams) (i : ℕ) (s : Socket) : Type 0 where
+  pub inside : i < length old.sockets
+  pub mtu : new.mtu ≡ old.mtu
+  pub sockets : new.sockets ≡ set old.sockets i s
+
+pub changed-since : (old mid new : Datagrams) (i : ℕ) (s : Socket) → mid.sockets ≡ old.sockets → mid.mtu ≡ old.mtu
+    → Changed mid new i s → Changed old new i s
+changed-since old mid new i s sockets mtu c = record
+  { inside = rw (ap length (sym sockets)) c.inside
+  ; mtu = c.mtu ∙ mtu
+  ; sockets = c.sockets ∙ ap (λ l. set l i s) sockets
+  }
+
+pub now-at : (old new : Datagrams) (i : ℕ) (s : Socket) → Changed old new i s → at new i ≡ s
+now-at old new i s c = ap (λ l. at_list l i) c.sockets ∙ get_or-set_same old.sockets i s no_socket c.inside
+
+pub others : (old new : Datagrams) (i : ℕ) (s : Socket) → Changed old new i s → Others i old new
+others old new i s c = record
+  { mtu = c.mtu
+  ; count = ap length c.sockets ∙ length-set old.sockets i s
+  ; same = λ j ne. ap (λ l. at_list l j) c.sockets ∙ get_or-set-ne old.sockets i j s no_socket (λ same. ne (sym same))
+  }
+
+-- A path between functions, from one for each index.
+all : {A : Type 0} (f g : ℕ → A) → ((i : ℕ) → f i ≡ g i) → f ≡ g
+all f g same = λ i n. same n i
+
+either : {A : Type 0} (old new : Datagrams) (i : ℕ) (s : Socket) (f : Socket → A) → Changed old new i s → f s ≡ f (at old i)
+    → (j : ℕ) → f (at new j) ≡ f (at old j)
+either old new i s f c same j = elim (same_or_not j i) [
+    | inl is ↦ ap (λ j. f (at new j)) is ∙ ap f (now-at old new i s c) ∙ same ∙ ap (λ j. f (at old j)) (sym is)
+    | inr ne ↦ ap f ((others old new i s c).same j ne)
+  ]
+
+pub bindings-same : (old new : Datagrams) (i : ℕ) (s : Socket) → Changed old new i s → binding s ≡ bindings old i
+    → bindings new ≡ bindings old
+bindings-same old new i s c same = all (bindings new) (bindings old) (either old new i s binding c same)
+
+pub counts-same : (old new : Datagrams) (i : ℕ) (s : Socket) → Changed old new i s
+    → s.outgoing.count ≡ (at old i).outgoing.count → unsent_count new ≡ unsent_count old
+counts-same old new i s c same =
+  all (unsent_count new) (unsent_count old) (either old new i s (λ s. s.outgoing.count) c same)
+
+-- What is so of the new socket and of all old ones is so of all.
+each : (old new : Datagrams) (i : ℕ) (s : Socket) (P : Socket → Type 0) → Changed old new i s → P s
+    → ((j : ℕ) → j < length old.sockets → P (at old j)) → (j : ℕ) → j < length new.sockets → P (at new j)
+each old new i s P c here rest j lt = elim (same_or_not j i) [
+    | inl is ↦ rw is (rw (now-at old new i s c) here)
+    | inr ne ↦ rw ((others old new i s c).same j ne) (rest j (rw (sym (others old new i s c).count) lt))
+  ]
+
+pub last-kept : (old new : Datagrams) → LastIsRight old → new.last ≡ old.last → new.last_owner ≡ old.last_owner
+    → length new.sockets ≡ length old.sockets → bindings new ≡ bindings old → LastIsRight new
+last-kept old new right last owner count same i is a remote_port port valid small small' key =
+  rw count (rw same (right i (sym owner ∙ is) a remote_port port valid small small' (sym last ∙ key)))
+
+-- One socket's queues change, and maybe the line.
+pub kept : (old new : Datagrams) (i : ℕ) (s : Socket) → Sound old → Changed old new i s
+    → binding s ≡ bindings old i → Socket-is-sound s → AllFit old.mtu (waiting s.outgoing) → new.table ≡ old.table
+    → new.last ≡ old.last → new.last_owner ≡ old.last_owner → IsLine (length new.sockets) new.ready (unsent_count new)
+    → Sound new
+kept old new i s sound c bound right fit table last owner line = record
+  { mtu = rw c.mtu sound.mtu
+  ; sockets = each old new i s Socket-is-sound c right sound.sockets
+  ; table = rw table (rw count (rw same sound.table))
+  ; line = line
+  ; fit = rw c.mtu (each old new i s (λ s. AllFit old.mtu (waiting s.outgoing)) c fit sound.fit)
+  ; last = last-kept old new sound.last last owner count same
+  }
+  where
+    count : length new.sockets ≡ length old.sockets
+    count = (others old new i s c).count
+    same : bindings new ≡ bindings old
+    same = bindings-same old new i s c bound
+
+pub line-kept : (old new : Datagrams) (i : ℕ) (s : Socket) → Changed old new i s
+    → s.outgoing.count ≡ (at old i).outgoing.count → new.ready ≡ old.ready
+    → IsLine (length old.sockets) old.ready (unsent_count old) → IsLine (length new.sockets) new.ready (unsent_count new)
+line-kept old new i s c same ready line =
+  rw (others old new i s c).count (rw ready (rw (counts-same old new i s c same) line))
+
+-- ---- The line
+
+pub line-pushed : (n : ℕ) (r r' : Ready) (busy busy' : ℕ → ℕ) (i : ℕ) → IsLine n r busy → Pushes n r r' i
+    → 0 < busy' i → ((j : ℕ) → j ≢ i → busy' j ≡ busy j) → IsLine n r' busy'
+line-pushed n r r' busy busy' i line pushed here rest = record
+  { sound = pushed.sound
+  ; waits = λ j lt positive. elim (same_or_not j i) [
+      | inl is ↦ rw is pushed.waits
+      | inr ne ↦ let (k, w) = line.waits j lt (rw (sym (rest j ne)) positive) in (k, pushed.stay j k w)
+    ]
+  ; busy_only = λ j k w. elim (same_or_not j i) [
+      | inl is ↦ rw is here
+      | inr ne ↦ elim (pushed.only j k w) [
+          | inl w ↦ rw (rest j ne) (line.busy_only j k w)
+          | inr (is, _) ↦ absurd (ne is)
+        ]
+    ]
+  }
+
+-- The first is taken out, and is no longer busy as far as the line knows.
+pub line-popped : (n : ℕ) (r r' : Ready) (busy busy' : ℕ → ℕ) (i : ℕ) → IsLine n r busy → Pops n r r' i
+    → busy' i ≡ 0 → ((j : ℕ) → j ≢ i → busy' j ≡ busy j) → IsLine n r' busy'
+line-popped n r r' busy busy' i line popped here rest = record
+  { sound = popped.sound
+  ; waits = λ j lt positive. elim (same_or_not j i) [
+      | inl is ↦ absurd (omega (positive, ap busy' is, here))
+      | inr ne ↦ let (k, w) = line.waits j lt (rw (sym (rest j ne)) positive) in further j ne k w
+    ]
+  ; busy_only = λ j k w. elim (same_or_not j i) [
+      | inl is ↦ absurd (line.sound.apart 0 (k + 1) omega (popped.only j k w).inside
+          (popped.first.here ∙ sym is ∙ sym (popped.only j k w).here))
+      | inr ne ↦ rw (rest j ne) (line.busy_only j (k + 1) (popped.only j k w))
+    ]
+  }
+  where
+    further : (j : ℕ) → j ≢ i → (k : ℕ) → Waits r j k → (k : ℕ) × Waits r' j k
+    further j ne zero w = absurd (ne (sym w.here ∙ popped.first.here))
+    further j ne (suc k) w =
+      (k, popped.further j k record { inside = omega w.inside; here = ap (at_ready r) omega ∙ w.here })
+
+-- ---- What was found last
+
+exact-destination : (a b : Addresses) (rp p rp' p' : ℕ) → IsAddress (destination a) → IsAddress (destination b)
+    → rp < 65536 → p < 65536 → rp' < 65536 → p' < 65536
+    → exact_key a rp p ≡ exact_key b rp' p' → (destination a ≡ destination b) × (p ≡ p')
+exact-destination (V4 s d) (V4 s' d') rp p rp' p' va vb l1 l2 l3 l4 same =
+  let ports : p + rp * 65536 + 12884901888 ≡ p' + rp' * 65536 + 12884901888 = ap (λ k. k.ports) same in
+  (ap One4 (ap (λ k. k.local) same), omega (ports, l1, l2, l3, l4))
+exact-destination (V4 s d) (V6 s' d') rp p rp' p' va vb l1 l2 l3 l4 same =
+  let ports : p + rp * 65536 + 12884901888 ≡ p' + rp' * 65536 + 17179869184 = ap (λ k. k.ports) same in
+  absurd (omega (ports, l1, l2, l3, l4))
+exact-destination (V6 s d) (V4 s' d') rp p rp' p' va vb l1 l2 l3 l4 same =
+  let ports : p + rp * 65536 + 17179869184 ≡ p' + rp' * 65536 + 12884901888 = ap (λ k. k.ports) same in
+  absurd (omega (ports, l1, l2, l3, l4))
+exact-destination (V6 s d) (V6 s' d') rp p rp' p' va vb l1 l2 l3 l4 same =
+  let ports : p + rp * 65536 + 17179869184 ≡ p' + rp' * 65536 + 17179869184 = ap (λ k. k.ports) same in
+  (ap One6 (sym va ∙ ap (λ k. big_endian 16 k.local) same ∙ vb), omega (ports, l1, l2, l3, l4))
+
+pub last-found : (d : Datagrams) (owner : Option ℕ) (a : Addresses) (rp p : ℕ) → d.last_owner ≡ owner
+    → d.last ≡ exact_key a rp p → IsAddress (destination a) → rp < 65536 → p < 65536
+    → Owns (length d.sockets) (bindings d) (destination a) p owner → LastIsRight d
+last-found d owner a rp p owner-is last valid small small' owns i is b rp' p' valid' l1 l2 key =
+  let (same, port) = exact-destination a b rp p rp' p' valid valid' small small' l1 l2 (sym last ∙ key) in
+  rw (sym same) (rw (sym port)
+    (subst (λ o. Owns (length d.sockets) (bindings d) (destination a) p o) (sym owner-is ∙ is) owns))
+
+pub last-owner : (d : Datagrams) (a : Addresses) (rp p : ℕ) (o : Option ℕ) → LastIsRight d → d.last_owner ≡ o → o ≢ none
+    → d.last ≡ exact_key a rp p → IsAddress (destination a) → rp < 65536 → p < 65536
+    → Owns (length d.sockets) (bindings d) (destination a) p o
+last-owner d a rp p none right is some_owner last valid small small' = absurd (some_owner refl)
+last-owner d a rp p (some i) right is some_owner last valid small small' = right i is a rp p valid small small' last
+
+-- Only the memory of the last datagram changes.
+pub looked : (old new : Datagrams) → Sound old → new.mtu ≡ old.mtu → new.sockets ≡ old.sockets → new.table ≡ old.table
+    → new.ready ≡ old.ready → LastIsRight new → Sound new
+looked old new sound mtu sockets table ready last = record
+  { mtu = rw mtu sound.mtu
+  ; sockets = rw sockets sound.sockets
+  ; table = rw table (rw sockets sound.table)
+  ; line = rw ready (rw sockets sound.line)
+  ; fit = rw mtu (rw sockets sound.fit)
+  ; last = last
+  }
+
+pub last-none : (d : Datagrams) → d.last_owner ≡ none → LastIsRight d
+last-none d is i there = absurd (grind_qf only (is, there))
+
+-- ---- Lists of datagrams that fit
+
+pub fit-more : (mtu : ℕ) (l : List Datagram) (x : Datagram) → AllFit mtu l → packet_len x ≤ mtu → AllFit mtu (l ++ [ x ])
+fit-more mtu [] x fit here = (here, tt)
+fit-more mtu (y ∷ l) x fit here = (fit.0, fit-more mtu l x fit.1 here)
+
+-- Nothing waits exactly if the count is 0.
+pub none-wait : (q : Queue) → q.count ≡ 0 → waiting q ≡ []
+none-wait q none_wait = empty (waiting q) (waiting-length q ∙ none_wait)
+  where
+    empty : (l : List Datagram) → length l ≡ 0 → l ≡ []
+    empty [] _ = refl
+    empty (x ∷ l) is = absurd (omega is)
+
+-- ---- The start
+
+pub start : (d : Datagrams) → d.mtu ≤ 65535 → ((i : ℕ) → i < length d.sockets → IsFresh (at d i)) → Table-is-sound d.table
+    → ((key : Key) (value : ℕ) → ¬ Has d.table key value) → Ready-is-sound (length d.sockets) d.ready → d.ready.count ≡ 0
+    → d.last_owner ≡ none → Sound d
+start d mtu fresh table nobody ready line last = record
+  { mtu = mtu
+  ; sockets = λ i lt. (fresh i lt).sound
+  ; table = record
+      { sound = table
+      ; known = λ i lt bound. absurd (bound (ap (λ b. b.port) (fresh i lt).binding))
+      ; only = λ key i has. absurd (nobody key i has)
+      ; valid = λ i lt. subst (λ b. (b.port < 65536) × IsLocal b.local) (sym (fresh i lt).binding) (omega, tt)
+      }
+  ; line = record
+      { sound = ready
+      ; waits = λ i lt positive. absurd (omega (positive, (fresh i lt).outgoing))
+      ; busy_only = λ i k w. absurd (omega (w.inside, line))
+      }
+  ; fit = λ i lt. rw (none-wait (at d i).outgoing (fresh i lt).outgoing) tt
+  ; last = last-none d last
+  }
+
+-- ---- Each call, from what the code does
+
+-- The first one is taken out, and is in the line again if it has more.
+pub line-again : (n : ℕ) (r r' r'' : Ready) (busy busy' : ℕ → ℕ) (i : ℕ) → IsLine n r busy → Pops n r r' i
+    → Pushes n r' r'' i → 0 < busy' i → ((j : ℕ) → j ≢ i → busy' j ≡ busy j) → IsLine n r'' busy'
+line-again n r r' r'' busy busy' i line popped pushed here rest =
+  line-pushed n r' r'' between busy' i
+    (line-popped n r r' busy between i line popped none_here (λ j ne. as_before j ne)) pushed here
+    (λ j ne. rest j ne ∙ sym (as_before j ne))
+  where
+    between : ℕ → ℕ
+    between j = cond (eqb j i) 0 (busy j)
+    none_here : between i ≡ 0
+    none_here = grind
+    as_before : (j : ℕ) → j ≢ i → between j ≡ busy j
+    as_before j ne = grind
+
+pub rebound-empty : (old new : Datagrams) (i : ℕ) (s : Socket) → Sound old → Changed old new i s
+    → Queue-is-sound s.incoming → s.outgoing ≡ (at old i).outgoing → new.ready ≡ old.ready → new.last_owner ≡ none
+    → Keeps new.table (length old.sockets) (bindings new) → Sound new
+rebound-empty old new i s sound c incoming outgoing ready last table = record
+  { mtu = rw c.mtu sound.mtu
+  ; sockets = each old new i s Socket-is-sound c record { incoming = incoming; outgoing = rw outgoing was.outgoing } sound.sockets
+  ; table = rw (others old new i s c).count table
+  ; line = line-kept old new i s c (ap (λ q. q.count) outgoing) ready sound.line
+  ; fit = rw c.mtu (each old new i s (λ s. AllFit old.mtu (waiting s.outgoing)) c (rw outgoing (sound.fit i c.inside)) sound.fit)
+  ; last = last-none new last
+  }
+  where
+    was : Socket-is-sound (at old i)
+    was = sound.sockets i c.inside
+
+-- One socket gets another binding, or none.
+pub rebound : (old new : Datagrams) (i : ℕ) (s : Socket) → Sound old → Changed old new i s
+    → s.incoming ≡ (at old i).incoming → s.outgoing ≡ (at old i).outgoing → new.ready ≡ old.ready → new.last_owner ≡ none
+    → Keeps new.table (length old.sockets) (bindings new) → Sound new
+rebound old new i s sound c incoming outgoing ready last table =
+  rebound-empty old new i s sound c (rw incoming (sound.sockets i c.inside).incoming) outgoing ready last table
+
+pub taken : (d : Datagrams) (local : Option Address) (port i : ℕ) → Sound d → IsLocal local → port < 65536 → Has d.table (local_key local port) i
+    → IsTaken d local port
+taken d local port i sound valid small has =
+  let (lt, bound, is) = sound.table.only (local_key local port) i has in
+  let (small', valid') = sound.table.valid i lt in
+  let (address, same) = local-same local (bindings d i).local valid valid' port (bindings d i).port small small' is in
+  (i, lt, ap₂ (λ l p. record { local = l; port = p }) (sym address) (sym same))
+
+pub not-taken : (d : Datagrams) (local : Option Address) (port : ℕ) → Sound d → port ≢ 0 → ((v : ℕ) → ¬ Has d.table (local_key local port) v)
+    → ¬ IsTaken d local port
+not-taken d local port sound some_port missing (i, lt, is) =
+  missing i (subst (λ b. Has d.table (binding_key b) i) is (sound.table.known i lt (λ none_there. some_port (sym (ap (λ b. b.port) is) ∙ none_there))))

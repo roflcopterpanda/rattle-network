@@ -1,0 +1,114 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Connection ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.net.crate.needs use
+    connection-impl-Connection-arrives-returns-clause-sound-goal, connection-impl-Connection-next-returns-clause-sound-goal,
+    connection-impl-Connection-put-returns-clause-packet-goal, connection-put_reset-returns-clause-packet-goal
+from Rattle.net.specs.Connection use tcp_packet
+from Rattle.net.specs.Lemmas.Connection use fronted
+from Rattle.net.specs.Lemmas.Packet use put
+from Rattle.net.specs.Packet use head
+from Rattle.tcp.specs.Lemmas.Machine use near
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
+from Rattle.wire.specs.Tcp use Encodes, encode, option_bytes
+from native.List use drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop
+from std.List use List, [], ◌++◌, append_assoc
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub connection-impl-Connection-arrives-returns-clause-sound {𝓁} : connection-impl-Connection-arrives-returns-clause-sound-goal {𝓁}
+connection-impl-Connection-arrives-returns-clause-sound known =
+  let (t, sound) = known.requires.sound.end known.requires.used in
+  let valid = sound.is.valid in
+  let h = known.args.header.now in
+  let (seq, is_seq) = near t.rcv h.sequence (omega valid.starts) known.ranges.header-sequence in
+  let (ack, is_ack) = near t.una h.acknowledgment (omega (valid.starts, valid.sent)) known.ranges.header-acknowledgment in
+  let (t', arrived) = known.arrives.ensures.value t grind_qf seq ack is_seq is_ack in
+  rw known.end-self record
+    { sizes = (grind_qf (known.requires.sound.sizes, arrived.size), known.requires.sound.sizes.1)
+    ; known = known.requires.sound.known
+    ; end = λ _. (t', grind_qf (arrived.sound, arrived.size))
+    }
+
+pub connection-impl-Connection-next-returns-clause-sound {𝓁} : connection-impl-Connection-next-returns-clause-sound-goal {𝓁}
+connection-impl-Connection-next-returns-clause-sound known =
+  let old = known.args.self.old in
+  let (t, sound) = known.requires.sound.end known.requires.used in
+  let (t', next) = known.next.ensures.next (length old.outgoing) t grind_qf in
+  rw known.end-self record
+    { sizes = known.requires.sound.sizes
+    ; known = known.requires.sound.known
+    ; end = λ _. (t', grind_qf (next.sound))
+    }
+
+pub connection-impl-Connection-put-returns-clause-packet {𝓁} : connection-impl-Connection-put-returns-clause-packet-goal {𝓁}
+connection-impl-Connection-put-returns-clause-packet known =
+  let c = known.args.self.now in
+  let h = known.header-head.result in
+  let text = known.borrow.new in
+  let count = known.args.segment.now.count in
+  let base = known.split_at_mut-front.result.1.old in
+  let left = drop (known.at.result + known.len.result) base in
+  let before = take known.at.result (take (known.at.result + known.len.result) base) in
+  let size : length text ≡ count =
+      grind (known.borrow.length, known.index.ensures, length-take_of_le, length-drop) in
+  let sum = known.copy-sum.ensures.sum in
+  let writes = known.emit.ensures.value in
+  let written : take h.header_len known.borrow-emit.new ≡ encode c.addresses h text =
+      writes.header text (Bytes-each text known.ranges-returned-value.value-items) (grind_qf size) (sym sum) in
+  let ip : List ℕ = head c.addresses 6 64 (h.header_len + length text) in
+  let was : known.borrow-index.new ≡ before ++ (text ++ left) =
+      grind_qf only (known.index.ensures, known.end-value, append_assoc before text left) in
+  let before_len : length before ≡ h.header_len = grind (known.split_at_mut-front.ensures.rest, known.requires.room, length-take_of_le, length-drop) in
+  let whole : known.borrow-emit.new ≡ encode c.addresses h text ++ (text ++ left) =
+      fronted known.borrow-emit.new known.borrow-index.new before (encode c.addresses h text) text left h.header_len written writes.rest was before_len in
+  let front : known.borrow-close.new ≡ ip = grind_qf (known.close.ensures.value, size) in
+  let ip_len : length ip ≡ known.header_len-ip.result = grind (front, known.borrow-close.length, known.split_at_mut-front.ensures.front, length-take_of_le) in
+  let enc_len : length (encode c.addresses h text ++ text) ≡ known.at.result + known.len.result =
+      omega (length-append (option_bytes h.options) text, known.header-head.ensures.encodes.whole, size, known.at.is, known.len.is) in
+  record
+    { header = h
+    ; text = text
+    ; says = known.header-head.ensures.says
+    ; encodes = known.header-head.ensures.encodes
+    ; carries = grind_qf (known.copy-sum.ensures.text, size)
+    ; packet_is = ap (λ n. take n known.args.out.new) (omega )
+        ∙ put known.args.out.new known.args.out.old known.borrow-close.new known.borrow-emit.new (encode c.addresses h text)
+            (text ++ left) text left ip (encode c.addresses h text) known.header_len-ip.result (known.at.result + known.len.result)
+            (grind_qf only (known.end-out, known.end-rest, known.end-front, known.split_at_mut-front.ensures.writes_back))
+            whole refl front refl ip_len enc_len
+    }
+
+pub connection-put_reset-returns-clause-packet {𝓁} : connection-put_reset-returns-clause-packet-goal {𝓁}
+connection-put_reset-returns-clause-packet known =
+  let a = known.args.addresses.now in
+  let h = known.header-head.result in
+  let base = known.split_at_mut-front.result.1.old in
+  let at = known.at.result in
+  let empty : List ℕ = [] in
+  let left = drop at base in
+  let before = take at base in
+  let says = known.header-head.ensures.says in
+  let none_sent : known.args.segment.now.count ≡ 0 = known.requires.reset.empty.0 in
+  let encodes : Encodes h 0 = rw (sym none_sent) known.header-head.ensures.encodes in
+  let writes = known.emit.ensures.value in
+  let written : take h.header_len known.borrow-emit.new ≡ encode a h empty = writes.header empty tt refl refl in
+  let was : base ≡ before ++ (empty ++ left) = sym (take-append-drop at base) in
+  let before_len : length before ≡ h.header_len = grind (known.split_at_mut-front.ensures.rest, known.requires.room, length-take_of_le, length-drop) in
+  let whole : known.borrow-emit.new ≡ encode a h empty ++ (empty ++ left) =
+      fronted known.borrow-emit.new base before (encode a h empty) empty left h.header_len written writes.rest was before_len in
+  let ip : List ℕ = head a 6 64 (h.header_len + 0) in
+  let front : known.borrow-close.new ≡ ip = grind_qf (known.close.ensures.value) in
+  let ip_len : length ip ≡ known.header_len-ip.result = grind (front, known.borrow-close.length, known.split_at_mut-front.ensures.front, length-take_of_le) in
+  let enc_len : length (encode a h empty ++ empty) ≡ at = omega (length-append (option_bytes h.options) empty, encodes.whole, known.at.is) in
+  record
+    { header = h
+    ; says = says
+    ; encodes = encodes
+    ; packet_is = put known.args.out.new known.args.out.old known.borrow-close.new known.borrow-emit.new (encode a h empty)
+        (empty ++ left) empty left ip (encode a h empty) known.header_len-ip.result at
+        (grind_qf only (known.end-out, known.end-rest, known.end-front, known.split_at_mut-front.ensures.writes_back))
+        whole refl front refl ip_len enc_len
+    }

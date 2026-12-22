@@ -1,0 +1,56 @@
+-- SPDX-License-Identifier: MIT
+
+-- Which socket a packet is for. UDP's sockets and TCP's listeners are bound to a port, and maybe to an address.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.net.specs.Key use IsAddress, any_key, bound_key, destination
+from Rattle.net.specs.Table use Has
+from Rattle.net.specs.Table use Sound as Table-is-sound
+from Rattle.net.types use key-Key as Key, table-Table as Table
+from Rattle.wire.types use pseudo-Address as Address
+from RattleGenerated.Prelude use ⊤, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- With no address, a socket takes what comes for any. With the port 0, it isn't bound.
+pub record Binding : Type 0 where
+  pub local : Option Address
+  pub port : ℕ
+
+abbrev pub unbound : Binding
+unbound = record { local = none; port = 0 }
+
+pub record Covers (b : Binding) (to : Address) (port : ℕ) : Type 0 where
+  pub bound : b.port ≢ 0
+  pub port_is : b.port ≡ port
+  pub address : (b.local ≡ none) ⊎ (b.local ≡ some to)
+
+-- Of `count` sockets, the one whose binding covers the packet. If two do, it is the one that asked for the address.
+pub record IsOwner (count : ℕ) (bindings : ℕ → Binding) (to : Address) (port owner : ℕ) : Type 0 where
+  pub inside : owner < count
+  pub covers : Covers (bindings owner) to port
+  pub best : (other : ℕ) → other < count → Covers (bindings other) to port
+    → (other ≡ owner) ⊎ (((bindings other).local ≡ none) × ((bindings owner).local ≡ some to))
+
+abbrev pub Owns : (count : ℕ) (bindings : ℕ → Binding) (to : Address) (port : ℕ) → Option ℕ → Type 0
+Owns count bindings to port none = (i : ℕ) → i < count → ¬ Covers (bindings i) to port
+Owns count bindings to port (some owner) = IsOwner count bindings to port owner
+
+-- ---- The table that finds it
+
+abbrev pub local_key : Option Address → (port : ℕ) → Key
+local_key none port = any_key port
+local_key (some a) port = bound_key a port
+
+abbrev pub binding_key : Binding → Key
+binding_key b = local_key b.local b.port
+
+abbrev pub IsLocal : Option Address → Type 0
+IsLocal none = ⊤
+IsLocal (some a) = IsAddress a
+
+pub record Keeps (t : Table) (count : ℕ) (bindings : ℕ → Binding) : Type 0 where
+  pub sound : Table-is-sound t
+  pub known : (i : ℕ) → i < count → (bindings i).port ≢ 0 → Has t (binding_key (bindings i)) i
+  pub only : (key : Key) (i : ℕ) → Has t key i → (i < count) × ((bindings i).port ≢ 0) × (key ≡ binding_key (bindings i))
+  pub valid : (i : ℕ) → i < count → ((bindings i).port < 65536) × IsLocal (bindings i).local

@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.net.specs.Key use IsAddress, any_key, bound_key
+from Rattle.net.specs.Owners use Binding, Covers, IsLocal, IsOwner, Keeps, Owns, binding_key, local_key
+from Rattle.net.specs.Table use Finds, Has, Inserts, Removes
+from Rattle.net.types use key-Key as Key, table-Table as Table
+from Rattle.wire.types use pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4, V6
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌, ◌↔◌
+from std.Bool use true
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Different bindings have different keys.
+bytes-same : (a b : Address) → IsAddress a → IsAddress b → (p q : ℕ) → p < 65536 → q < 65536
+    → bound_key a p ≡ bound_key b q → (a ≡ b) × (p ≡ q)
+bytes-same (V4 a) (V4 b) va vb p q lp lq same =
+  let ports : p + 4294967296 ≡ q + 4294967296 = ap (λ k. k.ports) same in
+  (ap V4 (ap (λ k. k.local) same), omega ports)
+bytes-same (V4 a) (V6 b) va vb p q lp lq same =
+  let ports : p + 4294967296 ≡ q + 8589934592 = ap (λ k. k.ports) same in absurd (omega (ports, lp, lq))
+bytes-same (V6 a) (V4 b) va vb p q lp lq same =
+  let ports : p + 8589934592 ≡ q + 4294967296 = ap (λ k. k.ports) same in absurd (omega (ports, lp, lq))
+bytes-same (V6 a) (V6 b) va vb p q lp lq same =
+  let ports : p + 8589934592 ≡ q + 8589934592 = ap (λ k. k.ports) same in
+  (ap V6 (sym va ∙ ap (λ k. big_endian 16 k.local) same ∙ vb), omega ports)
+
+bound-ports : (a : Address) (p : ℕ) → 4294967296 < (bound_key a p).ports + 1
+bound-ports (V4 a) p = omega
+bound-ports (V6 a) p = omega
+
+pub local-same : (a b : Option Address) → IsLocal a → IsLocal b → (p q : ℕ) → p < 65536 → q < 65536
+    → local_key a p ≡ local_key b q → (a ≡ b) × (p ≡ q)
+local-same none none va vb p q lp lq same = (refl, ap (λ k. k.ports) same)
+local-same none (some b) va vb p q lp lq same = absurd (omega (bound-ports b q, ap (λ k. k.ports) same, lp))
+local-same (some a) none va vb p q lp lq same = absurd (omega (bound-ports a p, ap (λ k. k.ports) same, lq))
+local-same (some a) (some b) va vb p q lp lq same =
+  let (address, port) = bytes-same a b va vb p q lp lq same in (ap some address, port)
+
+-- ---- Looking first for the address, and then for any
+
+mod _ (t : Table) (count : ℕ) (b : ℕ → Binding) (keeps : Keeps t count b) (to : Address) (port : ℕ)
+    (valid : IsAddress to) (small : port < 65536) where
+  key-is : (i : ℕ) (local : Option Address) → IsLocal local → Has t (local_key local port) i
+      → (i < count) × ((b i).port ≢ 0) × ((b i).local ≡ local) × ((b i).port ≡ port)
+  key-is i local is has =
+    let (inside, bound, key) = keeps.only (local_key local port) i has in
+    let (less, valid) = keeps.valid i inside in
+    let (address, same) = local-same local (b i).local is valid port (b i).port small less key in
+    (inside, bound, sym address, sym same)
+
+  has-key : (i : ℕ) (local : Option Address) → i < count → (b i).port ≢ 0 → (b i).local ≡ local → (b i).port ≡ port
+      → Has t (local_key local port) i
+  has-key i local inside bound address same =
+    rw (sym address) (rw (sym same) (keeps.known i inside bound))
+
+  -- One key has one owner.
+  one : (i j : ℕ) (key : Key) → Has t key i → Has t key j → i ≡ j
+  one i j key hi hj =
+    let same = keeps.sound.unique hi.at hj.at key i j hi.inside hj.inside hi.live hj.live in
+    grind_qf only (same, hi.live, hj.live)
+
+  pub finds-bound : (i : ℕ) → Has t (bound_key to port) i → Owns count b to port (some i)
+  finds-bound i has =
+    let (inside, bound, address, same) = key-is i (some to) valid has in record
+      { inside = inside
+      ; covers = record { bound = bound; port_is = same; address = inr address }
+      ; best = λ j less covers. elim covers.address [
+          | inl any ↦ inr (any, address)
+          | inr there ↦ inl (one j i (bound_key to port) (has-key j (some to) less covers.bound there covers.port_is) has)
+        ]
+      }
+
+  pub finds-any : (i : ℕ) → ((v : ℕ) → ¬ Has t (bound_key to port) v) → Has t (any_key port) i → Owns count b to port (some i)
+  finds-any i missing has =
+    let (inside, bound, address, same) = key-is i none tt has in record
+      { inside = inside
+      ; covers = record { bound = bound; port_is = same; address = inl address }
+      ; best = λ j less covers. elim covers.address [
+          | inl any ↦ inl (one j i (any_key port) (has-key j none less covers.bound any covers.port_is) has)
+          | inr there ↦ absurd (missing j (has-key j (some to) less covers.bound there covers.port_is))
+        ]
+      }
+
+  pub finds-none : ((v : ℕ) → ¬ Has t (bound_key to port) v) → ((v : ℕ) → ¬ Has t (any_key port) v) → Owns count b to port none
+  finds-none missing nobody j less covers = elim covers.address [
+      | inl any ↦ nobody j (has-key j none less covers.bound any covers.port_is)
+      | inr there ↦ missing j (has-key j (some to) less covers.bound there covers.port_is)
+    ]
+
+-- ---- A new binding, and one less
+
+same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+pub binds : (t t' : Table) (count : ℕ) (b b' : ℕ → Binding) (i : ℕ) → Keeps t count b → i < count → (b i).port ≡ 0
+    → (b' i).port ≢ 0 → (b' i).port < 65536 → IsLocal (b' i).local → ((j : ℕ) → j ≢ i → b' j ≡ b j)
+    → Inserts t t' (binding_key (b' i)) i true → Keeps t' count b'
+binds t t' count b b' i keeps inside free bound small valid others inserts = record
+  { sound = (inserts.done refl).0
+  ; known = λ j less there. elim (same_or_not j i) [
+      | inl same ↦ rw same ((has (binding_key (b' i)) i).1 (inr (refl, refl)))
+      | inr ne ↦ rw (others j ne) ((has (binding_key (b j)) j).1 (inl (keeps.known j less
+          (λ none_there. there (ap (λ x. x.port) (others j ne) ∙ none_there)))))
+    ]
+  ; only = λ key j there. elim ((has key j).0 there) [
+      | inl old ↦
+          let (less, port, is) = keeps.only key j old in
+          let ne : j ≢ i = λ same. port (ap (λ j. (b j).port) same ∙ free) in
+          rw (others j ne) (less, port, is)
+      | inr (is, same) ↦ rw same (inside, bound, is)
+    ]
+  ; valid = λ j less. elim (same_or_not j i) [
+      | inl same ↦ rw same (small, valid)
+      | inr ne ↦ rw (others j ne) (keeps.valid j less)
+    ]
+  }
+  where
+    has : (k : Key) (v : ℕ) → Has t' k v ↔ (Has t k v ⊎ ((k ≡ binding_key (b' i)) × (v ≡ i)))
+    has = (inserts.done refl).2
+
+pub unbinds : (t t' : Table) (count : ℕ) (b b' : ℕ → Binding) (i : ℕ) → Keeps t count b → i < count → (b i).port ≢ 0
+    → (b' i).port ≡ 0 → IsLocal (b' i).local → ((j : ℕ) → j ≢ i → b' j ≡ b j)
+    → Removes t t' (binding_key (b i)) → Keeps t' count b'
+unbinds t t' count b b' i keeps inside bound free valid others removes = record
+  { sound = removes.sound
+  ; known = λ j less there.
+      let ne : j ≢ i = λ same. there (ap (λ j. (b' j).port) same ∙ free) in
+      let port : (b j).port ≢ 0 = λ none_there. there (ap (λ x. x.port) (others j ne) ∙ none_there) in
+      rw (others j ne) ((removes.has (binding_key (b j)) j).1 (keeps.known j less port,
+        λ same. ne (one-owner (binding_key (b j)) j i (keeps.known j less port) (rw same (keeps.known i inside bound)))))
+  ; only = λ key j there.
+      let (old, other) = (removes.has key j).0 there in
+      let (less, port, is) = keeps.only key j old in
+      let ne : j ≢ i = λ same. other (is ∙ ap (λ j. binding_key (b j)) same) in
+      rw (others j ne) (less, port, is)
+  ; valid = λ j less. elim (same_or_not j i) [
+      | inl same ↦ rw same (rw free omega, valid)
+      | inr ne ↦ rw (others j ne) (keeps.valid j less)
+    ]
+  }
+  where
+    one-owner : (key : Key) (i j : ℕ) → Has t key i → Has t key j → i ≡ j
+    one-owner key i j hi hj =
+      let same = keeps.sound.unique hi.at hj.at key i j hi.inside hj.inside hi.live hj.live in
+      grind_qf only (same, hi.live, hj.live)

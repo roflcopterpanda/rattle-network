@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+
+//! One TCP connection's room: its endpoint, whose it is, and the bytes that wait in either direction.
+
+use crate::packet;
+use tcp::endpoint::{Config, Endpoint, Segment};
+use wire::pseudo::Addresses;
+use wire::tcp::{self as header, Header};
+
+ghost { from native.List use length };
+ghost { from native.List use take };
+ghost { use Rattle.net.specs.Connection as spec };
+ghost { use Rattle.net.specs.Packet as packet_spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+ghost { use Rattle.tcp.specs.Send as send_spec };
+ghost { use Rattle.wire.specs.Checksum as sums };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+/// It can be used again and again.
+#[derive(Drop)]
+pub struct Connection {
+    pub end: Endpoint,
+    /// Whether `end` is a connection that the application has yet to release.
+    pub is_used: bool,
+    /// Whether segments for it are looked up.
+    pub is_known: bool,
+    /// Ours and the peer's.
+    pub addresses: Addresses,
+    pub port: u16,
+    pub remote_port: u16,
+    pub incoming: Vec<u8>,
+    pub outgoing: Vec<u8>,
+}
+
+/// The addresses of what goes back.
+#[inline(always)]
+pub fn swapped(addresses: &Addresses) -> Addresses
+    ensures { result ≡ spec.swapped addresses.now }
+{
+    match addresses {
+        Addresses::V4(source, destination) => Addresses::V4(*destination, *source),
+        Addresses::V6(source, destination) => Addresses::V6(*destination, *source),
+    }
+}
+
+/// What an IP version's connections share.
+#[inline(always)]
+pub fn family<'a>(config4: &'a Config, config6: &'a Config, addresses: &Addresses) -> &'a Config
+    ensures { result.now ≡ spec.family config4.now config6.now addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => config4,
+        Addresses::V6(_, _) => config6,
+    }
+}
+
+impl Connection {
+    /// Room for a connection, which is free. `end` can be anything.
+    pub fn new(end: Endpoint, incoming: Vec<u8>, outgoing: Vec<u8>) -> Connection
+        requires sizes { endpoint_spec.IsSize (length incoming) × endpoint_spec.IsSize (length outgoing) }
+        ensures { spec.IsFree result }
+    {
+        Connection {
+            end, is_used: false, is_known: false, addresses: Addresses::V4(0, 0), port: 0, remote_port: 0, incoming, outgoing,
+        }
+    }
+
+    #[inline(always)]
+    pub fn arrives(&mut self, config: &Config, now: u64, header: &Header, text: &[u8])
+        requires config { endpoint_spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires sound { spec.Sound config.now self.old }
+        requires used { self.old.is_used ≡ true }
+        ensures sound { spec.Sound config.now self.new }
+        ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
+    {
+        let size = self.outgoing.len();
+        self.end.arrives(config, now, size, &mut self.incoming, header, text);
+    }
+
+    /// The next segment to send. If there is none, a connection that is over is no longer known.
+    #[inline(always)]
+    pub fn next(&mut self, config: &Config, now: u64) -> Option<Segment>
+        requires config { endpoint_spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires sound { spec.Sound config.now self.old }
+        requires used { self.old.is_used ≡ true }
+        ensures sound { spec.Sound config.now self.new }
+        ensures next { spec.Goes config.now now self.old self.new result }
+    {
+        let size = self.incoming.len();
+        self.end.next(config, now, size)
+    }
+
+    /// Copies some of the text that has been written, if any is wanted, and gives its sum.
+    #[inline(always)]
+    fn copy(&self, offset: u32, out: &mut [u8]) -> u16
+        requires sound { send_spec.Sound (length self.now.outgoing) self.now.end.send }
+        requires text { 0 < length out.old → offset + length out.old ≤ self.now.end.send.len }
+        ensures text { send_spec.Carries self.now.end.send self.now.outgoing offset (length out.old) out.new }
+        ensures sum { result ≡ sums.ones_sum out.new }
+    {
+        if out.len() == 0 { 0 } else { self.end.send.copy(&self.outgoing, offset, out) }
+    }
+
+    /// Writes a segment's packet at the start of `out`, and gives its length.
+    #[inline(always)]
+    pub fn put(&self, segment: &Segment, out: &mut [u8]) -> usize
+        requires sound { send_spec.Sound (length self.now.outgoing) self.now.end.send }
+        requires text { 0 < segment.now.count → segment.now.offset + segment.now.count ≤ self.now.end.send.len }
+        requires len { spec.packet_len self.now.addresses segment.now ≤ 65535 }
+        requires room { spec.packet_len self.now.addresses segment.now ≤ length out.old }
+        ensures len { result ≡ spec.packet_len self.now.addresses segment.now }
+        ensures packet { spec.Packs self.now segment.now (take result out.new) }
+    {
+        let head = segment.header(self.port, self.remote_port);
+        let at = head.header_len as usize;
+        let len = segment.count as usize;
+        let ip = packet::header_len(&self.addresses);
+        let (front, rest) = out.split_at_mut(ip);
+        let sum = self.copy(segment.offset, &mut rest[at..at + len]);
+        header::emit(rest, &self.addresses, &head, len, sum);
+        packet::close(&self.addresses, packet::TCP, 64, at + len, front);
+        ip + at + len
+    }
+}
+
+/// Writes a RST's packet at the start of `out`, and gives its length.
+pub fn put_reset(addresses: &Addresses, port: u16, remote_port: u16, segment: &Segment, out: &mut [u8]) -> usize
+    requires reset { endpoint_spec.IsReset segment.now }
+    requires room { spec.packet_len addresses.now segment.now ≤ length out.old }
+    ensures len { result ≡ spec.packet_len addresses.now segment.now }
+    ensures packet { spec.PacksEmpty addresses.now port remote_port segment.now (take result out.new) }
+{
+    let head = segment.header(port, remote_port);
+    let at = head.header_len as usize;
+    let ip = packet::header_len(addresses);
+    let (front, rest) = out.split_at_mut(ip);
+    header::emit(rest, addresses, &head, 0, 0);
+    packet::close(addresses, packet::TCP, 64, at, front);
+    ip + at
+}

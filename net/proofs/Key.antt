@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Key ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.net.crate.needs use key-impl-Key-hash-returns-goal
+from Rattle.net.specs.Key use added, hash
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.List use List
+from std.Option use some
+from std.Path use ap, ap₂, ◌∙◌, ◌≡◌
+
+product : {a b x y : ℕ} {p : ℕ} → p ≡ a * b → a ≡ x → b ≡ y → p ≡ x * y
+product is one other = is ∙ ap₂ (λ a b. a * b) one other
+
+word-is : (words : List ℕ) (i x : ℕ) → length words ≡ 6 → i < 6 → get_elem? words i ≡ some x → x ≡ get_or words i 0
+word-is words i x size lt is =
+  let inside : i < length words = omega (size, lt) in
+  grind_qf only (is, get_elem?-eq-get_or words 0 inside)
+
+pub key-impl-Key-hash-returns {𝓁} : key-impl-Key-hash-returns-goal {𝓁}
+unfolding hash
+key-impl-Key-hash-returns known =
+  let k = known.args.self.now in
+  let word : ℕ → ℕ = λ i. get_or known.args.seed.now.words i 0 in
+  let w : (i x : ℕ) → i < 6 → get_elem? known.args.seed.now.words i ≡ some x → x ≡ word i = λ i x lt is. word-is known.args.seed.now.words i x known.ranges.seed-words-length lt is in
+  let a : known.product-a.result ≡ added (k.local % 2 ^ 64) (word 0) * added (k.remote % 2 ^ 64) (word 1) =
+      product known.product-a.ensures.value (known.wrapping_add.ensures.value ∙ ap₂ added grind_qf (w 0 known.element-s.value omega known.element-s.is))
+        (known.wrapping_add-2.ensures.value ∙ ap₂ added grind_qf (w 1 known.element-s-2.value omega known.element-s-2.is)) in
+  let b : known.product-b.result ≡ added (k.local / 2 ^ 64) (word 2) * added (k.remote / 2 ^ 64) (word 3) =
+      product known.product-b.ensures.value (known.wrapping_add-3.ensures.value ∙ ap₂ added grind_qf (w 2 known.element-s-3.value omega known.element-s-3.is))
+        (known.wrapping_add-4.ensures.value ∙ ap₂ added grind_qf (w 3 known.element-s-4.value omega known.element-s-4.is)) in
+  let c : known.product-c.result ≡ added k.ports (word 4) * word 5 =
+      product known.product-c.ensures.value (known.wrapping_add-5.ensures.value ∙ ap (added k.ports) (w 4 known.element-s-5.value omega known.element-s-5.is)) (w 5 known.element-s-6.value omega known.element-s-6.is) in
+  let first = known.wrapping_add-6.ensures.value ∙ ap₂ (λ a b. (a + b) % 2 ^ 128) a b in
+  let sum = known.wrapping_add-sum.ensures.value ∙ ap₂ (λ a b. (a + b) % 2 ^ 128) first c in
+  ap (λ n. n / 2 ^ 96) (known.wrapping_mul.ensures.value ∙ ap (λ n. n * known.args.seed.now.last % 2 ^ 128) sum)

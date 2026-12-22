@@ -1,0 +1,97 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌/◌
+from Rattle.net.specs.Packet use head, head_len, open4, open6, opened, payload, udp_header, udp_packet
+from Rattle.net.types use packet-Opened as Opened
+from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.specs.Lemmas.Checksum use Bytes
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from Rattle.wire.specs.Lemmas.Pseudo use InRange
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+use Rattle.wire.specs.Ipv4 as ipv4
+use Rattle.wire.specs.Ipv6 as ipv6
+use Rattle.wire.specs.Lemmas.Ipv4 as ipv4_lemmas
+use Rattle.wire.specs.Lemmas.Ipv6 as ipv6_lemmas
+use Rattle.wire.specs.Lemmas.Udp as udp_lemmas
+use Rattle.wire.specs.Udp as udp
+from native.List use drop, length, length-append, take, take_of_length-le
+from std.Bool use false, true
+from std.List use List, ◌++◌, append_assoc
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub head-length : (a : Addresses) (protocol hop len : ℕ) → InRange a → length (head a protocol hop len) ≡ head_len a
+head-length (V4 s d) protocol hop len _ = refl
+head-length (V6 s d) protocol hop len range = omega (length-append s d, range.0, range.1)
+
+-- The pieces that `put_udp` writes, each before what was there.
+pub put : (out before front rest h t pay left ip udp_head : List ℕ) (n m : ℕ)
+    → out ≡ front ++ rest → rest ≡ h ++ t → t ≡ pay ++ left → front ≡ ip → h ≡ udp_head
+    → length ip ≡ n → length (udp_head ++ pay) ≡ m → take (n + m) out ≡ ip ++ (udp_head ++ pay)
+put out before front rest h t pay left ip udp_head n m a b c d e size size' =
+    ap (take (n + m)) (a ∙ ap₂ (λ x y. x ++ y) d (b ∙ ap₂ (λ x y. x ++ y) e c ∙ sym (append_assoc udp_head pay left))
+      ∙ sym (append_assoc ip (udp_head ++ pay) left))
+    ∙ take-front (ip ++ (udp_head ++ pay)) left (n + m) (omega (length-append ip (udp_head ++ pay), size, size'))
+
+-- What we send is opened as what it was made of.
+pub opens : (a : Addresses) (protocol hop : ℕ) (text : List ℕ) → InRange a → protocol < 256 → hop < 256
+    → head_len a + length text ≤ 65535
+    → opened (head a protocol hop (length text) ++ text)
+      ≡ some record { addresses = a; protocol = protocol; start = head_len a; end = head_len a + length text }
+opens (V4 s d) protocol hop text range p h fits =
+    let decoded = ipv4_lemmas.decode-encode record {
+          header_len = 20; traffic_class = 0; total_len = 20 + length text; identification = 0; dont_fragment = true;
+          more_fragments = false; fragment_offset = 0; ttl = hop; protocol = protocol; source = s; destination = d }
+        text record { no_options = refl; holds_header = omega; offset_fits = omega }
+        record { traffic_class = omega; total_len = omega fits; identification = omega; ttl = h; protocol = p
+               ; source = range.0; destination = range.1 } omega in
+    ap open4 decoded
+opens (V6 s d) protocol hop text range p h fits =
+    let decoded = ipv6_lemmas.decode-encode record {
+          traffic_class = 0; flow_label = 0; payload_len = length text; next_header = protocol; hop_limit = hop;
+          source = s; destination = d }
+        text record { flow_label_fits = omega }
+        record { traffic_class = omega; payload_len = omega fits; source = range.0; destination = range.1 } omega in
+    ap open6 decoded
+
+-- So a datagram that we send is read as it was given to us, addresses and ports included.
+pub comes-back : (path : Path) (hop : ℕ) (text : List ℕ) → InRange path.addresses → path.source_port < 65536
+    → path.destination_port < 65536 → hop < 256 → Bytes text → head_len path.addresses + (8 + length text) ≤ 65535
+    → let packet = udp_packet path hop text in
+      let o : Opened = record { addresses = path.addresses; protocol = 17; start = head_len path.addresses
+                              ; end = head_len path.addresses + (8 + length text) } in
+      (opened packet ≡ some o)
+      × (udp.decode path.addresses (payload packet o) ≡ some (udp_header path text))
+      × (drop 8 (take (udp_header path text).len (payload packet o)) ≡ text)
+comes-back path hop text range sp dp h bytes fits = (is-opened, is-decoded, is-text)
+  where
+    a : Addresses
+    a = path.addresses
+    part : List ℕ
+    part = udp.encode a (udp_header path text) text ++ text
+    size : length part ≡ 8 + length text
+    size = omega
+    whole : List ℕ
+    whole = udp_packet path hop text
+    o : Opened
+    o = record { addresses = a; protocol = 17; start = head_len a; end = head_len a + (8 + length text) }
+    is-opened : opened whole ≡ some o
+    is-opened = opened-as (8 + length text) size
+      where
+        opened-as : (n : ℕ) → length part ≡ n → opened (head a 17 hop n ++ part)
+            ≡ some record { addresses = a; protocol = 17; start = head_len a; end = head_len a + n }
+        opened-as n is = rw (sym is) (opens a 17 hop part range omega h (omega (fits, size)))
+    front : length (head a 17 hop (8 + length text)) ≡ head_len a
+    front = head-length a 17 hop (8 + length text) range
+    is-part : payload whole o ≡ part
+    is-part =
+        ap (drop (head_len a)) (take_of_length-le whole (omega (length-append (head a 17 hop (8 + length text)) part, front, size)))
+        ∙ drop-front (head a 17 hop (8 + length text)) part (head_len a) front
+    is-decoded : udp.decode a (payload whole o) ≡ some (udp_header path text)
+    is-decoded = ap (udp.decode a) is-part
+        ∙ udp_lemmas.decode-encode a (udp_header path text) text range
+            record { source_port = sp; destination_port = dp; len = omega fits } bytes record { whole = refl }
+    is-text : drop 8 (take (8 + length text) (payload whole o)) ≡ text
+    is-text = ap (λ l. drop 8 (take (8 + length text) l)) is-part
+        ∙ ap (drop 8) (take_of_length-le part (omega size))

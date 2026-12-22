@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.net.specs.Connection use IsFree
+from Rattle.net.specs.Datagrams use IsFresh, at_list, no_socket
+from Rattle.net.types use connection-Connection as Connection, interface-Interface as Interface, setup-Sizes as Sizes
+from Rattle.tcp.specs.Endpoint use IsSize
+from Rattle.udp.specs.Queue use Sound
+from Rattle.udp.types use queue-Queue as Queue, socket-Socket as Socket
+from native.List use get_elem?, get_or, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub record Fit (s : Sizes) : Type 0 where
+  pub sockets : s.sockets ≤ 268435456
+  pub queues : (0 < s.datagrams) × (s.datagrams ≤ 1073741824) × (s.datagram_bytes ≤ 1073741824)
+  pub connections : s.connections ≤ 268435456
+  pub streams : IsSize s.stream_bytes
+  pub listeners : s.listeners ≤ 268435456
+
+pub record IsNewQueue (q : Queue) : Type 0 where
+  pub sound : Sound q
+  pub empty : q.count ≡ 0
+
+abbrev pub AreFresh : List Socket → Type 0
+AreFresh sockets = (i : ℕ) → i < length sockets → IsFresh (at_list sockets i)
+
+abbrev pub AreFree : List Connection → Type 0
+AreFree connections = (i : ℕ) (c : Connection) → get_elem? connections i ≡ some c → IsFree c
+
+pub record HasRoom (s : Sizes) (n : Interface) : Type 0 where
+  pub sockets : length n.datagrams.sockets ≡ s.sockets
+  pub connections : length n.streams.connections ≡ s.connections
+  pub listeners : length n.streams.listeners ≡ s.listeners
+
+abbrev pub AreAll : {A : Type 0} → A → List A → Type 0
+AreAll {A} value all = (i : ℕ) (other : A) → i < length all → get_or all i other ≡ value
+
+-- ---- One more at the end
+
+snoc-get : {A : Type 0} (all : List A) (value other : A) (i : ℕ) → i < length (all ++ [ value ])
+    → ((i < length all) × (get_or (all ++ [ value ]) i other ≡ get_or all i other))
+      ⊎ (get_or (all ++ [ value ]) i other ≡ value)
+snoc-get [] value other zero lt = inr refl
+snoc-get [] value other (suc i) lt = absurd (omega lt)
+snoc-get (x ∷ all) value other zero lt = inl (grind_qf, refl)
+snoc-get (x ∷ all) value other (suc i) lt = elim (snoc-get all value other i (omega lt)) [
+    | inl (low, same) ↦ inl (omega low, same)
+    | inr is ↦ inr is
+  ]
+
+snoc-length : {A : Type 0} (all : List A) (value : A) → length (all ++ [ value ]) ≡ length all + 1
+snoc-length [] value = refl
+snoc-length (x ∷ all) value = grind_qf (snoc-length all value)
+
+pub all-more : {A : Type 0} (value : A) (all all' : List A) (n : ℕ) → AreAll value all × (length all ≡ n) → all' ≡ all ++ [ value ]
+    → AreAll value all' × (length all' ≡ n + 1)
+all-more value all all' n (each, size) more = rw more
+  ( (λ i other lt. elim (snoc-get all value other i lt) [ | inl (low, same) ↦ same ∙ each i other low | inr is ↦ is ])
+  , snoc-length all value ∙ ap (λ k. k + 1) size )
+
+pub fresh-more : (all all' : List Socket) (value : Socket) (n : ℕ) → AreFresh all × (length all ≡ n) → all' ≡ all ++ [ value ] → IsFresh value
+    → AreFresh all' × (length all' ≡ n + 1)
+fresh-more all all' value n (each, size) more fresh = rw more
+  ( (λ i lt. elim (snoc-get all value no_socket i lt) [
+      | inl (low, same) ↦ rw same (each i low)
+      | inr is ↦ rw is fresh
+    ])
+  , snoc-length all value ∙ ap (λ k. k + 1) size )
+
+snoc-at : {A : Type 0} (all : List A) (value c : A) (i : ℕ) → get_elem? (all ++ [ value ]) i ≡ some c
+    → (get_elem? all i ≡ some c) ⊎ (c ≡ value)
+snoc-at [] value c zero is = inr (grind_qf only (is))
+snoc-at [] value c (suc i) is = absurd (grind_qf is)
+snoc-at (x ∷ all) value c zero is = inl is
+snoc-at (x ∷ all) value c (suc i) is = snoc-at all value c i is
+
+pub free-more : (all all' : List Connection) (value : Connection) (n : ℕ) → AreFree all × (length all ≡ n) → all' ≡ all ++ [ value ] → IsFree value
+    → AreFree all' × (length all' ≡ n + 1)
+free-more all all' value n (each, size) more free = rw more
+  ( (λ i c is. elim (snoc-at all value c i is) [
+      | inl was ↦ each i c was
+      | inr same ↦ rw same free
+    ])
+  , snoc-length all value ∙ ap (λ k. k + 1) size )

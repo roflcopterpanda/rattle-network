@@ -1,0 +1,764 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.net.specs.Connection use ArePair, Goes, IsNamed, Packs, Quiets, SameOwner, StartsWell, family, forgotten, packet_len, swapped
+from Rattle.net.specs.Connection use Sound as Connection-is-sound
+from Rattle.net.specs.Key use destination, exact_key, source
+from Rattle.net.specs.Lemmas.Ready use trues-le
+from Rattle.net.specs.Owners use Keeps, Owns
+from Rattle.net.specs.Ready use Pops, Pushes, Waits
+from Rattle.net.specs.Ready use at as at_ready
+from Rattle.net.specs.Ready use Sound as Ready-is-sound
+from Rattle.net.specs.Streams use
+    Arrived, Asked, Asks, Begun, Changed, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
+    StaysOrQuiets, Transmits, Unknown, Wakes, binding_of, config_for, config_of, conn, iss_of, key_of, listener_at, listeners_of,
+    no_listener, refused, refusing, reply_to
+from Rattle.net.specs.Table use Finds, Has, Inserts, Removes
+from Rattle.net.specs.Table use Sound as Table-is-sound
+from Rattle.net.types use
+    connection-Connection as Connection, key-Key as Key, ready-Ready as Ready, streams-Event as Event, streams-Listener as Listener, streams-Refusal as Refusal, streams-Streams as Streams,
+    table-Table as Table
+from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Unowned
+from Rattle.tcp.specs.Endpoint use Accepts, Connects, IsReset, IsSize, Nexts, Tells, header_len, opens, resets, says
+from Rattle.tcp.specs.State use Tcb, max
+from Rattle.tcp.specs.Timer use IsNext
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment
+from Rattle.tcp.types.state-State use Closed
+from Rattle.wire.specs.Tcp use decode
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses, tcp-Header as Header
+from Rattle.wire.types.pseudo-Address use V4 as One4, V6 as One6
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use Ok, inl, inr, ◌≢◌, ◌⊎◌, ◌↔◌
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+-- ---- Lists, of which one item changes
+
+pub set-here : {A : Type 0} (l : List A) (i : ℕ) (x c : A) → get_elem? l i ≡ some c → get_elem? (set l i x) i ≡ some x
+set-here [] i x c is = absurd (grind_qf only (is))
+set-here (y ∷ l) zero x c is = refl
+set-here (y ∷ l) (suc i) x c is = set-here l i x c is
+
+pub set-other : {A : Type 0} (l : List A) (i j : ℕ) (x : A) → j ≢ i → get_elem? (set l i x) j ≡ get_elem? l j
+set-other [] i j x ne = refl
+set-other (y ∷ l) zero zero x ne = absurd (ne refl)
+set-other (y ∷ l) zero (suc j) x ne = refl
+set-other (y ∷ l) (suc i) zero x ne = refl
+set-other (y ∷ l) (suc i) (suc j) x ne = set-other l i j x (λ same. ne (ap suc same))
+
+pub set-itself : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ some x → set l i x ≡ l
+set-itself [] i x is = refl
+set-itself (y ∷ l) zero x is = grind_qf only (is)
+set-itself (y ∷ l) (suc i) x is = ap (λ l. y ∷ l) (set-itself l i x is)
+
+pub inside : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ some x → i < length l
+inside l i x is = at_bound l i is
+
+pub one-item : {A : Type 0} (o : Option A) (x y : A) → o ≡ some x → o ≡ some y → x ≡ y
+one-item o x y is is' = grind_qf only (is, is')
+
+-- ---- Addresses
+
+pub swapped-twice : (a : Addresses) → swapped (swapped a) ≡ a
+swapped-twice (V4 a b) = refl
+swapped-twice (V6 a b) = refl
+
+pub family-swapped : (c4 c6 : Config) (a : Addresses) → family c4 c6 (swapped a) ≡ family c4 c6 a
+family-swapped c4 c6 (V4 a b) = refl
+family-swapped c4 c6 (V6 a b) = refl
+
+pub swapped-pair : (a : Addresses) → ArePair a → ArePair (swapped a)
+swapped-pair (V4 a b) (s, d) = (d, s)
+swapped-pair (V6 a b) (s, d) = (d, s)
+
+pub exact-same : (a b : Addresses) (rp p rp' p' : ℕ) → ArePair a → ArePair b → rp < 65536 → p < 65536 → rp' < 65536 → p' < 65536
+    → exact_key a rp p ≡ exact_key b rp' p' → (a ≡ b) × (rp ≡ rp') × (p ≡ p')
+exact-same (V4 s d) (V4 s' d') rp p rp' p' va vb l1 l2 l3 l4 same =
+  let ports : p + rp * 65536 + 12884901888 ≡ p' + rp' * 65536 + 12884901888 = ap (λ k. k.ports) same in
+  (ap₂ V4 (ap (λ k. k.remote) same) (ap (λ k. k.local) same), omega (ports, l1, l2, l3, l4), omega (ports, l1, l2, l3, l4))
+exact-same (V4 s d) (V6 s' d') rp p rp' p' va vb l1 l2 l3 l4 same =
+  let ports : p + rp * 65536 + 12884901888 ≡ p' + rp' * 65536 + 17179869184 = ap (λ k. k.ports) same in
+  absurd (omega (ports, l1, l2, l3, l4))
+exact-same (V6 s d) (V4 s' d') rp p rp' p' va vb l1 l2 l3 l4 same =
+  let ports : p + rp * 65536 + 17179869184 ≡ p' + rp' * 65536 + 12884901888 = ap (λ k. k.ports) same in
+  absurd (omega (ports, l1, l2, l3, l4))
+exact-same (V6 s d) (V6 s' d') rp p rp' p' va vb l1 l2 l3 l4 same =
+  let ports : p + rp * 65536 + 17179869184 ≡ p' + rp' * 65536 + 17179869184 = ap (λ k. k.ports) same in
+  (ap₂ V6 (sym va.0 ∙ ap (λ k. big_endian 16 k.remote) same ∙ vb.0) (sym va.1 ∙ ap (λ k. big_endian 16 k.local) same ∙ vb.1),
+    omega (ports, l1, l2, l3, l4), omega (ports, l1, l2, l3, l4))
+
+-- ---- The table
+
+one-owner : (t : Table) → Table-is-sound t → (key : Key) (i j : ℕ) → Has t key i → Has t key j → i ≡ j
+one-owner t sound key i j hi hj =
+  let same = sound.unique hi.at hj.at key i j hi.inside hj.inside hi.live hj.live in
+  grind_qf only (same, hi.live, hj.live)
+
+abbrev pub Entry : List Connection → Key → ℕ → Type 0
+Entry l key i = (c : Connection) × (get_elem? l i ≡ some c) × (c.is_known ≡ true) × (key ≡ key_of c)
+
+pub knows-kept : (t : Table) (l : List Connection) (i : ℕ) (c c' : Connection) → Knows t l → get_elem? l i ≡ some c
+    → c'.is_known ≡ c.is_known → key_of c' ≡ key_of c → Knows t (set l i c')
+knows-kept t l i c c' k here known key_is = record { sound = k.sound; has = λ key j. (forth key j, back key j) }
+  where
+    forth : (key : Key) (j : ℕ) → Has t key j → Entry (set l i c') key j
+    forth key j has =
+      let (d, at, live, is) = (k.has key j).0 has in
+      elim (same_or_not j i) [
+        | inl same ↦
+            let d_is : d ≡ c = one-item (get_elem? l i) d c (ap (get_elem? l) (sym same) ∙ at) here in
+            (c', ap (get_elem? (set l i c')) same ∙ set-here l i c' c here, known ∙ ap (λ c. c.is_known) (sym d_is) ∙ live,
+              is ∙ ap key_of d_is ∙ sym key_is)
+        | inr ne ↦ (d, set-other l i j c' ne ∙ at, live, is)
+      ]
+    back : (key : Key) (j : ℕ) → Entry (set l i c') key j → Has t key j
+    back key j (d, at, live, is) = elim (same_or_not j i) [
+        | inl same ↦
+            let d_is : d ≡ c' = one-item (get_elem? (set l i c') i) d c' (ap (get_elem? (set l i c')) (sym same) ∙ at) (set-here l i c' c here) in
+            (k.has key j).1 (c, ap (get_elem? l) same ∙ here, sym known ∙ ap (λ c. c.is_known) (sym d_is) ∙ live,
+              is ∙ ap key_of d_is ∙ key_is)
+        | inr ne ↦ (k.has key j).1 (d, sym (set-other l i j c' ne) ∙ at, live, is)
+      ]
+
+pub no-both : (b : Bool) → b ≡ true → b ≡ false → ⊥
+no-both b is isnt = grind_qf only (is, isnt)
+
+pub knows-begun : (t t' : Table) (l : List Connection) (i : ℕ) (c c' : Connection) → Knows t l → get_elem? l i ≡ some c
+    → c.is_known ≡ false → c'.is_known ≡ true → Inserts t t' (key_of c') i true → Knows t' (set l i c')
+knows-begun t t' l i c c' k here unknown known inserts =
+  record { sound = (inserts.done refl).0; has = λ key j. (forth key j, back key j) }
+  where
+    has : (key : Key) (v : ℕ) → Has t' key v ↔ (Has t key v ⊎ ((key ≡ key_of c') × (v ≡ i)))
+    has = (inserts.done refl).2
+    forth : (key : Key) (j : ℕ) → Has t' key j → Entry (set l i c') key j
+    forth key j there = elim ((has key j).0 there) [
+        | inl old ↦
+            let (d, at, live, is) = (k.has key j).0 old in
+            let ne : j ≢ i = λ same. no-both c.is_known
+                (ap (λ c. c.is_known) (one-item (get_elem? l i) c d here (ap (get_elem? l) (sym same) ∙ at)) ∙ live) unknown in
+            (d, set-other l i j c' ne ∙ at, live, is)
+        | inr (is, same) ↦ (c', ap (get_elem? (set l i c')) same ∙ set-here l i c' c here, known, is)
+      ]
+    back : (key : Key) (j : ℕ) → Entry (set l i c') key j → Has t' key j
+    back key j (d, at, live, is) = elim (same_or_not j i) [
+        | inl same ↦
+            let d_is : d ≡ c' = one-item (get_elem? (set l i c') i) d c' (ap (get_elem? (set l i c')) (sym same) ∙ at) (set-here l i c' c here) in
+            (has key j).1 (inr (is ∙ ap key_of d_is, same))
+        | inr ne ↦ (has key j).1 (inl ((k.has key j).1 (d, sym (set-other l i j c' ne) ∙ at, live, is)))
+      ]
+
+pub knows-gone : (t t' : Table) (l : List Connection) (i : ℕ) (c c' : Connection) → Knows t l → get_elem? l i ≡ some c
+    → c.is_known ≡ true → c'.is_known ≡ false → Removes t t' (key_of c) → Knows t' (set l i c')
+knows-gone t t' l i c c' k here known unknown removes =
+  record { sound = removes.sound; has = λ key j. (forth key j, back key j) }
+  where
+    forth : (key : Key) (j : ℕ) → Has t' key j → Entry (set l i c') key j
+    forth key j there =
+      let (old, other) = (removes.has key j).0 there in
+      let (d, at, live, is) = (k.has key j).0 old in
+      let ne : j ≢ i = λ same. other (is ∙ ap key_of (one-item (get_elem? l i) d c (ap (get_elem? l) (sym same) ∙ at) here)) in
+      (d, set-other l i j c' ne ∙ at, live, is)
+    back : (key : Key) (j : ℕ) → Entry (set l i c') key j → Has t' key j
+    back key j (d, at, live, is) = elim (same_or_not j i) [
+        | inl same ↦
+            let d_is : d ≡ c' = one-item (get_elem? (set l i c') i) d c' (ap (get_elem? (set l i c')) (sym same) ∙ at) (set-here l i c' c here) in
+            absurd (no-both d.is_known live (ap (λ c. c.is_known) d_is ∙ unknown))
+        | inr ne ↦
+            let old : Has t key j = (k.has key j).1 (d, sym (set-other l i j c' ne) ∙ at, live, is) in
+            (removes.has key j).1 (old, λ same. ne (one-owner t k.sound (key_of c) j i
+              (subst (λ key. Has t key j) same old) ((k.has (key_of c) i).1 (c, here, known, refl))))
+      ]
+
+-- ---- Whose a segment is
+
+pub located : (s : Streams) (a : Addresses) (rp p i : ℕ) → Sound s → ArePair a → rp < 65536 → p < 65536
+    → Has s.known (exact_key a rp p) i → Locates s a rp p (some i)
+located s a rp p i sound pair l1 l2 has =
+  let (c, at, known, is) = (sound.knows.has (exact_key a rp p) i).0 has in
+  let named = sound.named i c at in
+  let (same, remote, local) = exact-same a (swapped c.addresses) rp p c.remote_port c.port pair
+      (swapped-pair c.addresses named.pair) l1 l2 named.ports.1 named.ports.0 is in
+  (c, at, record { known = known; addresses = sym (ap swapped same ∙ swapped-twice c.addresses); ports = (sym remote, sym local) })
+
+pub for-key : (c : Connection) (a : Addresses) (rp p : ℕ) → IsFor c a rp p → exact_key a rp p ≡ key_of c
+for-key c a rp p for =
+  rw for.addresses (rw for.ports.0 (rw for.ports.1 (ap (λ a. exact_key a rp p) (sym (swapped-twice a)))))
+
+pub nobody : (s : Streams) (a : Addresses) (rp p : ℕ) → Sound s → ((v : ℕ) → ¬ Has s.known (exact_key a rp p) v) → Nobody s a rp p
+nobody s a rp p sound missing i c at for =
+  missing i ((sound.knows.has (exact_key a rp p) i).1 (c, at, for.known, for-key c a rp p for))
+
+pub nobody-has : (s : Streams) (a : Addresses) (rp p : ℕ) → Sound s → ArePair a → rp < 65536 → p < 65536 → Nobody s a rp p
+    → (v : ℕ) → ¬ Has s.known (exact_key a rp p) v
+nobody-has s a rp p sound pair l1 l2 none_for v has =
+  let (c, at, for) = located s a rp p v sound pair l1 l2 has in none_for v c at for
+
+-- ---- One connection changes
+
+pub setup : (old new : Streams) (i : ℕ) (c c' : Connection) → Changed old new i c c' → SameSetup old new
+setup old new i c c' x = record
+  { mtu = x.mtu
+  ; configs = x.configs
+  ; listeners = x.listeners
+  ; count = ap length x.connections ∙ length-set old.connections i c'
+  }
+
+pub now-here : (old new : Streams) (i : ℕ) (c c' : Connection) → Changed old new i c c' → conn new i ≡ some c'
+now-here old new i c c' x = ap (λ l. get_elem? l i) x.connections ∙ set-here old.connections i c' c x.here
+
+pub others : (old new : Streams) (i : ℕ) (c c' : Connection) → Changed old new i c c' → Others i old new
+others old new i c c' x = record
+  { setup = setup old new i c c' x
+  ; same = λ j ne. ap (λ l. get_elem? l j) x.connections ∙ set-other old.connections i j c' ne
+  }
+
+pub config-same : (old new : Streams) (c : Connection) → SameSetup old new → config_of new c ≡ config_of old c
+config-same old new c same = ap₂ (λ a b. family a b c.addresses) same.configs.0 same.configs.1
+
+pub changed-since : (old mid new : Streams) (i : ℕ) (c c' : Connection) → mid.connections ≡ old.connections
+    → SameSetup old mid → Changed mid new i c c' → Changed old new i c c'
+changed-since old mid new i c c' connections same x = record
+  { here = ap (λ l. get_elem? l i) (sym connections) ∙ x.here
+  ; connections = x.connections ∙ ap (λ l. set l i c') connections
+  ; mtu = x.mtu ∙ same.mtu
+  ; configs = (x.configs.0 ∙ same.configs.0, x.configs.1 ∙ same.configs.1)
+  ; listeners = x.listeners ∙ same.listeners
+  }
+
+pub kept-by : (old new : Streams) (i : ℕ) (c c' : Connection) → Sound old → Changed old new i c c'
+    → Connection-is-sound (config_of old c') c' → IsNamed c' → Knows new.known (set old.connections i c')
+    → new.listening ≡ old.listening → Ready-is-sound (length old.connections) new.ready
+    → (c'.is_used ≡ true → Rests new.ready new.wake i c')
+    → ((j : ℕ) → j ≢ i → (d : Connection) → Rests old.ready old.wake j d → Rests new.ready new.wake j d)
+    → ((r : Refusal) → new.refusal ≡ some r → IsReset r.segment) → LastIsRight new → Sound new
+kept-by old new i c c' sound x right named knows listening ready rests rest refusal last = record
+  { mtu = rw x.mtu sound.mtu
+  ; configs = rw x.mtu (rw (x.configs.0, x.configs.1) sound.configs)
+  ; each = λ j d at. rw (config-same old new d same) (elim (same_or_not j i) [
+      | inl is ↦ rw (this j d at is) right
+      | inr ne ↦ sound.each j d (that j d at ne)
+    ])
+  ; named = λ j d at. elim (same_or_not j i) [
+      | inl is ↦ rw (this j d at is) named
+      | inr ne ↦ sound.named j d (that j d at ne)
+    ]
+  ; knows = rw x.connections knows
+  ; few = rw x.listeners sound.few
+  ; listening = rw (listening, x.listeners) sound.listening
+  ; ready = rw same.count ready
+  ; rests = λ j d at used. elim (same_or_not j i) [
+      | inl is ↦ rw is (rw (this j d at is) (rests (ap (λ c. c.is_used) (sym (this j d at is)) ∙ used)))
+      | inr ne ↦ rest j ne d (sound.rests j d (that j d at ne) used)
+    ]
+  ; refusal = refusal
+  ; last = last
+  }
+  where
+    same : SameSetup old new
+    same = setup old new i c c' x
+    this : (j : ℕ) (d : Connection) → conn new j ≡ some d → j ≡ i → d ≡ c'
+    this j d at is = one-item (conn new i) d c' (ap (conn new) (sym is) ∙ at) (now-here old new i c c' x)
+    that : (j : ℕ) (d : Connection) → conn new j ≡ some d → j ≢ i → conn old j ≡ some d
+    that j d at ne = sym ((others old new i c c' x).same j ne) ∙ at
+
+-- The usual step: it is the same connection, and has a turn again.
+pub kept : (old new : Streams) (i : ℕ) (c c' : Connection) → Sound old → Changed old new i c c'
+    → Connection-is-sound (config_of old c) c' → SameOwner c c' → c'.is_known ≡ c.is_known → new.known ≡ old.known
+    → new.listening ≡ old.listening → new.wake ≡ old.wake → new.refusal ≡ old.refusal → new.last ≡ old.last
+    → new.last_owner ≡ old.last_owner → Pushes (length old.ready.is_in) old.ready new.ready i → Sound new
+kept old new i c c' sound x right owner known table listening wake refusal last last_owner pushed =
+  kept-by old new i c c' sound x (rw (ap (family old.config4 old.config6) owner.addresses) right)
+    record { pair = rw owner.addresses named.pair; ports = (rw owner.ports.0 named.ports.0, rw owner.ports.1 named.ports.1) }
+    (rw table (knows-kept old.known old.connections i c c' sound.knows x.here known
+      (rw owner.addresses (rw owner.ports.0 (rw owner.ports.1 refl)))))
+    listening (rw (sym sound.ready.flags) pushed.sound) (λ _. inl pushed.waits)
+    (λ j ne d. λ was. elim was [
+      | inl (k, w) ↦ inl (k, pushed.stay j k w)
+      | inr sleeps ↦ inr (rw wake sleeps)
+    ])
+    (λ r is. sound.refusal r (sym refusal ∙ is))
+    (λ j is. rw table (rw last (sound.last j (sym last_owner ∙ is))))
+  where
+    named : IsNamed c
+    named = sound.named i c x.here
+
+-- Its connections, listeners and tables stay.
+pub looked : (old new : Streams) → Sound old → SameSetup old new → new.connections ≡ old.connections → new.known ≡ old.known
+    → new.listening ≡ old.listening → Ready-is-sound (length old.connections) new.ready
+    → ((j : ℕ) (d : Connection) → conn old j ≡ some d → d.is_used ≡ true → Rests new.ready new.wake j d)
+    → ((r : Refusal) → new.refusal ≡ some r → IsReset r.segment) → LastIsRight new → Sound new
+looked old new sound same connections known listening ready rests refusal last = record
+  { mtu = rw same.mtu sound.mtu
+  ; configs = rw same.mtu (rw (same.configs.0, same.configs.1) sound.configs)
+  ; each = λ j d at. rw (config-same old new d same) (sound.each j d (was j d at))
+  ; named = λ j d at. sound.named j d (was j d at)
+  ; knows = rw (known, connections) sound.knows
+  ; few = rw same.listeners sound.few
+  ; listening = rw (listening, same.listeners) sound.listening
+  ; ready = rw same.count ready
+  ; rests = λ j d at used. rests j d (was j d at) used
+  ; refusal = refusal
+  ; last = last
+  }
+  where
+    was : (j : ℕ) (d : Connection) → conn new j ≡ some d → conn old j ≡ some d
+    was j d at = ap (λ l. get_elem? l j) (sym connections) ∙ at
+
+-- ---- Timers
+
+pub sleeps-less : (w w' : ℕ) (e : Endpoint) → w' ≤ w → Sleeps w e → Sleeps w' e
+sleeps-less w w' e le sleeps alive = omega (sleeps alive, le)
+
+-- ---- The turns
+
+plus-zero : (k : ℕ) → k + 0 ≡ k
+plus-zero k = omega
+
+shift : (k n : ℕ) → k + 1 + n ≡ k + (n + 1)
+shift k n = omega
+
+-- The first `n` of those in line in `s` were asked, and had nothing.
+pub record Served (now n : ℕ) (s cur : Streams) : Type 0 where
+  pub setup : SameSetup s cur
+  pub each : (j : ℕ) → StaysOrQuiets now s cur j
+  pub count : cur.ready.count + n ≡ s.ready.count
+  pub refusal : cur.refusal ≡ s.refusal
+  pub waits : (j k : ℕ) → Waits cur.ready j k → Waits s.ready j (k + n) × (conn cur j ≡ conn s j)
+  pub went : (j k : ℕ) → Waits s.ready j k → k < n → HasNothing now s cur j
+  pub still : (j k : ℕ) → Waits s.ready j (k + n) → Waits cur.ready j k
+
+pub served-zero : (now : ℕ) (s : Streams) → Served now 0 s s
+served-zero now s = record
+  { setup = record { mtu = refl; configs = (refl, refl); listeners = refl; count = refl }
+  ; each = λ j c at. (c, at, inl refl)
+  ; count = omega
+  ; refusal = refl
+  ; waits = λ j k w. (subst (Waits s.ready j) (sym (plus-zero k)) w, refl)
+  ; went = λ j k w lt. absurd (omega lt)
+  ; still = λ j k w. subst (Waits s.ready j) (plus-zero k) w
+  }
+
+pub both-setups : (a b c : Streams) → SameSetup a b → SameSetup b c → SameSetup a c
+both-setups a b c x y = record
+  { mtu = y.mtu ∙ x.mtu
+  ; configs = (y.configs.0 ∙ x.configs.0, y.configs.1 ∙ x.configs.1)
+  ; listeners = y.listeners ∙ x.listeners
+  ; count = y.count ∙ x.count
+  }
+
+-- Where it is in line decides whether a connection is the first.
+place : (j k n : ℕ) → (k < n) ⊎ ((m : ℕ) × (k ≡ m + n))
+place j k n = elim (split) [ | inl lt ↦ inl lt | inr le ↦ inr (k - n, omega le) ]
+  where
+    split : (k < n) ⊎ (n ≤ k)
+    split = omega
+
+-- It stays quiet, whoever else is asked.
+quiet-still : (now : ℕ) (s cur new : Streams) (j : ℕ) → conn new j ≡ conn cur j → HasNothing now s cur j → HasNothing now s new j
+quiet-still now s cur new j same (c, at, why) = (c, at, elim why [
+    | inl free ↦ inl free
+    | inr (c', at', quiet) ↦ inr (c', same ∙ at', quiet)
+  ])
+
+each-still : (now : ℕ) (s cur new : Streams) (j : ℕ) → conn new j ≡ conn cur j → StaysOrQuiets now s cur j → StaysOrQuiets now s new j
+each-still now s cur new j same each c at = let (c', at', how) = each c at in (c', same ∙ at', how)
+
+-- A socket is in line once.
+one-place : (size : ℕ) (r : Ready) (j a b : ℕ) → Ready-is-sound size r → Waits r j a → Waits r j b → a ≡ b
+one-place size r j a b sound wa wb = elim (split) [
+    | inl lt ↦ absurd (sound.apart a b lt wb.inside (wa.here ∙ sym wb.here))
+    | inr (inl gt) ↦ absurd (sound.apart b a gt wa.inside (wb.here ∙ sym wa.here))
+    | inr (inr same) ↦ same
+  ]
+  where
+    split : (a < b) ⊎ ((b < a) ⊎ (a ≡ b))
+    split = omega
+
+last-or-not : (k n : ℕ) → k < n + 1 → (k < n) ⊎ (k ≡ n)
+last-or-not k n lt = omega
+
+zero-plus : {n : ℕ} → 0 + n ≡ n
+zero-plus = omega
+
+mod _ (now n size : ℕ) (s cur new : Streams) (sound : Ready-is-sound size s.ready) (served : Served now n s cur) (i : ℕ) (c c' : Connection)
+    (asked : Asked now cur new i c c') where
+  was : conn s i ≡ some c
+  was = sym (served.waits i 0 asked.first).1 ∙ asked.here.0
+
+  was_first : Waits s.ready i n
+  was_first = subst (Waits s.ready i) zero-plus (served.waits i 0 asked.first).0
+
+  config : config_of cur c ≡ config_of s c
+  config = config-same s cur c served.setup
+
+  both : SameSetup s new
+  both = both-setups s cur new served.setup asked.others.setup
+
+  -- Whoever isn't `i` and was asked before still has nothing.
+  went-still : (j k : ℕ) → Waits s.ready j k → k < n → HasNothing now s new j
+  went-still j k w lt = elim (same_or_not j i) [
+      | inl is ↦ absurd (omega (one-place size s.ready i k n sound (subst (λ j. Waits s.ready j k) is w) was_first, lt))
+      | inr ne ↦ quiet-still now s cur new j (asked.others.same j ne) (served.went j k w lt)
+    ]
+
+  pub served-step : ((c.is_used ≡ false) × (c' ≡ c)) ⊎ Quiets (config_of cur c) now c c'
+      → ((j k : ℕ) → Waits new.ready j k → Waits cur.ready j (k + 1)) → new.ready.count + 1 ≡ cur.ready.count
+      → Served now (n + 1) s new
+  served-step how only count = record
+    { setup = both
+    ; each = λ j. elim (same_or_not j i) [
+        | inl is ↦ λ d at. (c', ap (conn new) is ∙ asked.here.1,
+            subst (λ d. (c' ≡ d) ⊎ Quiets (config_of s d) now d c') (one-item (conn s i) c d was (ap (conn s) (sym is) ∙ at)) quiet)
+        | inr ne ↦ each-still now s cur new j (asked.others.same j ne) (served.each j)
+      ]
+    ; count = omega (count, served.count)
+    ; refusal = asked.refusal ∙ served.refusal
+    ; waits = λ j k w.
+        let (w', same) = served.waits j (k + 1) (only j k w) in
+        let ne : j ≢ i = λ is.
+            let there = one-place size s.ready i (k + 1 + n) n sound (subst (λ j. Waits s.ready j (k + 1 + n)) is w') was_first in
+            absurd (omega there) in
+        (subst (Waits s.ready j) (shift k n) w', asked.others.same j ne ∙ same)
+    ; went = λ j k w lt. elim (last-or-not k n lt) [
+        | inl low ↦ went-still j k w low
+        | inr is_n ↦
+            let first : Waits cur.ready j 0 = served.still j 0 (subst (Waits s.ready j) (is_n ∙ sym zero-plus) w) in
+            let is : j ≡ i = sym first.here ∙ asked.first.here in
+            subst (HasNothing now s new) (sym is) (c, was, elim how [
+              | inl (free, _) ↦ inl free
+              | inr q ↦ inr (c', asked.here.1, subst (λ g. Quiets g now c c') config q)
+            ])
+      ]
+    ; still = λ j k w. asked.closer j k (served.still j (k + 1) (subst (Waits s.ready j) (sym (shift k n)) w))
+    }
+    where
+      quiet : (c' ≡ c) ⊎ Quiets (config_of s c) now c c'
+      quiet = elim how [ | inl (_, same) ↦ inl same | inr q ↦ inr (subst (λ g. Quiets g now c c') config q) ]
+
+  pub served-sends : (out : List ℕ) (len : ℕ) (segment : Segment) → Goes (config_of cur c) now c c' (some segment)
+      → Packs c' segment (take len out) → ((k : ℕ) × Waits new.ready i k) → Sends now s new out len
+  served-sends out len segment goes packs again = record
+    { i = i
+    ; segment = segment
+    ; was = c
+    ; after = c'
+    ; here = (was, asked.here.1)
+    ; goes = subst (λ g. Goes g now c c' (some segment)) config goes
+    ; packet = packs
+    ; again = again
+    ; others = λ j ne. each-still now s cur new j (asked.others.same j ne) (served.each j)
+    ; closer = λ j k w ne. elim (place j k n) [
+        | inl lt ↦ inl (went-still j k w lt)
+        | inr (zero, is) ↦ absurd (ne (sym w.here ∙ ap (λ k. at_ready s.ready k) (is ∙ omega) ∙ was_first.here))
+        | inr (suc m, is) ↦ inr (m, omega is, asked.closer j m (served.still j (m + 1) (subst (Waits s.ready j) (is ∙ omega) w)))
+      ]
+    }
+
+pub served-none : (now n : ℕ) (s cur : Streams) (out : List ℕ) → Served now n s cur → n ≡ s.ready.count → Serves now s cur out none
+served-none now n s cur out served all =
+  (served.setup, served.each, omega (served.count, all), served.refusal, λ j k w. served.went j k w (omega (w.inside, all)))
+
+-- ---- A whole turn, behind the timers
+
+mod _ (now : ℕ) (s woken new : Streams) (sound : Sound woken) (wakes : Wakes now s woken) where
+  conn_is : (j : ℕ) → conn woken j ≡ conn s j
+  conn_is j = ap (λ s. conn s j) wakes.same
+
+  setup_is : SameSetup s woken
+  setup_is = record
+    { mtu = ap (λ s. s.mtu) wakes.same
+    ; configs = (ap (λ s. s.config4) wakes.same, ap (λ s. s.config6) wakes.same)
+    ; listeners = ap (λ s. s.listeners) wakes.same
+    ; count = ap (λ s. length s.connections) wakes.same
+    }
+
+  nothing : (j : ℕ) → HasNothing now woken new j → HasNothing now s new j
+  nothing j (c, at, why) = (c, sym (conn_is j) ∙ at, elim why [
+      | inl free ↦ inl free
+      | inr (c', at', quiet) ↦ inr (c', at', subst (λ g. Quiets g now c c') (config-same s woken c setup_is) quiet)
+    ])
+
+  stays : (j : ℕ) → StaysOrQuiets now woken new j → StaysOrQuiets now s new j
+  stays j each c at = let (c', at', how) = each c (conn_is j ∙ at) in (c', at', elim how [
+      | inl same ↦ inl same
+      | inr quiet ↦ inr (subst (λ g. Quiets g now c c') (config-same s woken c setup_is) quiet)
+    ])
+
+  pub after-waking : (out : List ℕ) (result : Option ℕ) → s.refusal ≡ none → Serves now woken new out result → Transmits now s new out result
+  after-waking out none calm (same, each, empty, refusal, went) =
+    ( both-setups s woken new setup_is same
+    , (λ j. stays j (each j))
+    , empty
+    , calm
+    , refusal ∙ ap (λ s. s.refusal) wakes.same ∙ calm
+    , (λ j k w. nothing j (went j k (wakes.stay j k w)))
+    , λ j c at used. elim (sound.rests j c (conn_is j ∙ at) used) [
+        | inl (k, w) ↦ inl (nothing j (went j k w))
+        | inr sleeps ↦ inr (sleeps-less woken.wake (now + 1) c.end (omega wakes.wake) sleeps)
+      ]
+    )
+  after-waking out (some len) calm (short, same, sends) =
+    ( omega (short, setup_is.mtu)
+    , both-setups s woken new setup_is same
+    , inr (calm, record
+        { i = sends.i
+        ; segment = sends.segment
+        ; was = sends.was
+        ; after = sends.after
+        ; here = (sym (conn_is sends.i) ∙ sends.here.0, sends.here.1)
+        ; goes = subst (λ g. Goes g now sends.was sends.after (some sends.segment)) (config-same s woken sends.was setup_is) sends.goes
+        ; packet = sends.packet
+        ; again = sends.again
+        ; others = λ j ne. stays j (sends.others j ne)
+        ; closer = λ j k w ne. elim (sends.closer j k (wakes.stay j k w) ne) [
+            | inl had ↦ inl (nothing j had)
+            | inr further ↦ inr further
+          ]
+        })
+    )
+
+pub not-woken : (now : ℕ) (s : Streams) → now < s.wake → Wakes now s s
+not-woken now s lt = record { same = refl; stay = λ j k w. w; wake = lt }
+
+-- ---- Each call, from what the code does
+
+pub conn-of : (s : Streams) (i : ℕ) (l : List Connection) (c : Connection) → l ≡ s.connections → get_elem? l i ≡ some c → conn s i ≡ some c
+conn-of s i l c same is = ap (λ l. get_elem? l i) (sym same) ∙ is
+
+pub small : (s : Streams) (i : ℕ) (c : Connection) → Sound s → conn s i ≡ some c → (i < 4294967296) × (i < length s.ready.is_in)
+small s i c sound here =
+  let lt = inside s.connections i c here in
+  (omega (lt, sound.ready.size), omega (lt, sound.ready.flags))
+
+iss-at : (iss : ℕ) → iss < 4294967296 → (iss + 4294967296) % 4294967296 ≡ iss
+iss-at iss lt = omega lt
+
+pub connects-well : (g : Config) (c : Connection) (iss : ℕ) (e : Endpoint) → iss < 4294967296 → IsSize (length c.outgoing)
+    → Connects g (length c.incoming) iss e → StartsWell g c e
+connects-well g c iss e lt size connects =
+  let (t, begins, _, _, _) = connects (iss + 4294967296) omega (iss-at iss lt) in
+  record { end = (t, begins.sound (length c.outgoing) size) }
+
+pub accepts-well : (g : Config) (c : Connection) (iss : ℕ) (h : Header) (e : Endpoint) → iss < 4294967296 → h.sequence < 4294967296
+    → IsSize (length c.outgoing) → Accepts g (length c.incoming) iss h (Ok e) → StartsWell g c e
+accepts-well g c iss h e lt small_seq size accepts =
+  let (_, _, _, there) = accepts (iss + 4294967296) omega (iss-at iss lt) (h.sequence + 4294967296) omega (iss-at h.sequence small_seq) in
+  let (t, begins, _, _, _) = there in
+  record { end = (t, begins.sound (length c.outgoing) size) }
+
+pub begun : (old new : Streams) (i : ℕ) (c c' : Connection) (key : Key) → Sound old → Changed old new i c c' → c.is_used ≡ false
+    → c'.is_used ≡ true → c'.is_known ≡ true → (c'.incoming ≡ c.incoming) × (c'.outgoing ≡ c.outgoing)
+    → StartsWell (config_for old c'.addresses) c c'.end → IsNamed c' → key ≡ key_of c' → Inserts old.known new.known key i true
+    → new.listening ≡ old.listening → new.wake ≡ old.wake → new.refusal ≡ old.refusal → new.last_owner ≡ none
+    → Pushes (length old.ready.is_in) old.ready new.ready i → Sound new
+begun old new i c c' key sound x free used known rings starts named key_is inserts listening wake refusal last pushed =
+  kept-by old new i c c' sound x
+    record
+      { sizes = (rw rings.0 was.sizes.0, rw rings.1 was.sizes.1)
+      ; known = λ _. used
+      ; end = λ _. rw rings.0 (rw rings.1 starts.end)
+      }
+    named
+    (knows-begun old.known new.known old.connections i c c' sound.knows x.here unknown known (subst (λ k. Inserts old.known new.known k i true) key_is inserts))
+    listening (rw (sym sound.ready.flags) pushed.sound) (λ _. inl pushed.waits)
+    (λ j ne d. λ was. elim was [
+      | inl (k, w) ↦ inl (k, pushed.stay j k w)
+      | inr sleeps ↦ inr (rw wake sleeps)
+    ])
+    (λ r is. sound.refusal r (sym refusal ∙ is))
+    (λ j is. absurd (grind_qf only (last, is)))
+  where
+    was : Connection-is-sound (config_of old c) c
+    was = sound.each i c x.here
+    -- Only a connection in use is known.
+    either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    either true = inl refl
+    either false = inr refl
+    unknown : c.is_known ≡ false
+    unknown = elim (either c.is_known) [
+        | inl is ↦ absurd (no-both c.is_used (was.known is) free)
+        | inr is ↦ is
+      ]
+
+one-more : (k : ℕ) → suc k ≡ k + 1
+one-more k = omega
+
+-- The first in line was taken out.
+pub popped-rests : (n : ℕ) (r r' : Ready) (i wake wake' : ℕ) → Pops n r r' i → wake' ≤ wake
+    → (j : ℕ) → j ≢ i → (d : Connection) → Rests r wake j d → Rests r' wake' j d
+popped-rests n r r' i wake wake' popped le j ne d (inl (zero, w)) = absurd (ne (sym w.here ∙ popped.first.here))
+popped-rests n r r' i wake wake' popped le j ne d (inl (suc k, w)) = inl (k, popped.further j k (subst (Waits r j) (one-more k) w))
+popped-rests n r r' i wake wake' popped le j ne d (inr sleeps) = inr (sleeps-less wake wake' d.end le sleeps)
+
+pub stay-behind : (n : ℕ) (r r' : Ready) (i j k : ℕ) → Pops n r r' i → Waits r j (k + 1) → Waits r' j k
+stay-behind n r r' i j k popped w = popped.further j k w
+
+pub listeners-kept : (old new : Streams) (l : ℕ) → Sound old → SameButLists old new → Keeps new.listening (length old.listeners) (listeners_of new)
+    → length new.listeners ≡ length old.listeners → Sound new
+listeners-kept old new l sound same keeps count = record
+  { mtu = rw same.mtu sound.mtu
+  ; configs = rw same.mtu (rw (same.configs.0, same.configs.1) sound.configs)
+  ; each = λ j d at. rw (ap₂ (λ a b. family a b d.addresses) same.configs.0 same.configs.1) (sound.each j d (was j d at))
+  ; named = λ j d at. sound.named j d (was j d at)
+  ; knows = rw (same.known, same.connections) sound.knows
+  ; few = rw count sound.few
+  ; listening = rw count keeps
+  ; ready = rw same.connections (rw same.ready.0 sound.ready)
+  ; rests = λ j d at used. rw same.ready.0 (rw same.ready.1 (sound.rests j d (was j d at) used))
+  ; refusal = λ r is. sound.refusal r (sym same.refusal ∙ is)
+  ; last = λ j is. rw same.known (rw same.last.0 (sound.last j (sym same.last.1 ∙ is)))
+  }
+  where
+    was : (j : ℕ) (d : Connection) → conn new j ≡ some d → conn old j ≡ some d
+    was j d at = ap (λ l. get_elem? l j) (sym same.connections) ∙ at
+
+-- One listener changes.
+pub listener-now : (old new : Streams) (l : ℕ) (x : Listener) → l < length old.listeners → new.listeners ≡ set old.listeners l x
+    → listeners_of new l ≡ record { local = x.local; port = x.port }
+listener-now old new l x lt is =
+  ap (λ y. binding_of y) (ap (λ ls. get_or ls l no_listener) is ∙ get_or-set_same old.listeners l x no_listener lt)
+
+pub listener-other : (old new : Streams) (l : ℕ) (x : Listener) → new.listeners ≡ set old.listeners l x → (j : ℕ) → j ≢ l
+    → listeners_of new j ≡ listeners_of old j
+listener-other old new l x is j ne =
+  ap (λ y. binding_of y) (ap (λ ls. get_or ls j no_listener) is ∙ get_or-set-ne old.listeners l j x no_listener (λ same. ne (sym same)))
+
+-- ---- Putting all who are due in line
+
+pub record Waking (now i : ℕ) (s : Streams) (ready : Ready) (wake : ℕ) : Type 0 where
+  pub flags : length ready.is_in ≡ length s.connections
+  pub sound : Ready-is-sound (length s.connections) ready
+  pub stay : (j k : ℕ) → Waits s.ready j k → Waits ready j k
+  pub later : now < wake
+  pub done : (j : ℕ) (c : Connection) → j < i → conn s j ≡ some c → c.is_used ≡ true → Rests ready wake j c
+
+pub waking-zero : (now : ℕ) (s : Streams) (wake : ℕ) → Sound s → now < wake → Waking now 0 s s.ready wake
+waking-zero now s wake sound lt = record
+  { flags = sound.ready.flags; sound = sound.ready; stay = λ j k w. w; later = lt; done = λ j c low at used. absurd (omega low) }
+
+pub waking-step : (now i : ℕ) (s : Streams) (r r' : Ready) (wake wake' : ℕ) → Waking now i s r wake
+    → Ready-is-sound (length s.connections) r' → ((j k : ℕ) → Waits r j k → Waits r' j k) → wake' ≤ wake → now < wake'
+    → ((c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests r' wake' i c) → Waking now (i + 1) s r' wake'
+waking-step now i s r r' wake wake' w sound stay le lt here = record
+  { flags = sound.flags
+  ; sound = sound
+  ; stay = λ j k was. stay j k (w.stay j k was)
+  ; later = lt
+  ; done = λ j c low at used. elim (last-or-not j i low) [
+      | inl less ↦ elim (w.done j c less at used) [
+          | inl (k, waits) ↦ inl (k, stay j k waits)
+          | inr sleeps ↦ inr (sleeps-less wake wake' c.end le sleeps)
+        ]
+      | inr is ↦ rw is (here c (ap (conn s) (sym is) ∙ at) used)
+    ]
+  }
+
+pub sleeps-until : (e : Endpoint) (at wake : ℕ) → (e.connection.state ≢ Closed → IsNext e.timer at) → wake ≤ at → Sleeps wake e
+sleeps-until e at wake next le alive = let n = next alive in (omega (n.first.0, le), omega (n.first.1, le), omega (n.first.2, le))
+
+-- ---- The segment that `next` gave
+
+pub sent-text : (g : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (s : Segment) (t t' : Tcb)
+    → Nexts g incoming outgoing e e' (some s) t t' → 0 < s.count → s.offset + s.count ≤ e'.send.len
+sent-text g incoming outgoing e e' s t t' next positive = from next.what
+  where
+    from : Tells e e' t' s → s.offset + s.count ≤ e'.send.len
+    from (resets r) = absurd (omega (positive, r.empty.0))
+    from (opens o) = absurd (omega (positive, o.syn.3))
+    from (says w) = omega (w.here, next.sound.send.sent)
+
+pub fits-mtu : (s : Streams) (c : Connection) (x : Segment) → Sound s
+    → header_len x + x.count ≤ max (20 + (config_of s c).mss) 40 → packet_len c.addresses x ≤ s.mtu
+fits-mtu s c x sound le = by c.addresses le
+  where
+    by : (a : Addresses) → header_len x + x.count ≤ max (20 + (config_for s a).mss) 40 → packet_len a x ≤ s.mtu
+    by (V4 a b) le = omega (le, sound.configs.0.fits)
+    by (V6 a b) le = omega (le, sound.configs.1.fits)
+
+pub forgotten-sound : (g : Config) (c : Connection) → Connection-is-sound g c → Connection-is-sound g (forgotten c)
+forgotten-sound g c sound = record { sizes = sound.sizes; known = λ is. absurd (no-both false is refl); end = sound.end }
+
+pub again-rests : (r r' : Ready) (wake j : ℕ) (d : Connection) → ((j k : ℕ) → Waits r j k → Waits r' j k) → Rests r wake j d → Rests r' wake j d
+again-rests r r' wake j d stay (inl (k, w)) = inl (k, stay j k w)
+again-rests r r' wake j d stay (inr sleeps) = inr sleeps
+
+-- ---- What the finds say
+
+pub found : (t : Table) (key : Key) (o : Option ℕ) → Finds t key o → elim o [ some _ ↦ true | none ↦ false ] ≡ true → (v : ℕ) × Has t key v
+found t key none finds is = absurd (no-both false is refl)
+found t key (some v) finds is = (v, finds)
+
+pub is-nobody : (o : Option ℕ) → elim o [ some _ ↦ false | none ↦ true ] ≡ true → o ≡ none
+is-nobody none is = refl
+is-nobody (some v) is = absurd (no-both false is refl)
+
+pub is-owner : (o : Option ℕ) → elim o [ some _ ↦ false | none ↦ true ] ≡ false → (l : ℕ) × (o ≡ some l)
+is-owner none is = absurd (no-both true refl is)
+is-owner (some v) is = (v, refl)
+
+pub nothing-new : (s : Streams) → SameSetup s s
+nothing-new s = record { mtu = refl; configs = (refl, refl); listeners = refl; count = refl }
+
+pub refusing-setup : (s : Streams) (r : Option Refusal) → SameSetup s (refusing s r)
+refusing-setup s r = record { mtu = refl; configs = (refl, refl); listeners = refl; count = refl }
+
+pub begun-by : (old new : Streams) (i : ℕ) (a : Addresses) (p rp : ℕ) (end : Endpoint) (c : Connection) (Starts : ℕ → Endpoint → Type 0)
+    → conn old i ≡ some c → Begun old new i a p rp (λ _ e. e ≡ end) → Starts (length c.incoming) end → Begun old new i a p rp Starts
+begun-by old new i a p rp end c Starts here b starts = record
+  { was = b.was
+  ; now = b.now
+  ; free = b.free
+  ; here = b.here
+  ; owner = b.owner
+  ; starts = rw b.starts (subst (λ c. Starts (length c.incoming) end) (one-item (conn old i) c b.was here b.free.0) starts)
+  ; others = b.others
+  }
+
+listens : (old mid : Streams) (a : Addresses) (p : ℕ) (o : Option ℕ) → SameSetup old mid → ListensTo mid a p o → ListensTo old a p o
+listens old mid a p o same l = subst (λ ls. Owns (length ls) (listener_at ls) (destination a) p o) same.listeners l
+
+pub unknown-is : (old mid new : Streams) (now random : ℕ) (a : Addresses) (h : Header) (bytes : List ℕ) (len : ℕ) (e : Event)
+    → SameButLast old mid → decode a bytes ≡ some h → Nobody old a h.source_port h.destination_port → len ≡ length bytes - h.header_len
+    → Unknown mid new random a h len e → Arrived old new now random a bytes e
+unknown-is old mid new now random a h bytes len Broken same reads none_for len_is there = absurd there
+unknown-is old mid new now random a h bytes len (Was_changed i) same reads none_for len_is there = absurd there
+unknown-is old mid new now random a h bytes len (Began i) same reads none_for len_is (l, listening, b) =
+  (h, reads, none_for, l, listens old mid a h.destination_port (some l) same.setup listening, record
+    { was = b.was
+    ; now = b.now
+    ; free = (ap (λ l. get_elem? l i) (sym same.connections) ∙ b.free.0, b.free.1)
+    ; here = b.here
+    ; owner = b.owner
+    ; starts = subst (λ g. Accepts g (length b.was.incoming) (iss_of random) h (Ok b.now.end)) (ap₂ (λ x y. family x y a) same.setup.configs.0 same.setup.configs.1) b.starts
+    ; others = record
+        { setup = both-setups old mid new same.setup b.others.setup
+        ; same = λ j ne. b.others.same j ne ∙ ap (λ l. get_elem? l j) same.connections
+        }
+    })
+unknown-is old mid new now random a h bytes len Unowned same reads none_for len_is r =
+  (h, reads, none_for, record
+    { setup = both-setups old mid new same.setup r.setup
+    ; connections = r.connections ∙ same.connections
+    ; refusal = elim r.refusal [
+        | inl (why, is) ↦ inl (elim why [
+              | inl acks ↦ inl acks
+              | inr nobody_listens ↦ inr (listens old mid a h.destination_port none same.setup nobody_listens)
+            ],
+            is ∙ ap₂ (λ n r. refused a h (reply_to h n) r) len_is same.refusal)
+        | inr (no_ack, l, listening, s, is) ↦ inr (no_ack, l, listens old mid a h.destination_port (some l) same.setup listening, s,
+            is ∙ ap (refused a h s) same.refusal)
+      ]
+    })
+unknown-is old mid new now random a h bytes len Full same reads none_for len_is (no_ack, setup, connections) =
+  (h, reads, none_for, no_ack, both-setups old mid new same.setup setup, connections ∙ same.connections)
+
+pub count-few : (n : ℕ) (r : Ready) → Ready-is-sound n r → r.count ≤ 1073741824
+count-few n r sound = omega (sound.count, trues-le r.is_in, sound.flags, sound.size)

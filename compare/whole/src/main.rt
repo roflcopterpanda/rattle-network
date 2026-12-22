@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: MIT
+
+//! Times whole stacks like `compare/stack`, whose `ours` this is, but inside a program with a verdict.
+//!
+//! Two hosts pass IP packets to each other in memory. The arguments are what to time (`bulk`, `tcp`, `udp` or `rate`),
+//! the IP version, the MTU, each buffer's bytes, the bytes a message and the number of sockets. It prints thousandths of
+//! Gbit/s, ns a round trip, ns a round trip and millions of datagrams a second.
+
+#![targets("x86_64-linux")]
+
+use net::interface::Interface;
+use net::key::Seed;
+use net::setup::{Sizes, interface};
+use std::hint::black_box;
+use std::time::Instant;
+use tcp::endpoint::Config;
+use tcp::timer::Settings;
+use wire::pseudo::Address;
+
+ghost { from native.List use length };
+ghost { use Rattle.net.specs.Interface as spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+
+const SLOTS: usize = 256;
+const LATEST: u64 = 1 << 62;
+
+/// Packets on their way in one direction.
+#[derive(Drop)]
+struct Wire {
+    packets: Vec<Vec<u8>>,
+    lens: Vec<usize>,
+    first: usize,
+    count: usize,
+}
+
+impl Wire {
+    fn new(mtu: usize) -> Wire {
+        let mut packets = Vec::new();
+        for _ in 0..SLOTS {
+            packets.push(vec![0; mtu]);
+        }
+        Wire { packets, lens: vec![0; SLOTS], first: 0, count: 0 }
+    }
+}
+
+/// Takes all that has come, and sends what there is to send.
+#[unconfined]
+#[inline(always)]
+fn poll(it: &mut Interface, now: u64, from: &mut Wire, to: &mut Wire)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if now >= LATEST {
+        return;
+    }
+    while from.count != 0 {
+        if let Some(packet) = from.packets.get(from.first) && let Some(len) = from.lens.get(from.first) && let Some(packet) = packet.get(..*len) {
+            black_box(it.receive(now, 654321, packet));
+        }
+        from.first = (from.first % SLOTS + 1) % SLOTS;
+        from.count -= 1;
+    }
+    while to.count < SLOTS {
+        let slot = (to.first % SLOTS + to.count) % SLOTS;
+        let (Some(packet), Some(place)) = (to.packets.get_mut(slot), to.lens.get_mut(slot)) else {
+            return;
+        };
+        if packet.len() < it.mtu {
+            return;
+        }
+        let Some(len) = it.transmit(now, packet) else {
+            return;
+        };
+        *place = len;
+        to.count += 1;
+    }
+}
+
+#[derive(Drop)]
+struct World {
+    client: Interface,
+    server: Interface,
+    out: Wire,
+    back: Wire,
+    now: u64,
+}
+
+fn last(n: u8) -> [u8; 16] {
+    [253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n]
+}
+
+fn own(is_v6: bool, is_server: bool) -> Address {
+    if is_v6 {
+        Address::V6(last(if is_server { 2 } else { 1 }))
+    } else {
+        Address::V4(if is_server { 167772162 } else { 167772161 })
+    }
+}
+
+fn seed(n: u64) -> Seed {
+    Seed {
+        words: [n ^ 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb, 0xd6e8feb86659fd93, 0xa0761d6478bd642f, 0xe7037ed1a0b428db],
+        last: 0x8ebc6af09c88c6e3589965cc75374cc3,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Case {
+    is_v6: bool,
+    mtu: usize,
+    buffer: usize,
+    len: usize,
+    count: usize,
+}
+
+fn config(mss: u16) -> Config
+    requires { (13 ≤ mss) × (mss ≤ 65495) }
+    ensures { endpoint_spec.IsConfig result × (result.mss ≡ mss) }
+{
+    let timers = Settings { min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout: None, keep_alive: None };
+    Config { timers, mss, usual_mss: 536, timestamps: false, is_congestion_on: false, nagle: false }
+}
+
+fn host(case: &Case, is_server: bool, sockets: usize, connections: usize) -> Interface
+    requires mtu { (1280 ≤ case.now.mtu) × (case.now.mtu ≤ 65535) }
+    requires buffer { (0 < case.now.buffer) × (case.now.buffer ≤ 1073741824) }
+    requires count { (sockets ≤ 65536) × (connections ≤ 65536) }
+    ensures { spec.Sound result }
+{
+    let config4 = config((case.mtu - 40) as u16);
+    let config6 = config((case.mtu - 60) as u16);
+    let (own4, own6) = match own(case.is_v6, is_server) {
+        Address::V4(own) => (Some(own), None),
+        Address::V6(own) => (None, Some(own)),
+    };
+    let sizes = Sizes { sockets, datagrams: 256, datagram_bytes: case.buffer, connections, stream_bytes: case.buffer, listeners: 1 };
+    interface(case.mtu, own4, own6, config4, config6, [seed(1), seed(2), seed(3)], &sizes)
+}
+
+impl World {
+    #[unconfined]
+    fn new(case: &Case, sockets: usize, connections: usize) -> World
+        requires mtu { (1280 ≤ case.now.mtu) × (case.now.mtu ≤ 65535) }
+        requires buffer { (0 < case.now.buffer) × (case.now.buffer ≤ 1073741824) }
+        requires count { (sockets ≤ 65536) × (connections ≤ 65536) }
+        ensures { spec.Sound result.client × spec.Sound result.server }
+    {
+        let mut world = World {
+            client: host(case, false, sockets, connections),
+            server: host(case, true, sockets, connections),
+            out: Wire::new(case.mtu),
+            back: Wire::new(case.mtu),
+            now: 0,
+        };
+        for i in 0..sockets {
+            world.bind(i);
+        }
+        if connections != 0 {
+            world.open(case.is_v6, connections);
+        }
+        world
+    }
+
+    #[unconfined]
+    fn bind(&mut self, i: usize)
+        requires { spec.Sound self.old.client × spec.Sound self.old.server }
+        ensures { spec.Sound self.new.client × spec.Sound self.new.server }
+    {
+        let port = 1000 + (i % 60000) as u16;
+        if i < self.client.datagrams.sockets.len() {
+            black_box(self.client.datagrams.bind(i, None, port).is_ok());
+        }
+        if i < self.server.datagrams.sockets.len() {
+            black_box(self.server.datagrams.bind(i, None, port).is_ok());
+        }
+    }
+
+    #[unconfined]
+    fn open(&mut self, is_v6: bool, connections: usize)
+        requires { spec.Sound self.old.client × spec.Sound self.old.server }
+        ensures { spec.Sound self.new.client × spec.Sound self.new.server }
+    {
+        if self.server.streams.listeners.len() != 0 {
+            black_box(self.server.streams.listen(0, None, 80).is_ok());
+        }
+        for i in 0..connections {
+            black_box(self.client.connect(0, &own(is_v6, true), 50000 + (i % 10000) as u16, 80, 123456).is_ok());
+            for _ in 0..4 {
+                self.poll(false);
+                self.poll(true);
+            }
+        }
+    }
+
+    #[unconfined]
+    #[inline(always)]
+    fn poll(&mut self, is_server: bool)
+        requires { spec.Sound self.old.client × spec.Sound self.old.server }
+        ensures { spec.Sound self.new.client × spec.Sound self.new.server }
+    {
+        self.now = self.now.wrapping_add(1);
+        if is_server {
+            poll(&mut self.server, self.now, &mut self.out, &mut self.back);
+        } else {
+            poll(&mut self.client, self.now, &mut self.back, &mut self.out);
+        }
+    }
+
+    #[inline(always)]
+    fn host(&mut self, is_server: bool) -> &mut Interface
+        requires { spec.Sound self.old.client × spec.Sound self.old.server }
+        ensures sound { spec.Sound result.old }
+        ensures rest { spec.Sound result.new → spec.Sound self.new.client × spec.Sound self.new.server }
+    {
+        if is_server { &mut self.server } else { &mut self.client }
+    }
+}
+
+#[inline(always)]
+fn write(it: &mut Interface, i: usize, text: &[u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.streams.connections.get(i) && connection.is_used { it.streams.write(i, text) } else { 0 }
+}
+
+#[inline(always)]
+fn read(it: &mut Interface, i: usize, out: &mut [u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.streams.connections.get(i) && connection.is_used { it.streams.read(i, out) } else { 0 }
+}
+
+/// Sends to the other host's socket with the same index.
+#[inline(always)]
+fn send(it: &mut Interface, i: usize, is_server: bool, text: &[u8]) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let to = own(it.own6.is_some(), !is_server);
+    i < it.datagrams.sockets.len() && it.send(i, &to, 1000 + (i % 60000) as u16, text).is_ok()
+}
+
+/// Copies the next datagram to `out`, and gives its length.
+#[inline(always)]
+fn take(it: &mut Interface, i: usize, out: &mut [u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if i < it.datagrams.sockets.len() && let Some((_, text)) = it.datagrams.receive(i) && let Some(out) = out.get_mut(..text.len()) {
+        out.copy_from_slice(text);
+        text.len()
+    } else {
+        0
+    }
+}
+
+#[unconfined]
+fn since(start: Instant) -> u64
+    ensures { 0 < result }
+{
+    ((start.elapsed().as_nanos() % (1 << 62)) as u64).max(1)
+}
+
+/// Bits a nanosecond from one application's buffers to the other's.
+#[unconfined]
+fn bulk(world: &mut World, case: &Case, total: usize) -> u64
+    requires { spec.Sound world.old.client × spec.Sound world.old.server }
+    ensures { spec.Sound world.new.client × spec.Sound world.new.server }
+{
+    let mut data: Vec<u8> = vec![0; case.buffer];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    let mut into: Vec<u8> = vec![0; case.buffer];
+    let mut got: usize = 0;
+    let mut idle: usize = 0;
+    let start = Instant::now();
+    while got < total {
+        for i in 0..case.count {
+            write(&mut world.client, i, &data);
+        }
+        world.poll(false);
+        world.poll(true);
+        let before = got;
+        for i in 0..case.count {
+            got = got.saturating_add(read(&mut world.server, i, &mut into));
+        }
+        black_box(&into);
+        world.poll(true);
+        idle = if got == before { idle.saturating_add(1) } else { 0 };
+        if idle > 100 {
+            println!("stuck");
+            return 0;
+        }
+    }
+    (got as u64).saturating_mul(8000) / since(start)
+}
+
+#[unconfined]
+#[inline(always)]
+fn trip(world: &mut World, is_udp: bool, i: usize, bytes: &mut [u8]) -> bool
+    requires { spec.Sound world.old.client × spec.Sound world.old.server }
+    ensures { spec.Sound world.new.client × spec.Sound world.new.server }
+{
+    let mut is_right = true;
+    for is_server in [false, true] {
+        let host = world.host(is_server);
+        if is_udp { send(host, i, is_server, bytes); } else { write(host, i, bytes); }
+        world.poll(is_server);
+        world.poll(!is_server);
+        let host = world.host(!is_server);
+        let count = if is_udp { take(host, i, bytes) } else { read(host, i, bytes) };
+        is_right = is_right && count == bytes.len();
+    }
+    is_right
+}
+
+/// Thousandths of a nanosecond for a round trip, whose sockets take turns.
+#[unconfined]
+fn trips(world: &mut World, case: &Case, is_udp: bool) -> u64
+    requires sound { spec.Sound world.old.client × spec.Sound world.old.server }
+    requires some { 0 < case.now.count }
+    ensures { spec.Sound world.new.client × spec.Sound world.new.server }
+{
+    let mut bytes: Vec<u8> = vec![7; case.len];
+    let mut best: u64 = u64::MAX;
+    for _ in 0..12 {
+        let start = Instant::now();
+        for n in 0..10_000usize {
+            if !trip(world, is_udp, n % case.count, &mut bytes) {
+                println!("lost");
+                return 0;
+            }
+        }
+        best = best.min(since(start));
+    }
+    best / 10
+}
+
+/// Thousands of datagrams a second, in batches of 64 from each socket in turn.
+#[unconfined]
+fn rate(world: &mut World, case: &Case) -> u64
+    requires sound { spec.Sound world.old.client × spec.Sound world.old.server }
+    requires some { 0 < case.now.count }
+    ensures { spec.Sound world.new.client × spec.Sound world.new.server }
+{
+    let mut bytes: Vec<u8> = vec![7; case.len];
+    let mut best: u64 = u64::MAX;
+    for _ in 0..8 {
+        let start = Instant::now();
+        for n in 0..5_000usize {
+            let i = n % case.count;
+            for _ in 0..64 {
+                send(&mut world.client, i, false, &bytes);
+            }
+            world.poll(false);
+            world.poll(true);
+            for _ in 0..64 {
+                if take(&mut world.server, i, &mut bytes) != case.len {
+                    println!("lost");
+                    return 0;
+                }
+            }
+        }
+        best = best.min(since(start));
+    }
+    320_000_000_000 / best.max(1)
+}
+
+#[unconfined]
+fn number(at: usize) -> usize {
+    match std::env::args().nth(at) {
+        Some(text) => text.parse::<usize>().unwrap_or(0),
+        None => 0,
+    }
+}
+
+#[unconfined]
+fn main() {
+    let kind = std::env::args().nth(1).unwrap_or(String::new());
+    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6) };
+    if case.mtu < 1280 || case.mtu > 65535 || case.buffer == 0 || case.buffer > 1073741824 || case.count == 0 || case.count > 1000 {
+        println!("usage: whole (bulk | tcp | udp | rate) (4 | 6) MTU BUFFER LENGTH SOCKETS");
+        return;
+    }
+    let is_udp = kind == "udp" || kind == "rate";
+    let mut world = if is_udp { World::new(&case, case.count, 0) } else { World::new(&case, 0, case.count) };
+    let result = if kind == "bulk" {
+        bulk(&mut world, &case, 50_000_000);
+        bulk(&mut world, &case, 200_000_000)
+    } else if kind == "rate" {
+        rate(&mut world, &case)
+    } else {
+        trips(&mut world, &case, is_udp)
+    };
+    println!("{result}");
+}

@@ -1,0 +1,57 @@
+-- SPDX-License-Identifier: MIT
+
+-- The sockets that wait for their turn to send. Each is in the line at most once.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.net.types use ready-Ready as Ready
+from Rattle.udp.specs.Queue use wrap
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The socket that `k` others are before.
+abbrev pub at : Ready → ℕ → ℕ
+at r k = get_or r.line (wrap (length r.line) (r.first + k)) 0
+
+abbrev pub one_if : Bool → ℕ
+one_if true = 1
+one_if false = 0
+
+abbrev pub trues : List Bool → ℕ
+trues [] = 0
+trues (b ∷ l) = one_if b + trues l
+
+-- It is in the line, behind `k` others.
+pub record Waits (r : Ready) (socket k : ℕ) : Type 0 where
+  pub inside : k < r.count
+  pub here : at r k ≡ socket
+
+pub record Sound (sockets : ℕ) (r : Ready) : Type 0 where
+  pub size : sockets ≤ 1073741824
+  pub flags : length r.is_in ≡ sockets
+  pub line : length r.line ≡ sockets
+  pub first : 0 < sockets → r.first < sockets
+  pub count : r.count ≡ trues r.is_in
+  pub inside : (k : ℕ) → k < r.count → at r k < sockets
+  pub flagged : (k : ℕ) → k < r.count → get_or r.is_in (at r k) false ≡ true
+  pub apart : (j k : ℕ) → j < k → k < r.count → at r j ≢ at r k
+  pub every : (socket : ℕ) → get_or r.is_in socket false ≡ true → (k : ℕ) × Waits r socket k
+
+-- The others keep their places, and the socket has one: its own from before, or the last.
+pub record Pushes (sockets : ℕ) (old new : Ready) (socket : ℕ) : Type 0 where
+  pub sound : Sound sockets new
+  pub stay : (other k : ℕ) → Waits old other k → Waits new other k
+  pub waits : (k : ℕ) × Waits new socket k
+  pub only : (other k : ℕ) → Waits new other k → Waits old other k ⊎ ((other ≡ socket) × (k ≡ old.count))
+  pub count : new.count ≤ old.count + 1
+
+-- All others are one place further.
+pub record Pops (sockets : ℕ) (old new : Ready) (socket : ℕ) : Type 0 where
+  pub sound : Sound sockets new
+  pub first : Waits old socket 0
+  pub inside : socket < sockets
+  pub count : new.count + 1 ≡ old.count
+  pub further : (other k : ℕ) → Waits old other (k + 1) → Waits new other k
+  pub only : (other k : ℕ) → Waits new other k → Waits old other (k + 1)
