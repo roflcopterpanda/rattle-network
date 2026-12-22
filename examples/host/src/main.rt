@@ -266,12 +266,12 @@ fn take(it: &mut Station, i: usize) -> Option<Vec<u8>>
 
 // ---- Setup
 
-fn config(mss: u16) -> Config
+fn config(mss: u16, usual_mss: u16) -> Config
     requires { (13 ≤ mss) × (mss ≤ 65495) }
     ensures { endpoint_spec.IsConfig result × (result.mss ≡ mss) }
 {
     let timers = Settings { min_timeout: 200_000, ack_delay: 40_000, time_wait: 1_000_000, user_timeout: Some(60_000_000), keep_alive: None };
-    Config { timers, mss, usual_mss: 536, timestamps: true, is_congestion_on: true, nagle: true }
+    Config { timers, mss, usual_mss, timestamps: true, is_congestion_on: true, nagle: true }
 }
 
 #[unconfined]
@@ -324,7 +324,7 @@ fn start(routes: Routes, mac: [u8; 6], seeds: [Seed; 3]) -> Station
     let sizes = Sizes {
         sockets: 2, datagrams: 256, datagram_bytes: 1 << 20, connections: CONNECTIONS, stream_bytes: BUFFER, listeners: 4,
     };
-    let ip = interface(MTU, routes, config(1460), config(1440), seeds, &sizes);
+    let ip = interface(MTU, routes, config(1460, 536), config(1440, 1220), seeds, &sizes);
     station(ip, mac, &LinkSizes { neighbors: 64, waiting: 16, messages: 64, message_bytes: 1 << 17 })
 }
 

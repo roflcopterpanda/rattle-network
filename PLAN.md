@@ -208,6 +208,7 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
   the flight once more from SND.UNA, as cwnd allows, and what the peer acknowledges meanwhile is skipped.
 - A window of 0 is probed on the persist timer also while something is in flight.
 - The user timeout counts from the peer's last progress, or its last answer to a probe. An idle connection has none.
+- A handshake ends after 180 s, or after the user timeout if that is longer (RFC 9293, 3.8.3 wants at least 180 s for a SYN).
 - Limited transmit (RFC 3042), SACK and undoing a spurious timeout are still missing.
 
 **Where `endpoint` had to choose.**
@@ -217,6 +218,8 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - A segment without the agreed timestamps is dropped, but for a RST. An old one gets an ACK, at most one a second.
 - TS.Recent also comes from a segment that ends at Last.ACK.sent, so that a segment sent again has its time echoed.
 - What waits behind a gap is forgotten when a FIN arrives, since nothing can come after that.
+- A sender waits at most 200 ms for a window that is large enough (3.8.6.2.1's override timeout), and then sends what fits.
+- Once a peer's timestamps are agreed on, only a segment that is acceptable moves TS.Recent.
 - A fast retransmit stays inside the peer's window, which smoltcp's doesn't.
 
 **The goal** is smoltcp's bandwidth, round-trip time and packet rate in `compare/stack`, or better. So the data path
@@ -231,8 +234,8 @@ copies a byte at most twice from application to application on each side, and al
 room, and nothing is allocated after that.
 
 **What is accepted.** A packet has to be whole, with a right IPv4 header checksum, a total length that fits (bytes after
-it are ignored, as Ethernet pads short frames), and our own address as its destination. Its source has to be a unicast
-address. Fragments are dropped until M4b, and so are broadcast and multicast until M8. An IPv6 extension header is a
+it are ignored, as Ethernet pads short frames), and our own address as its destination. The source
+of TCP and UDP has to be another host's: unicast, and neither ours nor a net's broadcast address. Fragments are dropped until M4b, and so are broadcast and multicast until M8. An IPv6 extension header is a
 protocol that nobody here speaks. `receive` says what came of it:
 
 | `Received` | Meaning | For whom it is there |
@@ -248,7 +251,9 @@ protocol that nobody here speaks. `receive` says what came of it:
 the listeners and one the UDP sockets, both by local address and port or by port alone. The local address goes first.
 The proof says that the most specific owner is found, and that nobody is only if there is none. The hash is a sum of
 products with secret words from the caller, so a peer can't aim at one slot. That isn't proved, nor is the time that a
-search takes: tables from `setup.rt` are at most half full, and the last result is kept, which most packets hit.
+search takes: tables from `setup.rt` are at most half full, and the last result is kept, which most packets hit. Proved
+is that a removal leaves no trace, so a table is as fast after a million connections as after the first ones: a search ends
+at the first empty slot, and `remove` moves back what would be cut off.
 
 **Turns.** Whoever may have something to send is in a line (`ready.rt`), once. `transmit` asks the first and puts it at
 the end again if it sent. UDP and TCP have a line each and take turns. Proved: everybody in a line is asked after at
@@ -265,9 +270,39 @@ the application can write and read in place.
 - There are no connected UDP sockets. A socket gets what comes to its port, or to its port at one address.
 - UDP over IPv6 without a checksum is refused (RFC 8200, 8.1), which smoltcp accepts. Over IPv4 it is accepted.
 - Closing a UDP socket drops what it received, and still sends what it had accepted.
-- Connections come from a fixed pool. A SYN is dropped if none is free, as the peer tries again. An ACK still gets its RST.
-- One RST waits at most, and a newer one replaces it.
+- Connections come from a fixed pool. A listener's connection is the application's once it is established. Until then a new
+  SYN can take the place of the one that began first, if no other is free (RFC 4987, 3.4). So a flood of SYNs can delay
+  others, but not lock them out, if a real peer answers before as many new SYNs come as there are places. If all are
+  established, a SYN is dropped, as the peer tries again.
+- `close` is half a close, without a limit, as the peer may send on (RFC 9293, 3.6). `release` is for an application that is
+  done: it closes too, and aborts after a time that the caller gives (`PATIENCE` is a minute), whatever the peer does.
+- `ended` tells the application once of each connection that is over, and why. Its place stays taken until `release`.
+- One RST waits at most, and a newer one replaces it. After it a connection has its turn, so strangers get at most every
+  other packet.
 - Free ports come from 49152 to 65535, by RFC 6056's algorithm 1. One is found if there is any.
+
+**What the caller has to do.**
+- Give `random` and the seeds from a good source. Initial sequence numbers, ports and the tables' hash rest on them.
+- Set `usual_mss` to 536 for IPv4 and to 1220 for IPv6 (RFC 9293, 3.7.1), and `mss` to what fits its MTU.
+- Set the user timeout. `Settings::usual` has 15 minutes. With `None` a silent peer keeps a connection for good, unless it
+  is released. An idle one has no limit in any case, unless keep-alive is on, which is off by default (MUST-25).
+- Call `transmit` until it gives nothing, and again at `deadline`.
+- `release` every connection that it connected, or that a listener got and that was established.
+
+**Where we deviate from RFC 9293**, or leave something to the caller:
+
+| Requirement | What we do | Why |
+|---|---|---|
+| MUST-8, clock-driven ISN | The caller gives 32 random bits | A place is used again after TIME-WAIT, so an old segment meets a new connection only by a random hit. RFC 6528's clock and hash would need a keyed hash in the proof |
+| MUST-21 and MUST-24, the user timeout and keep-alive for each connection | One setting of each for each IP version, in the configuration | Nothing here needs it yet. A connection would keep its own `Settings` |
+| MUST-20 (b) and SHLD-9, notices at R1 | None | IP has no use for the advice, as routes are fixed. The application hears only of the end, by `ended` |
+| SHLD-10, SHLD-11, R1 and R2 | R2 is the user timeout: 15 minutes as usual, and a caller can set less than 100 s | Tests need short ones |
+| SHLD-1, ISN by a keyed hash | See MUST-8 | |
+| MUST-48, MUST-49, SHLD-22, DiffServ and TTL | Always 0 and 64 | Nothing here needs it yet. 64 is IANA's recommended default |
+| MUST-51 to MUST-53, source routes | Not supported, and IPv4 options are skipped | RFC 7126 has routers drop them, and Linux ignores them by default |
+| RFC 5961, limit on challenge ACKs | One a second for each connection, and old timestamps share it | It is stricter than its 10 in 5 s. A peer in need of an ACK sends again |
+| RFC 9293, 3.10.7.4 | A segment in the window that needs a RST or an ACK can replace a SYN-ACK that waits for its turn | The peer sends its SYN again, or our timer the SYN-ACK |
+| SYN cookies (RFC 4987, 3.6) | None. The oldest half-open connection makes room | Cookies lose window scaling and timestamps, or need a keyed hash of a clock. They are the next step if floods are larger than the pool: `accept` would then run on the ACK |
 
 **What attaches where.** The link layer goes between the driver and `receive`/`transmit`: it needs the next hop of what
 `transmit` wrote, and routes and the ARP cache decide that. A packet whose next hop isn't known yet should wait there
