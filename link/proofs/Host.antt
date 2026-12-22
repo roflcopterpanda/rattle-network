@@ -1,0 +1,75 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Host ⦃this_target : ThisTarget⦄ where
+
+from Rattle.link.crate.needs use
+    host-impl-Host-receive-returns-clause-done-goal, host-impl-Host-refuse-returns-clause-done-goal,
+    host-impl-Host-transmit-returns-clause-done-goal, host-impl-Host-transmit-returns-then-not-is_empty-clause-done-goal
+from Rattle.link.specs.Host use Hears
+from Rattle.link.specs.Lemmas.Host use control-sends, other
+from Rattle.link.types use host-Host as HostOf
+from Rattle.net.specs.Interface use Receives as Interface-receives
+from Rattle.net.specs.Interface use Transmits as Interface-transmits
+from Rattle.net.types.interface-Received use Other, Udp
+from Rattle.wire.specs.Lemmas.Ipv6 use take-front
+from Prim.Native.Nat use ◌≤◌
+from RattleGenerated.Prelude use inl, inr
+from native.List use drop, length, length-take_of_le, take
+from std.List use ◌++◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub host-impl-Host-refuse-returns-clause-done {𝓁} : host-impl-Host-refuse-returns-clause-done-goal {𝓁}
+host-impl-Host-refuse-returns-clause-done known =
+  let o = known.in-Some.field-0 in
+  let push = known.push.ensures.done in
+  (ap (λ h. h.ip) known.end-self, inr (o, known.borrow-may_fail.new, known.push.result, record {
+    opens = sym known.open-it.ensures.value ∙ known.in-Some.is;
+    ours = known.is_ours.ensures.value.0 known.if-not-is_ours.is;
+    from = sym known.may_answer.ensures.value ∙ known.if-not-may_answer.is;
+    allowed = rw (sym known.if-not-may_fail.is) known.may_fail.ensures.done;
+    quotes = grind_qf;
+  }))
+
+pub host-impl-Host-receive-returns-clause-done {𝓁} : host-impl-Host-receive-returns-clause-done-goal {𝓁}
+host-impl-Host-receive-returns-clause-done known =
+  let h = known.args.self.old in
+  let ip = known.borrow-receive.new in
+  let now = known.args.now in
+  let random = known.args.random in
+  let bytes = known.args.bytes.now in
+  let what = known.receive-what.result in
+  let between : HostOf = record { ip = ip; control = h.control; is_control_next = h.is_control_next } in
+  let says = known.receive-what.ensures.done in
+  elim known.after-match-what.branch [
+    | inl way ↦
+        let is = subst (Interface-receives h.ip ip now random bytes) way.in-Other.is says in
+        let same : ip ≡ h.ip = is.4 in
+        rw way.value-is (other h known.args.self.new now random bytes way.message.result
+          (subst (λ i. Interface-receives h.ip i now random bytes Other) same is)
+          (subst (λ m. Hears m known.args.self.new bytes way.message.result)
+            (ap (λ i. record { ip = i; control = h.control; is_control_next = h.is_control_next }) same) way.message.ensures.done))
+    | inr (inl way) ↦ rw way.value-is (between, refl, says, inr (way.in-Udp.is ∙ ap Udp way.in-Unowned.is, way.refuse.ensures.done))
+    | inr (inr way) ↦ rw way.value-is (between, refl, says, inl way.end-self)
+  ]
+
+pub host-impl-Host-transmit-returns-then-not-is_empty-clause-done {𝓁} : host-impl-Host-transmit-returns-then-not-is_empty-clause-done-goal {𝓁}
+host-impl-Host-transmit-returns-then-not-is_empty-clause-done known =
+  let mtu = known.args.self.old.ip.mtu in
+  let size : length known.borrow.new ≡ mtu = grind_qf only (known.borrow.length, known.index.ensures.value, known.requires.room, length-take_of_le mtu known.args.out.old known.requires.room) in
+  control-sends known.args.now known.args.self.old known.args.self.new known.args.out.new known.borrow.new known.transmit.result
+    (inl (ap (λ h. h.ip) known.end-self))
+    (sym (ap (take mtu) (let e : known.args.out.new ≡ known.borrow.new ++ drop mtu known.args.out.old = grind_qf in e) ∙ take-front known.borrow.new (drop mtu known.args.out.old) mtu size))
+    size (rw (ap (λ h. h.control) known.end-self) known.transmit.ensures.done)
+
+pub host-impl-Host-transmit-returns-clause-done {𝓁} : host-impl-Host-transmit-returns-clause-done-goal {𝓁}
+host-impl-Host-transmit-returns-clause-done known =
+  let mtu = known.args.self.old.ip.mtu in
+  let quiet = subst (Interface-transmits known.args.now known.args.self.old.ip known.borrow-transmit-3.new known.borrow-transmit-2.new) known.in-None.is known.transmit-2.ensures.done in
+  let same : known.borrow-transmit-3.new.mtu ≡ mtu = quiet.0.mtu in
+  let room : mtu ≤ length known.borrow-transmit-2.new = rw known.borrow-transmit-2.length known.requires.room in
+  let size : length known.borrow.new ≡ mtu = grind_qf only (same, known.borrow.length, known.index-2.ensures.value, room, length-take_of_le mtu known.borrow-transmit-2.new room) in
+  control-sends known.args.now known.args.self.old known.args.self.new known.args.out.new known.borrow.new known.transmit-3.result
+    (inr (known.borrow-transmit-2.new, rw (ap (λ h. h.ip) known.end-self) quiet))
+    (sym (ap (take mtu) (let e : known.args.out.new ≡ known.borrow.new ++ drop mtu known.borrow-transmit-2.new = grind_qf in e) ∙ take-front known.borrow.new (drop mtu known.borrow-transmit-2.new) mtu size))
+    size (rw (ap (λ h. h.control) known.end-self) known.transmit-3.ensures.done)
