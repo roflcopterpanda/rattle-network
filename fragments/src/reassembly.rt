@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT
+
+//! Datagrams that come in fragments, joined in a fixed number of slots.
+
+use crate::piece::{self, Piece};
+use crate::slot::{self, FRONT, Slot, Taken};
+use crate::split;
+use wire::pseudo::Addresses;
+
+ghost { from native.List use length };
+ghost { use Rattle.fragments.specs.Piece as piece_spec };
+ghost { use Rattle.fragments.specs.Reassembly as spec };
+ghost { use Rattle.fragments.specs.Slot as slot_spec };
+ghost { use Rattle.fragments.specs.Split as split_spec };
+
+/// RFC 8200, 4.5: 60 seconds from the first arrival, in microseconds. RFC 1122, 3.3.2 has 60 to 120 for IPv4.
+pub const PATIENCE: u64 = 60_000_000;
+pub const NEVER: u64 = 18446744073709551615;
+
+#[derive(Drop)]
+pub struct Reassembly {
+    /// Their number never changes.
+    pub slots: Vec<Slot>,
+    /// Where a packet is that is whole. It is as long as the slots' buffers.
+    pub whole: Vec<u8>,
+    /// The earliest deadline of a slot that has something.
+    pub wake: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Heard {
+    /// `whole` has a packet from `start` to `end` now.
+    Whole { start: usize, end: usize },
+    Kept,
+    /// It came before.
+    Again,
+    /// It contradicts others of its datagram, so we want none of them any more.
+    Ended,
+    /// It can't be part of a packet that we want.
+    Refused,
+}
+
+#[inline(always)]
+fn is_same(a: &Addresses, b: &Addresses) -> bool
+    ensures { result ≡ spec.is_same a.now b.now }
+{
+    match (a, b) {
+        (Addresses::V4(s, d), Addresses::V4(t, e)) => *s == *t && *d == *e,
+        (Addresses::V6(s, d), Addresses::V6(t, e)) => {
+            u128::from_be_bytes(*s) == u128::from_be_bytes(*t) && u128::from_be_bytes(*d) == u128::from_be_bytes(*e)
+        }
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn is_same_source(a: &Addresses, b: &Addresses) -> bool
+    ensures { result ≡ spec.is_same_source a.now b.now }
+{
+    match (a, b) {
+        (Addresses::V4(s, _), Addresses::V4(t, _)) => *s == *t,
+        (Addresses::V6(s, _), Addresses::V6(t, _)) => u128::from_be_bytes(*s) == u128::from_be_bytes(*t),
+        _ => false,
+    }
+}
+
+/// Whether a fragment is of the datagram that a slot has.
+#[inline(always)]
+fn matches(it: &Slot, now: u64, piece: &Piece) -> bool
+    ensures { result ≡ spec.matches now piece.now it.now }
+{
+    if now >= it.until || it.common.ident != piece.ident || !is_same(&it.common.addresses, &piece.addresses) {
+        return false;
+    }
+    match piece.addresses {
+        Addresses::V4(_, _) => it.common.protocol == piece.protocol,
+        Addresses::V6(_, _) => true,
+    }
+}
+
+/// The lowest goes first: a slot that is free, then the oldest of the same source, then the oldest of all.
+#[inline(always)]
+fn rank(it: &Slot, now: u64, piece: &Piece) -> u128
+    ensures { result ≡ spec.rank now piece.now it.now }
+{
+    if it.until <= now {
+        0
+    } else if is_same_source(&it.common.addresses, &piece.addresses) {
+        it.until as u128
+    } else {
+        18446744073709551616 + it.until as u128
+    }
+}
+
+/// Which slot has a fragment's datagram. It gives the number of slots if none has it.
+fn find(slots: &[Slot], now: u64, piece: &Piece) -> usize
+    ensures { result ≡ spec.find now piece.now slots.now }
+{
+    let mut i = 0;
+    while i < slots.len() {
+        if matches(&slots[i], now, piece) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Which slot a new datagram gets.
+fn victim(slots: &[Slot], now: u64, piece: &Piece) -> usize
+    requires { 0 < length slots.now }
+    ensures value { result ≡ spec.victim now piece.now slots.now }
+    ensures inside { result < length slots.now }
+{
+    let mut best = 0;
+    let mut least = rank(&slots[0], now, piece);
+    let mut i = 1;
+    while i < slots.len() {
+        let it = rank(&slots[i], now, piece);
+        if it < least {
+            least = it;
+            best = i;
+        }
+        i += 1;
+    }
+    best
+}
+
+fn earliest(slots: &[Slot]) -> u64
+    ensures { result ≡ spec.earliest slots.now }
+{
+    let mut least = NEVER;
+    let mut i = 0;
+    while i < slots.len() {
+        let until = slots[i].until;
+        if until != 0 && until < least {
+            least = until;
+        }
+        i += 1;
+    }
+    least
+}
+
+/// Gives a fragment to the slot of its datagram. If it is whole then, the buffers change places, and the slot is free.
+fn join(it: &mut Slot, whole: &mut Vec<u8>, piece: &Piece, text: &[u8]) -> Heard
+    requires sound { (size : ℕ) × slot_spec.Sound size it.old }
+    requires text { (0 < length text.now) × (piece.now.at + length text.now ≤ piece_spec.longest piece.now.addresses) }
+    requires kind { spec.is_same it.old.common.addresses piece.now.addresses ≡ true }
+    requires short { length text.now ≤ split_spec.longest_part piece.now.addresses }
+    ensures sound { spec.Fits it.old it.new whole.old whole.new }
+    ensures done { spec.Joins it.old it.new whole.old whole.new piece.now text.now result }
+{
+    match it.take(piece, text) {
+        Taken::Again => Heard::Again,
+        Taken::Ended => Heard::Ended,
+        Taken::Kept => {
+            if it.have != it.total {
+                return Heard::Kept;
+            }
+            let total = it.total;
+            let start = slot::close(&it.common, total, &mut it.bytes);
+            core::mem::swap(&mut it.bytes, whole);
+            it.until = 0;
+            Heard::Whole { start, end: FRONT + total }
+        }
+    }
+}
+
+/// Frees a slot, and writes its first fragment as it came if that is to be told.
+fn quit(it: &mut Slot, whole: &mut Vec<u8>) -> Option<(usize, usize)>
+    requires { (size : ℕ) × slot_spec.Sound size it.old }
+    ensures sound { spec.Fits it.old it.new whole.old whole.new }
+    ensures done { spec.Quits it.old it.new whole.old whole.new result }
+{
+    it.until = 0;
+    if it.first == 0 || it.is_dead {
+        return None;
+    }
+    let front = split::head_len(&it.common.addresses);
+    split::head(&it.common, 0, it.first, true, &mut it.bytes[FRONT - front..FRONT]);
+    core::mem::swap(&mut it.bytes, whole);
+    Some((FRONT - front, FRONT + it.first))
+}
+
+impl Reassembly {
+    /// Each slot is for payloads of up to `size` bytes.
+    pub fn new(slots: Vec<Slot>, size: usize) -> Reassembly
+        requires slots { (0 < length slots) × (size < 65536) }
+        requires sound { spec.EachSound size slots }
+        ensures sound { spec.Sound size result }
+        ensures slots { result.slots ≡ slots }
+    {
+        let wake = earliest(&slots);
+        Reassembly { slots, whole: vec![0; FRONT + size], wake }
+    }
+
+    /// The slot of a fragment's datagram. If it has none yet, it gets one.
+    fn place(&mut self, now: u64, piece: &Piece) -> usize
+        requires { 0 < length self.old.slots }
+        ensures { spec.Places self.old self.new now piece.now result }
+    {
+        let i = find(&self.slots, now, piece);
+        if i < self.slots.len() {
+            return i;
+        }
+        let i = victim(&self.slots, now, piece);
+        self.slots[i].open(piece, now.saturating_add(PATIENCE));
+        i
+    }
+
+    /// Takes a fragment, which `piece::open` read from `packet`.
+    #[inline(never)]
+    pub fn receive(&mut self, now: u64, piece: &Piece, packet: &[u8]) -> Heard
+        requires sound { (size : ℕ) × spec.Sound size self.old }
+        requires piece { (piece.now.start ≤ piece.now.end) × (piece.now.end ≤ length packet.now) × (piece.now.at < 65536) }
+        requires short { piece_spec.size piece.now ≤ split_spec.longest_part piece.now.addresses }
+        ensures done { spec.Hears self.old self.new now piece.now (piece_spec.text packet.now piece.now) result }
+        ensures sound { (size : ℕ) → spec.Sound size self.old → spec.Sound size self.new }
+    {
+        if !piece::is_right(piece) {
+            return Heard::Refused;
+        }
+        let text = &packet[piece.start..piece.end];
+        // RFC 6946: a fragment that is a whole datagram has nothing to do with any others.
+        if piece.at == 0 && !piece.more {
+            if text.len() > self.whole.len() - FRONT {
+                return Heard::Refused;
+            }
+            self.whole[FRONT..FRONT + text.len()].copy_from_slice(text);
+            let start = slot::close(&slot::common(piece), text.len(), &mut self.whole);
+            return Heard::Whole { start, end: FRONT + text.len() };
+        }
+        let i = self.place(now, piece);
+        let heard = join(&mut self.slots[i], &mut self.whole, piece, text);
+        self.wake = earliest(&self.slots);
+        heard
+    }
+
+    /// Frees a slot whose time is up, if there is one. If the datagram's first fragment came, and nothing contradicted
+    /// it, `whole` has that fragment from the start to the end that this gives, for an error message.
+    #[inline(never)]
+    pub fn expire(&mut self, now: u64) -> Option<(usize, usize)>
+        requires { (size : ℕ) × spec.Sound size self.old }
+        ensures done { spec.Expires self.old self.new now result }
+        ensures sound { (size : ℕ) → spec.Sound size self.old → spec.Sound size self.new }
+    {
+        let mut i = 0;
+        while i < self.slots.len() {
+            let until = self.slots[i].until;
+            if until != 0 && until <= now {
+                break;
+            }
+            i += 1;
+        }
+        if i == self.slots.len() {
+            return None;
+        }
+        let quote = quit(&mut self.slots[i], &mut self.whole);
+        self.wake = earliest(&self.slots);
+        quote
+    }
+}

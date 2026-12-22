@@ -1,0 +1,182 @@
+-- SPDX-License-Identifier: MIT
+
+-- Which slot a fragment goes to, and what comes of it.
+--
+-- "An original packet is reassembled only from fragment packets that have the same Source Address, Destination Address,
+-- and Fragment Identification" (RFC 8200, 4.5). For IPv4, the protocol has to be the same too (RFC 791, 3.2).
+--
+-- "If insufficient fragments are received to complete reassembly of a packet within 60 seconds of the reception of the
+-- first-arriving fragment of that packet, reassembly of that packet must be abandoned" (RFC 8200, 4.5). For IPv4, "the
+-- reassembly timeout value SHOULD be a fixed value, not set from the remaining TTL. It is recommended that the value lie between 60
+-- seconds and 120 seconds" (RFC 1122, 3.3.2). No fragment that comes at the deadline or later joins those before it.
+--
+-- What a flood can do, which `Fairness` in the lemmas proves:
+--
+-- * A new datagram always gets a slot.
+-- * It takes one from another source only if no slot is free, and its own source has none. Then it is the oldest of all.
+--   So a source can only have the slots of others if it pretends to be others.
+
+from Prim.Native.Nat use ℕ, max, min, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.fragments.specs.Piece use is_right
+from Rattle.fragments.specs.Slot use IsWhole, Takes, closed, common_of, opened, put, start
+from Rattle.fragments.specs.Split use head_len
+from Rattle.fragments.types use piece-Piece as Piece, reassembly-Heard as Heard, reassembly-Reassembly as Reassembly, slot-Slot as Slot
+from Rattle.fragments.types.reassembly-Heard use Again, Ended, Kept, Refused, Whole
+from Rattle.fragments.types.slot-Taken use Again as TakenAgain, Ended as TakenEnded, Kept as TakenKept
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.fragments.specs.Slot as slot
+use Rattle.fragments.specs.Split as split
+
+abbrev pub is_same : Addresses → Addresses → Bool
+is_same (V4 s d) (V4 t e) = eqb s t && eqb d e
+is_same (V6 s d) (V6 t e) = eqb (of_big_endian s) (of_big_endian t) && eqb (of_big_endian d) (of_big_endian e)
+is_same (V4 _ _) (V6 _ _) = false
+is_same (V6 _ _) (V4 _ _) = false
+
+abbrev pub is_same_source : Addresses → Addresses → Bool
+is_same_source (V4 s _) (V4 t _) = eqb s t
+is_same_source (V6 s _) (V6 t _) = eqb (of_big_endian s) (of_big_endian t)
+is_same_source (V4 _ _) (V6 _ _) = false
+is_same_source (V6 _ _) (V4 _ _) = false
+
+abbrev pub is_protocol : Addresses → (a b : ℕ) → Bool
+is_protocol (V4 _ _) a b = eqb a b
+is_protocol (V6 _ _) a b = true
+
+abbrev pub matches : (now : ℕ) → Piece → Slot → Bool
+matches now p s = ltb now s.until && eqb s.common.ident p.ident && is_same s.common.addresses p.addresses
+    && is_protocol p.addresses s.common.protocol p.protocol
+
+abbrev pub rank : (now : ℕ) → Piece → Slot → ℕ
+rank now p s = cond (leb s.until now) 0
+    (cond (is_same_source s.common.addresses p.addresses) s.until (18446744073709551616 + s.until))
+
+abbrev pub find : (now : ℕ) → Piece → List Slot → ℕ
+find now p [] = 0
+find now p (s ∷ rest) = cond (matches now p s) 0 (1 + find now p rest)
+
+-- The first of those with the lowest rank. `i` is the number of the first of the rest.
+abbrev pub best_of : (now : ℕ) → Piece → (best least i : ℕ) → List Slot → ℕ
+best_of now p best least i [] = best
+best_of now p best least i (s ∷ rest) = cond (ltb (rank now p s) least)
+    (best_of now p i (rank now p s) (i + 1) rest)
+    (best_of now p best least (i + 1) rest)
+
+abbrev pub victim : (now : ℕ) → Piece → List Slot → ℕ
+victim now p [] = 0
+victim now p (s ∷ rest) = best_of now p 0 (rank now p s) 1 rest
+
+abbrev pub earliest_of : (least : ℕ) → List Slot → ℕ
+earliest_of least [] = least
+earliest_of least (s ∷ rest) = earliest_of (cond (eqb s.until 0) least (min s.until least)) rest
+
+abbrev pub earliest : List Slot → ℕ
+earliest slots = earliest_of 18446744073709551615 slots
+
+abbrev pub EachSound : (size : ℕ) → List Slot → Type 0
+EachSound size [] = ⊤
+EachSound size (s ∷ rest) = slot.Sound size s × EachSound size rest
+
+pub record Sound (size : ℕ) (r : Reassembly) : Type 0 where
+  pub size_fits : size < 65536
+  pub some_slot : 0 < length r.slots
+  pub each : EachSound size r.slots
+  pub whole : length r.whole ≡ 48 + size
+  pub wake : r.wake ≡ earliest r.slots
+
+-- A slot and the buffer keep their size.
+abbrev pub Fits : (old new : Slot) (whole whole' : List ℕ) → Type 0
+Fits old new whole whole' = (size : ℕ) → slot.Sound size old → length whole ≡ 48 + size → slot.Sound size new × (length whole' ≡ 48 + size)
+
+-- ---- A fragment comes
+
+abbrev pub until : (now : ℕ) → ℕ
+until now = min (now + 60000000) 18446744073709551615
+
+abbrev pub is_alone : Piece → Bool
+is_alone p = eqb p.at 0 && cond p.more false true
+
+-- The slot that its datagram has, or gets now, before the fragment is taken.
+abbrev pub Goes : (slots : List Slot) (now : ℕ) → Piece → (i : ℕ) → Slot → Type 0
+Goes slots now p i s = (y : Slot) × (get_elem? slots i ≡ some y)
+    × (((i ≡ find now p slots) × (s ≡ y))
+      ⊎ ((find now p slots ≡ length slots) × (i ≡ victim now p slots) × (s ≡ opened y p (until now))))
+
+abbrev pub Places : (old new : Reassembly) (now : ℕ) → Piece → (i : ℕ) → Type 0
+Places old new now p i = (s : Slot) × Goes old.slots now p i s × (new ≡ record old { slots = set old.slots i s })
+
+-- What the slot has after a fragment that makes the datagram whole. The buffers change places.
+abbrev pub emptied : Slot → (buffer : List ℕ) → Slot
+emptied s buffer = record s { until = 0; bytes = buffer }
+
+abbrev pub Joins : (old new : Slot) (whole whole' : List ℕ) → Piece → (text : List ℕ) → Heard → Type 0
+Joins old new whole whole' p text (Whole from to) = (t : Slot) × Takes old t p text TakenKept × IsWhole t
+    × (from ≡ start t.common.addresses) × (to ≡ 48 + t.total)
+    × (new ≡ emptied t whole) × (whole' ≡ closed t.common t.total t.bytes)
+Joins old new whole whole' p text Kept = Takes old new p text TakenKept × ¬ IsWhole new × (whole' ≡ whole)
+Joins old new whole whole' p text Again = Takes old new p text TakenAgain × (whole' ≡ whole)
+Joins old new whole whole' p text Ended = Takes old new p text TakenEnded × (whole' ≡ whole)
+Joins old new whole whole' p text Refused = ⊥
+
+-- One slot changes, and nothing else but the deadline.
+abbrev pub with_slot : Reassembly → (i : ℕ) → Slot → (whole : List ℕ) → Reassembly
+with_slot old i s whole = record { slots = set old.slots i s; whole = whole; wake = earliest (set old.slots i s) }
+
+pub record Stores (old new : Reassembly) (now : ℕ) (p : Piece) (text : List ℕ) (heard : Heard) : Type 0 where
+  pub i : ℕ
+  pub before : Slot
+  pub after : Slot
+  pub whole : List ℕ
+  pub parts : is_alone p ≡ false
+  pub goes : Goes old.slots now p i before
+  pub joins : Joins before after old.whole whole p text heard
+  pub new_is : new ≡ with_slot old i after whole
+
+abbrev pub Hears : (old new : Reassembly) (now : ℕ) → Piece → (text : List ℕ) → Heard → Type 0
+Hears old new now p text heard =
+    ((heard ≡ Refused) × (new ≡ old) × ((is_right p ≡ false) ⊎ ((is_alone p ≡ true) × (length old.whole - 48 < length text))))
+    ⊎ ((is_right p ≡ true) ×
+      (((is_alone p ≡ true) × (heard ≡ Whole (start p.addresses) (48 + length text)) × (length text ≤ length old.whole - 48)
+          × (new ≡ record old { whole = closed (common_of p) (length text) (put 48 text old.whole) }))
+        ⊎ Stores old new now p text heard))
+
+-- ---- A deadline passes
+
+abbrev pub is_late : (now : ℕ) → Slot → Bool
+is_late now s = cond (eqb s.until 0) false (leb s.until now)
+
+abbrev pub first_late : (now : ℕ) → List Slot → ℕ
+first_late now [] = 0
+first_late now (s ∷ rest) = cond (is_late now s) 0 (1 + first_late now rest)
+
+-- "If the first fragment ... has been received, an ICMP Time Exceeded -- Fragment Reassembly Time Exceeded message
+-- should be sent to the source of that fragment" (RFC 8200, 4.5). So this gives that fragment again. Not after a
+-- contradiction, because then "no ICMP error messages should be sent".
+abbrev pub quoted : Slot → List ℕ
+quoted s = put (48 - head_len s.common.addresses) (split.head s.common 0 s.first true) s.bytes
+
+abbrev pub Quits : (old new : Slot) (whole whole' : List ℕ) → Option (ℕ × ℕ) → Type 0
+Quits old new whole whole' none = (new ≡ record old { until = 0 }) × (whole' ≡ whole) × ((old.first ≡ 0) ⊎ (old.is_dead ≡ true))
+Quits old new whole whole' (some (from, to)) = (new ≡ emptied old whole) × (whole' ≡ quoted old)
+    × (0 < old.first) × (old.is_dead ≡ false) × (from ≡ 48 - head_len old.common.addresses) × (to ≡ 48 + old.first)
+
+pub record Frees (old new : Reassembly) (now : ℕ) (quote : Option (ℕ × ℕ)) : Type 0 where
+  pub before : Slot
+  pub after : Slot
+  pub whole : List ℕ
+  pub at : get_elem? old.slots (first_late now old.slots) ≡ some before
+  pub quits : Quits before after old.whole whole quote
+  pub new_is : new ≡ with_slot old (first_late now old.slots) after whole
+
+abbrev pub Expires : (old new : Reassembly) (now : ℕ) → Option (ℕ × ℕ) → Type 0
+Expires old new now quote =
+    ((quote ≡ none) × (first_late now old.slots ≡ length old.slots) × (new ≡ old)) ⊎ Frees old new now quote

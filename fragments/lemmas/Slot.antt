@@ -3,6 +3,8 @@
 -- What joining the fragments of one datagram gives.
 
 from Prim.Native.Nat use ℕ, max, min, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Piece use longest
+from Rattle.fragments.specs.Split use longest_part
 from Rattle.fragments.specs.Slot use IsWhole, Sound, added, covered, covers, hits, is_end_right, meets, put, tops, used
 from Rattle.fragments.types use piece-Piece as Piece, slot-Range as Range, slot-Slot as Slot
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
@@ -121,8 +123,10 @@ length-put at text bytes fits =
 
 pub added-sound : (size : ℕ) (s : Slot) (p : Piece) (text : List ℕ) → Sound size s → s.count < 128
     → is_end_right s (p.at + length text) p.more ≡ true → meets p.at (p.at + length text) (used s) ≡ none → 0 < length text
+    → longest p.addresses ≡ longest s.common.addresses → p.at + length text ≤ longest p.addresses
+    → longest_part p.addresses ≡ longest_part s.common.addresses → length text ≤ longest_part p.addresses
     → Sound size (added s p text)
-added-sound size s p text sound few right free some_text = record {
+added-sound size s p text sound few right free some_text same_whole short same_part short_part = record {
     size_fits = sound.size_fits;
     bytes = length-put (48 + p.at) text s.bytes (omega (sound.bytes, fits)) ∙ sound.bytes;
     ranges = length-set s.ranges s.count new ∙ sound.ranges;
@@ -135,6 +139,8 @@ added-sound size s p text sound few right free some_text = record {
     ends = ends p.more refl;
     total = total p.more refl;
     first = first;
+    total_fits = total_fits;
+    first_fits = first_fits;
   }
   where
     new : Range
@@ -153,6 +159,10 @@ added-sound size s p text sound few right free some_text = record {
     total false last = grind_qf only (last, fits)
     first : (added s p text).first ≤ (added s p text).top
     first = let e = sound.first in grind only e
+    total_fits : (added s p text).total ≤ longest (added s p text).common.addresses
+    total_fits = let e = sound.total_fits in grind_qf only (e, same_whole, short)
+    first_fits : (added s p text).first ≤ longest_part (added s p text).common.addresses
+    first_fits = let e = sound.first_fits in grind_qf only (e, same_part, short_part)
 
 pub have-le : (size : ℕ) (s : Slot) → Sound size s → s.have ≤ s.top
 have-le size s sound = subst (λ n. n ≤ s.top) (sound.counted s.top omega) (hits-le (used s) s.top)

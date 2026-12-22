@@ -3,10 +3,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌-◌, ◌<◌
-from Rattle.fragments.crate.given use slot-impl-Slot-meets-given
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.fragments.crate.given use
+    reassembly-earliest-given, reassembly-find-given, reassembly-impl-Reassembly-expire-given, reassembly-victim-given, slot-impl-Slot-meets-given
+from Rattle.fragments.specs.Reassembly use best_of, earliest, earliest_of, find, first_late, victim
 from Rattle.fragments.specs.Slot use meets, tops, used
-from native.List use drop
+from native.List use drop, length
 from std.Path use ◌≡◌
 
 abbrev pub slot-impl-Slot-meets {𝓁} : slot-impl-Slot-meets-given {𝓁, _}
@@ -14,4 +16,31 @@ slot-impl-Slot-meets = record {
   loop-i = λ now. (meets now.at now.end (drop now.i (used now.self.now)) ≡ meets now.at now.end (used now.self.now))
       × (tops (drop now.i (used now.self.now)) < 65536);
   loop-i-measure = λ now. now.self.count - now.i;
+}
+
+abbrev pub reassembly-find {𝓁} : reassembly-find-given {𝓁, _}
+reassembly-find = record {
+  loop-i = λ now. (now.i ≤ length now.slots.now)
+      × (now.i + find now.now now.piece.now (drop now.i now.slots.now) ≡ find now.now now.piece.now now.slots.now);
+  loop-i-measure = λ now. length now.slots - now.i;
+}
+
+abbrev pub reassembly-victim {𝓁} : reassembly-victim-given {𝓁, _}
+reassembly-victim = record {
+  loop-i = λ now. (now.best < length now.slots.now)
+      × (best_of now.now now.piece.now now.best now.least now.i (drop now.i now.slots.now) ≡ victim now.now now.piece.now now.slots.now);
+  loop-i-measure = λ now. length now.slots - now.i;
+}
+
+abbrev pub reassembly-earliest {𝓁} : reassembly-earliest-given {𝓁, _}
+reassembly-earliest = record {
+  loop-i = λ now. earliest_of now.least (drop now.i now.slots.now) ≡ earliest now.slots.now;
+  loop-i-measure = λ now. length now.slots - now.i;
+}
+
+abbrev pub reassembly-impl-Reassembly-expire {𝓁} : reassembly-impl-Reassembly-expire-given {𝓁, _}
+reassembly-impl-Reassembly-expire = record {
+  loop-i = λ now. (now.self.old ≡ now.args.self.old) × (now.i ≤ length now.self.old.slots)
+      × (now.i + first_late now.now (drop now.i now.self.old.slots) ≡ first_late now.now now.self.old.slots);
+  loop-i-measure = λ now. length now.self.slots - now.i;
 }

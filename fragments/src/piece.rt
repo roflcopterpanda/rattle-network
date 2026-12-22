@@ -8,6 +8,7 @@ use wire::{ipv4, ipv6};
 
 ghost { from native.List use length };
 ghost { use Rattle.fragments.specs.Piece as spec };
+ghost { use Rattle.fragments.specs.Split as split_spec };
 
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
@@ -36,6 +37,7 @@ pub struct Piece {
 pub fn open(packet: &[u8]) -> Option<Piece>
     ensures value { result ≡ spec.opened packet.now }
     ensures inside { (p : types.piece-Piece) → result ≡ Some p → (p.start ≤ p.end) × (p.end ≤ length packet.now) × (p.at < 65536) }
+    ensures short { (p : types.piece-Piece) → result ≡ Some p → spec.size p ≤ split_spec.longest_part p.addresses }
 {
     if packet.len() == 0 {
         return None;
@@ -105,7 +107,7 @@ pub fn longest(addresses: &Addresses) -> usize
 /// Whether a fragment can be part of a packet that we want.
 #[inline(always)]
 pub fn is_right(it: &Piece) -> bool
-    requires { (it.now.start ≤ it.now.end) × (it.now.end < 65576) × (it.now.at < 65536) }
+    requires { (it.now.start ≤ it.now.end) × (spec.size it.now < 65536) × (it.now.at < 65536) }
     ensures { result ≡ spec.is_right it.now }
 {
     let len = it.end - it.start;
