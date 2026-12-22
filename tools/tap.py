@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Opens a TAP device and runs a program with it, since Rattle's os::linux has no ioctl that does so.
 
-Usage: tools/tap.py [--loss PERCENT] [--copy PERCENT] [--late PERCENT] DEVICE PROGRAM [ARGUMENT ...]
+Usage: tools/tap.py [--loss PERCENT] [--burst FRAMES] [--copy PERCENT] [--late PERCENT] [--delay MILLISECONDS]
+                    [--count FILE] DEVICE PROGRAM [ARGUMENT ...]
 The device's descriptor becomes the program's first argument. Without options the program gets the device itself. With
 one of them it gets a socket instead, and this passes the frames between both while it loses some of them, sends some
-twice, or holds some back for 1 to 10 ms, so that others overtake them.
+twice, or holds some back for 1 to 10 ms, so that others overtake them. With --burst, whatever is lost takes the next
+frames of that direction with it. --delay is for each direction. --count adds a line to the file at the end: how many
+segments had blocks of selective acknowledgments, first those of the program and then those for it.
 """
 
 import argparse
@@ -25,10 +28,24 @@ TUNSETIFF = 0x400454CA
 IFF_TAP, IFF_NO_PI = 2, 0x1000
 
 
+def has_blocks(frame):
+    """Whether this is a TCP segment over IPv4 with the option 5."""
+    if frame[12:14] != b"\x08\x00" or frame[23] != 6:
+        return False
+    tcp = frame[14 + (frame[14] & 15) * 4:]
+    rest = tcp[20:(tcp[12] >> 4) * 4]
+    while rest and rest[0] != 0:
+        if rest[0] == 5:
+            return True
+        rest = rest[1:] if rest[0] == 1 else rest[max(rest[1], 2):] if len(rest) > 1 else b""
+    return False
+
+
 def relay(device, end, options):
     """Passes frames both ways until the program ends."""
     late, count = [], 0
     dice = random.Random(options.seed)
+    gone = {device: 0, end: 0}
     while options.program.poll() is None:
         timeout = max(0, late[0][0] - time.monotonic()) if late else 0.2
         ready, _, _ = select.select([device, end], [], [], timeout)
@@ -42,10 +59,18 @@ def relay(device, end, options):
                     break
                 if not frame:
                     break
+                if options.count and has_blocks(frame):
+                    options.blocks[source is device] += 1
+                if gone[source] > 0:
+                    gone[source] -= 1
+                    continue
                 for _ in range(2 if dice.random() * 100 < options.copy else 1):
                     if dice.random() * 100 < options.loss:
+                        gone[source] = options.burst - 1
                         continue
-                    delay = dice.uniform(0.001, 0.01) if dice.random() * 100 < options.late else 0
+                    delay = options.delay / 1000
+                    if dice.random() * 100 < options.late:
+                        delay += dice.uniform(0.001, 0.01)
                     count += 1
                     heapq.heappush(late, (time.monotonic() + delay, count, target, frame))
         while late and late[0][0] <= time.monotonic():
@@ -58,18 +83,21 @@ def relay(device, end, options):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ["loss", "copy", "late"]:
+    for name in ["loss", "copy", "late", "delay"]:
         parser.add_argument("--" + name, type=float, default=0)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--burst", type=int, default=1)
+    parser.add_argument("--count")
     parser.add_argument("device")
     parser.add_argument("command")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args()
+    options.blocks = [0, 0]
     device = open("/dev/net/tun", "r+b", buffering=0)
     fcntl.ioctl(device, TUNSETIFF, struct.pack("16sH22x", options.device.encode(), IFF_TAP | IFF_NO_PI))
     os.set_blocking(device.fileno(), False)
     command = [options.command, None, *options.arguments]
-    if not (options.loss or options.copy or options.late):
+    if not (options.loss or options.copy or options.late or options.delay or options.count):
         os.set_inheritable(device.fileno(), True)
         command[1] = str(device.fileno())
         os.execv(options.command, command)
@@ -85,6 +113,9 @@ def main():
         relay(device, ours, options)
     finally:
         options.program.kill()
+        if options.count:
+            with open(options.count, "a") as file:
+                print(*options.blocks, file=file)
     sys.exit(options.program.wait())
 
 

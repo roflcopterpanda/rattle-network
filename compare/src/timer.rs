@@ -24,8 +24,8 @@ use std::ffi::c_void;
 use std::hint::black_box;
 use std::mem::transmute;
 
-type Call = unsafe extern "C" fn(*mut [u64; 32], u32, u64, *const [u64; 5], *const [u64; 4], *mut [u64; 16]);
-type Run = unsafe extern "C" fn(*mut [u64; 32], u32, u32) -> u64;
+type Call = unsafe extern "C" fn(*mut [u64; 64], u32, u64, *const [u64; 5], *const [u64; 4], *mut [u64; 16]);
+type Run = unsafe extern "C" fn(*mut [u64; 64], u32, u32) -> u64;
 
 const NEVER: u64 = u64::MAX;
 const MS: u64 = 1000;
@@ -55,7 +55,7 @@ const LOSS: u64 = 3;
 
 struct Both {
     call: Call,
-    data: [u64; 32],
+    data: [u64; 64],
     settings: [u64; 5],
     out: [u64; 16],
 }
@@ -63,8 +63,13 @@ struct Both {
 impl Both {
     fn new(settings: [u64; 5], is_on: bool, mss: u64) -> Both {
         let call = unsafe { transmute::<*mut c_void, Call>(rattle_function("rattle_timer")) };
-        let mut both = Both { call, data: [0; 32], settings, out: [0; 16] };
+        let mut both = Both { call, data: [0; 64], settings, out: [0; 16] };
         both.call(0, 0, [is_on as u64, mss, 0, 0]);
+        both
+    }
+    fn cubic(mss: u64) -> Both {
+        let mut both = Both::new(USUAL, true, mss);
+        both.call(0, 0, [1, mss, 1, 0]);
         both
     }
     fn call(&mut self, call: u32, now: u64, args: [u64; 4]) -> u64 {
@@ -485,6 +490,54 @@ fn congestion() {
     assert_eq!(c.place(20_000, 65535), (0, 20_000));
 }
 
+/// CUBIC beside RFC 9438 in floating point. The window is W_cubic(t) after each reduction, or Reno's estimate where that
+/// is more, and every ACK is of one segment.
+fn cubic() {
+    const MSS: f64 = 1460.0;
+    let mut worst = 0.0f64;
+    for (round_trip, most) in [(1.0f64, 200.0f64), (10.0, 100.0), (10.0, 1000.0), (50.0, 500.0), (100.0, 100.0), (100.0, 5000.0), (300.0, 30_000.0)] {
+        let mut c = Both::cubic(MSS as u64);
+        let mut now = 1e6;
+        let trip = (round_trip * 1000.0) as u64;
+        // Slow start until the first loss.
+        while (c.cwnd() as f64) < most * MSS {
+            c.call(20, now as u64, [MSS as u64, 0, trip, 0]);
+        }
+        let mut before = 0.0;
+        for epoch in 0..6 {
+            let top = c.cwnd() as f64 / MSS;
+            // Fast convergence: "if cwnd < W_max: W_max = cwnd * (1 + beta) / 2".
+            let peak = if top < before { top * 0.85 } else { top };
+            before = peak;
+            (0..3).for_each(|_| { c.duplicate((top * MSS) as u64); });
+            // A full acknowledgment ends fast recovery, with cwnd at ssthresh.
+            c.call(20, now as u64, [(top * MSS) as u64, (top * MSS) as u64, trip, 0]);
+            let start = c.cwnd() as f64 / MSS;
+            assert!((start - top * 0.7).abs() < 0.01, "{start} after {top}");
+            let k = ((peak - start) / 0.4).cbrt();
+            let (mut window, mut estimate, began) = (start, start, now);
+            let time = [0.5, 1.6, 0.8, 1.2, 1.4, 1.0][epoch] * k * 1e6;
+            while now - began < time {
+                now += round_trip * 1000.0 / window;
+                let t = (now - began) / 1e6;
+                let curve = |t: f64| 0.4 * (t - k).powi(3) + peak;
+                // Both in segments: "alpha = 3 * (1 - beta) / (1 + beta)", and 1 once W_est >= cwnd_prior.
+                estimate += if estimate < top { 9.0 / 17.0 } else { 1.0 } / window;
+                window = if curve(t) < estimate {
+                    estimate
+                } else {
+                    let target = curve(t + round_trip / 1000.0).clamp(window, window * 1.5);
+                    window + (target - window) / window
+                };
+                c.call(20, now as u64, [MSS as u64, 0, trip, 0]);
+                worst = worst.max((c.cwnd() as f64 / MSS - window).abs() / window);
+            }
+        }
+    }
+    println!("CUBIC: at most {:.3}% from the RFC's formula in floating point", worst * 100.0);
+    assert!(worst < 0.02);
+}
+
 /// A sender with these timers and this congestion control sends `total` bytes to a receiver over a network that loses
 /// some of the segments and ACKs, and holds one in fifty up. Returns when all was acknowledged.
 fn transfer(random: &mut Random, is_on: bool, has_stamps: bool, loss: usize, total: u64, mss: u64, window: u64) -> u64 {
@@ -598,7 +651,7 @@ fn transfers() {
 }
 
 pub fn test() {
-    let scenarios = [round_trips, retransmission, probes, timeouts, delayed_acks, congestion, transfers];
+    let scenarios = [round_trips, retransmission, probes, timeouts, delayed_acks, congestion, cubic, transfers];
     scenarios.iter().for_each(|scenario| scenario());
     println!("timers and congestion control: {} groups of scenarios", scenarios.len());
 }

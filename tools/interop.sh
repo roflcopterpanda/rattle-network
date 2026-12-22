@@ -290,11 +290,31 @@ if has_v6; then serving IPv6 "[$OURS6]" $OURS6; else echo "skip  IPv6: this kern
 stop
 asking IPv4 $LINUX4 "3 3"
 
-for WIRE_NAME in "1% lost" "5% lost" "5% twice" "10% overtaken" "all of these"; do
+linux_count() { python3 - "$1" <<'P'
+import sys
+lines = [line.split() for line in open("/proc/net/netstat") if line.startswith("TcpExt:")]
+print(dict(zip(*lines))[sys.argv[1]])
+P
+}
+
+blocks_used() {  # Both sides sent blocks, and Linux recovered from losses by ours: COUNT-BEFORE
+  local ours theirs recovered
+  ours=$(awk '{ n += $1 } END { print n + 0 }' "$DIR/blocks") theirs=$(awk '{ n += $2 } END { print n + 0 }' "$DIR/blocks")
+  recovered=$(($(linux_count TCPSackRecovery) - $1))
+  echo "segments with blocks: $ours of ours, $theirs of Linux; Linux recovered $recovered times by ours"
+  [ "$ours" -gt 0 ] && [ "$theirs" -gt 0 ] && [ $recovered -gt 0 ]
+}
+
+for WIRE_NAME in "1% lost" "5% lost" "5% twice" "10% overtaken" "all of these" "1% lost in 20 ms" "bursts of 8 in 20 ms"; do
   case $WIRE_NAME in
+    *lost*20*) WIRE=(--loss 1 --delay 10) ;;
     1*lost) WIRE=(--loss 1) ;; 5*lost) WIRE=(--loss 5) ;; *twice) WIRE=(--copy 5) ;; 10*) WIRE=(--late 10) ;;
     all*) WIRE=(--loss 2 --copy 2 --late 5) ;;
+    bursts*) WIRE=(--loss 0.3 --burst 8 --delay 10) ;;
   esac
+  rm -f "$DIR/blocks"
+  WIRE+=(--count "$DIR/blocks")
+  RECOVERED=$(linux_count TCPSackRecovery)
   device
   serve
   check "$WIRE_NAME: a body of 5 MB" get $OURS4 5000000
@@ -304,6 +324,9 @@ for WIRE_NAME in "1% lost" "5% lost" "5% twice" "10% overtaken" "all of these"; 
   stop
   sink $LINUX4 9000
   check "$WIRE_NAME: we send 5 MB" send $LINUX4 9000 5000000
+  case $WIRE_NAME in
+    *lost*|bursts*) check "$WIRE_NAME: selective acknowledgments both ways" blocks_used "$RECOVERED"; cat "$DIR/log" ;;
+  esac
 done
 WIRE=()
 
