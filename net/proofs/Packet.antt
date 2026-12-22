@@ -1,0 +1,38 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Packet ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.net.crate.needs use packet-put_udp-returns-clause-packet-goal
+from Rattle.net.specs.Lemmas.Packet use put
+from Rattle.net.specs.Packet use head, head_len, udp_header
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
+from native.List use drop, length
+from std.List use List, ◌++◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+use Rattle.wire.specs.Udp as udp
+
+pub packet-put_udp-returns-clause-packet {𝓁} : packet-put_udp-returns-clause-packet-goal {𝓁}
+packet-put_udp-returns-clause-packet known =
+  let path = known.args.path.now in
+  let text = known.args.payload.now in
+  let hop = known.args.hop_limit in
+  let ip : List ℕ = head path.addresses 17 hop (8 + length text) in
+  let head : List ℕ = udp.encode path.addresses (udp_header path text) text in
+  let len : known.len-2.result ≡ 8 + length text = grind_qf only (known.len-2.is, known.len.ensures.value) in
+  let written = known.emit.ensures.value text (Bytes-each text known.ranges.payload-items) record { whole = len }
+      (sym known.copy-sum.ensures.sum) in
+  let header : known.borrow-copy_from_slice.new ≡ head = grind_qf only (known.copy_from_slice.ensures.value, written, len) in
+  let front : known.borrow-close.new ≡ ip = grind_qf only (known.close.ensures.value, len) in
+  let copied : known.borrow-index.new ≡ text ++ drop known.len-2-2.result known.split_at_mut-head.result.1.old =
+      grind_qf (known.index.ensures, known.end-value, known.copy-sum.ensures.copied) in
+  let size : length ip ≡ known.header_len-ip.result =
+      grind_qf only (front, known.borrow-close.length, known.split_at_mut-front.ensures, known.requires.room,
+        known.header_len-ip.ensures) in
+  put known.args.out.new known.args.out.old known.borrow-close.new known.borrow-split_at_mut-2.new
+    known.borrow-copy_from_slice.new known.borrow-index.new text
+    (drop known.len-2-2.result known.split_at_mut-head.result.1.old) ip head known.header_len-ip.result known.len-2.result
+    (grind_qf only (known.end-out, known.end-rest, known.end-front, known.split_at_mut-front.ensures.writes_back))
+    (grind_qf only (known.end-text, known.end-head, known.split_at_mut-head.ensures.writes_back))
+    copied front header size (omega len)
