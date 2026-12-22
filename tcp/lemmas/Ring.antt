@@ -9,7 +9,7 @@ from native.List use
     length-take_of_le, take
 from std.List use List, ◌++◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub wrap-low : (size index : ℕ) → index < size → wrap size index ≡ index
 wrap-low size index lt = grind
@@ -185,6 +185,21 @@ inside-at {old} {new} {text} start x i written first room lt =
     sym (ap (λ size. byte new (wrap size (start + x) + i)) (sym written.size)
       ∙ byte-moved new (start + x) i (omega (written.size, first, room, lt)))
     ∙ written.inside i lt
+
+-- What is written is there, and writing it again would change nothing.
+pub written-again : {old new : List ℕ} {at : ℕ} {text : List ℕ} → Written old new at text → Written new new at text
+written-again written = record { size = refl; inside = written.inside; outside = λ i _ _. refl }
+
+-- So is any first part of it.
+pub written-less : {ring : List ℕ} {at : ℕ} (text : List ℕ) (count : ℕ) → count ≤ length text
+    → Written ring ring at text → Written ring ring at (take count text)
+written-less text count fits written = record
+  { size = refl
+  ; inside = λ i lt.
+      let near : i < count = omega (lt, length-take_of_le count text fits) in
+      written.inside i (omega (near, fits)) ∙ sym (get_or-take count text i 0 near)
+  ; outside = λ i _ _. refl
+  }
 
 -- An offset `p` that lies `i` after `x`, perhaps once around, is in the same place.
 same-place : (size start x p i : ℕ) → start < size → x < size → p < size → i < size

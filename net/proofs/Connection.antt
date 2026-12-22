@@ -5,11 +5,14 @@ mod Connection ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.net.crate.needs use
-    connection-impl-Connection-arrives-returns-clause-sound-goal,
-    connection-impl-Connection-next-next-segment-requires-clause-sound-goal,
-    connection-impl-Connection-next-returns-clause-later-goal,
-    connection-impl-Connection-next-returns-clause-next-goal,
-    connection-impl-Connection-next-returns-clause-sound-goal,
+    connection-impl-Connection-arrives-returns-clause-sound-goal, connection-impl-Connection-arrives_unread-returns-clause-hears-goal,
+    connection-impl-Connection-arrives_unread-returns-clause-sound-goal,
+    connection-impl-Connection-next_rarely-next-segment-requires-clause-sound-goal,
+    connection-impl-Connection-next-returns-then-is_usual-clause-next-goal,
+    connection-impl-Connection-next-returns-then-is_usual-clause-sound-goal,
+    connection-impl-Connection-next_rarely-returns-clause-later-goal,
+    connection-impl-Connection-next_rarely-returns-clause-next-goal,
+    connection-impl-Connection-next_rarely-returns-clause-sound-goal,
     connection-impl-Connection-put-returns-clause-packet-goal,
     connection-put_reset-returns-clause-packet-goal
 from Rattle.net.specs.Connection use first_reason, is_over, reason_of, tcp_packet
@@ -19,7 +22,7 @@ from Rattle.net.specs.Lemmas.Packet use put
 from Rattle.net.specs.Packet use head
 from Rattle.tcp.specs.Endpoint use Nexts, Sending, Urges, gives_up, same, sends, waited
 from Rattle.tcp.types.state-State use Closed
-from RattleGenerated.Prelude use ◌⊎◌
+from RattleGenerated.Prelude use false, ◌⊎◌
 from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
 from Rattle.tcp.specs.State use Tcb
 from Rattle.tcp.specs.Lemmas.Machine use near
@@ -47,8 +50,36 @@ connection-impl-Connection-arrives-returns-clause-sound known =
     ; end = λ _. (t', grind_qf (arrived.sound, arrived.size))
     }
 
-pub connection-impl-Connection-next-next-segment-requires-clause-sound {𝓁} : connection-impl-Connection-next-next-segment-requires-clause-sound-goal {𝓁}
-connection-impl-Connection-next-next-segment-requires-clause-sound known =
+pub connection-impl-Connection-arrives_unread-returns-clause-hears {𝓁} : connection-impl-Connection-arrives_unread-returns-clause-hears-goal {𝓁}
+connection-impl-Connection-arrives_unread-returns-clause-hears known = λ _.
+  let n = known.in-Some.field-0 in
+  let step = known.arrives_unread-notices.ensures.arrives n known.in-Some.is in
+  record
+    { owner = record { used = grind_qf; began = grind_qf; addresses = grind_qf; ports = grind_qf; sizes = grind_qf }
+    ; known = grind_qf
+    ; holder = record { left = grind_qf; until = grind_qf }
+    ; outgoing = grind_qf
+    ; step = (n, grind_qf, grind_qf, λ t was seq ack near_seq near_ack. grind_qf (step t grind_qf seq ack near_seq near_ack))
+    }
+
+pub connection-impl-Connection-arrives_unread-returns-clause-sound {𝓁} : connection-impl-Connection-arrives_unread-returns-clause-sound-goal {𝓁}
+connection-impl-Connection-arrives_unread-returns-clause-sound known =
+  let (t, sound) = known.requires.sound.end known.requires.used in
+  let valid = sound.is.valid in
+  let h = known.args.header.now in
+  let (seq, is_seq) = near t.rcv h.sequence (omega valid.starts) known.ranges.header-sequence in
+  let (ack, is_ack) = near t.una h.acknowledgment (omega (valid.starts, valid.sent)) known.ranges.header-acknowledgment in
+  let (t', arrived) = known.arrives_unread-notices.ensures.arrives known.in-Some.field-0 known.in-Some.is t grind_qf seq ack is_seq is_ack in
+  let new = known.args.self.new in
+  let is_now : new ≡ record known.args.self.old { end = known.borrow-arrives_unread.new; incoming = known.borrow-deref_mut.new; is_new = new.is_new; reason = new.reason } = grind_qf in
+  rw is_now record
+    { sizes = (grind_qf (known.requires.sound.sizes, arrived.size), known.requires.sound.sizes.1)
+    ; known = known.requires.sound.known
+    ; end = λ _. (t', grind_qf (arrived.sound, arrived.size))
+    }
+
+pub connection-impl-Connection-next_rarely-next-segment-requires-clause-sound {𝓁} : connection-impl-Connection-next_rarely-next-segment-requires-clause-sound-goal {𝓁}
+connection-impl-Connection-next_rarely-next-segment-requires-clause-sound known =
   let old = known.args.self.old in
   let now = known.args.now in
   let from = known.after-if-leave_at-now.self-end in
@@ -68,8 +99,8 @@ stays-over t t' (sends count fin may (_, _, state, _, _)) over = state ∙ over
 stays-over t t' (gives_up is) over = ap (λ t. t.state) is
 stays-over t t' (waited was is) over = ap (λ t. t.state) is
 
-pub connection-impl-Connection-next-returns-clause-later {𝓁} : connection-impl-Connection-next-returns-clause-later-goal {𝓁}
-connection-impl-Connection-next-returns-clause-later known = λ nothing not-over.
+pub connection-impl-Connection-next_rarely-returns-clause-later {𝓁} : connection-impl-Connection-next_rarely-returns-clause-later-goal {𝓁}
+connection-impl-Connection-next_rarely-returns-clause-later known = λ nothing not-over.
   let old = known.args.self.old in
   let new = known.args.self.new in
   let now = known.args.now in
@@ -96,8 +127,8 @@ connection-impl-Connection-next-returns-clause-later known = λ nothing not-over
     ] in
   rw (is-end, is-leave) (left, waits.0, waits.1, waits.2)
 
-pub connection-impl-Connection-next-returns-clause-sound {𝓁} : connection-impl-Connection-next-returns-clause-sound-goal {𝓁}
-connection-impl-Connection-next-returns-clause-sound known =
+pub connection-impl-Connection-next_rarely-returns-clause-sound {𝓁} : connection-impl-Connection-next_rarely-returns-clause-sound-goal {𝓁}
+connection-impl-Connection-next_rarely-returns-clause-sound known =
   let old = known.args.self.old in
   let new = known.args.self.new in
   let now = known.args.now in
@@ -141,8 +172,8 @@ connection-impl-Connection-next-returns-clause-sound known =
     ; end = λ _. (t', subst (λ n. Endpoint-is-sound known.args.config.now n (length old.outgoing) known.borrow-next.new t') known.len-size.ensures.value next.sound)
     }
 
-pub connection-impl-Connection-next-returns-clause-next {𝓁} : connection-impl-Connection-next-returns-clause-next-goal {𝓁}
-connection-impl-Connection-next-returns-clause-next known =
+pub connection-impl-Connection-next_rarely-returns-clause-next {𝓁} : connection-impl-Connection-next_rarely-returns-clause-next-goal {𝓁}
+connection-impl-Connection-next_rarely-returns-clause-next known =
   let old = known.args.self.old in
   let new = known.args.self.new in
   let now = known.args.now in
@@ -195,6 +226,42 @@ connection-impl-Connection-next-returns-clause-next known =
         let (t', next) = known.next-segment.ensures.next outgoing u (rw known.len-size.ensures.value sound') in
         (u, sound', t', subst (λ n. Nexts known.args.config.now n outgoing from known.borrow-next.new known.next-segment.result u t') known.len-size.ensures.value next)
     ; urges = subst (λ n. Urges known.args.config.now now n from known.borrow-next.new known.next-segment.result) known.len-size.ensures.value known.next-segment.ensures.urges
+    ; reason = refl
+    }
+
+pub connection-impl-Connection-next-returns-then-is_usual-clause-sound {𝓁} : connection-impl-Connection-next-returns-then-is_usual-clause-sound-goal {𝓁}
+connection-impl-Connection-next-returns-then-is_usual-clause-sound known =
+  let old = known.args.self.old in
+  let (t, sound) = known.requires.sound.end known.requires.used in
+  let (t', next) = known.next.ensures.next (length old.outgoing) t (rw known.len.ensures.value sound) in
+  let is_now : known.args.self.new ≡ record old { end = known.borrow-next.new } = grind_qf only (known.end-self) in
+  rw is_now record
+    { sizes = known.requires.sound.sizes
+    ; known = known.requires.sound.known
+    ; end = λ _. (t', grind_qf only (next.sound, known.next.ensures.len, known.len.ensures.value))
+    }
+
+pub connection-impl-Connection-next-returns-then-is_usual-clause-next {𝓁} : connection-impl-Connection-next-returns-then-is_usual-clause-next-goal {𝓁}
+connection-impl-Connection-next-returns-then-is_usual-clause-next known =
+  let old = known.args.self.old in
+  let new_end = known.borrow-next.new in
+  let calm = known.is_usual.ensures.means.0 known.if-is_usual.is in
+  let lives = known.next.ensures.stays calm in
+  let open_ : is_over new_end ≡ false = grind only (lives) in
+  let is_now : known.args.self.new ≡ record old { end = new_end
+      ; reason = cond (is_over new_end) (first_reason old.reason (reason_of old.end.connection.state)) old.reason } =
+      grind_qf only (known.end-self, open_) in
+  rw is_now record
+    { owner = record { used = refl; began = refl; addresses = refl; ports = (refl, refl); sizes = (refl, refl) }
+    ; known = refl
+    ; holder = (refl, refl)
+    ; rings = (refl, refl)
+    ; from = old.end
+    ; timely = inl (inl known.if-now-leave_at.is, refl)
+    ; step = λ outgoing t sound.
+        let (t', next) = known.next.ensures.next outgoing t (rw known.len.ensures.value sound) in
+        (t, sound, t', subst (λ n. Nexts known.args.config.now n outgoing old.end new_end known.next.result t t') known.len.ensures.value next)
+    ; urges = subst (λ n. Urges known.args.config.now known.args.now n old.end new_end known.next.result) known.len.ensures.value known.next.ensures.urges
     ; reason = refl
     }
 

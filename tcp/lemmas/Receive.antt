@@ -3,9 +3,9 @@
 -- The receive buffer's steps keep the peer's stream in it.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.tcp.specs.Lemmas.Ring use byte-moved, inside-at, outside-at, wrapped
+from Rattle.tcp.specs.Lemmas.Ring use byte-moved, inside-at, outside-at, wrap-high, wrap-low, wrapped, written-less
 from Rattle.tcp.specs.Receive use
-    Agree, AreUnused, Brings, Carries, Consumes, Delivers, Forgets, History, Holds, IsPrefix, Joins, Notes, Puts, Sound, Starts, Stores, Within, begins, free, reads, run,
+    Agree, AreUnused, Brings, Carries, Consumes, Delivers, Forgets, History, Holds, HoldsSame, IsPrefix, Joins, Notes, Puts, Sound, Starts, Stores, Within, begins, free, reads, run,
     stores
 from Rattle.tcp.specs.Ring use Reads, Written, byte, wrap
 from Rattle.tcp.specs.Seq use Takes, min
@@ -292,6 +292,48 @@ stores-part r r' ring ring' text seq more part takes busy fits puts = record
       let is = takes-early r.next (length ring - r.len) seq (length text) part takes expected at one other after close in
       let noted = puts.early (omega (is.0, after)) in
       (noted.0, rw (sym is.1, sym is.0) noted.1)
+  }
+
+-- ---- Text that is stored before its checksum is known to be right
+
+-- `take` need not write such a part again.
+pub there-already : (r : Receive) (ring text : List ℕ) (part : Part) → part.at ≡ 0 → part.skip ≡ 0
+    → part.skip + part.keep ≤ length text → Written ring ring (wrap (length ring) (r.start + r.len)) text
+    → Written ring ring (wrap (length ring) (r.start + r.len + part.at)) (kept part text)
+there-already r ring text part first whole fits written =
+    let at : r.start + r.len ≡ r.start + r.len + part.at = omega first in
+    rw whole (subst (λ j. Written ring ring (wrap (length ring) j) (take part.keep text)) at
+      (written-less text part.keep (omega (fits, whole)) written))
+
+-- It only touches free bytes.
+pub placed : (r : Receive) (ring ring' text : List ℕ) → Sound (length ring) r → r.has_runs ≡ false
+    → length text ≤ length ring - r.len → Written ring ring' (wrap (length ring) (r.start + r.len)) text
+    → HoldsSame r ring ring'
+placed r ring ring' text sound none fits written = record
+  { size = written.size
+  ; unread = λ n lt.
+      let cases : (r.len < length ring) ⊎ (r.len ≡ length ring) = omega sound.fits in
+      elim cases [
+        | inl free ↦ outside-at r.start r.len n written sound.start (omega (fits, sound.fits)) free (omega (lt, sound.fits)) (inl lt)
+        -- The ring is full, so the text is empty.
+        | inr full ↦
+            let at : wrap (length ring) (r.start + r.len) ≡ wrap (length ring) (r.start + 0) =
+              grind only (wrap-high (length ring) (r.start + r.len) (omega full), wrap-low (length ring) (r.start + 0) (omega sound.start), full) in
+            outside-at r.start 0 n (subst (λ j. Written ring ring' j text) at written) sound.start (omega (fits, sound.fits))
+              (omega sound.start) (omega (lt, sound.fits)) (inr (omega (fits, full)))
+      ]
+  ; waiting = λ k i few lt. absurd (omega (sound.unused none k few, lt))
+  }
+
+pub holds-same : (r : Receive) (ring : List ℕ) → HoldsSame r ring ring
+holds-same r ring = record { size = refl; unread = λ n _. refl; waiting = λ k i _ _. refl }
+
+pub still-holds : (stream : ℕ → ℕ) (read : ℕ) (r : Receive) (ring ring' : List ℕ) → HoldsSame r ring ring'
+    → Holds stream read r ring → Holds stream read r ring'
+still-holds stream read r ring ring' same holds = record
+  { next = holds.next
+  ; ready = λ n lt. same.unread n lt ∙ holds.ready n lt
+  ; early = λ k i few lt. same.waiting k i few lt ∙ holds.early k i few lt
   }
 
 pub forgets : (r : Receive)

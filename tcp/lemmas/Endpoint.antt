@@ -5,11 +5,12 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Lemmas.Machine use near
+from Rattle.tcp.specs.Lemmas.Receive use still-holds
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, is_repeating, largest_flight
 from Rattle.tcp.specs.Endpoint use
     Agrees, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
 from Rattle.tcp.specs.Seq use min
-from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
+from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, HoldsSame, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use Arrives, Near, Becomes, Fills, Frees, Is, Listens, Step, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed, is_receiving,
     closed-refuses, sent-wrong_ack, sent-reset, sent-reset_without_ack, sent-malformed, sent-synchronized,
@@ -1388,6 +1389,19 @@ may-take c incoming outgoing e y h text out now prepared some-kept =
     free = is.room;
     waiting = is.waiting;
     receiving = grind only (kept.receiving, is.alone, is.heeds.is.state);
+  }
+
+-- What arrives after a change to free bytes arrives as if there had been none.
+pub arrives-same : (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) (ring mid ring' : List ℕ) (h : Header)
+      (text : List ℕ) (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb)
+    → HoldsSame e.receive ring mid → Arrived c now incoming outgoing e e' mid ring' h text n t seq ack t'
+    → Arrived c now incoming outgoing e e' ring ring' h text n t seq ack t'
+arrives-same c now incoming outgoing e e' ring mid ring' h text n t seq ack t' alike is = record
+  { sound = is.sound; does = is.does; readable = is.readable; unheard = is.unheard; over = is.over; acked = is.acked
+  ; ours = is.ours; begins = is.begins
+  ; size = is.size ∙ alike.size
+  ; theirs = λ after_syn stream read before agrees.
+      is.theirs after_syn stream read (record { holds = still-holds stream read e.receive ring mid alike before.holds; next = before.next }) agrees
   }
 
 pub arrives : (c : Config) (now incoming outgoing : ℕ) (e x z w : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)

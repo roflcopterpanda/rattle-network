@@ -3,16 +3,19 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Routes ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.net.crate.needs use
+    routes-impl-Family-first-loop-i-preserved-goal, routes-impl-Family-source-returns-goal,
     routes-impl-Net-new-nonzero_rem-first-goal, routes-impl-Net-new-overflow_add-result-goal,
     routes-impl-Net-new-overflow_sub-result-goal, routes-impl-Net-new-returns-clause-holds-goal,
     routes-impl-Net-new-returns-clause-net-goal, routes-impl-Routes-add_own-returns-clause-sound-goal,
     routes-impl-Routes-add_route-returns-clause-sound-goal, routes-impl-Routes-new-returns-clause-empty-goal, routes-impl-Routes-new-returns-clause-sound-goal
-from Rattle.net.specs.Lemmas.Routes use all-empty, net-block, none-there, own-added, route-added
-from Rattle.net.specs.Routes use IsNet, contains
+from Rattle.net.specs.Lemmas.Routes use all-empty, net-block, none-there, own-added, route-added, skip-free, sole-to-choose
+from Rattle.net.specs.Routes use IsNet, choose, contains
 from Rattle.net.types use routes-Net as Net
+from native.List use drop, get_elem?
 from std.Bool use true
+from std.Option use none, some
 from RattleGenerated.Prelude use inl, inr
 from std.Path use ap, sym, ◌∙◌, ◌≡◌
 
@@ -87,3 +90,22 @@ routes-impl-Routes-add_route-returns-clause-sound known =
         six = route-added 128 old.six way.borrow-add-in-V6.new way.six.result way.add-in-V6.result sound.six way.six.ensures.value.route way.add-in-V6.ensures.value })
     | inr (inr way) ↦ rw (way.self-four-routes-is, way.self-six-routes-is) sound
   ])
+
+pub routes-impl-Family-source-returns {𝓁} : routes-impl-Family-source-returns-goal {𝓁}
+routes-impl-Family-source-returns known =
+  let at = known.first-at in
+  let (o, is) = at.ensures.holds (grind only (known.if-at-len.is, known.len.ensures.value)) in
+  let sole = sole-to-choose known.args.self.now known.args.to at.result known.first.result o is
+      (grind only (known.if-first-len.is, known.len-2.ensures.value)) at.ensures.skips known.first.ensures.skips in
+  grind only (sole, is, known.element-value.is, known.deref.ensures.value, known.match-deref.branch)
+
+pub routes-impl-Family-first-loop-i-preserved {𝓁} : routes-impl-Family-first-loop-i-preserved-goal {𝓁}
+routes-impl-Family-first-loop-i-preserved known =
+  let own = known.args.self.now.own in
+  let i = known.loop-i.i in
+  let before = known.loop-i.invariant in
+  let free : get_elem? own i ≡ some none =
+    grind only (known.element-value.is, known.deref.ensures.value, known.is_some.ensures.value, known.if-is_some.is) in
+  let next : known.i.result ≡ suc i = omega (known.i.is) in
+  (grind only (before.0, known.i.is), grind only (known.i.is, known.loop-i-test.is, known.len.ensures.value),
+    λ near to best. ap (λ n. choose (drop n own) near to best) next ∙ skip-free own i near to best free ∙ before.2 near to best)

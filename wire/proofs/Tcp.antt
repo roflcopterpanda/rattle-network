@@ -9,26 +9,30 @@ from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from RattleGenerated.Prelude use inl, inr
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.wire.crate.needs use
-    tcp-edge-returns-goal, tcp-parse-returns-goal, tcp-push-returns-goal, tcp-push_mss-returns-goal,
+    tcp-edge-returns-goal, tcp-parse-returns-goal, tcp-parse-read-requires-clause-len-goal,
+    tcp-parse-read-requires-clause-starts-goal, tcp-peek-read-requires-clause-len-goal,
+    tcp-peek-read-requires-clause-starts-goal, tcp-peek-returns-goal, tcp-read-returns-goal,
+    tcp-push-returns-goal, tcp-push_mss-returns-goal,
     tcp-push_sack-edges-preserved-goal, tcp-push_sack-push-end-2-requires-goal, tcp-push_timestamps-returns-goal,
     tcp-write_options-returns-goal, tcp-emit-returns-goal, tcp-push_sack-returns-then-blocks-eq0-goal,
     tcp-push_sack_permitted-returns-goal, tcp-push_window_scale-returns-goal, tcp-read_options-options-preserved-goal
 from Rattle.wire.crate.proofs.Transport use known_range
-from Rattle.wire.specs.Checksum use ones_sum
-from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-each, norm, norm-norm, ones_sum-norm, word_sum
+from Rattle.wire.specs.Checksum use ones_add, ones_sum
+from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-back, Bytes-each, norm, norm-norm, ones_sum-norm, word_sum
 from Rattle.wire.specs.Lemmas.Tcp use
     Fits, Written, WritesOptions, only_timestamps, all_true, and_then, assembled, emit-total, next_edge,
     nothing_written, pushed, sack-room, reads, reads-nop, reads-option
 from Rattle.wire.specs.Ipv4 use u16_at, u32_at
-from Rattle.wire.specs.Pseudo use bytes32, pseudo_header
+from Rattle.wire.specs.Pseudo use bytes32, pseudo_header, segment_sum
 from Rattle.wire.specs.Tcp use
     after_checksum, before_checksum, decode_options, encode_options, timestamps_bytes, fields, flags, header_checksum,
     header_len, is_valid, one, option_bytes
 from native.Bool use eqb, leb
-from native.List use drop, get_elem?, get_or, get_or-append, get_or-eq_default, length, take, take-append-drop
-from std.Bool use cond, false, true
+from native.List use drop, get_elem?, get_or, get_or-append, get_or-eq_default, length, length-drop, length-take_of_le, take, take-append-drop
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
+from Rattle.wire.types use tcp-Header as Header
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 big_endian-bytes32 : (n : ℕ) → n < 2 ^ 32 → big_endian 4 n ≡ bytes32 n
@@ -173,32 +177,29 @@ fixed_byte segment fixed k v is whole found low =
     ∙ sym (get_or-append (take 20 segment) (drop 20 segment) 0 k (omega (low, whole, ap length is)))
     ∙ ap (λ l. get_or l k 0) (take-append-drop 20 segment)
 
-pub tcp-parse-returns {𝓁} : tcp-parse-returns-goal {𝓁}
-tcp-parse-returns known =
+pub tcp-read-returns {𝓁} : tcp-read-returns-goal {𝓁}
+tcp-read-returns known =
     let segment = known.args.segment.now in
-    let gets = rw known.in_ok-fixed.is at known.split_first_chunk-fixed.ensures.value in
-    let fixed = known.in_ok-fixed.field-0.0.now in
+    let fixed = known.args.fixed.now in
     let at : (k v : ℕ) → get_elem? fixed k ≡ some v → k < 20 → v ≡ get_or segment k 0 =
-      λ k v found low. fixed_byte segment fixed k v gets.1.0 known.ranges-value-field-0.value-field-0-length found low in
-    let byte_0 : known.element-fixed-3.value ≡ get_or segment 0 0 = at 0 known.element-fixed-3.value known.element-fixed-3.is omega in
-    let byte_1 : known.element-fixed-4.value ≡ get_or segment 1 0 = at 1 known.element-fixed-4.value known.element-fixed-4.is omega in
-    let byte_2 : known.element-fixed-5.value ≡ get_or segment 2 0 = at 2 known.element-fixed-5.value known.element-fixed-5.is omega in
-    let byte_3 : known.element-fixed-6.value ≡ get_or segment 3 0 = at 3 known.element-fixed-6.value known.element-fixed-6.is omega in
-    let byte_4 : known.element-fixed-7.value ≡ get_or segment 4 0 = at 4 known.element-fixed-7.value known.element-fixed-7.is omega in
-    let byte_5 : known.element-fixed-8.value ≡ get_or segment 5 0 = at 5 known.element-fixed-8.value known.element-fixed-8.is omega in
-    let byte_6 : known.element-fixed-9.value ≡ get_or segment 6 0 = at 6 known.element-fixed-9.value known.element-fixed-9.is omega in
-    let byte_7 : known.element-fixed-10.value ≡ get_or segment 7 0 = at 7 known.element-fixed-10.value known.element-fixed-10.is omega in
-    let byte_8 : known.element-fixed-11.value ≡ get_or segment 8 0 = at 8 known.element-fixed-11.value known.element-fixed-11.is omega in
-    let byte_9 : known.element-fixed-12.value ≡ get_or segment 9 0 = at 9 known.element-fixed-12.value known.element-fixed-12.is omega in
-    let byte_10 : known.element-fixed-13.value ≡ get_or segment 10 0 = at 10 known.element-fixed-13.value known.element-fixed-13.is omega in
-    let byte_11 : known.element-fixed-14.value ≡ get_or segment 11 0 = at 11 known.element-fixed-14.value known.element-fixed-14.is omega in
-    let byte_12 : known.element-fixed.value ≡ get_or segment 12 0 = at 12 known.element-fixed.value known.element-fixed.is omega in
-    let byte_13 : known.element-fixed-2.value ≡ get_or segment 13 0 = at 13 known.element-fixed-2.value known.element-fixed-2.is omega in
-    let byte_14 : known.element-fixed-15.value ≡ get_or segment 14 0 = at 14 known.element-fixed-15.value known.element-fixed-15.is omega in
-    let byte_15 : known.element-fixed-16.value ≡ get_or segment 15 0 = at 15 known.element-fixed-16.value known.element-fixed-16.is omega in
-    let byte_18 : known.element-fixed-17.value ≡ get_or segment 18 0 = at 18 known.element-fixed-17.value known.element-fixed-17.is omega in
-    let byte_19 : known.element-fixed-18.value ≡ get_or segment 19 0 = at 19 known.element-fixed-18.value known.element-fixed-18.is omega in
-    let len_is : known.header_len.result ≡ header_len segment = known.header_len.is ∙ ap (λ b. b / 16 * 4) byte_12 in
+      λ k v found low. fixed_byte segment fixed k v known.requires.starts known.ranges.fixed-length found low in
+    let byte_0 : known.element-fixed-2.value ≡ get_or segment 0 0 = at 0 known.element-fixed-2.value known.element-fixed-2.is omega in
+    let byte_1 : known.element-fixed-3.value ≡ get_or segment 1 0 = at 1 known.element-fixed-3.value known.element-fixed-3.is omega in
+    let byte_2 : known.element-fixed-4.value ≡ get_or segment 2 0 = at 2 known.element-fixed-4.value known.element-fixed-4.is omega in
+    let byte_3 : known.element-fixed-5.value ≡ get_or segment 3 0 = at 3 known.element-fixed-5.value known.element-fixed-5.is omega in
+    let byte_4 : known.element-fixed-6.value ≡ get_or segment 4 0 = at 4 known.element-fixed-6.value known.element-fixed-6.is omega in
+    let byte_5 : known.element-fixed-7.value ≡ get_or segment 5 0 = at 5 known.element-fixed-7.value known.element-fixed-7.is omega in
+    let byte_6 : known.element-fixed-8.value ≡ get_or segment 6 0 = at 6 known.element-fixed-8.value known.element-fixed-8.is omega in
+    let byte_7 : known.element-fixed-9.value ≡ get_or segment 7 0 = at 7 known.element-fixed-9.value known.element-fixed-9.is omega in
+    let byte_8 : known.element-fixed-10.value ≡ get_or segment 8 0 = at 8 known.element-fixed-10.value known.element-fixed-10.is omega in
+    let byte_9 : known.element-fixed-11.value ≡ get_or segment 9 0 = at 9 known.element-fixed-11.value known.element-fixed-11.is omega in
+    let byte_10 : known.element-fixed-12.value ≡ get_or segment 10 0 = at 10 known.element-fixed-12.value known.element-fixed-12.is omega in
+    let byte_11 : known.element-fixed-13.value ≡ get_or segment 11 0 = at 11 known.element-fixed-13.value known.element-fixed-13.is omega in
+    let byte_13 : known.element-fixed.value ≡ get_or segment 13 0 = at 13 known.element-fixed.value known.element-fixed.is omega in
+    let byte_14 : known.element-fixed-14.value ≡ get_or segment 14 0 = at 14 known.element-fixed-14.value known.element-fixed-14.is omega in
+    let byte_15 : known.element-fixed-15.value ≡ get_or segment 15 0 = at 15 known.element-fixed-15.value known.element-fixed-15.is omega in
+    let byte_18 : known.element-fixed-16.value ≡ get_or segment 18 0 = at 18 known.element-fixed-16.value known.element-fixed-16.is omega in
+    let byte_19 : known.element-fixed-17.value ≡ get_or segment 19 0 = at 19 known.element-fixed-17.value known.element-fixed-17.is omega in
     let source_port : known.from_be_bytes.result ≡ u16_at segment 0 =
       omega (known.from_be_bytes.ensures.value.0, byte_0, byte_1) in
     let destination_port : known.from_be_bytes-2.result ≡ u16_at segment 2 =
@@ -212,21 +213,13 @@ tcp-parse-returns known =
     let urgent : known.from_be_bytes-6.result ≡ u16_at segment 18 =
       omega (known.from_be_bytes-6.ensures.value.0, byte_18, byte_19) in
     let options : known.read_options.result ≡ decode_options (drop 20 (take (header_len segment) segment)) =
-      known.read_options.ensures.value ∙ ap decode_options (known.index.ensures.value ∙ ap (λ n. drop 20 (take n segment)) len_is) in
-    let valid : is_valid known.args.addresses.now segment ≡ true =
-      all_true
-        (let it : leb 20 (length segment) ≡ true = grind (gets.0) in it)
-        (let it : leb (length segment) 65535 ≡ true = grind (known.if-len-gt65535.is, known.len.ensures.value) in it)
-        (let it : leb 20 (header_len segment) ≡ true = grind (known.if-header_len-lt20.is, len_is) in it)
-        (let it : leb (header_len segment) (length segment) ≡ true =
-            grind (known.if-len-header_len.is, known.len-else-header_len-lt20.ensures.value, len_is) in it)
-        (ap (λ n. eqb n 65535) (sym known.segment_sum.ensures.value ∙ known.if-segment_sum-ne65535.is)) in
-    (λ i. some (record {
+      known.read_options.ensures.value ∙ ap decode_options (known.index.ensures.value ∙ ap (λ n. drop 20 (take n segment)) known.requires.len) in
+    λ i. record {
       source_port = source_port i;
       destination_port = destination_port i;
       sequence = sequence i;
       acknowledgment = acknowledgment i;
-      header_len = len_is i;
+      header_len = known.requires.len i;
       cwr = eqb (byte_13 i / 128 % 2) 1;
       ece = eqb (byte_13 i / 64 % 2) 1;
       urg = eqb (byte_13 i / 32 % 2) 1;
@@ -238,9 +231,86 @@ tcp-parse-returns known =
       window = window i;
       urgent = urgent i;
       options = options i;
-    }))
-    ∙ sym (ap (λ ok. cond ok (some (fields segment)) none) valid)
+    }
 
+-- The data offset's byte is one of the first twenty.
+offset : (segment fixed : List ℕ) (b result : ℕ) → fixed ≡ take 20 segment → length fixed ≡ 20 → get_elem? fixed 12 ≡ some b
+    → result ≡ b / 16 * 4 → result ≡ header_len segment
+offset segment fixed b result starts whole found is =
+    is ∙ ap (λ b. b / 16 * 4) (fixed_byte segment fixed 12 b starts whole found omega)
+
+pub tcp-parse-read-requires-clause-starts {𝓁} : tcp-parse-read-requires-clause-starts-goal {𝓁}
+tcp-parse-read-requires-clause-starts known =
+    (rw known.in_ok-fixed.is at known.split_first_chunk-fixed.ensures.value).1.0
+
+pub tcp-parse-read-requires-clause-len {𝓁} : tcp-parse-read-requires-clause-len-goal {𝓁}
+tcp-parse-read-requires-clause-len known =
+    let gets = rw known.in_ok-fixed.is at known.split_first_chunk-fixed.ensures.value in
+    offset known.args.segment.now known.in_ok-fixed.field-0.0.now known.element-fixed.value known.header_len.result gets.1.0
+      known.ranges-value-field-0.value-field-0-length known.element-fixed.is known.header_len.is
+
+pub tcp-peek-read-requires-clause-starts {𝓁} : tcp-peek-read-requires-clause-starts-goal {𝓁}
+tcp-peek-read-requires-clause-starts known =
+    (rw known.in_ok-fixed.is at known.split_first_chunk-fixed.ensures.value).1.0
+
+pub tcp-peek-read-requires-clause-len {𝓁} : tcp-peek-read-requires-clause-len-goal {𝓁}
+tcp-peek-read-requires-clause-len known =
+    let gets = rw known.in_ok-fixed.is at known.split_first_chunk-fixed.ensures.value in
+    offset known.args.segment.now known.in_ok-fixed.field-0.0.now known.element-fixed.value known.header_len.result gets.1.0
+      known.ranges-value-field-0.value-field-0-length known.element-fixed.is known.header_len.is
+
+pub tcp-parse-returns {𝓁} : tcp-parse-returns-goal {𝓁}
+tcp-parse-returns known =
+    let segment = known.args.segment.now in
+    let gets = rw known.in_ok-fixed.is at known.split_first_chunk-fixed.ensures.value in
+    let len_is : known.header_len.result ≡ header_len segment =
+      offset segment known.in_ok-fixed.field-0.0.now known.element-fixed.value known.header_len.result gets.1.0
+        known.ranges-value-field-0.value-field-0-length known.element-fixed.is known.header_len.is in
+    let valid : is_valid known.args.addresses.now segment ≡ true =
+      all_true
+        (let it : leb 20 (length segment) ≡ true = grind (gets.0) in it)
+        (let it : leb (length segment) 65535 ≡ true = grind (known.if-len-gt65535.is, known.len.ensures.value) in it)
+        (let it : leb 20 (header_len segment) ≡ true = grind (known.if-header_len-lt20.is, len_is) in it)
+        (let it : leb (header_len segment) (length segment) ≡ true =
+            grind (known.if-len-header_len.is, known.len-else-header_len-lt20.ensures.value, len_is) in it)
+        (ap (λ n. eqb n 65535) (sym known.segment_sum.ensures.value ∙ known.if-segment_sum-ne65535.is)) in
+    ap some known.read.ensures.value ∙ sym (ap (λ ok. cond ok (some (fields segment)) none) valid)
+
+but_for : (a b c d e : Bool) → a ≡ true → b ≡ true → c ≡ true → d ≡ true → (a && b && c && d && e) ≡ e
+but_for a b c d e p q r s = rw (p, q, r, s) refl
+
+pub tcp-peek-returns {𝓁} : tcp-peek-returns-goal {𝓁}
+tcp-peek-returns known =
+    let segment = known.args.segment.now in
+    let gets = rw known.in_ok-fixed.is at known.split_first_chunk-fixed.ensures.value in
+    let len_is : known.header_len.result ≡ header_len segment =
+      offset segment known.in_ok-fixed.field-0.0.now known.element-fixed.value known.header_len.result gets.1.0
+        known.ranges-value-field-0.value-field-0-length known.element-fixed.is known.header_len.is in
+    let h = known.read.result in
+    let front = known.front_sum-front.result in
+    let is : h ≡ fields segment = known.read.ensures.value in
+    let len : h.header_len ≡ known.header_len.result = ap (λ h. h.header_len) is ∙ sym len_is in
+    let inside : known.header_len.result ≤ length segment =
+      omega (known.if-len-header_len.is, known.len-else-header_len-lt20.ensures.value) in
+    let cut : take known.header_len.result segment ++ drop known.header_len.result segment ≡ segment =
+      take-append-drop known.header_len.result segment in
+    let size : length (take known.header_len.result segment) ≡ known.header_len.result = grind (length-take_of_le, inside) in
+    let whole : ones_add front (ones_sum (drop h.header_len segment)) ≡ segment_sum known.args.addresses.now 6 segment =
+      rw len (known.front_sum-front.ensures.joins (drop known.header_len.result segment)
+        (Bytes-back (take known.header_len.result segment) (drop known.header_len.result segment)
+          (subst Bytes (sym cut) (Bytes-each segment known.ranges.segment-items)))
+        (omega (ap length known.index.ensures.value, size, length-drop known.header_len.result segment, inside, known.len-2.ensures.value))
+        ∙ ap (segment_sum known.args.addresses.now 6) (ap (λ l. l ++ drop known.header_len.result segment) known.index.ensures.value ∙ cut)) in
+    ( is
+    , omega (len, inside)
+    , ap₂ (λ ok (h : Header). cond ok (some h) none)
+        (but_for _ _ _ _ _
+          (let it : leb 20 (length segment) ≡ true = grind (gets.0) in it)
+          (let it : leb (length segment) 65535 ≡ true = grind (known.if-len-gt65535.is, known.len.ensures.value) in it)
+          (let it : leb 20 (header_len segment) ≡ true = grind (known.if-header_len-lt20.is, len_is) in it)
+          (let it : leb (header_len segment) (length segment) ≡ true = grind (inside, len_is) in it)
+        ∙ ap (λ s. eqb s 65535) (sym whole))
+        (sym is) )
 
 pub tcp-write_options-returns {𝓁} : tcp-write_options-returns-goal {𝓁}
 tcp-write_options-returns known =

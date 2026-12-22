@@ -255,7 +255,8 @@ mod _ (old new : Queue) (path : Path) (at len : ℕ) (sound : Sound old) (free :
 pub record Removed (old new : Queue) : Type 0 where
   pub entries : new.entries ≡ old.entries
   pub bytes : new.bytes ≡ old.bytes
-  pub first : new.first ≡ wrap (length old.entries) (old.first + 1)
+  -- An empty queue can start anywhere.
+  pub first : (0 < new.count → new.first ≡ wrap (length old.entries) (old.first + 1)) × (new.first < length old.entries)
   pub count : new.count + 1 ≡ old.count
   pub tail : new.tail ≡ old.tail
   pub upper : ((old.upper ≡ 1) × (new.upper ≡ new.count)) ⊎ ((1 < old.upper) × (new.upper + 1 ≡ old.upper))
@@ -271,7 +272,7 @@ mod _ (old new : Queue) (sound : Sound old) (removed : Removed old new) where
   next k lt =
     ap (λ l. get_or l (wrap (length l) (new.first + k)) no_entry) removed.entries
     ∙ ap (λ i. get_or old.entries i no_entry)
-        (ap (λ i. wrap (length old.entries) (i + k)) removed.first
+        (ap (λ i. wrap (length old.entries) (i + k)) (removed.first.0 (omega lt))
           ∙ wrap-first (length old.entries) old.first k sound.first (omega (lt, removed.count, sound.count)))
 
   some_upper : 0 < old.upper
@@ -282,8 +283,7 @@ mod _ (old new : Queue) (sound : Sound old) (removed : Removed old new) where
     { sound = record
         { entries = grind_qf only (removed.entries, sound.entries)
         ; bytes = grind_qf only (removed.bytes, sound.bytes)
-        ; first = grind_qf only (removed.entries, removed.first,
-            wrap-lt (length old.entries) (old.first + 1) (omega (sound.first, sound.entries)))
+        ; first = grind_qf only (removed.entries, removed.first.1)
         ; count = grind_qf only (removed.entries, removed.count, removed.upper, sound.count)
         ; upper = λ some. omega (removed.upper, some)
         ; tail = grind_qf only (removed.bytes, removed.tail, sound.tail)

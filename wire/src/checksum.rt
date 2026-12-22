@@ -7,6 +7,7 @@ use core::hint::black_box;
 use core::simd::ToBytes;
 use core::simd::prelude::{SimdUint, u8x32, u64x4};
 
+ghost { from native.Bool use eqb };
 ghost { use Rattle.wire.specs.Checksum as spec };
 ghost { use Rattle.wire.specs.Lemmas.Checksum as sums };
 ghost { use Rattle.wire.specs.Lemmas.Lanes as lanes };
@@ -65,6 +66,14 @@ pub fn join(first: u16, first_len: usize, second: u16) -> u16
     let shifted = if first_len % 2 == 0 { second } else { second % 256 * 256 + second / 256 };
     let total = first as u32 + shifted as u32;
     (total % 65536 + total / 65536) as u16
+}
+
+/// Whether two parts, the first of an even length, have the sum of a right checksum together.
+#[inline(always)]
+pub fn is_right(front: u16, sum: u16) -> bool
+    ensures { result ≡ eqb (spec.ones_add front sum) 65535 }
+{
+    fold(front as u64 + sum as u64) == 65535
 }
 
 /// Adds the eight little-endian 32-bit words at the start of `bytes`, two to a lane.

@@ -17,7 +17,7 @@
 --   SACK-permitted) elsewhere, and to cap a window scale at 14 (RFC 7323, 2.3).
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
-from Rattle.wire.specs.Checksum use Bytes, checksum, ones_sum
+from Rattle.wire.specs.Checksum use Bytes, checksum, ones_add, ones_sum
 from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
 from Rattle.wire.specs.Pseudo use bytes32, pseudo_header, segment_sum
 from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header, tcp-Options as Options
@@ -120,6 +120,14 @@ fields segment = record {
 
 abbrev pub decode : Addresses → List ℕ → Option Header
 decode addresses segment = cond (is_valid addresses segment) (some (fields segment)) none
+
+-- What can be said before the text is summed. The segment is right if the sums of both parts are all ones together.
+abbrev pub Peeks : Addresses → List ℕ → Option (Header × ℕ) → Type 0
+Peeks addresses segment none = decode addresses segment ≡ none
+Peeks addresses segment (some (h, front)) =
+    (h ≡ fields segment)
+    × (h.header_len ≤ length segment)
+    × (decode addresses segment ≡ cond (eqb (ones_add front (ones_sum (drop h.header_len segment))) 65535) (some h) none)
 
 -- ---- Writing
 

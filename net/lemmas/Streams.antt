@@ -3,7 +3,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
-from Rattle.net.specs.Connection use IsHalfOpen
+from Rattle.net.specs.Connection use IsHalfOpen, SameButFree
 from Rattle.net.specs.Connection use ArePair, Goes, IsNamed, Packs, Quiets, SameOwner, StartsWell, family, forgotten, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Key use destination, exact_key, source
@@ -190,6 +190,11 @@ located s a rp p i sound pair l1 l2 has =
       (swapped-pair c.addresses named.pair) l1 l2 named.ports.1 named.ports.0 is in
   (c, at, record { known = known; addresses = sym (ap swapped same ∙ swapped-twice c.addresses); ports = (sym remote, sym local) })
 
+-- The last segment's owner is whom the next one is for, if it has the same key.
+pub owner-of : (s : Streams) (a : Addresses) (rp p i : ℕ) → Sound s → ArePair a → rp < 65536 → p < 65536
+    → s.last_owner ≡ some i → s.last ≡ exact_key a rp p → Locates s a rp p (some i)
+owner-of s a rp p i sound pair l1 l2 owner last = located s a rp p i sound pair l1 l2 (rw (sym last) (sound.last i owner))
+
 pub for-key : (c : Connection) (a : Addresses) (rp p : ℕ) → IsFor c a rp p → exact_key a rp p ≡ key_of c
 for-key c a rp p for =
   rw for.addresses (rw for.ports.0 (rw for.ports.1 (ap (λ a. exact_key a rp p) (sym (swapped-twice a)))))
@@ -293,6 +298,28 @@ kept old new i c c' sound x right owner known table listening wake refusal last 
   where
     named : IsNamed c
     named = sound.named i c x.here
+
+-- What `Discards` says keeps the invariant, since it only looks at what is as it was.
+pub discarded : (old : Streams) (i : ℕ) (c c' : Connection) → Sound old → conn old i ≡ some c → SameButFree c c'
+    → Connection-is-sound (config_of old c) c' → Sound (record old { connections = set old.connections i c' })
+discarded old i c c' sound here same right =
+  kept-by old _ i c c' sound x (rw (ap (λ c. config_of old c) same.rest) right) named
+    (knows-kept old.known old.connections i c c' sound.knows here (ap (λ c. c.is_known) same.rest) (ap key_of same.rest))
+    refl sound.ready rests (λ j ne d rests. rests)
+    sound.refusal sound.over sound.last
+  where
+    named : IsNamed c'
+    named =
+      let was = sound.named i c here in
+      rw same.rest record { pair = was.pair; ports = was.ports }
+    rests : c'.is_used ≡ true → Rests old.ready old.wake i c'
+    rests used =
+      elim (sound.rests i c here (sym (ap (λ c. c.is_used) same.rest) ∙ used)) [
+        | inl waits ↦ inl waits
+        | inr sleeps ↦ rw same.rest (inr sleeps)
+      ]
+    x : Changed old (record old { connections = set old.connections i c' }) i c c'
+    x = record { here = here; connections = refl; mtu = refl; configs = (refl, refl); listeners = refl }
 
 -- Its connections, listeners and tables stay.
 pub looked : (old new : Streams) → Sound old → SameSetup old new → new.connections ≡ old.connections → new.known ≡ old.known

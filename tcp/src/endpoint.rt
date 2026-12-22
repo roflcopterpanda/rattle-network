@@ -8,20 +8,25 @@
 
 use crate::congestion::{Congestion, Phase};
 use crate::receive::Receive;
+use crate::ring;
 use crate::send::Send;
 use crate::seq::Part;
 use crate::state::{self, Connection, Control, Outcome, Reply, State, Terms};
 use crate::timer::{Due, NEVER, Settings, Timer, Wait, needed};
+use wire::checksum;
 use wire::tcp::{Header, NO_OPTIONS};
 
 ghost { use Rattle.tcp.specs.Congestion as congestion_spec };
 ghost { use Rattle.tcp.specs.Endpoint as spec };
 ghost { use Rattle.tcp.specs.Lemmas.Endpoint as parts };
 ghost { use Rattle.tcp.specs.Receive as receive_spec };
+ghost { use Rattle.tcp.specs.Ring as ring_spec };
 ghost { use Rattle.tcp.specs.Send as send_spec };
 ghost { use Rattle.tcp.specs.State as state_spec };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
+ghost { use Rattle.wire.specs.Checksum as sums };
 ghost { use Rattle.wire.specs.Tcp as tcp_spec };
+ghost { from native.Bool use eqb };
 
 /// What many connections may share.
 #[derive(Clone, Copy)]
@@ -397,6 +402,69 @@ impl Endpoint {
                 header.now text.now result t seq ack t'
         }
     {
+        self.hears(config, now, outgoing, incoming, header, text, false)
+    }
+
+    /// The same, for a segment whose text is still to be summed. `front` is the sum of what is before the text. With a
+    /// wrong sum it is `None`, and nothing happens but that free bytes of `incoming` may have changed.
+    ///
+    /// The text that comes next goes to the free part of the ring while it is summed. Only then does the endpoint count it.
+    #[inline(never)]
+    pub fn arrives_unread(
+        &mut self, config: &Config, now: u64, outgoing: usize, incoming: &mut [u8], header: &Header, text: &[u8], front: u16,
+    ) -> Option<Notices>
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires sound { spec.IsSound config.now (length incoming.old) outgoing self.old }
+        ensures refuses {
+            result ≡ None → (eqb (sums.ones_add front (sums.ones_sum text.now)) 65535 ≡ false) × (self.new ≡ self.old)
+                × receive_spec.HoldsSame self.old.receive incoming.old incoming.new
+        }
+        ensures right { (n : types.endpoint-Notices) → result ≡ Some n → eqb (sums.ones_add front (sums.ones_sum text.now)) 65535 ≡ true }
+        ensures arrives {
+            (n : types.endpoint-Notices) → result ≡ Some n
+            → (t : state_spec.Tcb) → spec.Sound config.now (length incoming.old) outgoing self.old t
+            → (seq ack : ℕ) → state_spec.Near t.rcv header.now.sequence seq → state_spec.Near t.una header.now.acknowledgment ack
+            → (t' : state_spec.Tcb) × spec.Arrived config.now now (length incoming.old) outgoing self.old self.new incoming.old incoming.new
+                header.now text.now n t seq ack t'
+        }
+    {
+        let is_next = matches!(self.connection.state, State::Established) && !self.receive.has_runs
+            && header.sequence == self.receive.next && text.len() <= incoming.len() - self.receive.len as usize;
+        let sum = if is_next {
+            let at = ring::wrap(incoming.len(), (self.receive.start + self.receive.len) as usize);
+            ring::put_and_sum(incoming, at, text)
+        } else {
+            checksum::sum(text)
+        };
+        if !checksum::is_right(front, sum) {
+            return None;
+        }
+        Some(self.hears(config, now, outgoing, incoming, header, text, is_next))
+    }
+
+    /// A segment arrives, of which `is_there` says that the text is in the ring already, right behind what can be read.
+    #[inline(always)]
+    fn hears(
+        &mut self, config: &Config, now: u64, outgoing: usize, incoming: &mut [u8], header: &Header, text: &[u8], is_there: bool,
+    ) -> Notices
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires sound { spec.IsSound config.now (length incoming.old) outgoing self.old }
+        requires there {
+            is_there ≡ true → (self.old.connection.state ≢ types.state-State.SynSent)
+                × ring_spec.Written incoming.old incoming.old
+                    (ring_spec.wrap (length incoming.old) (self.old.receive.start + self.old.receive.len)) text.now
+        }
+        ensures {
+            (t : state_spec.Tcb) → spec.Sound config.now (length incoming.old) outgoing self.old t
+            → (seq ack : ℕ) → state_spec.Near t.rcv header.now.sequence seq → state_spec.Near t.una header.now.acknowledgment ack
+            → (t' : state_spec.Tcb) × spec.Arrived config.now now (length incoming.old) outgoing self.old self.new incoming.old incoming.new
+                header.now text.now result t seq ack t'
+        }
+    {
         if self.stamps.is_on && !self.is_current(now, header) {
             return QUIET;
         }
@@ -407,7 +475,7 @@ impl Endpoint {
         let out = self.heeds(config, now, header, len);
         let mut readable = 0;
         if out.part.keep != 0 {
-            readable = self.take(incoming, text, &out.part);
+            readable = self.take(incoming, text, &out.part, is_there);
         }
         let count = self.connection.unacked.wrapping_sub(unacked);
         if count != 0 {
@@ -435,6 +503,7 @@ impl Endpoint {
         requires config { spec.IsConfig config.now }
         requires short { len ≤ 65535 }
         ensures same { (self.new.timer ≡ self.old.timer) × (self.old.connection.state ≢ types.state-State.SynSent → (self.new.stamps ≡ self.old.stamps) × (self.new.congestion ≡ self.old.congestion)) }
+        ensures place { self.old.connection.state ≢ types.state-State.SynSent → (self.new.receive.start ≡ self.old.receive.start) × (self.new.receive.len ≡ self.old.receive.len) }
         ensures prepares { (incoming outgoing : ℕ) → parts.Prepares config.now incoming outgoing self.old self.new header.now len result }
     {
         let was_new = matches!(self.connection.state, State::SynSent);
@@ -527,13 +596,17 @@ impl Endpoint {
 
     /// Stores the text. Returns how many more bytes can be read.
     #[inline(always)]
-    fn take(&mut self, incoming: &mut [u8], text: &[u8], part: &Part) -> u32
+    fn take(&mut self, incoming: &mut [u8], text: &[u8], part: &Part, is_there: bool) -> u32
         requires short { length text.now ≤ 65535 }
         requires some { 0 < part.now.keep }
         requires may { parts.MayTake (length incoming.old) self.old part.now text.now }
+        requires there {
+            is_there ≡ true → ring_spec.Written incoming.old incoming.old
+                (ring_spec.wrap (length incoming.old) (self.old.receive.start + self.old.receive.len)) text.now
+        }
         ensures { parts.Takes self.old self.new incoming.old incoming.new part.now text.now result }
     {
-        let more = self.receive.take(incoming, part, text);
+        let more = self.receive.take(incoming, part, text, is_there);
         let taken = if part.at == 0 { part.keep } else { 0 };
         if more != taken {
             self.connection.filled(more - taken);
@@ -654,6 +727,7 @@ impl Endpoint {
         ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
         ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures stays { spec.IsCalm now self.old → self.new.connection.state ≢ types.state-State.Closed }
         ensures done { result ≡ None → spec.IsDone config.now now incoming self.new }
         ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.work config.now now incoming self.new < spec.work config.now now incoming self.old }
     {
@@ -695,12 +769,13 @@ impl Endpoint {
 
     /// Whether there can only be new text, a FIN or an ACK to send.
     #[inline(always)]
-    fn is_usual(&self, now: u64) -> bool
+    pub fn is_usual(&self, now: u64) -> bool
         ensures usual { result ≡ true → parts.IsUsual self.now }
         ensures calm {
             result ≡ true → (self.now.answer ≡ types.endpoint-Answer.Nothing) × (self.now.resend ≡ false) × (now < self.now.timer.at)
               × (now < self.now.timer.give_up_at)
         }
+        ensures means { result ≡ true ↔ spec.IsCalm now self.now }
     {
         matches!(self.answer, Answer::Nothing)
             && self.connection.syn_acked
@@ -952,6 +1027,7 @@ impl Endpoint {
         ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
         ensures spends { parts.Spends now self.old self.new result }
         ensures sent { result ≡ None → spec.HasSent config.now self.new }
+        ensures state { self.new.connection.state ≡ self.old.connection.state }
         ensures still {
             (self.new.congestion.phase ≡ self.old.congestion.phase) × (self.new.congestion.recover ≡ self.old.congestion.recover)
               × (self.new.congestion.again ≡ self.old.congestion.again)

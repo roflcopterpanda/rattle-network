@@ -8,6 +8,7 @@ use crate::ring;
 use crate::seq::{self, Part};
 
 ghost { use Rattle.tcp.specs.Receive as spec };
+ghost { use Rattle.tcp.specs.Ring as ring_spec };
 
 /// Bytes that arrived before some that come first.
 #[derive(Clone, Copy)]
@@ -62,23 +63,28 @@ impl Receive {
         prove! {
             (part.skip + part.keep ≤ length text.now) × (part.at + part.keep ≤ length ring.old - self.old.len)
         };
-        self.take(ring, &part, text)
+        self.take(ring, &part, text, false)
     }
 
     /// Stores a part of a segment's text, and joins it with what it reaches. Returns how many more bytes the
-    /// application can read.
+    /// application can read. `is_there` says that the text is in the ring already, right behind what can be read.
     #[inline(always)]
-    pub fn take(&mut self, ring: &mut [u8], part: &Part, text: &[u8]) -> u32
+    pub fn take(&mut self, ring: &mut [u8], part: &Part, text: &[u8], is_there: bool) -> u32
         requires sound { spec.Sound (length ring.old) self.old }
         requires short { length text.now ≤ 1048576 }
         requires some { 0 < part.now.keep }
         requires here { part.now.skip + part.now.keep ≤ length text.now }
         requires room { part.now.at + part.now.keep ≤ length ring.old - self.old.len }
+        requires there {
+            is_there ≡ true → ring_spec.Written ring.old ring.old (ring_spec.wrap (length ring.old) (self.old.start + self.old.len)) text.now
+        }
         ensures { spec.Puts self.old self.new ring.old ring.new part.now text.now result }
     {
         let text = text.split_at(part.skip as usize).1.split_at(part.keep as usize).0;
         let at = ring::wrap(ring.len(), (self.start + self.len + part.at) as usize);
-        ring::put(ring, at, text);
+        if !(is_there && part.at == 0 && part.skip == 0) {
+            ring::put(ring, at, text);
+        }
         if part.at != 0 {
             self.has_runs = true;
             let _ = note(&mut self.runs, part.at, part.keep);

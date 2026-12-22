@@ -45,6 +45,20 @@ pub(crate) fn pseudo_total(addresses: &Addresses, protocol: u8, len: u16) -> u64
     both + protocol as u64 + len as u64
 }
 
+/// The sum of the pseudo-header and the first bytes of a segment of `len`. With the sum of the others it makes the
+/// segment's.
+#[inline]
+pub fn front_sum(addresses: &Addresses, protocol: u8, len: u16, front: &[u8]) -> u16
+    requires short { length front.now ≤ 65535 }
+    requires even { length front.now % 2 ≡ 0 }
+    ensures joins {
+        (rest : List ℕ) → sums.Bytes rest → length front.now + length rest ≡ len
+            → sums.ones_add result (sums.ones_sum rest) ≡ spec.segment_sum addresses.now protocol (front.now ++ rest)
+    }
+{
+    fold(pseudo_total(addresses, protocol, len) + sum(front) as u64)
+}
+
 /// The sum of the pseudo-header and the segment, which is 65535 if the segment's checksum is right.
 #[inline]
 pub fn segment_sum(addresses: &Addresses, protocol: u8, segment: &[u8]) -> u16

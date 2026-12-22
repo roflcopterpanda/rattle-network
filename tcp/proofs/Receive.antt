@@ -13,11 +13,11 @@ from Rattle.tcp.crate.needs use
     receive-join-reach-preserved-goal, receive-note-returns-goal, receive-note-runs-init-goal,
     receive-note-runs-preserved-goal
 from Rattle.tcp.specs.Lemmas.Receive use
-    consumes, consumes-all, delivers, forgets, kept, part-fits, puts-early, puts-next, starts, stores-nothing, stores-part
+    consumes, consumes-all, delivers, forgets, kept, part-fits, puts-early, puts-next, starts, stores-nothing, stores-part, there-already
 from Rattle.tcp.specs.Lemmas.Runs use
     joins-none, noted, noting-apart, noting-free, noting-joined, noting-starts, reaching-joined, reaching-next, run-is
 from Rattle.tcp.specs.Receive use Joins, run
-from Rattle.tcp.specs.Ring use wrap
+from Rattle.tcp.specs.Ring use Written, wrap
 from Rattle.tcp.specs.Seq use min
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from native.List use drop, length, length-take_of_le
@@ -41,10 +41,16 @@ receive-impl-Receive-take-returns-then-at-ne0 known =
   let text = known.args.text.now in
   let at : known.wrap-at.result ≡ wrap (length ring) (old.start + old.len + part.at) = grind_qf in
   let bytes : known.split_at-text.result.0.now ≡ kept part text = grind_qf in
+  let written : Written ring known.after-if-is_there.ring (wrap (length ring) (old.start + old.len + part.at)) (kept part text) =
+    elim known.after-if-is_there.branch [
+      | inl way ↦ rw way.ring-is (rw (at, bytes) at way.put.ensures.value)
+      | inr way ↦ rw way.ring-is
+          (there-already old ring text part way.if-at-eq0.is way.if-skip-eq0.is known.requires.here (known.requires.there way.if-is_there.is))
+    ] in
   rw (known.end-self, known.end-ring)
-    (puts-early old ring known.borrow-put.new text part known.requires.sound known.requires.some
+    (puts-early old ring known.after-if-is_there.ring text part known.requires.sound known.requires.some
       (known.requires.here, known.requires.room)
-      (rw (at, bytes) at known.put.ensures.value)
+      written
       known.borrow-note.new known.note.result omega known.note.ensures.value)
 
 pub receive-impl-Receive-take-returns {𝓁} : receive-impl-Receive-take-returns-goal {𝓁}
@@ -56,6 +62,12 @@ receive-impl-Receive-take-returns known =
   let after = known.if-has_runs in
   let at : known.wrap-at.result ≡ wrap (length ring) (old.start + old.len + part.at) = grind_qf in
   let bytes : known.split_at-text.result.0.now ≡ kept part text = grind_qf in
+  let written : Written ring known.after-if-is_there.ring (wrap (length ring) (old.start + old.len + part.at)) (kept part text) =
+    elim known.after-if-is_there.branch [
+      | inl way ↦ rw way.ring-is (rw (at, bytes) at way.put.ensures.value)
+      | inr way ↦ rw way.ring-is
+          (there-already old ring text part way.if-at-eq0.is way.if-skip-eq0.is known.requires.here (known.requires.there way.if-is_there.is))
+    ] in
   let next : known.wrapping_add-next.result ≡ (old.next + after.more) % 4294967296 = grind_qf in
   let joins : Joins old.runs after.self-runs part.keep after.more after.self-has_runs =
     elim after.branch [
@@ -67,9 +79,9 @@ receive-impl-Receive-take-returns known =
   let alone : old.has_runs ≡ false → after.more ≡ part.keep = λ none.
     elim after.branch [ inl way ↦ absurd (grind_qf only (none, way.if-has_runs.is)) | inr way ↦ way.more-is ] in
   rw (known.end-self, known.end-ring, next)
-    (puts-next old ring known.borrow-put.new text part known.requires.sound known.requires.some
+    (puts-next old ring known.after-if-is_there.ring text part known.requires.sound known.requires.some
       (known.requires.here, known.requires.room)
-      (rw (at, bytes) at known.put.ensures.value)
+      written
       after.self-runs after.more after.self-has_runs known.if-at-ne0.is joins alone)
 
 pub receive-impl-Receive-store-returns {𝓁} : receive-impl-Receive-store-returns-goal {𝓁}
