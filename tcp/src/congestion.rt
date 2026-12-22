@@ -93,6 +93,7 @@ impl Congestion {
     pub fn syn_resent(&mut self)
         requires { spec.Sound self.old }
         ensures { spec.Shrinks self.old self.new self.old.mss }
+        ensures count { self.new.counted ≡ 0 }
     {
         self.window = self.mss;
         self.counted = 0;
@@ -102,6 +103,7 @@ impl Congestion {
     pub fn restart(&mut self)
         requires { spec.Sound self.old }
         ensures { spec.Shrinks self.old self.new (spec.min (spec.initial_window self.old.mss) self.old.window) }
+        ensures count { self.new.counted ≡ 0 }
     {
         self.window = min(initial(self.mss), self.window);
         self.counted = 0;
@@ -129,6 +131,10 @@ impl Congestion {
         requires some { (0 < count) × (count ≤ spec.largest_flight) × (flight ≤ spec.largest_flight) }
         requires reset { (self.old.duplicates ≡ 0) × (self.old.is_repeated ≡ false) × (self.old.phase ≢ types.congestion-Phase.Open) }
         ensures { spec.Acknowledges self.old count flight self.new result }
+        ensures count {
+            (self.old.phase ≡ types.congestion-Phase.Recovery → self.new.counted ≡ 0)
+              × (self.old.phase ≢ types.congestion-Phase.Recovery → self.old.recover ≤ count → self.new.again ≡ 0)
+        }
     {
         let is_full = count >= self.recover;
         let after = if count > self.recover { Phase::Open } else { Phase::Guarded };
@@ -175,6 +181,7 @@ impl Congestion {
         requires sound { spec.Sound self.old }
         requires some { flight ≤ spec.largest_flight }
         ensures { spec.Repeats self.old flight self.new result }
+        ensures count { result ≡ true → (self.new.counted ≡ 0) × (self.new.duplicates ≡ 0) }
     {
         match self.phase {
             Phase::Recovery => {
@@ -203,6 +210,7 @@ impl Congestion {
         requires sound { spec.Sound self.old }
         requires some { flight ≤ spec.largest_flight }
         ensures { spec.TimesOut self.old flight self.new }
+        ensures count { self.new.counted ≡ 0 }
     {
         if !self.is_repeated {
             self.threshold = max(flight / 2, 2 * self.mss);

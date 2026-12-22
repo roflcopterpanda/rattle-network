@@ -339,6 +339,11 @@ impl Timer {
         requires soon { now < spec.latest }
         requires allowed { spec.IsAllowed settings.now }
         ensures { spec.Acknowledges settings.now self.old now ack echoed self.new }
+        // Its round trip is taken once.
+        ensures timed {
+            (self.new.is_timing ≡ true → self.old.is_timing ≡ true)
+              × (self.old.is_timing ≡ true → (ack + 4294967296 - self.old.timed_end) % 4294967296 < 2147483648 → self.new.is_timing ≡ false)
+        }
     {
         let mut took = echoed;
         if self.is_timing && ack.wrapping_sub(self.timed_end) < 2147483648 {

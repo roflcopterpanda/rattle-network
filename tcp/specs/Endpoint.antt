@@ -179,6 +179,22 @@ abbrev pub remembered : Stamps → (now : ℕ) → Header → (len : ℕ) → Re
 remembered s now h len reply =
     cond (s.is_on && cond (ltb len ((s.acked + 4294967296 - h.sequence) % 4294967296)) false true) (taken s now h reply) s
 
+-- RFC 7323, 3.2: "Once TSopt has been successfully negotiated, that is both <SYN> and <SYN,ACK> contain TSopt, the TSopt
+-- MUST be sent in every non-<RST> segment". The SYN's value is the first TS.Recent.
+abbrev pub learned_from : Stamps → (now : ℕ) → Option (ℕ × ℕ) → Stamps
+learned_from s now none = record { is_on = false; base = s.base; recent = s.recent; recent_at = s.recent_at; acked = s.acked }
+learned_from s now (some (value, echo)) = record { is_on = true; base = s.base; recent = value; recent_at = now; acked = s.acked }
+
+abbrev pub learned : Stamps → (now : ℕ) → (agreed : Bool) → Header → Stamps
+learned s now agreed h = learned_from s now (cond agreed (elim h.options [ none ↦ none | some o ↦ o.timestamps ]) none)
+
+abbrev pub with_acked : Stamps → (acked : ℕ) → Stamps
+with_acked s acked = record { is_on = s.is_on; base = s.base; recent = s.recent; recent_at = s.recent_at; acked = acked }
+
+-- The least shift with which a header can tell of `size` bytes (RFC 7323, 2.2 and 2.3).
+abbrev pub IsScaleFor : (size scale : ℕ) → Type 0
+IsScaleFor size scale = (scale ≤ 14) × ((scale < 14) → size / 2 ^ scale ≤ 65535) × ((less : ℕ) → less < scale → 65535 < size / 2 ^ less)
+
 -- What the state machine wants sent is noted, for `next`. `m` are the timers from before.
 pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Outcome) : Type 0 where
   pub at_once : out.reply ≡ Ack → e.timer.ack_at ≤ now
