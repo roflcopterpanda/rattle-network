@@ -10,7 +10,7 @@ from Rattle.multicast.types use interface-Interface as Interface, look-Asked as 
 from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data as Datagram, Other, Unjoined
 from Rattle.net.specs.Key use IsUnicast, destination
 from Rattle.net.specs.Packet use opened, payload
-from Rattle.net.specs.Routes use is_ours
+from Rattle.net.specs.Routes use is_broadcast, is_ours
 from Rattle.net.types use packet-Opened as Opened, routes-Routes as Routes
 from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.specs.Alert use is_in4, message6
@@ -43,6 +43,14 @@ abbrev pub is_all : Address → Bool
 is_all (V4 to) = eqb to 3758096385
 is_all (V6 to) = eqb (of_big_endian to) 338963523518870617245727861364146307073
 
+-- Who can ask is a host: not a group, not all, not the loopback net, and not ourselves. Neither RFC demands this of a query,
+-- but "A host MUST silently discard an incoming datagram containing an IP source address that is invalid by the rules of
+-- this section" (RFC 1122, 3.2.1.3). An address of another net than ours is heard: a link may have a querier with one, and
+-- then nobody else asks. So is 0.0.0.0, since a switch that asks for the router "should use the 'all-zeros' IP Source Address in
+-- these proxy queries" (RFC 4541, 2.1.1).
+abbrev pub CanAsk : Routes → Address → Type 0
+CanAsk r from = (IsUnicast from ⊎ (from ≡ V4 0)) × (is_broadcast r from ≡ false) × (is_ours r from ≡ false)
+
 abbrev pub in_group : (is_joined : Bool) → Option Address → Address → Bool
 in_group is_joined none (V4 to) = false
 in_group is_joined none (V6 to) = is_joined
@@ -62,12 +70,12 @@ abbrev pub asks4 : (is_to_us is_joined : Bool) (options : List ℕ) (to : Addres
 asks4 is_to_us is_joined options to none = none
 asks4 is_to_us is_joined options to (some q) =
     cond (is_marked options q) (cond (is_there is_to_us is_joined (group_of q) to)
-      (some record { is_v6 = false; version = q.version; wait = q.wait; group = group_of q }) none) none
+      (some record { is_v6 = false; version = q.version; wait = q.wait; group = group_of q; is_to_all = is_all to }) none) none
 
 abbrev pub asks6 : (is_to_us is_joined : Bool) (to : Address) → Option Query → Option Asked
 asks6 is_to_us is_joined to none = none
 asks6 is_to_us is_joined to (some q) =
-    cond (is_there is_to_us is_joined q.group to) (some record { is_v6 = true; version = q.version; wait = q.wait; group = q.group }) none
+    cond (is_there is_to_us is_joined q.group to) (some record { is_v6 = true; version = q.version; wait = q.wait; group = q.group; is_to_all = is_all to }) none
 
 abbrev pub behind : (is_to_us is_joined : Bool) → Addresses → List ℕ → Option ℕ → Option Asked
 behind is_to_us is_joined a text none = none
@@ -97,8 +105,10 @@ pub data IsIgnored (n : Interface) (r : Routes) (packet : List ℕ) (o : Opened)
   -- IGMP is protocol 2, and an MLD message is behind hop-by-hop options.
   is_no_igmp : (s d : ℕ) → o.addresses ≡ Both4 s d → o.protocol ≢ 2 → IsIgnored n r packet o
   is_no_mld : (s d : List ℕ) → o.addresses ≡ Both6 s d → o.protocol ≢ 0 → IsIgnored n r packet o
-  -- It may have come from outside of the link. "Every IGMP message described in this document is sent with an IP
-  -- Time-to-Live of 1" (RFC 9776, 4). For MLD, "the node checks if the source address of the message is a valid link-local
+  -- "Every IGMP message described in this document is sent with an IP Time-to-Live of 1" (RFC 9776, 4). That it is 1 now
+  -- doesn't show that the message is from this link: whoever knows how many routers lie between can choose what is left of
+  -- it here. Only its destination can show that (`Asked.is_to_all`). For MLD, a link-local source does, since "Routers must
+  -- not forward any packets with Link-Local source or destination addresses to other links" (RFC 4291, 2.5.6), and "the node checks if the source address of the message is a valid link-local
   -- address, if the Hop Limit is set to 1, and if the Router Alert option is present in the Hop-by-Hop Options header of
   -- the IPv6 packet. If any of these checks fail, the packet is dropped" (RFC 9777, 6.2).
   is_far4 : (s d : ℕ) → o.addresses ≡ Both4 s d → u8_at packet 8 ≢ 1 → IsIgnored n r packet o
@@ -122,6 +132,7 @@ pub data IsIgnored (n : Interface) (r : Routes) (packet : List ℕ) (o : Opened)
   -- "Hosts SHOULD ignore v1, v2, or v3 General Queries sent to a multicast address other than 224.0.0.1" (RFC 9776, 9.1).
   is_general : (s d : ℕ) (q : Query) → o.addresses ≡ Both4 s d → membership.decode o.addresses (payload packet o) ≡ some q
     → group_of q ≡ none → is_ours r (V4 d) ≡ false → is_all (V4 d) ≡ false → IsIgnored n r packet o
+  is_from_nobody : ¬ CanAsk r (source o.addresses) → IsIgnored n r packet o
 
 -- ---- Datagrams
 
@@ -158,6 +169,7 @@ pub record IsQuestion (n : Interface) (r : Routes) (packet : List ℕ) (q : Aske
   pub opens : opened packet ≡ some opened_as
   pub protocol : opened_as.protocol ≢ 17
   pub is : asked (is_ours r (destination opened_as.addresses)) is_joined packet opened_as ≡ some q
+  pub from : CanAsk r (source opened_as.addresses)
 
 -- Why a packet is none of these.
 pub data IsOther (n : Interface) (r : Routes) (packet : List ℕ) : Type 0 where

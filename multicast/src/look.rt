@@ -41,6 +41,8 @@ pub struct Asked {
     pub wait: u32,
     /// The group that it is about, or else all.
     pub group: Option<Address>,
+    /// Whether it went to all systems on the link. No router passes such a packet on, so whoever sent it is on the link.
+    pub is_to_all: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -51,7 +53,7 @@ pub enum Seen {
     Unjoined,
     /// Its length or checksum is wrong.
     Broken,
-    /// A fragment, another protocol, a source that can't be one, a report of others, or a question that isn't right.
+    /// A fragment, another protocol, a source that can't be one, a report of others, or a question that isn't right or that no host can have sent.
     Other,
 }
 
@@ -118,7 +120,7 @@ fn asked4(options: &[u8], at: &Place, q: Option<Query>) -> Option<Asked>
     if !is_right || !is_there(at, &group) {
         return None;
     }
-    Some(Asked { is_v6: false, version: q.version, wait: q.wait, group })
+    Some(Asked { is_v6: false, version: q.version, wait: q.wait, group, is_to_all: is_all(&at.to) })
 }
 
 fn asked6(at: &Place, q: Option<Query>) -> Option<Asked>
@@ -128,7 +130,21 @@ fn asked6(at: &Place, q: Option<Query>) -> Option<Asked>
     if !is_there(at, &q.group) {
         return None;
     }
-    Some(Asked { is_v6: true, version: q.version, wait: q.wait, group: q.group })
+    Some(Asked { is_v6: true, version: q.version, wait: q.wait, group: q.group, is_to_all: is_all(&at.to) })
+}
+
+/// Whether a question may come from there: from another host, or from a switch that has no address.
+fn can_ask(routes: &Routes, from: &Address) -> bool
+    ensures { result ≡ true ↔ spec.CanAsk routes.now from.now }
+{
+    let is_nameless = match from {
+        Address::V4(from) => *from == 0,
+        Address::V6(_) => false,
+    };
+    if !is_nameless && !is_unicast(from) {
+        return false;
+    }
+    !routes.is_broadcast(from) && !routes.is_ours(from)
 }
 
 /// Reads a question, if it is one that we may answer.
@@ -169,10 +185,13 @@ impl Interface {
         let to = destination(&it.addresses);
         let is_to_us = routes.is_ours(&to);
         let is_joined = self.find(&to).is_some();
-        match asked(packet, it, &Place { to, is_to_us, is_joined }) {
-            Some(asked) => Seen::Asked(asked),
-            None => Seen::Other,
+        let Some(asked) = asked(packet, it, &Place { to, is_to_us, is_joined }) else {
+            return Seen::Other;
+        };
+        if !can_ask(routes, &source(&it.addresses)) {
+            return Seen::Other;
         }
+        Seen::Asked(asked)
     }
 
     /// Says what a packet is, and reads no more of it than it has to. `routes` has the addresses that are ours.

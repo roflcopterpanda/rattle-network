@@ -149,9 +149,17 @@ pub record AsksOne (old new : Groups) (now : ℕ) (group : Address) (wait : ℕ)
   pub asked : Group-asked (at old.interface slot) (at new.interface slot) time
   pub rest : SameButInterface old new
 
+-- Only a question to all systems can make us talk as an old host. Such datagrams "are never forwarded beyond a single
+-- network, regardless of their time-to-live" (RFC 1112, 4), and for ff02::1 its scope says it, so somebody on the link sent it. One to our own
+-- address may be a stranger's from anywhere. RFC 9776, 4.1.12, wants it to be processed, and it is answered. But where 7.2.1
+-- would have it change the mode for minutes, we depart from the RFC. An old router sends its general queries to all systems
+-- (RFC 1112, appendix I, RFC 2236, 9, and RFC 2710, 5), so no such router is missed.
+abbrev pub believed : Asked → ℕ
+believed q = cond q.is_to_all q.version 3
+
 abbrev pub AsksAbout : (old new : Groups) (now : ℕ) → Asked → Option Address → Type 0
 AsksAbout old new now q none =
-    (new ≡ with_querier old q.is_v6 (querier new q.is_v6)) × Hears (querier old q.is_v6) (querier new q.is_v6) now q.version (most q.wait) (stay q.is_v6 q.wait)
+    (new ≡ with_querier old q.is_v6 (querier new q.is_v6)) × Hears (querier old q.is_v6) (querier new q.is_v6) now (believed q) (most q.wait) (stay q.is_v6 q.wait)
 AsksAbout old new now q (some group) =
     AsksOne old new now group q.wait ⊎ ((new ≡ old) × ((i : ℕ) → ¬ Is old.interface i group))
 

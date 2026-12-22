@@ -42,7 +42,7 @@ from Rattle.multicast.specs.Address use is_group, number
 from Rattle.multicast.specs.Group use Knows
 from Rattle.multicast.specs.Group use Sound as Group-is-sound
 from Rattle.multicast.specs.Groups use
-    AllFit, Fits, Reports, Sound, TransmitsDatagram, TransmitsReport, most, next, old_packet, querier, to_routers, with_changes, with_interface, with_outgoing, with_querier, with_sockets
+    AllFit, Fits, Reports, Sound, TransmitsDatagram, TransmitsReport, believed, most, next, old_packet, querier, to_routers, with_changes, with_interface, with_outgoing, with_querier, with_sockets
 from Rattle.multicast.specs.Groups.Sent use nothing_due, nothing_told, report
 from Rattle.multicast.specs.Interface use Finds, Is, at
 from Rattle.multicast.specs.Lemmas.Groups use
@@ -135,16 +135,20 @@ groups-impl-Groups-asked-returns-clause-done known =
       | inl way ↦ (let a = way.most-is in let b = way.if-wait-lt100000.is in let c = known.wait.is in omega (a, b, c))
       | inr way ↦ (let a = way.most-is in let b = way.if-wait-lt100000.is in let c = known.wait.is in omega (a, b, c)) ] in
   elim known.match-group.branch [
-    | inl all_groups ↦ rw all_groups.in-None.is (elim all_groups.if-is_v6.branch [
+    | inl all_groups ↦
+      let version : all_groups.if-is_to_all.version ≡ believed q = elim all_groups.if-is_to_all.branch [
+          | inl way ↦ (let a = way.version-is in let b = way.if-is_to_all.is in grind only (a, b))
+          | inr way ↦ (let a = way.version-is in let b = way.if-is_to_all.is in grind only (a, b)) ] in
+      rw all_groups.in-None.is (elim all_groups.if-is_v6.branch [
         | inl way ↦
             let is : new ≡ with_querier old true way.borrow-hears.new = known.end-self ∙ grind_qf in
             rw way.if-is_v6.is (is ∙ ap (with_querier old true) (sym (ap (λ g. g.six) is))
-              , rw (ap (λ g. g.six) is, sym time) (subst (Hears old.six way.borrow-hears.new known.args.now q.version known.if-wait-lt100000.most)
+              , rw (ap (λ g. g.six) is, sym time, sym version) (subst (Hears old.six way.borrow-hears.new known.args.now all_groups.if-is_to_all.version known.if-wait-lt100000.most)
                   (let w = known.wait.is in omega w) way.hears.ensures.done))
         | inr way ↦
             let is : new ≡ with_querier old false way.borrow-hears-else-is_v6.new = known.end-self ∙ grind_qf in
             rw way.if-is_v6.is (is ∙ ap (with_querier old false) (sym (ap (λ g. g.four) is))
-              , rw (ap (λ g. g.four) is, sym time) (subst (Hears old.four way.borrow-hears-else-is_v6.new known.args.now q.version known.if-wait-lt100000.most)
+              , rw (ap (λ g. g.four) is, sym time, sym version) (subst (Hears old.four way.borrow-hears-else-is_v6.new known.args.now all_groups.if-is_to_all.version known.if-wait-lt100000.most)
                   (let w = known.wait.is in omega w) way.hears-else-is_v6.ensures.done)) ])
     | inr one ↦
         let group = one.in-Some.field-0 in

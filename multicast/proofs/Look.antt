@@ -4,10 +4,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod Look ⦃this_target : ThisTarget⦄ where
 
 from Rattle.multicast.crate.needs use
-    look-byte-returns-goal, look-byte-returns-then-i-len-goal, look-impl-Interface-look-returns-then-not-is_unicast-goal, look-impl-Interface-unusual-returns-goal
+    look-byte-returns-goal, look-byte-returns-then-i-len-goal, look-impl-Interface-look-returns-then-not-is_unicast-goal,
+    look-impl-Interface-unusual-returns-else-asked-goal, look-impl-Interface-unusual-returns-goal, look-impl-Interface-unusual-returns-then-not-can_ask-goal
 from Rattle.multicast.specs.Interface use Finds
 from Rattle.multicast.specs.Lemmas.Look use ignored, joined-as
-from Rattle.multicast.specs.Look use IsUdp, Joined, asked, source
+from Rattle.multicast.specs.Look use CanAsk, IsUdp, Joined, asked, source
+from Rattle.multicast.specs.Look.IsIgnored use is_from_nobody
 from Rattle.multicast.specs.Look.IsOther use has_no_source, is_strange
 from Rattle.net.specs.Lemmas.Lists use item-is
 from Rattle.net.specs.Key use IsUnicast, destination
@@ -30,6 +32,34 @@ look-byte-returns-then-i-len known = sym (item-is known.args.bytes.now known.arg
 pub look-byte-returns {𝓁} : look-byte-returns-goal {𝓁}
 look-byte-returns known = sym (get_or-eq_default known.args.bytes.now 0 (omega (known.if-i-len.is, known.len.ensures.value)))
 
+pub look-impl-Interface-unusual-returns-else-asked {𝓁} : look-impl-Interface-unusual-returns-else-asked-goal {𝓁}
+look-impl-Interface-unusual-returns-else-asked known =
+  let n = known.args.self.now in
+  let r = known.args.routes.now in
+  let o = known.args.it.now in
+  let there : known.destination-to.result ≡ destination o.addresses = known.destination-to.ensures.value in
+  let us : known.is_ours-is_to_us.result ≡ is_ours r (destination o.addresses) = known.is_ours-is_to_us.ensures.value ∙ ap (is_ours r) there in
+  let finds : Finds n (destination o.addresses) known.find.result = subst (λ a. Finds n a known.find.result) there known.find.ensures.value in
+  let joined : Joined n (destination o.addresses) known.is_some-is_joined.result = joined-as n (destination o.addresses) known.find.result known.is_some-is_joined.result finds known.is_some-is_joined.ensures.value in
+  let is : known.asked-asked.result ≡ asked (is_ours r (destination o.addresses)) known.is_some-is_joined.result known.args.packet.now o = rw (sym us) known.asked-asked.ensures.value in
+  is_strange o known.requires.opens known.requires.protocol
+    (ignored n r known.args.packet.now o known.is_some-is_joined.result joined (sym is ∙ known.in-None.is))
+
+pub look-impl-Interface-unusual-returns-then-not-can_ask {𝓁} : look-impl-Interface-unusual-returns-then-not-can_ask-goal {𝓁}
+look-impl-Interface-unusual-returns-then-not-can_ask known =
+  let n = known.args.self.now in
+  let r = known.args.routes.now in
+  let o = known.args.it.now in
+  let there : known.destination-to.result ≡ destination o.addresses = known.destination-to.ensures.value in
+  let us : known.is_ours-is_to_us.result ≡ is_ours r (destination o.addresses) = known.is_ours-is_to_us.ensures.value ∙ ap (is_ours r) there in
+  let finds : Finds n (destination o.addresses) known.find.result = subst (λ a. Finds n a known.find.result) there known.find.ensures.value in
+  let joined : Joined n (destination o.addresses) known.is_some-is_joined.result = joined-as n (destination o.addresses) known.find.result known.is_some-is_joined.result finds known.is_some-is_joined.ensures.value in
+  let is : known.asked-asked.result ≡ asked (is_ours r (destination o.addresses)) known.is_some-is_joined.result known.args.packet.now o = rw (sym us) known.asked-asked.ensures.value in
+  let from : ¬ CanAsk r (source o.addresses) = λ can.
+      let yes_is : known.can_ask.result ≡ true = known.can_ask.ensures.value.1 (subst (CanAsk r) (sym known.source.ensures.value) can) in
+      grind only (yes_is, known.if-not-can_ask.is) in
+  is_strange o known.requires.opens known.requires.protocol (is_from_nobody from)
+
 pub look-impl-Interface-unusual-returns {𝓁} : look-impl-Interface-unusual-returns-goal {𝓁}
 look-impl-Interface-unusual-returns known =
   let n = known.args.self.now in
@@ -39,11 +69,8 @@ look-impl-Interface-unusual-returns known =
   let us : known.is_ours-is_to_us.result ≡ is_ours r (destination o.addresses) = known.is_ours-is_to_us.ensures.value ∙ ap (is_ours r) there in
   let finds : Finds n (destination o.addresses) known.find.result = subst (λ a. Finds n a known.find.result) there known.find.ensures.value in
   let joined : Joined n (destination o.addresses) known.is_some-is_joined.result = joined-as n (destination o.addresses) known.find.result known.is_some-is_joined.result finds known.is_some-is_joined.ensures.value in
-  let is : known.asked.result ≡ asked (is_ours r (destination o.addresses)) known.is_some-is_joined.result known.args.packet.now o = rw (sym us) known.asked.ensures.value in
-  elim known.match-asked.branch [
-    | inl way ↦ rw way.value-is record
-        { opened_as = o; is_joined = known.is_some-is_joined.result; joined = joined; opens = known.requires.opens; protocol = known.requires.protocol
-        ; is = sym is ∙ way.in-Some.is }
-    | inr way ↦ rw way.value-is (is_strange o known.requires.opens known.requires.protocol
-        (ignored n r known.args.packet.now o known.is_some-is_joined.result joined (sym is ∙ way.in-None.is)))
-  ]
+  let is : known.asked-asked.result ≡ asked (is_ours r (destination o.addresses)) known.is_some-is_joined.result known.args.packet.now o = rw (sym us) known.asked-asked.ensures.value in
+  record
+  { opened_as = o; is_joined = known.is_some-is_joined.result; joined = joined; opens = known.requires.opens; protocol = known.requires.protocol
+  ; is = sym is ∙ known.in-Some.is
+  ; from = subst (CanAsk r) known.source.ensures.value (known.can_ask.ensures.value.0 known.if-not-can_ask.is) }
