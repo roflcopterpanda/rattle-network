@@ -126,7 +126,8 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
    Linux hosts) through the specs and the code, and check both accept and decode identically.
 3. **Interop in Linux network namespaces:** one namespace holds our stack on a TAP device, the other
    the real Linux stack. We run `ping`, `nc`, `curl`, `iperf3` and `wrk`, with `tc netem` for loss, reorder,
-   duplication and delay.
+   duplication and delay. (Done but for `wrk`, as `tools/interop.sh`. Our machine's kernel has no `netem`, so
+   `tools/tap.py` loses, repeats and delays the frames.)
 4. **packetdrill (GPL-2, run as an external tool only):** scripted TCP edge cases, using scripts we write ourselves.
 5. **Differential fuzzing against smoltcp (0BSD):** feed both the same frames and compare the parse results and responses.
 6. **Benchmarks:** `tools/compare.sh` times each layer against smoltcp, and `compare/stack` times smoltcp's whole
@@ -331,9 +332,11 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
   one that does is never ignored. A question that somebody sends us never changes an address that is still right.
 - Somebody whom we want to reach always gets a slot, so nobody can fill the table for good.
 - ARP and neighbor discovery change nothing but this table and the queue of answers: not the sockets, nor the routes.
-- An echo reply has the bytes, the identifier and the number of its request.
+- An echo reply has the bytes, the identifier and the number of its request. A right request from somebody whom we may
+  answer always gets one, but if the queue is full or the reply is too long for the link.
 - An error goes out only for a datagram to an address of ours, from a source that is one host and not ours. So there is
   none about broadcasts, groups, fragments or ICMP messages. At most 100 go out, and then none until a second after the first.
+  One that is due and has room is always queued.
 - ICMP and the sockets take turns, and so do our answers to ARP and all the rest: after one of them the others are asked.
 - If packets wait whose next hops are known, `transmit` sends the oldest of these, and never one that waited for 4 seconds.
 - All that `net` proves about UDP and TCP holds, as its own calls and invariants are used and not changed.
@@ -347,6 +350,37 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
 - That a peer finds us, or we him, over a network that loses frames: there is no theorem over two stations and
   Ethernet, as `tcp` has over a lossy network.
 - What Linux does with the calls of `drivers/tap`: that `read` and `write` move whole frames, the clock, and `getrandom`.
+
+That we learn an address from a question to us is allowed by the specification and not demanded.
+
+**Numbers.** The same as in section 8, with a `Station` on each side and `Medium::Ethernet` for smoltcp
+(`tools/compare.sh ethernet`), best / median of 11 rounds, 22 December 2026:
+
+| IPv4, Ethernet | smoltcp | ours |
+|---|---|---|
+| TCP, MTU 1500, 64 KiB buffers | 42.1 / 40.3 Gbit/s | 51.3 / 44.5 Gbit/s |
+| TCP, MTU 1500, 1 MiB | 32.0 / 30.8 | 40.9 / 39.5 |
+| TCP, MTU 9000, 1 MiB | 31.7 / 21.9 | 32.4 / 25.2 |
+| TCP, MTU 65535, 1 MiB | 25.0 / 23.1 | 27.5 / 22.4 |
+| TCP round trip, 64 bytes | 362 / 573 ns | 260 / 506 ns |
+| UDP round trip, 18 bytes | 259 / 261 ns | 157 / 163 ns |
+| UDP one way, 18 bytes | 8.2 / 8.1 M/s | 16.4 / 15.8 M/s |
+| UDP one way, 1024 bytes | 5.0 / 4.9 M/s | 7.5 / 7.1 M/s |
+| 256 connections: TCP, MTU 1500, 16 KiB | 13.2 / 8.5 Gbit/s | 28.8 / 15.3 Gbit/s |
+| 256 connections: TCP round trip, 64 bytes | 14.2 / 18.1 µs | 0.31 / 0.64 µs |
+
+IPv6 is alike. At MTU 9000 and 65535 both wait for memory, and which is ahead changes from run to run.
+
+With Linux over TAP (`tools/interop.sh bulk`), at MTU 1500, without offloads and in turns, the median of 5 rounds:
+
+| | smoltcp | ours |
+|---|---|---|
+| We send | 6.2 Gbit/s | 7.3 Gbit/s |
+| Linux sends | 7.2 | 7.9 |
+| TCP round trip, 64 bytes | 48 µs | 51 µs |
+
+There every frame costs a system call, and these take most of the time. The rounds differ by up to 1.5x, so of this
+table only the first row says something, and the round trips are mostly Linux waking up processes.
 
 **What we believe.** ARP and neighbor discovery have no protection, so the question is only when to listen.
 - We take the answer to our own question, with neighbor discovery only if it is marked as solicited. Without its
