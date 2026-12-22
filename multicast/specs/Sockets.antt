@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: MIT
+
+-- The sockets, and which of them get a datagram.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.multicast.specs.Group use Admits, member
+from Rattle.multicast.types use group-Group as Group, sockets-Socket as Socket
+from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
+from Rattle.udp.specs.Queue use Sound as Queue-is-sound
+from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
+from RattleGenerated.Prelude use ⊤, ◌≢◌
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- In the queue, the time when it came is before the payload.
+abbrev pub stamped : (time : ℕ) → List ℕ → List ℕ
+stamped time payload = big_endian 8 time ++ payload
+
+abbrev pub AllStamped : List Datagram → Type 0
+AllStamped [] = ⊤
+AllStamped (x ∷ rest) = (8 ≤ length x.payload) × AllStamped rest
+
+pub record Sound (s : Socket) : Type 0 where
+  pub queue : Queue-is-sound s.incoming
+  pub stamped : AllStamped (waiting s.incoming)
+
+pub record IsFresh (s : Socket) : Type 0 where
+  pub sound : Sound s
+  -- "If the upper-layer protocol chooses not to specify a time-to-live, it should default to 1 for all multicast IP
+  -- datagrams, so that an explicit choice is required to multicast beyond a single network" (RFC 1112, 6.1).
+  pub setup : (s.port ≡ 0) × (s.hop_limit ≡ 1) × (s.loops ≡ false)
+  pub empty : waiting s.incoming ≡ []
+
+pub record SameSetup (old new : Socket) : Type 0 where
+  pub setup : (new.port ≡ old.port) × (new.hop_limit ≡ old.hop_limit) × (new.loops ≡ old.loops)
+
+-- It is taken whole, or there is no room, which is counted.
+pub record Arrives (old new : Socket) (path : Path) (time : ℕ) (payload : List ℕ) (result : Bool) : Type 0 where
+  pub sound : Sound new
+  pub same : SameSetup old new
+  pub taken : result ≡ true
+    → (waiting new.incoming ≡ waiting old.incoming ++ [ datagram path (stamped time payload) ]) × (new.dropped ≡ old.dropped)
+  pub lost : result ≡ false
+    → (new.incoming ≡ old.incoming) × (new.dropped ≡ (old.dropped + 1) % 2 ^ 64) × IsFull old.incoming (8 + length payload)
+
+abbrev pub Peeks : Socket → Option (Path × ℕ × List ℕ) → Type 0
+Peeks s none = waiting s.incoming ≡ []
+Peeks s (some (path, time, payload)) = (rest : List Datagram) × (waiting s.incoming ≡ datagram path (stamped time payload) ∷ rest)
+
+abbrev pub Receives : (old new : Socket) → Option (Path × ℕ × List ℕ) → Type 0
+Receives old new none = (new ≡ old) × (waiting old.incoming ≡ [])
+Receives old new (some (path, time, payload)) =
+    (waiting old.incoming ≡ datagram path (stamped time payload) ∷ waiting new.incoming) × SameSetup old new × (new.dropped ≡ old.dropped)
+
+-- ---- Which sockets get a datagram
+
+abbrev pub no_queue : Queue
+no_queue = record { entries = []; bytes = []; first = 0; count = 0; upper = 0; tail = 0 }
+
+abbrev pub no_socket : Socket
+no_socket = record { port = 0; hop_limit = 1; loops = false; incoming = no_queue; dropped = 0 }
+
+abbrev pub at : List Socket → ℕ → Socket
+at sockets i = get_or sockets i no_socket
+
+abbrev pub AllSound : List Socket → Type 0
+AllSound sockets = (i : ℕ) → i < length sockets → Sound (at sockets i)
+
+-- One of the first `n` members is this socket's, for this source or for any.
+pub record IsIn (g : Group) (n socket source : ℕ) : Type 0 where
+  pub at : ℕ
+  pub inside : at < n
+  pub is : (member g at).socket ≡ socket
+  pub admits : Admits (member g at) source
+
+pub record IsFor (g : Group) (n socket source : ℕ) (s : Socket) (port : ℕ) : Type 0 where
+  pub port_is : (s.port ≡ port) × (port ≢ 0)
+  pub is_in : IsIn g n socket source
+
+pub record GotOne (old new : Socket) (path : Path) (time : ℕ) (payload : List ℕ) : Type 0 where
+  pub result : Bool
+  pub arrives : Arrives old new path time payload result
+
+-- Each socket that is in the group for the source, and has the port, gets it once, or counts that it has no room. No other
+-- socket changes.
+pub record DeliversTo (n : ℕ) (old new : List Socket) (g : Group) (source : ℕ) (path : Path) (time : ℕ) (payload : List ℕ) : Type 0 where
+  pub count : length new ≡ length old
+  pub gets : (i : ℕ) → i < length old → IsFor g n i source (at old i) path.destination_port → GotOne (at old i) (at new i) path time payload
+  pub others : (i : ℕ) → ¬ IsFor g n i source (at old i) path.destination_port → at new i ≡ at old i
+
+abbrev pub Delivers : (old new : List Socket) (g : Group) (source : ℕ) (path : Path) (time : ℕ) (payload : List ℕ) → Type 0
+Delivers old new g source path time payload = DeliversTo g.count old new g source path time payload
+
+pub record Offers (old new : List Socket) (i : ℕ) (path : Path) (time : ℕ) (payload : List ℕ) : Type 0 where
+  pub count : length new ≡ length old
+  pub others : (j : ℕ) → j ≢ i → at new j ≡ at old j
+  pub takes : (at old i).port ≡ path.destination_port → GotOne (at old i) (at new i) path time payload
+  pub leaves : (at old i).port ≢ path.destination_port → at new i ≡ at old i
