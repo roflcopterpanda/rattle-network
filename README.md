@@ -8,7 +8,7 @@ Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP an
 the other wrote. `udp` and `net` have proved UDP sockets and an interface over raw IPv4 and IPv6 packets, which finds
 the socket or connection that each packet is for, and routes. `link` has proved Ethernet, ARP, IPv6 neighbor discovery
 and ICMP echo and errors. `fragments` has proved splitting and joining of what is too long for a link. `drivers/tap`
-connects that to Linux. Multicast and SACK are being added. DHCP, DNS
+connects that to Linux. `multicast` has proved groups with IGMPv3 and MLDv2, also for named sources only. SACK is being added. DHCP, DNS
 and IPv6 autoconfiguration are left to the host's own kernel. See [PLAN.md](PLAN.md) for what is proved and what isn't.
 
 **Not ready for production, or for networks that you don't trust.** "Proved" means that the code does what our
@@ -35,7 +35,7 @@ Then:
 
 ```sh
 bazel build --output_groups=code //wire   # compile without proving
-bazel build //wire //tcp //udp //net //fragments //link   # prove; the first run also checks Rattle's library
+bazel build //wire //tcp //udp //net //fragments //link //multicast   # prove; the first run also checks Rattle's library
 tools/check-specs.sh                      # only the specs and lemmas of wire and udp, with AnTT (`cargo build` in ../rattle/antt)
 tools/compare.sh                          # test and time against smoltcp
 tools/compare.sh test                     # only test, whole stacks too
@@ -45,6 +45,7 @@ bazel run //compare/sending               # time writing packets in a proved pro
 (cd compare && cargo run --release --bin buffers)   # the same with smoltcp's, or `--bin sending`
 tools/compare.sh whole                    # time whole stacks: ours in a proved program, against smoltcp's
 tools/compare.sh ethernet                 # and over Ethernet, with ARP and neighbor discovery
+tools/compare.sh multicast                # time groups: ours in a proved program, against smoltcp's
 tools/compare.sh stack                    # the same with ours unproved, and in one program
 ```
 
@@ -67,5 +68,12 @@ echo hello | nc -u -w 1 10.1.0.2 7        # UDP and TCP echo on port 7
 IPv4 and IPv6. Instead of `serve` it also takes `ping ADDRESS BYTES COUNT`, `get ADDRESS PORT PATH`,
 `send ADDRESS PORT BYTES`, `udp ADDRESS PORT TEXT` and `datagram ADDRESS PORT BYTES`. `sudo tools/interop.sh` runs all of it with checks, over a network with
 loss too, and `sudo tools/interop.sh bulk` times it next to smoltcp.
+
+`examples/groups` joins, leaves and sends to groups as it is told line by line. `sudo tools/multicast.py` tests it with Linux, and with a
+switch that cuts off a group that isn't reported in time. If you use `multicast`, know that
+
+- our own sockets don't get what we send to a group, unless `Groups::tune` says so (Linux does it by default),
+- a datagram to a group that is longer than the MTU is refused with `TooLong`, while longer ones are received,
+- a socket can name the sources that it wants, but not those that it doesn't want.
 
 License: MIT.
