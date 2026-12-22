@@ -339,6 +339,15 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
   none about broadcasts, groups, fragments or ICMP messages. At most 100 go out, and then none until a second after the first.
   One that is due and has room is always queued.
 - ICMP and the sockets take turns, and so do our answers to ARP and all the rest: after one of them the others are asked.
+- A frame changes nothing, and is called `Foreign`, only if it isn't Ethernet or is for none of the host, ARP and neighbor
+  discovery, each of which has one condition in `Station.antt`. One that is for the host always reaches it.
+- An answer to ARP or a solicitation is lost only if its queue has no room. An address that we are told in a question to us
+  is taken, unless it is no station's, we have a right one, or no slot is free.
+- Whom we want to reach is asked for at once if we don't know him, and in the last 15 seconds of his minute if we do.
+- A packet that waits takes an empty slot, or if there is none, that of the oldest for its own hop, or if there is none
+  either, that of the oldest of all (RFC 1122, 2.3.2.2).
+- `transmit` gives nothing only if there is nothing, or after 16 steps that sent no frame. `deadline` is 0 only if an
+  answer, an ICMP message or a released packet waits, or if `net`'s own is 0.
 - If packets wait whose next hops are known, `transmit` sends the oldest of these, and never one that waited for 4 seconds.
 - All that `net` proves about UDP and TCP holds, as its own calls and invariants are used and not changed.
 
@@ -346,13 +355,13 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
 
 - That repeated calls of `transmit` at one time come to an end. It does at most 16 steps a call. Our tests ask until
   nothing is left, and would fail if it went on.
-- Which waiting packet gives way to a new one if all slots are taken. It is the oldest for the same hop, or else the
-  oldest of all.
+- Which of several slots is taken where more than one would be right: of the neighbors with the lowest rank, of the free
+  slots, of the empty ones, of those that are due to be asked, and of packets that are equally old. It is the first.
+- That `wake` isn't too early. Then `transmit` would look for somebody to ask, find nobody and set it right.
+- That `net`'s own deadline is 0 only for a reason. Its specification allows 0 always, and `Host` and `Station` pass it on.
 - That a peer finds us, or we him, over a network that loses frames: there is no theorem over two stations and
   Ethernet, as `tcp` has over a lossy network.
 - What Linux does with the calls of `drivers/tap`: that `read` and `write` move whole frames, the clock, and `getrandom`.
-
-That we learn an address from a question to us is allowed by the specification and not demanded.
 
 **Numbers.** The same as in section 8, with a `Station` on each side and `Medium::Ethernet` for smoltcp
 (`tools/compare.sh ethernet`), best / median of 11 rounds, 22 December 2026:
