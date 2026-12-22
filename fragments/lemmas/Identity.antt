@@ -1,0 +1,302 @@
+-- SPDX-License-Identifier: MIT
+
+-- Splitting a payload and joining the fragments gives the payload again, in whatever order they come, and however often.
+
+from Prim.Native.Nat use ℕ, max, min, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Lemmas.Slot use
+    From, added-from, added-sound, apart, before-top, covered-snoc, done-when, hits-le, hits-snoc, within-is, picked, used-added, whole-is
+from Rattle.fragments.specs.Piece use longest
+from Rattle.fragments.specs.Lemmas.Reassembly use open-sound
+from Rattle.fragments.specs.Slot use IsSame, IsWhole, Sound, Takes, added, covered, covers, ended, hits, is_end_right, meets, opened, put, tops, used
+from Rattle.fragments.specs.Split use longest_part
+from Rattle.fragments.types use piece-Piece as Piece, slot-Range as Range, slot-Slot as Slot, slot-Taken as Taken
+from Rattle.fragments.types.slot-Taken use Again, Ended, Kept
+from RattleGenerated.Prelude use inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, ltb
+from native.Nat use div-mul-le_self, lt-div-mul-add
+from native.List use drop, ext_get_or, get_or, get_or-drop, get_or-take, length, length-drop, length-take, length-take_of_le, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The fragment with the number `k`, if each but the last has `m` bytes.
+abbrev pub part_len : (whole : List ℕ) → (m k : ℕ) → ℕ
+part_len whole m k = min m (length whole - k * m)
+
+abbrev pub unit : (whole : List ℕ) → (m k : ℕ) → Range
+unit whole m k = record { at = k * m; len = part_len whole m k }
+
+-- `Split` in the specs makes them like this, with an `m` that `Split.most` gives.
+pub record IsPart (whole : List ℕ) (m k : ℕ) (p : Piece) (text : List ℕ) : Type 0 where
+  pub inside : k * m < length whole
+  pub at : p.at ≡ k * m
+  pub text_is : text ≡ take (part_len whole m k) (drop (k * m) whole)
+  pub more : p.more ≡ ltb (k * m + part_len whole m k) (length whole)
+
+abbrev AllUnits : (whole : List ℕ) → (m : ℕ) → List Range → Type 0
+AllUnits whole m [] = ⊤
+AllUnits whole m (r ∷ rs) = ((k : ℕ) × (r ≡ unit whole m k)) × AllUnits whole m rs
+
+units-snoc : (whole : List ℕ) (m k : ℕ) (rs : List Range) → AllUnits whole m rs → AllUnits whole m (rs ++ [ unit whole m k ])
+units-snoc whole m k [] all = ((k, refl), all)
+units-snoc whole m k (r ∷ rs) all = (all.0, units-snoc whole m k rs all.1)
+
+next-row : (j k m : ℕ) → j < k → j * m + m ≤ k * m
+next-row j k m lt = grind only lt
+
+-- Two fragments that have a byte in common are the same.
+same-unit : (whole : List ℕ) (m j k : ℕ) → j * m < k * m + part_len whole m k → k * m < j * m + part_len whole m j → j ≡ k
+same-unit whole m j k a b = cases (let e : (j ≡ k) ⊎ (j < k) ⊎ (k < j) = grind in e)
+  where
+    cases : (j ≡ k) ⊎ (j < k) ⊎ (k < j) → j ≡ k
+    cases (inl e) = e
+    cases (inr (inl lt)) = absurd (let n = next-row j k m lt in omega (n, b))
+    cases (inr (inr lt)) = absurd (let n = next-row k j m lt in omega (n, a))
+
+met : (whole : List ℕ) (m k : ℕ) (rs : List Range) (r : Range) → AllUnits whole m rs
+    → meets (k * m) (k * m + part_len whole m k) rs ≡ some r → r ≡ unit whole m k
+met whole m k [] r all is = absurd (grind only is)
+met whole m k (x ∷ rs) r ((j, x_is), rest) is =
+    cases (met whole m k rs r rest) (ltb x.at (k * m + part_len whole m k)) (ltb (k * m) (x.at + x.len)) refl refl
+  where
+    cases : (meets (k * m) (k * m + part_len whole m k) rs ≡ some r → r ≡ unit whole m k) → (a b : Bool)
+        → ltb x.at (k * m + part_len whole m k) ≡ a → ltb (k * m) (x.at + x.len) ≡ b → r ≡ unit whole m k
+    cases next true true a b =
+        let e : x ≡ r = grind_qf only (is, a, b) in
+        let lo : j * m < k * m + part_len whole m k = grind_qf only (a, ap (λ r. r.at) x_is) in
+        let hi : k * m < j * m + part_len whole m j = grind_qf only (b, ap (λ r. r.at) x_is, ap (λ r. r.len) x_is) in
+        sym e ∙ x_is ∙ ap (unit whole m) (same-unit whole m j k lo hi)
+    cases next false b a _ = next (grind_qf only (is, a))
+    cases next true false a b = next (grind_qf only (is, a, b))
+
+meets-covered : (at end : ℕ) (rs : List Range) (r : Range) (i : ℕ) → meets at end rs ≡ some r → covers r i ≡ true → covered rs i ≡ true
+meets-covered at end [] r i is here = absurd (grind only is)
+meets-covered at end (x ∷ rs) r i is here = cases (meets-covered at end rs r i) (meets at end [ x ]) refl
+  where
+    cases : (meets at end rs ≡ some r → covers r i ≡ true → covered rs i ≡ true) → (o : _) → meets at end [ x ] ≡ o → covered (x ∷ rs) i ≡ true
+    cases next (some y) one = let e : x ≡ r = grind only (is, one) in grind_qf only (here, e)
+    cases next none one = let c = next (grind only (is, one)) here in grind_qf only c
+
+-- What a slot is while only fragments of `whole` come.
+pub record Within (whole : List ℕ) (m size : ℕ) (s : Slot) : Type 0 where
+  pub sound : Sound size s
+  pub from : From whole s
+  pub alive : s.is_dead ≡ false
+  pub units : AllUnits whole m (used s)
+  pub total : ((s.total ≡ 0) × (s.top < length whole) × (s.count * m ≤ s.have))
+      ⊎ ((s.total ≡ length whole) × (s.count * m < s.have + m) × (covered (used s) (length whole - 1) ≡ true))
+
+-- The limits that the theorem has: a payload in at most 128 fragments, which the slot has room for.
+pub record Allowed (whole : List ℕ) (m size : ℕ) (s : Slot) : Type 0 where
+  pub m_some : 0 < m
+  pub some_byte : 0 < length whole
+  pub room : length whole ≤ size
+  pub few : length whole ≤ 128 * m
+  pub total_fits : length whole ≤ longest s.common.addresses
+  pub part_fits : m ≤ longest_part s.common.addresses
+
+text-len : (whole : List ℕ) (m k : ℕ) → k * m < length whole → length (take (part_len whole m k) (drop (k * m) whole)) ≡ part_len whole m k
+text-len whole m k lt = length-take_of_le (part_len whole m k) (drop (k * m) whole) (omega (length-drop (k * m) whole, lt))
+
+abbrev pub Covers : Slot → Piece → (text : List ℕ) → Type 0
+Covers s p text = (i : ℕ) → covers (record { at = p.at; len = length text }) i ≡ true → covered (used s) i ≡ true
+
+last-or-more : (whole : List ℕ) (m k : ℕ) → k * m < length whole
+    → ((k * m + part_len whole m k < length whole) × (part_len whole m k ≡ m)) ⊎ (k * m + part_len whole m k ≡ length whole)
+last-or-more whole m k lt = grind only lt
+
+-- One more fragment of `whole` never contradicts the others.
+pub step : (whole : List ℕ) (m k size : ℕ) (s s' : Slot) (p : Piece) (text : List ℕ) (taken : Taken)
+    → Allowed whole m size s → Within whole m size s → IsPart whole m k p text
+    → longest p.addresses ≡ longest s.common.addresses → longest_part p.addresses ≡ longest_part s.common.addresses
+    → Takes s s' p text taken
+    → Within whole m size s' × Covers s' p text × ((i : ℕ) → covered (used s) i ≡ true → covered (used s') i ≡ true)
+step whole m k size s s' p text taken may w part whole_same part_same takes = by taken takes
+  where
+    end : ℕ
+    end = k * m + part_len whole m k
+    text_len : length text ≡ part_len whole m k
+    text_len = ap length part.text_is ∙ text-len whole m k part.inside
+    len_some : 0 < part_len whole m k
+    len_some = let a = part.inside in let b = may.m_some in grind only (a, b)
+    end_is : p.at + length text ≡ k * m + part_len whole m k
+    end_is = omega (part.at, text_len)
+    end_le : k * m + part_len whole m k ≤ length whole
+    end_le = let a = part.inside in grind only a
+    new_is : record { at = p.at; len = length text } ≡ unit whole m k
+    new_is = rw (part.at, text_len) refl
+    top_le : s.top ≤ length whole
+    top_le = elim w.total [ | inl a ↦ omega a.1 | inr a ↦ (let e = w.sound.ends in let b = a.0 in let c = may.some_byte in grind only (e, b, c)) ]
+    right : is_end_right s (p.at + length text) p.more ≡ true
+    right =
+        let fits : k * m + part_len whole m k ≤ length s.bytes - 48 = omega (end_le, may.room, w.sound.bytes) in
+        ap (λ n. is_end_right s n p.more) end_is ∙ ap (is_end_right s (k * m + part_len whole m k)) part.more ∙
+        elim (last-or-more whole m k part.inside) [
+          | inl more ↦ (let a = more.0 in elim w.total [ | inl t ↦ (let b = t.0 in grind_qf only (a, b, fits)) | inr t ↦ (let b = t.0 in grind_qf only (a, b, fits)) ])
+          | inr last ↦ (let c = may.some_byte in elim w.total [ | inl t ↦ (let b = t.0 in let d = t.1 in grind_qf only (last, b, d, fits, c)) | inr t ↦ (let b = t.0 in grind_qf only (last, b, fits, c)) ])
+        ]
+    meets_is : meets p.at (p.at + length text) (used s) ≡ meets (k * m) (k * m + part_len whole m k) (used s)
+    meets_is = ap (λ n. meets n (p.at + length text) (used s)) part.at ∙ ap (λ n. meets (k * m) n (used s)) end_is
+    text_at : (i : ℕ) → i < length text → get_or text i 0 ≡ get_or whole (p.at + i) 0
+    text_at i lt = ap (λ l. get_or l i 0) part.text_is ∙ get_or-take (part_len whole m k) (drop (k * m) whole) i 0 (omega (lt, text_len))
+        ∙ get_or-drop (k * m) whole i 0 ∙ ap (λ n. get_or whole (n + i) 0) (sym part.at)
+    same_there : (r : Range) → meets p.at (p.at + length text) (used s) ≡ some r → IsSame s p text r
+    same_there r is = record {
+        at = ap (λ r. r.at) r_is ∙ sym part.at;
+        len = ap (λ r. r.len) r_is ∙ sym text_len;
+        bytes = ext_get_or 0 (take (length text) (drop (48 + p.at) s.bytes)) text len λ i lt.
+          let lt' : i < length text = omega (lt, len) in
+          let here : covers r (p.at + i) ≡ true =
+            ap (λ r. covers r (p.at + i)) (r_is ∙ sym new_is) ∙ grind_qf only lt' in
+          get_or-take (length text) (drop (48 + p.at) s.bytes) i 0 lt' ∙ get_or-drop (48 + p.at) s.bytes i 0
+          ∙ ap (λ n. get_or s.bytes n 0) (let e : 48 + p.at + i ≡ 48 + (p.at + i) = omega in e)
+          ∙ w.from (p.at + i) (meets-covered p.at (p.at + length text) (used s) r (p.at + i) is here) ∙ sym (text_at i lt') }
+      where
+        r_is : r ≡ unit whole m k
+        r_is = met whole m k (used s) r w.units (sym meets_is ∙ is)
+        len : length (take (length text) (drop (48 + p.at) s.bytes)) ≡ length text
+        len = length-take_of_le (length text) (drop (48 + p.at) s.bytes) (omega (length-drop (48 + p.at) s.bytes, w.sound.bytes, end_is, end_le, may.room))
+    kept-sound' : meets p.at (p.at + length text) (used s) ≡ none → s.count < 128 → Sound size (added s p text)
+    kept-sound' free few = added-sound size s p text w.sound few right free (omega (len_some, text_len)) whole_same
+        (omega (end_is, end_le, may.total_fits, whole_same)) part_same
+        (let a = may.part_fits in let b : part_len whole m k ≤ m = omega in omega (a, b, text_len, part_same))
+    -- With this one, there are no more bytes than `whole` has.
+    mass : meets p.at (p.at + length text) (used s) ≡ none → s.have + part_len whole m k ≤ length whole
+    mass free =
+        let sum = hits-snoc (used s) (record { at = p.at; len = length text }) (length whole)
+            (λ i here. apart p.at (p.at + length text) (used s) i free (grind_qf only here) (grind_qf only here)) in
+        let one = (within-is (record { at = p.at; len = length text }) (length whole)).2 (omega (end_is, end_le)) in
+        omega (sum, one, w.sound.counted (length whole) top_le, hits-le (used s ++ [ record { at = p.at; len = length text } ]) (length whole), text_len)
+    -- The last fragment can't be missing if it came.
+    last-new : meets p.at (p.at + length text) (used s) ≡ none → covered (used s) (length whole - 1) ≡ true → k * m + part_len whole m k ≡ length whole → ⊥
+    last-new free came last =
+        let gone = apart p.at (p.at + length text) (used s) (length whole - 1) free (omega (part.at, last, len_some)) (omega (end_is, last, may.some_byte)) in
+        grind_qf only (gone, came)
+    few-left : meets p.at (p.at + length text) (used s) ≡ none → s.count ≡ 128 → ⊥
+    few-left free full' = elim w.total [
+        | inl t ↦ omega (t.2, le, may.few, all, len_some)
+        | inr t ↦ elim (last-or-more whole m k part.inside) [
+            | inl more ↦ omega (t.1, all, may.few, more.1, le)
+            | inr last ↦ last-new free t.2 last ] ]
+      where
+        le : s.have + part_len whole m k ≤ length whole
+        le = mass free
+        all : s.count * m ≡ 128 * m
+        all = ap (λ n. n * m) full'
+    kept : s.count < 128 → (i : ℕ) → covered (used s) i ≡ true → covered (used (added s p text)) i ≡ true
+    kept few i old = ap (λ l. covered l i) (used-added s p text (omega (few, w.sound.ranges)))
+        ∙ covered-snoc (used s) (record { at = p.at; len = length text }) i ∙ grind_qf only old
+    here : s.count < 128 → (i : ℕ) → covers (record { at = p.at; len = length text }) i ≡ true → covered (used (added s p text)) i ≡ true
+    here few i new = ap (λ l. covered l i) (used-added s p text (omega (few, w.sound.ranges)))
+        ∙ covered-snoc (used s) (record { at = p.at; len = length text }) i ∙ grind_qf only new
+    grown : meets p.at (p.at + length text) (used s) ≡ none → s.count < 128
+        → ((added s p text).total ≡ 0) × ((added s p text).top < length whole) × ((added s p text).count * m ≤ (added s p text).have)
+          ⊎ ((added s p text).total ≡ length whole) × ((added s p text).count * m < (added s p text).have + m) × (covered (used (added s p text)) (length whole - 1) ≡ true)
+    grown free few = elim (last-or-more whole m k part.inside) [
+        | inl more ↦ (let is_more : p.more ≡ true = part.more ∙ (let a = more.0 in grind_qf only a) in elim w.total [
+            | inl t ↦ inl (ap (λ b. cond b s.total (p.at + length text)) is_more ∙ t.0, omega (t.1, end_is, more.0), omega (row, t.2, text_len, more.1))
+            | inr t ↦ inr (ap (λ b. cond b s.total (p.at + length text)) is_more ∙ t.0, omega (row, t.1, text_len, more.1), kept few (length whole - 1) t.2) ])
+        | inr last ↦ (let is_last : p.more ≡ false = part.more ∙ (grind_qf only last) in elim w.total [
+            | inl t ↦ inr (ap (λ b. cond b s.total (p.at + length text)) is_last ∙ end_is ∙ last, omega (row, t.2, text_len, len_some),
+                here few (length whole - 1) (let a : p.at ≤ length whole - 1 = omega (part.at, last, len_some) in
+                  let b : length whole - 1 < p.at + length text = omega (end_is, last, may.some_byte) in grind_qf only (a, b)))
+            | inr t ↦ absurd (last-new free t.2 last) ]) ]
+      where
+        row : (s.count + 1) * m ≡ s.count * m + m
+        row = grind_qf
+    by : (taken : Taken) → Takes s s' p text taken
+        → Within whole m size s' × Covers s' p text × ((i : ℕ) → covered (used s) i ≡ true → covered (used s') i ≡ true)
+    by Again (same, _, r, is, exact) = rw same (w, (λ i here.
+        meets-covered p.at (p.at + length text) (used s) r i is
+          (ap (λ r. covers r i) (met whole m k (used s) r w.units (sym meets_is ∙ is) ∙ sym new_is) ∙ here)), λ i old. old)
+    by Ended (_, inl dead) = absurd (let a = w.alive in grind_qf only (a, dead))
+    by Ended (_, inr (inl wrong)) = absurd (grind_qf only (right, wrong))
+    by Ended (_, inr (inr (inl (r, is, differs)))) = absurd (differs (same_there r is))
+    by Ended (_, inr (inr (inr (full', free)))) = absurd (few-left free full')
+    by Kept (new, _, few, _, free) = rw new (record {
+          sound = kept-sound' free few;
+          from = added-from whole size s p text w.sound few right text_at w.from;
+          alive = w.alive;
+          units = subst (AllUnits whole m) (sym (used-added s p text (omega (few, w.sound.ranges))))
+              (subst (λ r. AllUnits whole m (used s ++ [ r ])) (sym new_is) (units-snoc whole m k (used s) w.units));
+          total = grown free few },
+        here few, kept few)
+
+-- What a slot has after some fragments came, one after the other.
+pub record One (whole : List ℕ) (m : ℕ) (L P : ℕ) : Type 0 where
+  pub k : ℕ
+  pub piece : Piece
+  pub text : List ℕ
+  pub part : IsPart whole m k piece text
+  pub same_whole : longest piece.addresses ≡ L
+  pub same_part : longest_part piece.addresses ≡ P
+
+abbrev pub Run : (whole : List ℕ) → (m L P : ℕ) → (old : Slot) → List (One whole m L P) → (new : Slot) → Type 0
+Run whole m L P old [] new = new ≡ old
+Run whole m L P old (o ∷ rest) new = (s : Slot) × (taken : Taken) × Takes old s o.piece o.text taken × Run whole m L P s rest new
+
+abbrev pub Came : (whole : List ℕ) → (m L P : ℕ) → (k : ℕ) → List (One whole m L P) → Type 0
+Came whole m L P k [] = ⊥
+Came whole m L P k (o ∷ rest) = (o.k ≡ k) ⊎ Came whole m L P k rest
+
+kind : (s s' : Slot) (p : Piece) (text : List ℕ) (taken : Taken) (L P : ℕ) → longest p.addresses ≡ L → longest_part p.addresses ≡ P
+    → longest s.common.addresses ≡ L → longest_part s.common.addresses ≡ P → Takes s s' p text taken
+    → (longest s'.common.addresses ≡ L) × (longest_part s'.common.addresses ≡ P)
+kind s s' p text Again L P a b c d (is, _, _, _, _) = rw is (c, d)
+kind s s' p text Ended L P a b c d (is, _) = rw is (c, d)
+kind s s' p text Kept L P a b c d (is, _, _, _, _) = rw is (pick (eqb p.at 0) refl)
+  where
+    pick : (z : Bool) → eqb p.at 0 ≡ z → (longest (added s p text).common.addresses ≡ L) × (longest_part (added s p text).common.addresses ≡ P)
+    pick true z = rw z (a, b)
+    pick false z = rw z (c, d)
+
+pub run : (whole : List ℕ) (m size L P : ℕ) (s s' : Slot) (parts : List (One whole m L P))
+    → 0 < m → 0 < length whole → length whole ≤ size → length whole ≤ 128 * m → length whole ≤ L → m ≤ P
+    → longest s.common.addresses ≡ L → longest_part s.common.addresses ≡ P
+    → Within whole m size s → Run whole m L P s parts s'
+    → Within whole m size s' × ((i : ℕ) → covered (used s) i ≡ true → covered (used s') i ≡ true)
+      × ((k i : ℕ) → Came whole m L P k parts → covers (unit whole m k) i ≡ true → covered (used s') i ≡ true)
+run whole m size L P s s' [] a b c d e f is_l is_p w is = rw is (w, λ i old. old, λ k i no_ _. absurd no_)
+run whole m size L P s s' (o ∷ rest) a b c d e f is_l is_p w (t, taken, takes, more) =
+    let may : Allowed whole m size s = record { m_some = a; some_byte = b; room = c; few = d; total_fits = omega (e, is_l); part_fits = omega (f, is_p) } in
+    let (now_, new, old) = step whole m o.k size s t o.piece o.text taken may w o.part (o.same_whole ∙ sym is_l) (o.same_part ∙ sym is_p) takes in
+    let (l, p) = kind s t o.piece o.text taken L P o.same_whole o.same_part is_l is_p takes in
+    let (last, keeps, each) = run whole m size L P t s' rest a b c d e f l p now_ more in
+    let same : record { at = o.piece.at; len = length o.text } ≡ unit whole m o.k =
+      rw (o.part.at, ap length o.part.text_is ∙ text-len whole m o.k o.part.inside) refl in
+    (last, λ i h. keeps i (old i h), λ k i came h. elim came [
+      | inl e ↦ keeps i (new i (ap (λ r. covers r i) (same ∙ ap (unit whole m) e) ∙ h))
+      | inr later ↦ each k i later h ])
+
+-- The theorem. A slot that a datagram gets has nothing yet, and then fragments of `whole` come: any, in any order, and
+-- each as often as the network likes. As soon as each came once, the slot is whole, and has just the bytes of `whole`.
+pub joined : (whole : List ℕ) (m size L P until : ℕ) (s s' : Slot) (first : Piece) (parts : List (One whole m L P))
+    → 0 < m → 0 < length whole → length whole ≤ size → length whole ≤ 128 * m → length whole ≤ L → m ≤ P
+    → Sound size s → longest first.addresses ≡ L → longest_part first.addresses ≡ P
+    → Run whole m L P (opened s first until) parts s'
+    → ((k : ℕ) → k * m < length whole → Came whole m L P k parts)
+    → IsWhole s' × (s'.total ≡ length whole) × (take s'.total (drop 48 s'.bytes) ≡ whole)
+joined whole m size L P until s s' first parts a b c d e f sound l p ran all =
+    (done, total, whole-is whole size s' w.sound w.from done total)
+  where
+    empty : Within whole m size (opened s first until)
+    empty = record { sound = open-sound size s first until sound; from = λ i no_. absurd (grind_qf only no_); alive = refl; units = tt;
+        total = inl (refl, b, omega) }
+    ran' : Within whole m size s' × ((i : ℕ) → covered (used (opened s first until)) i ≡ true → covered (used s') i ≡ true)
+      × ((k i : ℕ) → Came whole m L P k parts → covers (unit whole m k) i ≡ true → covered (used s') i ≡ true)
+    ran' = run whole m size L P (opened s first until) s' parts a b c d e f l p empty ran
+    w : Within whole m size s'
+    w = ran'.0
+    each : (i : ℕ) → i < length whole → covered (used s') i ≡ true
+    each i lt =
+        let lo : i / m * m ≤ i = div-mul-le_self i m in
+        let hi : i < i / m * m + m = lt-div-mul-add a in
+        ran'.2 (i / m) i (all (i / m) (omega (lo, lt)))
+          (let x = i / m * m in let q : i < x + min m (length whole - x) = omega (lo, hi, lt) in grind_qf only (lo, q))
+    total : s'.total ≡ length whole
+    total = elim w.total [
+        | inl t ↦ absurd (let x = before-top (used s') (length whole - 1) (each (length whole - 1) (omega b)) in omega (x, w.sound.inside, t.1))
+        | inr t ↦ t.0 ]
+    done : IsWhole s'
+    done = done-when size s' w.sound (omega (total, b)) (λ i lt. each i (omega (lt, total)))

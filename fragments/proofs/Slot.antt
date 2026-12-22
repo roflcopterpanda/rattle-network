@@ -9,7 +9,7 @@ from Rattle.fragments.crate.needs use
     slot-impl-Slot-meets-loop-i-preserved-goal, slot-impl-Slot-meets-overflow_add-at-goal, slot-impl-Slot-meets-returns-then-at-at-goal,
     slot-impl-Slot-new-returns-goal,
     slot-impl-Slot-take-meets-requires-goal, slot-impl-Slot-take-overflow_add-have-goal, slot-impl-Slot-take-returns-goal,
-    slot-impl-Slot-take-returns-in-Some-goal, slot-impl-Slot-take-returns-then-eq-goal
+    slot-impl-Slot-take-returns-in-Some-goal, slot-impl-Slot-take-returns-then-count-eq128-goal, slot-impl-Slot-take-returns-then-eq-goal
 from Rattle.fragments.specs.Lemmas.Slot use have-le, hits-none, meets-none, picked, used-step, value-at-range, written
 from Rattle.fragments.specs.Slot use IsSame, common_of, meets, put, tops, used
 from RattleGenerated.Prelude use inl, inr
@@ -132,3 +132,17 @@ slot-impl-Slot-take-returns known =
   let top : known.if-top-end.self-top ≡ max s.top (p.at + length text) = grind in
   (known.end-self ∙ rw (common, first, total, top, ranges, bytes, len) refl,
     known.if-is_dead.is, grind_qf (sound.count), grind_qf, free)
+
+pub slot-impl-Slot-take-returns-then-count-eq128 {𝓁} : slot-impl-Slot-take-returns-then-count-eq128-goal {𝓁}
+slot-impl-Slot-take-returns-then-count-eq128 known =
+  let s = known.args.self.old in
+  let p = known.args.piece.now in
+  let text = known.args.text.now in
+  let (size, sound) = known.requires.sound in
+  let len : known.len-len.result ≡ length text = known.len-len.ensures.value in
+  let end : known.end.result ≡ p.at + length text = known.end.is ∙ ap (λ n. p.at + n) len in
+  let free : meets p.at (p.at + length text) (used s) ≡ none = elim known.if-at-top.branch [
+    | inl way ↦ (let a = way.meets.ensures.value in let b = way.in-None.is in ap (λ e. meets p.at e (used s)) (sym end) ∙ sym a ∙ b)
+    | inr way ↦ meets-none p.at (p.at + length text) (used s) (omega (sound.inside, way.if-at-top.is))
+  ] in
+  (known.end-self, inr (inr (inr (known.if-count-eq128.is, free))))

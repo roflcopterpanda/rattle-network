@@ -1,0 +1,109 @@
+-- SPDX-License-Identifier: MIT
+
+-- The fragments that `Split` writes are read back as what they are.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Piece use open4, open6, opened, text, with_own, with_place
+from Rattle.fragments.specs.Split use fragment, head, part, part_len
+from Rattle.fragments.types use piece-Piece as Piece, split-Common as Common
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from Rattle.wire.types use fragment-Header as Own, ipv4-Header, ipv6-Header, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, length-append, length-drop, length-take_of_le, take, take_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.wire.specs.Fragment as fragment_header
+use Rattle.wire.specs.Ipv4 as ipv4
+use Rattle.wire.specs.Ipv6 as ipv6
+use Rattle.wire.specs.Lemmas.Fragment as fragment_lemmas
+use Rattle.wire.specs.Lemmas.Ipv4 as ipv4_lemmas
+use Rattle.wire.specs.Lemmas.Ipv6 as ipv6_lemmas
+
+-- The ranges of the fields' types.
+pub record Ranges (c : Common) : Type 0 where
+  pub protocol : c.protocol < 256
+  pub traffic_class : c.traffic_class < 256
+  pub hop_limit : c.hop_limit < 256
+
+-- A fragment, and not all there is.
+pub record IsFragment (at len : ℕ) (more : Bool) : Type 0 where
+  pub row : at % 8 ≡ 0
+  pub parts : (more ≡ true) ⊎ (0 < at)
+  pub some_byte : 0 < len
+
+pub read4 : (c : Common) (source destination : ℕ) (at len : ℕ) (more : Bool) (t : List ℕ) → c.addresses ≡ V4 source destination
+    → source < 4294967296 → destination < 4294967296 → Ranges c → IsFragment at len more → length t ≡ len → at + len ≤ 65515
+    → opened (head c at len more ++ t) ≡ some (record {
+        addresses = V4 source destination; protocol = c.protocol; ident = c.ident % 65536; at = at; more = more; start = 20; end = 20 + len;
+        traffic_class = c.traffic_class; hop_limit = c.hop_limit })
+read4 c source destination at len more t is s_fits d_fits ranges frag t_len fits =
+    ap (λ a. opened (Rattle.fragments.specs.Split.head_for c a at len more ++ t)) is
+    ∙ ap open4 (ipv4_lemmas.decode-encode h t
+        (record { no_options = refl; holds_header = omega; offset_fits = omega fits })
+        (record { traffic_class = ranges.traffic_class; total_len = omega fits; identification = omega; ttl = ranges.hop_limit;
+            protocol = ranges.protocol; source = s_fits; destination = d_fits })
+        (omega t_len))
+    ∙ kept more refl
+  where
+    h : ipv4-Header
+    h = record {
+      header_len = 20; traffic_class = c.traffic_class; total_len = 20 + len; identification = c.ident % 65536;
+      dont_fragment = false; more_fragments = more; fragment_offset = at / 8; ttl = c.hop_limit; protocol = c.protocol;
+      source = source; destination = destination }
+    back : at / 8 * 8 ≡ at
+    back = omega frag.row
+    kept : (m : Bool) → more ≡ m → open4 (some h) ≡ some (record {
+        addresses = V4 source destination; protocol = c.protocol; ident = c.ident % 65536; at = at; more = more; start = 20; end = 20 + len;
+        traffic_class = c.traffic_class; hop_limit = c.hop_limit })
+    kept true m = grind_qf only (m, back)
+    kept false m = let e = frag.parts in let r = frag.row in grind only (m, back, e, r)
+
+pub read6 : (c : Common) (source destination : List ℕ) (at len : ℕ) (more : Bool) (t : List ℕ) → c.addresses ≡ V6 source destination
+    → length source ≡ 16 → length destination ≡ 16 → Ranges c → IsFragment at len more → length t ≡ len → at < 65536 → len ≤ 65527
+    → opened (head c at len more ++ t) ≡ some (record {
+        addresses = V6 source destination; protocol = c.protocol; ident = c.ident; at = at; more = more; start = 48; end = 48 + len;
+        traffic_class = c.traffic_class; hop_limit = c.hop_limit })
+read6 c source destination at len more t is s_len d_len ranges frag t_len at_fits fits =
+    ap (λ a. opened (Rattle.fragments.specs.Split.head_for c a at len more ++ t)) is
+    ∙ ap opened (append_assoc (ipv6.encode h) (fragment_header.encode f) t)
+    ∙ ap₂ (λ v o. cond v (open4 (ipv4.decode packet)) (open6 packet o)) not4 (ipv6_lemmas.decode-encode h payload
+        (record { flow_label_fits = omega })
+        (record { traffic_class = ranges.traffic_class; payload_len = omega fits; source = s_len; destination = d_len })
+        (omega payload_len))
+    ∙ ap (λ p. with_place h p (fragment_header.locate 44 p)) all
+    ∙ ap (with_place h payload) found
+    ∙ ap (with_own h 0) (fragment_lemmas.decode-encode f t (record { offset_fits = omega at_fits }))
+    ∙ grind_qf only back
+  where
+    h : ipv6-Header
+    h = record { traffic_class = c.traffic_class; flow_label = 0; payload_len = 8 + len; next_header = 44; hop_limit = c.hop_limit;
+        source = source; destination = destination }
+    f : Own
+    f = record { next_header = c.protocol; offset = at / 8; more_fragments = more; identification = c.ident }
+    payload : List ℕ
+    payload = fragment_header.encode f ++ t
+    packet : List ℕ
+    packet = ipv6.encode h ++ payload
+    back : at / 8 * 8 ≡ at
+    back = omega frag.row
+    payload_len : length (fragment_header.encode f ++ t) ≡ 8 + len
+    payload_len = omega (length-append (fragment_header.encode f) t, t_len)
+    head_len : length (ipv6.encode h) ≡ 40
+    head_len = omega (length-append source destination, s_len, d_len)
+    not4 : eqb (ipv4.u8_at (ipv6.encode h ++ payload) 0 / 16) 4 ≡ false
+    not4 = let a = ranges.traffic_class in let e : (96 + c.traffic_class / 16) / 16 ≡ 6 = omega a in grind_qf only e
+    all : drop 40 (take (40 + (8 + len)) (ipv6.encode h ++ payload)) ≡ payload
+    all = ap (drop 40) (take_of_length-le (ipv6.encode h ++ payload) (omega (length-append (ipv6.encode h) payload, head_len, payload_len)))
+        ∙ drop-front (ipv6.encode h) payload 40 head_len
+    found : fragment_header.locate 44 payload ≡ some 0
+    found = ap (λ n. fragment_header.walk n 44 0 payload) (let e : length payload ≡ suc (7 + len) = omega payload_len in e)
+        ∙ (let l : leb 8 (length payload) ≡ true = grind_qf only payload_len in grind_qf only l)
+
+-- And what they have of the payload is their part of it.
+pub read-text : (h t : List ℕ) (n len : ℕ) → length h ≡ n → length t ≡ len → drop n (take (n + len) (h ++ t)) ≡ t
+read-text h t n len h_len t_len =
+    ap (drop n) (take_of_length-le (h ++ t) (omega (length-append h t, h_len, t_len))) ∙ drop-front h t n h_len
