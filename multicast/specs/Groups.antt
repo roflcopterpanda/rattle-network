@@ -25,7 +25,7 @@ from Rattle.multicast.specs.Sockets use AllSound, Delivers
 from Rattle.multicast.specs.Sockets use Receives as Socket-receives
 from Rattle.multicast.specs.Sockets use at as socket_at
 from Rattle.multicast.types use
-    groups-Groups as Groups, groups-SendError as SendError, interface-Interface as Interface, look-Asked as Asked, look-Seen as Seen,
+    group-JoinError as JoinError, groups-Groups as Groups, groups-SendError as SendError, interface-Interface as Interface, look-Asked as Asked, look-Seen as Seen,
     querier-Querier as Querier, sockets-Socket as Socket
 from Rattle.multicast.types.groups-SendError use Full, NoGroup, NoPort, TooLong
 from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other, Unjoined
@@ -49,30 +49,35 @@ from std.Path use ◌≡◌
 abbrev pub with_interface : Groups → Interface → Groups
 with_interface g n = record {
   interface = n; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report }
+  outgoing = g.outgoing; had_report = g.had_report; changes = g.changes }
 
 abbrev pub with_sockets : Groups → List Socket → Groups
 with_sockets g sockets = record {
   interface = g.interface; sockets = sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report }
+  outgoing = g.outgoing; had_report = g.had_report; changes = g.changes }
 
 abbrev pub with_querier : Groups → (six : Bool) → Querier → Groups
 with_querier g false q = record {
   interface = g.interface; sockets = g.sockets; four = q; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report }
+  outgoing = g.outgoing; had_report = g.had_report; changes = g.changes }
 with_querier g true q = record {
   interface = g.interface; sockets = g.sockets; four = g.four; six = q; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report }
+  outgoing = g.outgoing; had_report = g.had_report; changes = g.changes }
 
 abbrev pub with_outgoing : Groups → Queue → Groups
 with_outgoing g q = record {
   interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = q; had_report = g.had_report }
+  outgoing = q; had_report = g.had_report; changes = g.changes }
 
 abbrev pub with_turn : Groups → (had_report : Bool) → Groups
 with_turn g had = record {
   interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = had }
+  outgoing = g.outgoing; had_report = had; changes = g.changes }
+
+abbrev pub with_changes : Groups → (changes : ℕ) → Groups
+with_changes g changes = record {
+  interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = g.outgoing; had_report = g.had_report; changes = changes }
 
 abbrev pub querier : Groups → (six : Bool) → Querier
 querier g false = g.four
@@ -80,6 +85,17 @@ querier g true = g.six
 
 abbrev pub SameButInterface : (old new : Groups) → Type 0
 SameButInterface old new = new ≡ with_interface old new.interface
+
+-- What comes in is chosen by the groups and the ports, and each change of them is counted.
+abbrev pub next : (changes : ℕ) → ℕ
+next changes = (changes + 1) % 18446744073709551616
+
+abbrev pub Counts : (old new : Groups) (is_changed : Bool) → Type 0
+Counts old new is_changed = new ≡ with_changes (with_interface old new.interface) (cond is_changed (next old.changes) old.changes)
+
+abbrev pub is_ok : Result ⊤ JoinError → Bool
+is_ok (Ok _) = true
+is_ok (Err _) = false
 
 -- ---- What is well formed
 
@@ -147,14 +163,14 @@ pub record Sets (old new : List Socket) (i : ℕ) (s : Socket) : Type 0 where
 
 abbrev pub Binds : (old new : Groups) (socket port : ℕ) → Bool → Type 0
 Binds old new socket port true =
-    (port ≢ 0) × ((socket_at old.sockets socket).port ≡ 0) × (new ≡ with_sockets old new.sockets)
+    (port ≢ 0) × ((socket_at old.sockets socket).port ≡ 0) × (new ≡ with_changes (with_sockets old new.sockets) (next old.changes))
     × Sets old.sockets new.sockets socket record {
         port = port; hop_limit = (socket_at old.sockets socket).hop_limit; loops = (socket_at old.sockets socket).loops;
         incoming = (socket_at old.sockets socket).incoming; dropped = (socket_at old.sockets socket).dropped }
 Binds old new socket port false = (new ≡ old) × ((port ≡ 0) ⊎ ((socket_at old.sockets socket).port ≢ 0))
 
 pub record Closes (old new : Groups) (now socket : ℕ) : Type 0 where
-  pub rest : new ≡ with_sockets (with_interface old new.interface) new.sockets
+  pub rest : new ≡ with_changes (with_sockets (with_interface old new.interface) new.sockets) (next old.changes)
   pub left : Clears old.interface new.interface now socket
   pub is : Socket
   pub sets : Sets old.sockets new.sockets socket is

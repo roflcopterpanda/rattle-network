@@ -37,11 +37,11 @@ from Rattle.multicast.crate.needs use
 from Rattle.multicast.specs.Address use is_group, number
 from Rattle.multicast.specs.Group use Sound as Group-is-sound
 from Rattle.multicast.specs.Groups use
-    AllFit, Fits, Reports, Sound, TransmitsDatagram, TransmitsReport, most, old_packet, querier, to_routers, with_interface, with_outgoing, with_querier, with_sockets
+    AllFit, Fits, Reports, Sound, TransmitsDatagram, TransmitsReport, most, next, old_packet, querier, to_routers, with_changes, with_interface, with_outgoing, with_querier, with_sockets
 from Rattle.multicast.specs.Groups.Sent use nothing_due, nothing_told, report
 from Rattle.multicast.specs.Interface use Finds, Is, at
 from Rattle.multicast.specs.Lemmas.Groups use
-    behind-front, body-between, due-now, first-rest, fit-more, front-small, head-small, mtu-same, not-due, nothing-behind, one-sound, outgoing-same, outgoing-sound,
+    behind-front, body-between, counted-sound, due-now, first-rest, fit-more, front-small, head-small, mtu-same, not-due, nothing-behind, one-sound, outgoing-same, outgoing-sound,
     packed-inside, reports-out, self-sockets, set-one, set-same-socket, socket-is
 from Rattle.multicast.specs.Lemmas.Interface use at-is
 from Rattle.multicast.specs.Look use Looks, source
@@ -191,10 +191,12 @@ groups-impl-Groups-bind-returns-clause-sound known =
   let i = known.args.socket in
   let x = known.element-value.value in
   let here : socket_at old.sockets i ≡ x = socket-is old.sockets known.deref_mut-it.result.old i x grind_qf known.element-value.is in
+  let base = with_changes old (next old.changes) in
   let all : known.borrow-deref_mut.new ≡ set old.sockets i known.borrow-it.new = grind_qf in
-  let is : new ≡ with_sockets old (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (with_sockets old) all in
+  let count : known.wrapping_add-changes.result ≡ next old.changes = grind_qf in
+  let is : new ≡ with_sockets base (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (λ c. with_sockets (with_changes old c) known.borrow-deref_mut.new) count ∙ ap (with_sockets base) all in
   let was = subst Socket-is-sound here (known.requires.sound.sockets i known.requires.inside) in
-  one-sound old new i known.borrow-it.new known.requires.sound known.requires.inside is (rw known.end-it record { queue = was.queue; stamped = was.stamped })
+  one-sound base new i known.borrow-it.new (counted-sound old (next old.changes) known.requires.sound) known.requires.inside is (rw known.end-it record { queue = was.queue; stamped = was.stamped })
 
 pub groups-impl-Groups-bind-returns-clause-done {𝓁} : groups-impl-Groups-bind-returns-clause-done-goal {𝓁}
 groups-impl-Groups-bind-returns-clause-done known =
@@ -203,9 +205,11 @@ groups-impl-Groups-bind-returns-clause-done known =
   let i = known.args.socket in
   let x = known.element-value.value in
   let here : socket_at old.sockets i ≡ x = socket-is old.sockets known.deref_mut-it.result.old i x grind_qf known.element-value.is in
+  let base = with_changes old (next old.changes) in
   let all : known.borrow-deref_mut.new ≡ set old.sockets i known.borrow-it.new = grind_qf in
-  let is : new ≡ with_sockets old (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (with_sockets old) all in
-  (known.if-port-eq0.is, rw here known.if-port-ne0.is, self-sockets old new (set old.sockets i known.borrow-it.new) is
+  let count : known.wrapping_add-changes.result ≡ next old.changes = grind_qf in
+  let is : new ≡ with_sockets base (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (λ c. with_sockets (with_changes old c) known.borrow-deref_mut.new) count ∙ ap (with_sockets base) all in
+  (known.if-port-eq0.is, rw here known.if-port-ne0.is, self-sockets base new (set old.sockets i known.borrow-it.new) is
   , record { is = ap (λ g. g.sockets) is ∙ ap (set old.sockets i) (rw here known.end-it) })
 
 pub groups-impl-Groups-close-clear-2-requires {𝓁} : groups-impl-Groups-close-clear-2-requires-goal {𝓁}
@@ -224,9 +228,10 @@ groups-impl-Groups-close-returns-clause-sound known =
   let i = known.args.socket in
   let x = known.element-value.value in
   let here : socket_at old.sockets i ≡ x = socket-is old.sockets known.deref_mut-it.result.old i x grind_qf known.element-value.is in
-  let mid = with_interface old known.borrow-clear.new in
+  let mid = with_changes (with_interface old known.borrow-clear.new) (next old.changes) in
   let all : known.borrow-deref_mut.new ≡ set old.sockets i known.borrow-it.new = grind_qf in
-  let is : new ≡ with_sockets mid (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (with_sockets mid) all in
+  let count : known.wrapping_add-changes.result ≡ next old.changes = grind_qf in
+  let is : new ≡ with_sockets mid (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (λ c. with_sockets (with_changes (with_interface old known.borrow-clear.new) c) known.borrow-deref_mut.new) count ∙ ap (with_sockets mid) all in
   let s = known.requires.sound in
   let right : Sound mid = record { interface = known.clear.ensures.sound; sockets = s.sockets; few = s.few; mtu = s.mtu; outgoing = s.outgoing; fit = s.fit; queriers = s.queriers } in
   one-sound mid new i known.borrow-it.new right known.requires.inside is (rw known.end-it record { queue = known.clear-2.ensures.sound; stamped = rw known.clear-2.ensures.empty tt })
@@ -238,13 +243,14 @@ groups-impl-Groups-close-returns-clause-done known =
   let i = known.args.socket in
   let x = known.element-value.value in
   let here : socket_at old.sockets i ≡ x = socket-is old.sockets known.deref_mut-it.result.old i x grind_qf known.element-value.is in
-  let mid = with_interface old known.borrow-clear.new in
+  let mid = with_changes (with_interface old known.borrow-clear.new) (next old.changes) in
   let all : known.borrow-deref_mut.new ≡ set old.sockets i known.borrow-it.new = grind_qf in
-  let is : new ≡ with_sockets mid (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (with_sockets mid) all in
+  let count : known.wrapping_add-changes.result ≡ next old.changes = grind_qf in
+  let is : new ≡ with_sockets mid (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (λ c. with_sockets (with_changes (with_interface old known.borrow-clear.new) c) known.borrow-deref_mut.new) count ∙ ap (with_sockets mid) all in
   let n : new.interface ≡ known.borrow-clear.new = ap (λ g. g.interface) is in
   record
-  { rest = is ∙ ap (λ m. with_sockets (with_interface old m) (set old.sockets i known.borrow-it.new)) (sym n)
-      ∙ ap (with_sockets (with_interface old new.interface)) (sym (ap (λ g. g.sockets) is))
+  { rest = is ∙ ap (λ m. with_sockets (with_changes (with_interface old m) (next old.changes)) (set old.sockets i known.borrow-it.new)) (sym n)
+      ∙ ap (with_sockets (with_changes (with_interface old new.interface) (next old.changes))) (sym (ap (λ g. g.sockets) is))
   ; left = rw n known.clear.ensures.done
   ; is = known.borrow-it.new
   ; sets = record { is = ap (λ g. g.sockets) is }

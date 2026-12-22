@@ -1,0 +1,308 @@
+-- SPDX-License-Identifier: MIT
+
+-- What `filter` tells a driver is right, and stays right until `Groups.changes` differs.
+--
+-- * `complete`: if a socket wants a group, one of the slots says so.
+-- * `receives`, `transmits`, `takes`, `sends` and `join-failed`: these calls change nothing that a driver looks at. The others, which
+--   are `join`, `leave`, `bind` and `close`, count if they do anything (`specs/Groups.antt`), and `counted` says that the
+--   number is a different one then.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.multicast.specs.Address use is_v6, mac
+from Rattle.multicast.specs.Filter use IsWanted
+from Rattle.multicast.specs.Group use Admits, Allows, member
+from Rattle.multicast.specs.Groups use
+    AsksAbout, Does, Echoes, Queued, Receives, Reports, ReportsFrom, Sends, Stirs, Takes, Transmits, TransmitsReport, next, querier, with_outgoing, with_querier
+from Rattle.multicast.specs.Groups.Sent use by_turn, nothing_due, nothing_told, report as report-sent
+from Rattle.multicast.specs.Interface use Joined, Undone, Wants, at, at_list
+from Rattle.multicast.specs.Lemmas.Owed use behind-same, packed-one
+from Rattle.multicast.specs.Lemmas.Sockets use socket-now, socket-other
+from Rattle.multicast.specs.Querier use is_old, is_oldest
+from Rattle.multicast.specs.Report use SameMembers
+from Rattle.multicast.specs.Round use Passed
+from Rattle.multicast.specs.Sockets use Delivers, IsFor, IsIn, no_socket
+from Rattle.multicast.specs.Sockets use Receives as Socket-receives
+from Rattle.multicast.specs.Sockets use at as socket_at
+from Rattle.multicast.types use
+    filter-Wanted as Wanted, group-Group as Group, group-JoinError as JoinError, group-Member as Member, groups-Groups as Groups,
+    groups-SendError as SendError, look-Asked as Asked, look-Seen as Seen, querier-Querier as Querier, sockets-Socket as Socket
+from Rattle.multicast.types.groups-SendError use Full, NoGroup, NoPort, TooLong
+from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other, Unjoined
+from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
+from RattleGenerated.Prelude use Err, Ok, Result, inl, inr, ⊤, ◌≢◌, ◌⊎◌
+from native.List use drop, get_or-eq_default, length, length-set, take
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub complete : (g : Groups) (socket : ℕ) (address : Address) (source : Option ℕ) (answer : (slot : ℕ) → slot < length g.interface.groups → Option Wanted)
+    → ((slot : ℕ) (lt : slot < length g.interface.groups) → IsWanted g slot (answer slot lt)) → Wants g.interface socket address source
+    → (slot : ℕ) × (lt : slot < length g.interface.groups) × (w : Wanted) × (answer slot lt ≡ some w) × (w.group ≡ address) × (w.mac ≡ mac address)
+complete g socket address source answer right w =
+  let (x, is, group, mac_is) = by (answer w.slot w.is.inside) refl (right w.slot w.is.inside) in
+  (w.slot, w.is.inside, x, is, group, mac_is)
+  where
+    by : (a : Option Wanted) → answer w.slot w.is.inside ≡ a → IsWanted g w.slot a
+        → (x : Wanted) × (answer w.slot w.is.inside ≡ some x) × (x.group ≡ address) × (x.mac ≡ mac address)
+    by none is (inl free) = absurd (grind only (w.is.used, free))
+    by none is (inr nobody) = let lt = w.has.inside in absurd (omega (lt, nobody))
+    by (some x) is r = (x, is, r.group ∙ w.is.address_is, r.mac_is ∙ ap mac w.is.address_is)
+
+-- What a driver looks at.
+pub record SameGroup (old new : Group) : Type 0 where
+  pub setup : (new.is_used ≡ old.is_used) × (new.address ≡ old.address) × (new.count ≡ old.count)
+
+pub record SameFilter (old new : Groups) : Type 0 where
+  pub groups : (i : ℕ) → SameGroup (at old.interface i) (at new.interface i)
+  pub ports : (i : ℕ) → (socket_at new.sockets i).port ≡ (socket_at old.sockets i).port
+
+same-all : (old new : Groups) → new.interface ≡ old.interface → new.sockets ≡ old.sockets → SameFilter old new
+same-all old new n s = record { groups = λ i. rw n record { setup = (refl, refl, refl) }; ports = λ i. rw s refl }
+
+then : (a b c : Groups) → SameFilter a b → SameFilter b c → SameFilter a c
+then a b c x y = record
+  { groups = λ i. record { setup = ((y.groups i).setup.0 ∙ (x.groups i).setup.0, (y.groups i).setup.1 ∙ (x.groups i).setup.1, (y.groups i).setup.2 ∙ (x.groups i).setup.2) }
+  ; ports = λ i. y.ports i ∙ x.ports i }
+
+members : (a b : Group) → SameMembers a b → SameGroup a b
+members a b s = record { setup = (s.setup.0, s.setup.1, s.members.1) }
+
+same-group : (a b : Group) → b ≡ a → SameGroup a b
+same-group a b is = rw is record { setup = (refl, refl, refl) }
+
+inside_or_not : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+inside_or_not i n = grind
+
+same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+same-bool : (a b : Bool) → (a ≡ b) ⊎ (a ≢ b)
+same-bool false false = inl refl
+same-bool false true = inr (λ is. absurd (grind only is))
+same-bool true false = inr (λ is. absurd (grind only is))
+same-bool true true = inl refl
+
+keeps : (g : Groups) (six : Bool) (x : Querier) → ((with_querier g six x).interface ≡ g.interface) × ((with_querier g six x).sockets ≡ g.sockets)
+    × ((with_querier g six x).changes ≡ g.changes)
+keeps g false x = (refl, refl, refl)
+keeps g true x = (refl, refl, refl)
+
+-- ---- Datagrams
+
+admits_or_not : (m : Member) (source : ℕ) → Admits m source ⊎ ¬ Admits m source
+admits_or_not m source = by m.source
+  where
+    by : (s : Option ℕ) → Allows s source ⊎ ¬ Allows s source
+    by none = inl tt
+    by (some other) = same_or_not other source
+
+is_in_or_not : (g : Group) (n socket source : ℕ) → IsIn g n socket source ⊎ ¬ IsIn g n socket source
+is_in_or_not g zero socket source = inr (λ x. let lt = x.inside in absurd (omega lt))
+is_in_or_not g (suc n) socket source = elim (is_in_or_not g n socket source) [
+    | inl x ↦ inl record { at = x.at; inside = (let lt = x.inside in omega lt); is = x.is; admits = x.admits }
+    | inr before ↦ elim (same_or_not (member g n).socket socket) [
+        | inr ne ↦ inr (λ x. here x (λ last. ne (ap (λ j. (member g j).socket) (sym last) ∙ x.is)) before)
+        | inl is ↦ elim (admits_or_not (member g n) source) [
+            | inl a ↦ inl record { at = n; inside = omega; is = is; admits = a }
+            | inr not_a ↦ inr (λ x. here x (λ last. not_a (subst (λ j. Admits (member g j) source) last x.admits)) before) ] ]
+  ]
+  where
+    here : (x : IsIn g (suc n) socket source) → x.at ≢ n → ¬ IsIn g n socket source → ⊥
+    here x ne before = before record { at = x.at; inside = (let lt = x.inside in omega (lt, ne)); is = x.is; admits = x.admits }
+
+delivers-ports : (old new : List Socket) (g : Group) (source : ℕ) (path : Path) (time : ℕ) (payload : List ℕ) → Delivers old new g source path time payload
+    → (i : ℕ) → (socket_at new i).port ≡ (socket_at old i).port
+delivers-ports old new g source path time payload d i = elim (inside_or_not i (length old)) [
+    | inr past ↦ ap (λ s. s.port) (get_or-eq_default new no_socket (let c = d.count in omega (c, past)) ∙ sym (get_or-eq_default old no_socket past))
+    | inl inside ↦ elim (is_in_or_not g g.count i source) [
+        | inr nobody ↦ ap (λ s. s.port) (d.others i (λ f. nobody f.is_in))
+        | inl is ↦ elim (same_or_not (socket_at old i).port path.destination_port) [
+            | inr ne ↦ ap (λ s. s.port) (d.others i (λ f. ne f.port_is.0))
+            | inl port ↦ elim (same_or_not path.destination_port 0) [
+                | inl no_port ↦ ap (λ s. s.port) (d.others i (λ f. f.port_is.1 no_port))
+                | inr some_port ↦ (d.gets i inside record { port_is = (port, some_port); is_in = is }).arrives.same.setup.0 ] ] ]
+  ]
+
+pub receives : (old new : Groups) (now time : ℕ) (packet : List ℕ) (seen : Seen) → Receives old new now time packet seen
+    → SameFilter old new × (new.changes ≡ old.changes)
+receives old new now time packet seen r = by seen r.does
+  where
+    still : new ≡ old → SameFilter old new × (new.changes ≡ old.changes)
+    still is = (same-all old new (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is), ap (λ g. g.changes) is)
+    asked : (q : Asked) (group : Option Address) → AsksAbout old new now q group → SameFilter old new × (new.changes ≡ old.changes)
+    asked q none (is, _) =
+      let k = keeps old q.is_v6 (querier new q.is_v6) in
+      (same-all old new (ap (λ g. g.interface) is ∙ k.0) (ap (λ g. g.sockets) is ∙ k.1), ap (λ g. g.changes) is ∙ k.2)
+    asked q (some group) (inr (is, _)) = still is
+    asked q (some group) (inl a) =
+      ( record { groups = λ i. elim (same_or_not i a.slot) [
+                   | inl is ↦ rw is (members (at old.interface a.slot) (at new.interface a.slot) a.asked.same)
+                   | inr ne ↦ same-group (at old.interface i) (at new.interface i) (a.others.same i ne) ]
+               ; ports = λ i. rw (ap (λ g. g.sockets) a.rest) refl }
+      , ap (λ g. g.changes) a.rest )
+    by : (seen : Seen) → Does old new now time packet seen → SameFilter old new × (new.changes ≡ old.changes)
+    by (Data d) (is, delivers) =
+      ( record { groups = λ i. same-group (at old.interface i) (at new.interface i) (rw (ap (λ g. g.interface) is) refl)
+               ; ports = delivers-ports old.sockets new.sockets (at old.interface d.slot) d.source d.path time (drop d.start (take d.end packet)) delivers }
+      , ap (λ g. g.changes) is )
+    by (Question q) a = asked q q.group a
+    by Unjoined is = still is
+    by Broken is = still is
+    by Other is = still is
+
+pub takes : (old new : Groups) (socket : ℕ) (result : Option (Path × ℕ × List ℕ)) → Takes old new socket result → SameFilter old new × (new.changes ≡ old.changes)
+takes old new socket result t =
+  ( record { groups = λ i. same-group (at old.interface i) (at new.interface i) (rw (ap (λ g. g.interface) t.rest) refl); ports = ports }
+  , ap (λ g. g.changes) t.rest )
+  where
+    kept : (result : Option (Path × ℕ × List ℕ)) → Socket-receives (socket_at old.sockets socket) t.is result → t.is.port ≡ (socket_at old.sockets socket).port
+    kept none (is, _) = ap (λ s. s.port) is
+    kept (some x) r = r.1.setup.0
+    ports : (i : ℕ) → (socket_at new.sockets i).port ≡ (socket_at old.sockets i).port
+    ports i = elim (same_or_not i socket) [
+        | inr ne ↦ ap (λ s. s.port) (ap (λ l. socket_at l i) t.sets.is ∙ socket-other old.sockets socket i t.is ne)
+        | inl is ↦ elim (inside_or_not socket (length old.sockets)) [
+            | inl inside ↦ rw is (ap (λ s. s.port) (ap (λ l. socket_at l socket) t.sets.is ∙ socket-now old.sockets socket t.is inside) ∙ kept result t.receives)
+            | inr past ↦ rw is (ap (λ s. s.port) (get_or-eq_default new.sockets no_socket (let c = ap length t.sets.is in omega (c, length-set old.sockets socket t.is, past))
+                ∙ sym (get_or-eq_default old.sockets no_socket past))) ]
+      ]
+
+not-true : (b : Bool) → b ≢ true → b ≡ false
+not-true false ne = refl
+not-true true ne = absurd (ne refl)
+
+pub sends : (old new : Groups) (now socket : ℕ) (a : Addresses) (port : ℕ) (payload : List ℕ) (result : Result ⊤ SendError)
+    → Sends old new now socket a port payload result → SameFilter old new × (new.changes ≡ old.changes)
+sends old new now socket a port payload result s = by result s
+  where
+    still : new ≡ old → SameFilter old new × (new.changes ≡ old.changes)
+    still is = (same-all old new (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is), ap (λ g. g.changes) is)
+    echoes : (mid : Queue) (path : Path) → Echoes (with_outgoing old mid) new now path payload → SameFilter old new × (new.changes ≡ old.changes)
+    echoes mid path (inr (is, _)) = (same-all old new (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is), ap (λ g. g.changes) is)
+    echoes mid path (inl e) =
+      ( record { groups = λ i. same-group (at old.interface i) (at new.interface i) (rw (ap (λ g. g.interface) e.rest) refl)
+               ; ports = delivers-ports old.sockets new.sockets (at old.interface e.slot) _ path now payload e.delivers }
+      , ap (λ g. g.changes) e.rest )
+    queued : (path : Path) → Queued old new now socket path payload → SameFilter old new × (new.changes ≡ old.changes)
+    queued path q = elim (same-bool (socket_at old.sockets socket).loops true) [
+        | inl yes_loops ↦ echoes q.mid path (q.loops yes_loops)
+        | inr no_loops ↦ (let is = q.quiet (not-true (socket_at old.sockets socket).loops no_loops) in
+            (same-all old new (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is), ap (λ g. g.changes) is))
+      ]
+    by : (result : Result ⊤ SendError) → Sends old new now socket a port payload result → SameFilter old new × (new.changes ≡ old.changes)
+    by (Ok _) (_, _, _, q) = queued _ q
+    by (Err NoPort) (is, _) = still is
+    by (Err NoGroup) (is, _) = still is
+    by (Err TooLong) (is, _) = still is
+    by (Err Full) (is, _) = still is
+
+-- ---- What goes out
+
+stirs : (a b : Groups) (six : Bool) (now : ℕ) → Stirs a b six now → SameFilter a b × (b.changes ≡ a.changes)
+stirs a b six now (inl (is, _)) = (same-all a b (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is), ap (λ g. g.changes) is)
+stirs a b six now (inr s) =
+  let k = keeps a six (querier b six) in
+  ( record
+    { ports = λ i. rw (ap (λ g. g.sockets) s.rest ∙ k.1) refl
+    ; groups = λ i. elim (inside_or_not i (length a.interface.groups)) [
+        | inr past ↦ same-group (at a.interface i) (at b.interface i) (s.asked.behind i past)
+        | inl inside ↦ elim (same-bool (is_v6 (at a.interface i).address) six) [
+            | inl is ↦ members (at a.interface i) (at b.interface i) (s.asked.theirs i inside is).asked.same
+            | inr ne ↦ same-group (at a.interface i) (at b.interface i) (s.asked.others i ne) ] ] }
+  , ap (λ g. g.changes) s.rest ∙ k.2 )
+
+passed : (a b : Group) (six oldest : Bool) (now : ℕ) → Passed a b six oldest now → SameGroup a b
+passed a b six oldest now (inl (is, _)) = same-group a b is
+passed a b six oldest now (inr (t, _, _)) = members a b t.settles.same
+
+reports : (a b : Groups) (six : Bool) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Reports a b six now out result → SameFilter a b × (b.changes ≡ a.changes)
+reports a b six now out result r =
+  ( record
+    { ports = λ i. rw (ap (λ g. g.sockets) r.rest) refl
+    ; groups = λ i. elim (inside_or_not i (length a.interface.groups)) [
+        | inr past ↦ same-group (at a.interface i) (at b.interface i) (behind-same a.interface b.interface i r.count past)
+        | inl inside ↦ by i inside (is_old (querier a six) now) refl result r ] }
+  , ap (λ g. g.changes) r.rest )
+  where
+    by : (i : ℕ) → i < length a.interface.groups → (old_mode : Bool) → is_old (querier a six) now ≡ old_mode → (result : Option ℕ)
+        → Reports a b six now out result → SameGroup (at a.interface i) (at b.interface i)
+    by i inside false is none r = same-group (at a.interface i) (at b.interface i) (r.newest is i inside).1
+    by i inside false is (some len) r =
+      let p = r.newest is in
+      elim (packed-one (at a.interface) (at b.interface) six now _ _ _ i p.records p.packs inside) [
+        | inl here ↦ same-group (at a.interface i) (at b.interface i) here
+        | inr x ↦ members (at a.interface i) (at b.interface i) x.settles.same ]
+    by i inside true is none r = passed (at a.interface i) (at b.interface i) six (is_oldest (querier a six) now) now ((r.older is).before i inside)
+    by i inside true is (some len) r =
+      let p = r.older is in
+      elim (three i p.slot) [
+        | inl less ↦ passed (at a.interface i) (at b.interface i) six (is_oldest (querier a six) now) now (p.one.before i less)
+        | inr (inl here) ↦ rw here (members (at a.interface p.slot) (at b.interface p.slot) p.one.tells.settles.same)
+        | inr (inr more) ↦ same-group (at a.interface i) (at b.interface i) (p.one.behind i more) ]
+      where
+        three : (i j : ℕ) → (i < j) ⊎ (i ≡ j) ⊎ (j < i)
+        three i j = grind
+
+report : (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → TransmitsReport old new now out result → SameFilter old new × (new.changes ≡ old.changes)
+report old new now out result t =
+  let x = stirs old t.first false now t.stirs.0 in
+  let y = stirs t.first t.second true now t.stirs.1 in
+  let z = by result t.reports in
+  (then old t.second new (then old t.first t.second x.0 y.0) z.0, z.1 ∙ y.1 ∙ x.1)
+  where
+    by : (result : Option ℕ) → ReportsFrom t.second new now out result → SameFilter t.second new × (new.changes ≡ t.second.changes)
+    by none (mid, last, o, a, b, rest, rests) =
+      let x = reports t.second mid false now o none a in
+      let y = reports mid last true now o none b in
+      let z : SameFilter last new = record
+          { groups = λ i. same-group (at last.interface i) (at new.interface i) (ap (λ l. at_list l i) rests.same)
+          ; ports = λ i. rw (ap (λ g. g.sockets) rest) refl } in
+      (then t.second last new (then t.second mid last x.0 y.0) z, ap (λ g. g.changes) rest ∙ y.1 ∙ x.1)
+    by (some len) (inl r) = reports t.second new false now out (some len) r
+    by (some len) (inr (mid, o, a, r)) =
+      let x = reports t.second mid false now o none a in
+      let y = reports mid new true now out (some len) r in
+      (then t.second mid new x.0 y.0, y.1 ∙ x.1)
+
+pub transmits : (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Transmits old new now out result → SameFilter old new × (new.changes ≡ old.changes)
+transmits old new now out none (_, inl (is, _)) = (same-all old new (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is), ap (λ g. g.changes) is)
+transmits old new now out none (_, inr t) = report old new now out none t
+transmits old new now out (some len) (by_turn _ d) = (same-all old new (ap (λ g. g.interface) d.rest) (ap (λ g. g.sockets) d.rest), ap (λ g. g.changes) d.rest)
+transmits old new now out (some len) (nothing_due _ d) = (same-all old new (ap (λ g. g.interface) d.rest) (ap (λ g. g.sockets) d.rest), ap (λ g. g.changes) d.rest)
+transmits old new now out (some len) (report-sent mid _ t is) =
+  let x = report old mid now out (some len) t in
+  (then old mid new x.0 (same-all mid new (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is)), ap (λ g. g.changes) is ∙ x.1)
+transmits old new now out (some len) (nothing_told mid o _ t d) =
+  let x = report old mid now o none t in
+  (then old mid new x.0 (same-all mid new (ap (λ g. g.interface) d.rest) (ap (λ g. g.sockets) d.rest)), ap (λ g. g.changes) d.rest ∙ x.1)
+
+-- ---- Joining and leaving
+
+-- A socket that can't join leaves all groups that have members as they are, and one that isn't in the group leaves
+-- everything so.
+pub join-failed : (old new : Groups) (now socket : ℕ) (address : Address) (source : Option Address) (e : JoinError)
+    → Joined old.interface new.interface now socket address source (Err e) → (i : ℕ)
+    → (at new.interface i ≡ at old.interface i) ⊎ (((at old.interface i).count ≡ 0) × ((at new.interface i).count ≡ 0))
+join-failed old new now socket address source e j i = by source j
+  where
+    undone : Undone old.interface new.interface
+        → (at new.interface i ≡ at old.interface i) ⊎ (((at old.interface i).count ≡ 0) × ((at new.interface i).count ≡ 0))
+    undone u = elim (u.1 i) [ | inl here ↦ inl here | inr (a, b, _) ↦ inr (a.nobody, b.nobody) ]
+    by : (source : Option Address) → Joined old.interface new.interface now socket address source (Err e)
+        → (at new.interface i ≡ at old.interface i) ⊎ (((at old.interface i).count ≡ 0) × ((at new.interface i).count ≡ 0))
+    by none x = undone x.1
+    by (some s) x = undone x.1
+
+-- Every call that changes something is counted.
+pub counted : (changes : ℕ) → changes < 2 ^ 64 → next changes ≢ changes
+counted changes small is = elim (inside_or_not (changes + 1) 18446744073709551616) [
+    | inl lt ↦ (let e = mod-small (changes + 1) lt in absurd (omega (e, is)))
+    | inr last ↦ absurd (omega (small, last, is, end (let k = small in omega (k, last))))
+  ]
+  where
+    mod-small : (n : ℕ) → n < 18446744073709551616 → n % 18446744073709551616 ≡ n
+    mod-small n lt = omega
+    end : changes ≡ 18446744073709551615 → next changes ≡ 0
+    end e = rw e refl

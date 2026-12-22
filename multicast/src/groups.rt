@@ -41,6 +41,9 @@ pub struct Groups {
     pub outgoing: Queue,
     /// Whether the last packet was a report. Then a datagram goes first, so that questions don't keep it back.
     pub had_report: bool,
+    /// How often what comes in was chosen anew: it differs after each call that joins, leaves, binds or closes. So a
+    /// driver knows when to look at `filter` again.
+    pub changes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -64,7 +67,7 @@ impl Groups {
         ensures sound { spec.Sound result }
         ensures same { (result.interface ≡ interface) × (result.sockets ≡ sockets) }
     {
-        Groups { interface, sockets, four: Querier::new(), six: Querier::new(), own4, own6, mtu, outgoing, had_report: false }
+        Groups { interface, sockets, four: Querier::new(), six: Querier::new(), own4, own6, mtu, outgoing, had_report: false, changes: 0 }
     }
 
     // ---- What comes
@@ -127,6 +130,7 @@ impl Groups {
             return false;
         }
         it.port = port;
+        self.changes = self.changes.wrapping_add(1);
         true
     }
 
@@ -137,9 +141,11 @@ impl Groups {
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
         ensures done { interface_spec.Joined self.old.interface self.new.interface now socket group.now source.now result }
-        ensures rest { spec.SameButInterface self.old self.new }
+        ensures rest { spec.Counts self.old self.new (spec.is_ok result) }
     {
-        self.interface.join(now, socket as u32, group, source)
+        self.interface.join(now, socket as u32, group, source)?;
+        self.changes = self.changes.wrapping_add(1);
+        Ok(())
     }
 
     /// Takes a socket out of a group, for one source or for any, as it has joined. No datagram comes from then on.
@@ -149,9 +155,13 @@ impl Groups {
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
         ensures done { interface_spec.Left self.old.interface self.new.interface now socket group.now source.now result }
-        ensures rest { spec.SameButInterface self.old self.new }
+        ensures rest { spec.Counts self.old self.new result }
     {
-        self.interface.leave(now, socket as u32, group, source)
+        if !self.interface.leave(now, socket as u32, group, source) {
+            return false;
+        }
+        self.changes = self.changes.wrapping_add(1);
+        true
     }
 
     /// Takes a socket out of all groups, frees its port, and drops what has come.
@@ -163,6 +173,7 @@ impl Groups {
         ensures done { spec.Closes self.old self.new now socket }
     {
         self.interface.clear(now, socket as u32);
+        self.changes = self.changes.wrapping_add(1);
         let it = &mut self.sockets[socket];
         it.port = 0;
         it.incoming.clear();

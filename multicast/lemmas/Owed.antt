@@ -20,8 +20,8 @@ from Rattle.multicast.specs.Address use is_silent, is_v6, number
 from Rattle.multicast.specs.Group use Has, never
 from Rattle.multicast.specs.Group use Joins as Group-joins, Leaves as Group-leaves
 from Rattle.multicast.specs.Groups use
-    AsksAbout, AsksOne, Closes, HearsAsked, IsDeadline, Reports, ReportsFrom, SameButInterface, Sound, Stirs,
-    Transmits, TransmitsDatagram, TransmitsReport, most, old_packet, querier, report_header, to_routers, with_interface,
+    AsksAbout, AsksOne, Closes, Counts, HearsAsked, IsDeadline, Reports, ReportsFrom, SameButInterface, Sound, Stirs,
+    Transmits, TransmitsDatagram, TransmitsReport, is_ok, most, old_packet, querier, report_header, to_routers, with_interface,
     with_querier, with_turn
 from Rattle.multicast.specs.Groups.Sent use by_turn, nothing_due, nothing_told, report as report-sent
 from Rattle.multicast.specs.Interface use Is, Joined, Joins, Left, Undone, at, at_list, no_group, number_of
@@ -202,6 +202,10 @@ queriers-same : (a b : Groups) → SameButInterface a b → (v : Bool) → queri
 queriers-same a b is false = ap (λ g. g.four) is
 queriers-same a b is true = ap (λ g. g.six) is
 
+counts-same : (a b : Groups) (is_changed : Bool) → Counts a b is_changed → (v : Bool) → querier b v ≡ querier a v
+counts-same a b is_changed is false = ap (λ g. g.four) is
+counts-same a b is_changed is true = ap (λ g. g.six) is
+
 hears-one : (old new : Groups) (now i time : ℕ) (group : Address) (wait : ℕ) → AsksOne old new now group wait → Owes old i time → Owes new i time
 hears-one old new now i time group wait a o =
   let until : (querier new (is_v6 (at old.interface i).address)).general_until ≤ (querier old (is_v6 (at old.interface i).address)).general_until =
@@ -334,13 +338,13 @@ quiet-kept a b six now i time out r o =
   ; members = members-same (at a.interface i) (at b.interface i) here
   ; own = (ap (λ g. g.own4) r.rest, ap (λ g. g.own6) r.rest) }
 
-record Told (old new : Group) (six : Bool) (now : ℕ) (rs : List Record) : Type 0 where
-  what : Record
-  listed : IsListed what rs
-  address : what.address ≡ old.address
-  says : Says old now what.kind what.sources
-  settles : Settles old new now
-  theirs : IsTheirs six now old
+pub record Told (old new : Group) (six : Bool) (now : ℕ) (rs : List Record) : Type 0 where
+  pub what : Record
+  pub listed : IsListed what rs
+  pub address : what.address ≡ old.address
+  pub says : Says old now what.kind what.sources
+  pub settles : Settles old new now
+  pub theirs : IsTheirs six now old
 
 listed-more : (r x : Record) (rs : List Record) → IsListed r rs → IsListed r (rs ++ [ x ])
 listed-more r x [] l = absurd l
@@ -358,7 +362,7 @@ told-more old new six now rs x t = record
 before-last : (i n : ℕ) → i < suc n → (i < n) ⊎ (i ≡ n)
 before-last i n lt = grind
 
-packed-one : (old new : ℕ → Group) (six : Bool) (now start size n i : ℕ) (rs : List Record) → Packs old new six now start size n rs → i < n
+pub packed-one : (old new : ℕ → Group) (six : Bool) (now start size n i : ℕ) (rs : List Record) → Packs old new six now start size n rs → i < n
     → (new i ≡ old i) ⊎ Told (old i) (new i) six now rs
 packed-one old new six now start size _ i _ start_with lt = absurd (omega lt)
 packed-one old new six now start size _ i _ (leave_out n rs p same _) lt = elim (before-last i n lt) [
@@ -559,11 +563,11 @@ silence old new now i time out sound small (_, inr t) o =
 -- ---- Joining and leaving
 
 pub join : (old new : Groups) (now socket i time : ℕ) (address : Address) (source : Option Address) (result : Result ⊤ JoinError)
-    → SameButInterface old new → Joined old.interface new.interface now socket address source result → Owes old i time → Owes new i time
+    → Counts old new (is_ok result) → Joined old.interface new.interface now socket address source result → Owes old i time → Owes new i time
 join old new now socket i time address source result rest j o = by source result j
   where
     until : (querier new (is_v6 (at old.interface i).address)).general_until ≤ (querier old (is_v6 (at old.interface i).address)).general_until
-    until = rw (queriers-same old new rest (is_v6 (at old.interface i).address)) omega
+    until = rw (counts-same old new (is_ok result) rest (is_v6 (at old.interface i).address)) omega
     some-there : (g : Group) (m : Member) → Has g m → 0 < g.count
     some-there g m h = let lt = h.inside in omega lt
     joins : (s : Option ℕ) → Joins old.interface new.interface now socket address s → Owes new i time
@@ -593,12 +597,12 @@ join old new now socket i time address source result rest j o = by source result
     by (some s) (Err e) x = undone x.1
 
 pub leave : (old new : Groups) (now socket i time : ℕ) (address : Address) (source : Option Address) (result : Bool)
-    → SameButInterface old new → Left old.interface new.interface now socket address source result → Owes old i time
+    → Counts old new result → Left old.interface new.interface now socket address source result → Owes old i time
     → Owes new i time ⊎ ((at new.interface i).count ≡ 0)
 leave old new now socket i time address source result rest l o = by result l
   where
     until : (querier new (is_v6 (at old.interface i).address)).general_until ≤ (querier old (is_v6 (at old.interface i).address)).general_until
-    until = rw (queriers-same old new rest (is_v6 (at old.interface i).address)) omega
+    until = rw (counts-same old new result rest (is_v6 (at old.interface i).address)) omega
     by : (result : Bool) → Left old.interface new.interface now socket address source result → Owes new i time ⊎ ((at new.interface i).count ≡ 0)
     by false (is, _) = inl (still-here old new i time (rw is refl) (rw is refl) until o)
     by true x = elim (same_or_not i x.slot) [
@@ -637,7 +641,7 @@ settled-pause a b before now le s p = elim (change_or_not a now) [
     | inr not_due ↦ (let x = (s.answer not_due).1 in omega x)
   ]
 
-behind-same : (a b : Interface) (i : ℕ) → length b.groups ≡ length a.groups → length a.groups ≤ i → at b i ≡ at a i
+pub behind-same : (a b : Interface) (i : ℕ) → length b.groups ≡ length a.groups → length a.groups ≤ i → at b i ≡ at a i
 behind-same a b i count out = get_or-eq_default b.groups no_group (omega (count, out)) ∙ sym (get_or-eq_default a.groups no_group out)
 
 inside_or_not : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
