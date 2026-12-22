@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.link.types use control-Control as Control
 from Rattle.net.specs.Packet use head, head_len
-from Rattle.udp.specs.Queue use Datagram, datagram, waiting
+from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.types use icmp-Header as Header, pseudo-Addresses as Addresses
@@ -45,7 +45,9 @@ message a h body = icmp.encode a h body ++ body
 
 pub record Pushes (old new : Control) (a : Addresses) (h : Header) (body : List ℕ) (result : Bool) : Type 0 where
   pub taken : result ≡ true → waiting new.queue ≡ waiting old.queue ++ [ datagram (path_of a) (message a h body) ]
-  pub left : result ≡ false → new.queue ≡ old.queue
+  -- Only what is too long for the link, or finds no room, isn't taken.
+  pub left : result ≡ false → (new.queue ≡ old.queue)
+      × ((old.mtu < head_len a + 8 + length body) ⊎ IsFull old.queue (8 + length body))
   pub mtu : new.mtu ≡ old.mtu
   pub budget : (new.errors ≡ old.errors) × (new.since ≡ old.since)
 
@@ -56,7 +58,7 @@ pub record Allows (old new : Control) (now : ℕ) (result : Bool) : Type 0 where
   pub same_second : new.since ≡ old.since
       → (result ≡ true → new.errors + 1 ≡ old.errors ⊎ ((now ≡ old.since) × (new.errors ≡ 99)))
   pub next_second : (new.since ≡ old.since) ⊎ ((new.since ≡ now) × ((now < old.since) ⊎ (old.since + 1000000 ≤ now)))
-  pub refused : result ≡ false → (old.errors ≡ 0) × (new ≡ old)
+  pub refused : result ≡ false → (old.errors ≡ 0) × (new ≡ old) × (old.since ≤ now) × (now < old.since + 1000000)
 
 -- A whole packet with this message.
 abbrev pub packet : Addresses → (message : List ℕ) → List ℕ
