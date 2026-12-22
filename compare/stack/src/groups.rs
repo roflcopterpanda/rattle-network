@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::transmute;
 
+#[path = "groups/attacks.rs"]
+pub mod attacks;
+
 type Raw = *mut c_void;
 type Source = Option<IpAddress>;
 

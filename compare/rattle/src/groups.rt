@@ -9,9 +9,9 @@ use ::net::routes::Routes;
 use ::net::setup::{Sizes, interface};
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use multicast::group::JoinError;
-use multicast::look::source;
+use multicast::look::{Seen, source};
 use multicast::setup::{Sizes as GroupSizes, station};
-use multicast::station::Station;
+use multicast::station::{Got, Station};
 use wire::pseudo::{Address, Addresses};
 
 #[unsafe(no_mangle)]
@@ -126,4 +126,37 @@ pub unsafe extern "C" fn rattle_groups_take(it: *mut Station, socket: usize, fro
         }
         None => usize::MAX,
     }
+}
+
+/// Where a frame's datagram lies, as `receive` says: `start` and `end`, or false if it was none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_place(it: *mut Station, now: u64, start: *const u8, len: usize, place: *mut [usize; 2]) -> bool {
+    match unsafe { (*it).receive(now, now, 7, from_raw_parts(start, len)) } {
+        Got::Group(Seen::Data(it)) => {
+            unsafe { *place = [it.start, it.end] };
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `changes`, and for each slot whether a driver is to let it in, with its MAC, and then the ports. Gives the length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_filter(it: *const Station, changes: *mut u64, out: *mut u8) -> usize {
+    let groups = unsafe { &(*it).groups };
+    let mut all: Vec<u8> = Vec::new();
+    for slot in 0..groups.slots() {
+        if let Some(wanted) = groups.wanted(slot) {
+            all.push(slot as u8);
+            all.extend_from_slice(&wanted.mac);
+        }
+    }
+    for socket in 0..groups.sockets.len() {
+        all.extend_from_slice(&groups.port(socket).to_be_bytes());
+    }
+    unsafe {
+        *changes = groups.changes;
+        from_raw_parts_mut(out, all.len()).copy_from_slice(&all);
+    }
+    all.len()
 }

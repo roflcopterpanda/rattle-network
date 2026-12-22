@@ -238,6 +238,9 @@ fn main() {
     if args.first().is_some_and(|it| it == "test") {
         return groups::run();
     }
+    if args.first().is_some_and(|it| it == "attacks") {
+        return groups::attacks::run(args.get(1).map_or("", |it| it));
+    }
     let part = args.first().map_or("", |it| it);
     let ours = std::env::var("RATTLE_GROUPS").expect("RATTLE_GROUPS names our program");
     let run = |is_ours: bool, kind: &str, numbers: [usize; 3]| {
