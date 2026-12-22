@@ -22,7 +22,7 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `link/`: Ethernet, ARP, neighbor discovery, ICMP and ICMPv6, and `net`'s routes and several addresses | Proved, and tested by random frames given to it and smoltcp, in smoltcp's scenarios, and with smoltcp over a simulated bad Ethernet |
 | `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
 | `fragments/`: splitting and joining for IPv4 and IPv6, and `link`'s host with them | Proved (section 10), and tested against smoltcp over IPv4 both ways, against itself over a simulated bad network, against a model with random and hostile fragments, and with Linux over IPv4 |
-| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Round trips and packet rates are well ahead for whole stacks over IP packets in memory (section 8), and so is bulk TCP at MTU 1500, by best times. At MTU 9000 with buffers of 1 MiB both are level within the noise. At MTU 65535 we are a little behind: by 0 to 10% by best times and by 6 to 9% by medians in the last two runs. So the goal isn't met there yet. Ours is a proved program there. Over Ethernet in memory and over TAP see section 9 |
+| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Met over IP packets in memory in the last run, for both IP versions (section 8): round trips and packet rates are well ahead, and so is bulk TCP at MTU 1500. At MTU 9000 and 65535 we lead by 2 to 16%, which is less than the rounds differ. Over Ethernet in memory (section 9) it is the same but for bulk TCP over IPv4 at MTU 9000 and 65535: level by medians, and behind by 16% and 5% by best times. Over TAP both are level within the noise. Ours is a proved program in all of these |
 
 ## 1. What Rattle gives us, and what it doesn't
 
@@ -324,26 +324,36 @@ and hold nobody else up. ICMP gets a line of its own beside UDP's and TCP's in `
 `Udp(Unowned)`.
 
 **Numbers.** `tools/compare.sh whole` runs our side as a proved program and smoltcp's in a process of its own, in turns.
-Both do the same: parse and check IP, find the socket, and copy the application's bytes in and out. Best / median of 11
-rounds, 22 December 2026, on a shared machine whose rounds differ by up to 2x:
+Both do the same: parse and check IP, find the socket, and copy the application's bytes in and out. smoltcp's side starts
+a new process for each round too, as ours does. Best / median of 7 to 31 rounds, 22 December 2026, on a shared machine:
 
-| IPv4, medium IP | smoltcp | ours |
-|---|---|---|
-| TCP, MTU 1500, 64 KiB buffers | 44.5 / 44.1 Gbit/s | 52.7 / 40.1 Gbit/s |
-| TCP, MTU 1500, 1 MiB | 27.9 / 23.1 | 37.0 / 26.1 |
-| TCP, MTU 9000, 1 MiB | 25.9 / 24.0 | 29.2 / 23.6 |
-| TCP, MTU 65535, 1 MiB | 25.1 / 22.1 | 22.9 / 21.8 |
-| TCP round trip, 64 bytes | 328 / 329 ns | 199 / 205 ns |
-| UDP round trip, 18 bytes | 198 / 205 ns | 112 / 193 ns |
-| UDP one way, 18 bytes | 11.0 / 10.8 M/s | 22.4 / 20.6 M/s |
-| UDP one way, 1024 bytes | 5.9 / 5.9 M/s | 8.5 / 8.3 M/s |
-| 256 connections: TCP, MTU 1500, 16 KiB | 11.7 / 10.6 Gbit/s | 30.4 / 20.9 Gbit/s |
-| 256 connections: TCP round trip, 64 bytes | 14.2 / 19.0 µs | 0.27 / 0.33 µs |
-| 256 sockets: UDP one way, 18 bytes | 1.1 / 1.1 M/s | 20.6 / 18.6 M/s |
+| Medium IP | smoltcp, IPv4 | ours, IPv4 | smoltcp, IPv6 | ours, IPv6 |
+|---|---|---|---|---|
+| TCP, MTU 1500, 64 KiB buffers, Gbit/s | 39.1 / 29.3 | 57.1 / 43.4 | 35.4 / 35.1 | 58.6 / 58.3 |
+| TCP, MTU 1500, 1 MiB | 24.7 / 23.6 | 37.4 / 33.8 | 27.4 / 23.1 | 43.6 / 36.4 |
+| TCP, MTU 9000, 1 MiB | 30.2 / 24.2 | 30.7 / 24.8 | 29.9 / 24.3 | 32.9 / 27.3 |
+| TCP, MTU 65535, 1 MiB | 29.6 / 28.1 | 33.8 / 31.8 | 29.3 / 24.9 | 33.8 / 28.7 |
+| TCP round trip, 64 bytes, ns | 310 / 319 | 181 / 182 | 320 / 322 | 187 / 188 |
+| UDP round trip, 18 bytes, ns | 187 / 194 | 100 / 101 | 233 / 234 | 109 / 115 |
+| UDP one way, 18 bytes, M/s | 12.8 / 12.6 | 23.4 / 22.7 | 10.2 / 9.8 | 20.6 / 20.0 |
+| UDP one way, 1024 bytes, M/s | 5.0 / 4.9 | 8.5 / 8.5 | 4.3 / 4.2 | 8.2 / 8.1 |
+| 256 connections: TCP, MTU 1500, 16 KiB, Gbit/s | 13.5 / 12.8 | 31.6 / 29.7 | 12.3 / 12.2 | 30.7 / 22.8 |
+| 256 connections: TCP round trip, 64 bytes, µs | 13.6 / 13.9 | 0.23 / 0.28 | 14.2 / 14.2 | 0.25 / 0.30 |
+| 256 sockets: UDP round trip, 18 bytes, ns | 4404 / 4449 | 245 / 268 | 4436 / 4499 | 266 / 286 |
 
-The medians of bulk TCP move most: in an earlier run the first row was 34.5 / 22.7 against 53.5 / 40.1, and MTU 65535
-was 24.8 / 21.0 against 23.5 / 20.0.
+The medians of bulk TCP move most. In earlier, noisier runs smoltcp was ahead at MTU 65535 by up to 9% by medians.
 At the two largest MTUs every byte comes from memory, as the packets on their way are more than the cache holds.
+
+**What made it faster**, each measured on its own:
+- The text of a long segment (4 KiB or more) for the connection that had the last one goes to its buffer while it is
+  summed, and counts only if the sum is right. That saves a pass over bytes that are in no cache: 2 to 9% at MTU 65535. It
+  costs a promise. After a segment with a wrong sum, bytes in the free part of that one connection's receive buffer may
+  differ (`Discards` in `net/specs/Streams.antt`). Everything else is as before, and nobody can read those bytes.
+- A connection with nothing unusual about it goes straight to its endpoint: 15 ns a TCP round trip, and 8 of UDP, since
+  the code around it got smaller. The checks are the same.
+- The search for our sole address keeps its place, not the address. Taking 16 bytes round a loop cost IPv6 11% of its rate.
+- An emptied datagram queue starts again at its front. Before, 256 sockets walked through all entries of all their
+  queues, and nearly each one missed the cache.
 
 ## 9. Design: Ethernet, ICMP and routes (M2, M2b)
 
@@ -406,22 +416,21 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
 - What Linux does with the calls of `drivers/tap`: that `read` and `write` move whole frames, the clock, and `getrandom`.
 
 **Numbers.** The same as in section 8, with a `Station` on each side and `Medium::Ethernet` for smoltcp
-(`tools/compare.sh ethernet`), best / median of 11 rounds, 22 December 2026:
+(`tools/compare.sh ethernet`), best / median of 7 to 15 rounds, 22 December 2026:
 
-| IPv4, Ethernet | smoltcp | ours |
-|---|---|---|
-| TCP, MTU 1500, 64 KiB buffers | 42.1 / 40.3 Gbit/s | 51.3 / 44.5 Gbit/s |
-| TCP, MTU 1500, 1 MiB | 32.0 / 30.8 | 40.9 / 39.5 |
-| TCP, MTU 9000, 1 MiB | 31.7 / 21.9 | 32.4 / 25.2 |
-| TCP, MTU 65535, 1 MiB | 25.0 / 23.1 | 27.5 / 22.4 |
-| TCP round trip, 64 bytes | 362 / 573 ns | 260 / 506 ns |
-| UDP round trip, 18 bytes | 259 / 261 ns | 157 / 163 ns |
-| UDP one way, 18 bytes | 8.2 / 8.1 M/s | 16.4 / 15.8 M/s |
-| UDP one way, 1024 bytes | 5.0 / 4.9 M/s | 7.5 / 7.1 M/s |
-| 256 connections: TCP, MTU 1500, 16 KiB | 13.2 / 8.5 Gbit/s | 28.8 / 15.3 Gbit/s |
-| 256 connections: TCP round trip, 64 bytes | 14.2 / 18.1 µs | 0.31 / 0.64 µs |
+| Ethernet | smoltcp, IPv4 | ours, IPv4 | smoltcp, IPv6 | ours, IPv6 |
+|---|---|---|---|---|
+| TCP, MTU 1500, 64 KiB buffers, Gbit/s | 41.7 / 40.0 | 51.3 / 42.4 | 39.1 / 38.2 | 54.2 / 52.2 |
+| TCP, MTU 9000, 1 MiB | 31.0 / 21.9 | 26.0 / 22.1 | 26.2 / 22.9 | 27.6 / 26.9 |
+| TCP, MTU 65535, 1 MiB | 30.8 / 24.5 | 29.4 / 26.9 | 25.7 / 24.7 | 33.0 / 26.7 |
+| TCP round trip, 64 bytes, ns | 357 / 441 | 236 / 402 | 380 / 390 | 227 / 239 |
+| UDP round trip, 18 bytes, ns | 266 / 380 | 145 / 147 | 315 / 334 | 143 / 151 |
+| UDP one way, 18 bytes, M/s | 8.6 / 8.5 | 17.0 / 16.5 | 6.8 / 6.7 | 15.6 / 15.6 |
+| 256 connections: TCP, MTU 1500, 16 KiB, Gbit/s | 11.6 / 11.5 | 22.0 / 21.2 | 12.2 / 10.6 | 28.4 / 20.9 |
+| 256 connections: TCP round trip, 64 bytes, µs | 13.8 / 13.9 | 0.29 / 0.33 | 14.1 / 14.2 | 0.28 / 0.33 |
+| 256 sockets: UDP round trip, 18 bytes, ns | 4321 / 4523 | 273 / 277 | 4500 / 4623 | 287 / 346 |
 
-IPv6 is alike. At MTU 9000 and 65535 both wait for memory, and which is ahead changes from run to run.
+At MTU 9000 and 65535 both wait for memory, and which is ahead changes from run to run.
 
 With Linux over TAP (`tools/interop.sh bulk`), at MTU 1500, without offloads and in turns, the median of 5 rounds:
 
@@ -429,22 +438,24 @@ With Linux over TAP (`tools/interop.sh bulk`), at MTU 1500, without offloads and
 |---|---|---|
 | We send | 6.2 Gbit/s | 7.3 Gbit/s |
 | Linux sends | 7.2 | 7.9 |
-| TCP round trip, 64 bytes | 48 µs | 51 µs |
+| TCP round trip, 64 bytes | 45 µs | 39 µs |
 
-There every frame costs a system call, and these take most of the time. The rounds differ by up to 1.5x, so of this
-table only the first row says something, and the round trips are mostly Linux waking up processes.
+There every frame costs a system call, and these take most of the time. The rounds differ by up to 1.5x, so of the bulk
+times only the first row says something. The round trip is from a run of its own with 8 or 9 rounds, and is mostly Linux waking
+up processes: it takes 6 µs in some rounds and 40 in others, for both. What we can count is that both send one frame for one, and
+that our host makes 4 system calls where smoltcp's makes 6. It spends 1.4 µs outside of the kernel, and smoltcp's 2.3. It was 3.6 while
+the example read the clock once for each of its 64 connections.
 
-**What the routes cost.** Small datagrams over IP packets, before there were routes and now, by the best of 7 runs in turns:
+**What the routes cost.** Small datagrams over IP packets, before there were routes and now, by the best of 7 to 11 runs in turns:
 
 | | before | now | smoltcp |
 |---|---|---|---|
-| IPv4, round trip, 18 bytes | 105 ns | 108 ns | 199 ns |
-| IPv4, one way, 18 bytes | 23.1 M/s | 23.4 M/s | 11.0 M/s |
-| IPv6, round trip, 18 bytes | 117 ns | 132 ns | 234 ns |
-| IPv6, one way, 18 bytes | 20.6 M/s | 17.6 M/s | 9.2 M/s |
+| IPv4, round trip, 18 bytes | 105 ns | 100 ns | 187 ns |
+| IPv4, one way, 18 bytes | 23.1 M/s | 23.4 M/s | 12.8 M/s |
+| IPv6, round trip, 18 bytes | 117 ns | 109 ns | 233 ns |
+| IPv6, one way, 18 bytes | 20.6 M/s | 20.6 M/s | 10.2 M/s |
 
-A host with one address of a version doesn't look at the routes to choose it. That made up for all but 2% with IPv4. With IPv6
-12 to 15% of the time is still lost, and we don't know yet where.
+So nothing is lost any more. A host with one address of a version doesn't look at the routes to choose it.
 
 **What we believe.** ARP and neighbor discovery have no protection, so the question is only when to listen.
 - We take the answer to our own question, with neighbor discovery only if it is marked as solicited. Without its
@@ -567,8 +578,18 @@ can be joined at a time and wait to be split, and nothing is allocated after tha
 | 8000 bytes, 6 fragments | 78.6 | 67.4 |
 | 65507 bytes, 45 fragments | 53.2 | 55.6 |
 
-So we are 15% behind with a few fragments. It is spread over all steps: we look for overlaps, routes and deadlines, which
-smoltcp doesn't, and read each fragment's header twice. Unfragmented packets cost what they did: `compare/whole` is the same
+There we are 12 to 17% behind with a few fragments: a fixed 22 to 25 ns for each one, and not the bytes. Leaving out the second
+reading of the header, or summing while copying, gained nothing. But that is our library, compiled apart. In a proved
+program, a round trip of datagrams over Ethernet in fragments is faster than smoltcp's, best / median of 9 rounds (`compare/ethernet`
+with `udp 4 1500 262144 LENGTH 1`, and for smoltcp a loop that polls once for each fragment):
+
+| UDP round trip | smoltcp | ours |
+|---|---|---|
+| 2000 bytes, 2 fragments each way | 691 / 697 ns | 658 / 660 ns |
+| 4000 bytes, 3 | 1111 / 1147 | 1046 / 1065 |
+| 8000 bytes, 6 | 2582 / 2608 | 2305 / 2314 |
+
+Unfragmented packets cost what they did: `compare/whole` is the same
 program byte for byte with and without all this, and over Ethernet the best times differ by no more than they do from run to run.
 
 **A bug in smoltcp 0.14.0** that the tests showed: for an ICMP message that it sends in fragments it sums its whole buffer,
