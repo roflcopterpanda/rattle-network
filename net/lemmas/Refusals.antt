@@ -161,3 +161,16 @@ pub gives-first : (r new : Refusals) (x : Option Refusal) (i : ℕ) → i < 32 �
     → Gives r new x
 gives-first r new none i lt seen here is new_is = absurd (grind_qf only is)
 gives-first r new (some x) i lt seen here is new_is = (i, lt, here, seen, new_is)
+
+set-none : {A : Type 0} (all : List (Option A)) (i : ℕ) → get_or all i none ≡ none → set all i none ≡ all
+set-none [] i is = refl
+set-none (x ∷ all) zero is = ap (λ y. y ∷ all) (sym is)
+set-none (x ∷ all) (suc i) is = ap (λ rest. x ∷ rest) (set-none all i is)
+
+-- If none waits, a segment without a RST only takes the next place.
+pub passes : (r : Refusals) (next : ℕ) → Sound r → r.count ≡ 0 → next ≡ cond (eqb (r.next + 1) 32) 0 (r.next + 1)
+    → record { places = r.places; next = next; count = r.count } ≡ taking r none
+passes r next sound none_waits is =
+  let free : one (at r r.next) ≡ 0 = omega (one-at r r.next sound, none_waits) in
+  let empty : at r r.next ≡ none = grind_qf free in
+  rw (is, set-none r.places r.next empty, free, none_waits) refl
