@@ -7,6 +7,7 @@ use crate::datagrams::BindError;
 use crate::key::{Key, is_unicast};
 use crate::owners;
 use crate::ready::Ready;
+use crate::refusals::{Refusal, Refusals};
 use crate::table::Table;
 use tcp::endpoint::{self, Config, Endpoint, Segment};
 use tcp::state;
@@ -20,6 +21,7 @@ ghost { use Rattle.net.specs.Connection as connection_spec };
 ghost { use Rattle.net.specs.Key as key_spec };
 ghost { use Rattle.net.specs.Owners as owners_spec };
 ghost { use Rattle.net.specs.Ready as ready_spec };
+ghost { use Rattle.net.specs.Refusals as refusals_spec };
 ghost { use Rattle.net.specs.Streams as spec };
 ghost { use Rattle.net.specs.Table as table_spec };
 ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
@@ -37,15 +39,6 @@ pub struct Listener {
     pub port: u16,
 }
 
-/// A RST for a segment that nobody waits for.
-#[derive(Clone, Copy)]
-pub struct Refusal {
-    pub addresses: Addresses,
-    pub port: u16,
-    pub remote_port: u16,
-    pub segment: Segment,
-}
-
 #[derive(Drop)]
 pub struct Streams {
     /// The most bytes in a packet.
@@ -57,7 +50,7 @@ pub struct Streams {
     pub known: Table,
     pub listening: Table,
     pub ready: Ready,
-    pub refusal: Option<Refusal>,
+    pub refusals: Refusals,
     /// Whether the last packet was a refusal, so that a connection comes before the next.
     pub was_refusal: bool,
     /// Those that are over, until the application hears of it.
@@ -123,8 +116,8 @@ impl Streams {
         ensures configs { (result.config4 ≡ config4) × (result.config6 ≡ config6) }
     {
         Streams {
-            mtu, config4, config6, connections, listeners, known, listening, ready, refusal: None, was_refusal: false, over,
-            wake: NEVER, last: Key::any(0), last_owner: None,
+            mtu, config4, config6, connections, listeners, known, listening, ready, refusals: Refusals::new(), was_refusal: false,
+            over, wake: NEVER, last: Key::any(0), last_owner: None,
         }
     }
 
@@ -205,6 +198,7 @@ impl Streams {
         requires sound { spec.Sound self.old }
         requires open { (c : _) × (spec.conn self.old i ≡ Some c) × (c.is_known ≡ true) }
         ensures sound { spec.Sound self.new }
+        ensures refusals { self.new.refusals ≡ self.old.refusals }
         ensures evicts { spec.Evicts self.old self.new i }
     {
         let it = &mut self.connections[i];
@@ -226,6 +220,7 @@ impl Streams {
         requires pair { connection_spec.ArePair addresses.now }
         requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
         ensures sound { spec.Sound self.new }
+        ensures refusals { self.new.refusals ≡ self.old.refusals }
         ensures begun { spec.Begun self.old self.new i addresses.now port remote_port is_new now (λ _ e. e ≡ end) }
         ensures turn { spec.HasTurn self.old self.new i }
     {
@@ -257,6 +252,7 @@ impl Streams {
         requires pair { connection_spec.ArePair addresses.now }
         requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
         ensures sound { spec.Sound self.new }
+        ensures refusals { self.new.refusals ≡ self.old.refusals }
         ensures joins { spec.Joins self.old self.new now i addresses.now port remote_port is_new (λ _ e. e ≡ end) }
         ensures turn { spec.HasTurn self.old self.new i }
     {
@@ -271,6 +267,7 @@ impl Streams {
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         ensures sound { spec.Sound self.new }
+        ensures refusals { self.new.refusals ≡ self.old.refusals }
         ensures done { spec.Connected self.old self.new now addresses.now port remote_port random result }
         ensures turn { (i : ℕ) → result ≡ Ok i → spec.HasTurn self.old self.new i }
     {
@@ -313,7 +310,8 @@ impl Streams {
 
     // ---- Coming in
 
-    /// The connection for a segment, by the last one or by the table.
+    /// The connection for a segment, by the last one or by the table. The segment has its place among the refusals from
+    /// here on, whatever becomes of it.
     #[inline(always)]
     fn locate(&mut self, key: &Key) -> Option<u32>
         requires { spec.Sound self.old }
@@ -321,6 +319,7 @@ impl Streams {
         ensures finds { table_spec.Finds self.old.known key.now result }
         ensures same { spec.SameButLast self.old self.new }
     {
+        self.refusals.take(None);
         if self.last_owner.is_some() && self.last.is(key) {
             return self.last_owner;
         }
@@ -339,6 +338,7 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Arrived self.old self.new now random addresses.now bytes.now result }
         ensures turn { spec.TurnAfter self.old self.new result }
+        ensures place { spec.TakesPlace self.old self.new result }
     {
         if bytes.len() >= LONG && let Some(event) = self.arrives_long(now, addresses, bytes) {
             return event;
@@ -355,6 +355,7 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Arrived self.old self.new now random addresses.now bytes.now result }
         ensures turn { spec.TurnAfter self.old self.new result }
+        ensures place { spec.TakesPlace self.old self.new result }
     {
         let Some(header) = header::parse(addresses, bytes) else {
             return Event::Broken;
@@ -381,6 +382,7 @@ impl Streams {
         ensures other { result ≡ None → self.new ≡ self.old }
         ensures done { (event : types.streams-Event) → result ≡ Some event → (random : ℕ) → spec.Arrived self.old self.new now random addresses.now bytes.now event }
         ensures turn { (event : types.streams-Event) → result ≡ Some event → spec.TurnAfter self.old self.new event }
+        ensures place { (event : types.streams-Event) → result ≡ Some event → spec.TakesPlace self.old self.new event }
     {
         let i = self.last_owner?;
         let (header, front) = header::peek(addresses, bytes)?;
@@ -392,6 +394,7 @@ impl Streams {
         if !self.connections[i as usize].arrives_unread(config, now, &header, text, front) {
             return Some(Event::Broken);
         }
+        self.refusals.take(None);
         self.ready.push(i);
         Some(Event::Changed(i as usize))
     }
@@ -406,6 +409,7 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Unknown self.old self.new now random addresses.now header.now len result }
         ensures turn { spec.TurnAfter self.old self.new result }
+        ensures refusals { spec.LeavesRefusals self.old self.new result }
     {
         // A listener has no use for an ACK either (RFC 9293, 3.10.7.2), and its sender hears so even if we are full.
         let is_unwanted = owners::owner(&self.listening, &owners::destination(addresses), header.destination_port).is_none();
@@ -432,10 +436,13 @@ impl Streams {
 
     #[inline(never)]
     fn refuse(&mut self, addresses: &Addresses, header: &Header, segment: Option<Segment>)
-        ensures { self.new ≡ spec.refusing self.old (spec.refused addresses.now header.now segment self.old.refusal) }
+        requires sound { spec.Sound self.old }
+        requires reset { (s : _) → segment ≡ Some s → endpoint_spec.IsReset s }
+        ensures sound { spec.Sound self.new }
+        ensures value { self.new ≡ spec.refusing self.old (spec.refused addresses.now header.now segment) }
     {
         if let Some(segment) = segment {
-            self.refusal = Some(Refusal {
+            self.refusals.put(Refusal {
                 addresses: swapped(addresses), port: header.destination_port, remote_port: header.source_port, segment,
             });
         }
@@ -522,17 +529,16 @@ impl Streams {
         None
     }
 
-    /// Sends the RST that waits.
+    /// Sends the RST that has waited longest.
     #[inline(always)]
     fn turn_away(&mut self, out: &mut [u8]) -> Option<usize>
         requires sound { spec.Sound self.old }
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
-        ensures none { result ≡ None → (self.new ≡ self.old) × (self.old.refusal ≡ None) }
+        ensures none { result ≡ None → (self.new ≡ self.old) × (self.old.refusals.count ≡ 0) }
         ensures some { (len : ℕ) → result ≡ Some len → (len ≤ self.old.mtu) × spec.SendsRefusal self.old self.new out.new len }
     {
-        let refusal = self.refusal?;
-        self.refusal = None;
+        let refusal = self.refusals.first()?;
         self.was_refusal = true;
         Some(connection::put_reset(&refusal.addresses, refusal.port, refusal.remote_port, &refusal.segment, out))
     }
@@ -549,7 +555,7 @@ impl Streams {
         // So whoever waits for the deadline won't find it again.
         ensures later { result ≡ None → now < self.new.wake }
     {
-        if self.refusal.is_some() && !self.was_refusal {
+        if self.refusals.count != 0 && !self.was_refusal {
             return self.turn_away(out);
         }
         if self.wake <= now {
@@ -584,7 +590,7 @@ impl Streams {
         requires { spec.Sound self.now }
         ensures { spec.IsDeadline self.now result }
     {
-        if self.ready.count != 0 || self.refusal.is_some() { 0 } else { self.wake }
+        if self.ready.count != 0 || self.refusals.count != 0 { 0 } else { self.wake }
     }
 
     // ---- For the application

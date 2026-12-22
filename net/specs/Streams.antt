@@ -11,6 +11,8 @@ from Rattle.net.specs.Key use IsUnicast, destination, exact_key
 from Rattle.net.specs.Owners use Binding, IsFirstFree, Keeps, Owns, unbound
 from Rattle.net.specs.Ready use Waits
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
+from Rattle.net.specs.Refusals use Gives, putting, taking
+from Rattle.net.specs.Refusals use Sound as Refusals-is-sound
 from Rattle.net.specs.Table use Has, IsFull
 from Rattle.tcp.specs.Timer use never
 from Rattle.net.types use connection-End as End
@@ -18,7 +20,7 @@ from Rattle.net.types.connection-End use Aborted
 from Rattle.net.specs.Table use Sound as Table-is-sound
 from Rattle.net.types use
     connection-Connection as Connection, datagrams-BindError as BindError, key-Key as Key, ready-Ready as Ready,
-    streams-ConnectError as ConnectError, streams-Ending as Ending, streams-Event as Event, streams-Listener as Listener, streams-Refusal as Refusal,
+    streams-ConnectError as ConnectError, streams-Ending as Ending, streams-Event as Event, streams-Listener as Listener, refusals-Refusal as Refusal, refusals-Refusals as Refusals,
     streams-Streams as Streams, table-Table as Table
 from Rattle.net.types.datagrams-BindError use Full as Is_full, InUse, IsBound, NoPort
 from Rattle.net.types.streams-ConnectError use InUse as In_use, NoAddress, NoPort as No_port, NoRoom
@@ -97,7 +99,7 @@ pub record Sound (s : Streams) : Type 0 where
   pub ready : Ready-is-sound (length s.connections) s.ready
   -- No connection is forgotten: it has its turn, or none of its timers is due before `wake`.
   pub rests : (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests s.ready s.wake i c
-  pub refusal : (r : Refusal) → s.refusal ≡ some r → IsReset r.segment
+  pub refusals : Refusals-is-sound s.refusals
   pub over : Ready-is-sound (length s.connections) s.over
   pub last : LastIsRight s
 
@@ -211,7 +213,6 @@ pub record Evicts (s s' : Streams) (i : ℕ) : Type 0 where
   pub others : Others i s s'
   pub listening : s'.listening ≡ s.listening
   pub ready : s'.ready ≡ s.ready
-  pub refusal : s'.refusal ≡ s.refusal
   pub fewer : (key : Key) (v : ℕ) → Has s'.known key v → Has s.known key v
 
 -- A new connection, a listener's or our own. It is in a free place, or in that of the one that gives way.
@@ -228,19 +229,20 @@ pub record IsRefusalOf (a : Addresses) (h : Header) (r : Refusal) : Type 0 where
   pub addresses : r.addresses ≡ swapped a
   pub ports : (r.port ≡ h.destination_port) × (r.remote_port ≡ h.source_port)
 
-abbrev pub refused : Addresses → Header → Option Segment → Option Refusal → Option Refusal
-refused a h none old = old
-refused a h (some s) old =
+abbrev pub refused : Addresses → Header → Option Segment → Option Refusal
+refused a h none = none
+refused a h (some s) =
     some record { addresses = swapped a; port = h.destination_port; remote_port = h.source_port; segment = s }
 
 abbrev pub reply_to : Header → (len : ℕ) → Option Segment
 reply_to h len = refusal_of (refusal h.ack h.rst h.syn h.fin h.sequence h.acknowledgment len)
 
-pub record Refuses (s s' : Streams) (a : Addresses) (h : Header) (len : ℕ) : Type 0 where
+-- `after` is what the refusals are once the segment has its place there with that RST.
+pub record Refuses (s s' : Streams) (a : Addresses) (h : Header) (len : ℕ) (after : Option Refusal → Refusals) : Type 0 where
   pub setup : SameSetup s s'
   pub connections : s'.connections ≡ s.connections
-  pub refusal : (((h.ack ≡ true) ⊎ ListensTo s a h.destination_port none) × (s'.refusal ≡ refused a h (reply_to h len) s.refusal))
-    ⊎ ((h.ack ≡ false) × (l : ℕ) × ListensTo s a h.destination_port (some l) × (r : Option Segment) × Declines h len r × (s'.refusal ≡ refused a h r s.refusal))
+  pub refusal : (((h.ack ≡ true) ⊎ ListensTo s a h.destination_port none) × (s'.refusals ≡ after (refused a h (reply_to h len))))
+    ⊎ ((h.ack ≡ false) × (l : ℕ) × ListensTo s a h.destination_port (some l) × (r : Option Segment) × Declines h len r × (s'.refusals ≡ after (refused a h r)))
 
 -- A new connection has two numbers that nobody else should know, and each has bits of `random` that nothing else uses: the
 -- lower 32 are the ISS, and the upper 32 what its timestamps count from.
@@ -272,10 +274,19 @@ Arrived s s' now random a bytes (Began i) =
         (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) (base_of random) h (Ok e))
 Arrived s s' now random a bytes Unowned =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
-    × Refuses s s' a h (length bytes - h.header_len)
+    × Refuses s s' a h (length bytes - h.header_len) (taking s.refusals)
 Arrived s s' now random a bytes Full =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
     × (h.ack ≡ false) × NoPlace s × SameSetup s s' × (s'.connections ≡ s.connections)
+
+-- Each segment whose sum is right takes a place among those that are refused, also one for a connection. So whoever has a
+-- RST to come can't see in it which connections others have.
+abbrev pub TakesPlace : (s s' : Streams) → Event → Type 0
+TakesPlace s s' Broken = s'.refusals ≡ s.refusals
+TakesPlace s s' (Was_changed i) = s'.refusals ≡ taking s.refusals none
+TakesPlace s s' (Began i) = s'.refusals ≡ taking s.refusals none
+TakesPlace s s' Unowned = (r : Option Refusal) × (s'.refusals ≡ taking s.refusals r)
+TakesPlace s s' Full = s'.refusals ≡ taking s.refusals none
 
 -- ---- Going out
 
@@ -309,16 +320,16 @@ pub record Sends (now : ℕ) (s s' : Streams) (out : List ℕ) (len : ℕ) : Typ
 
 pub record SendsRefusal (s s' : Streams) (out : List ℕ) (len : ℕ) : Type 0 where
   pub refusal : Refusal
-  pub was : s.refusal ≡ some refusal
+  pub was : Gives s.refusals s'.refusals (some refusal)
   pub packet : PacksEmpty refusal.addresses refusal.port refusal.remote_port refusal.segment (take len out)
-  pub rest : s' ≡ record s { refusal = none; was_refusal = true }
+  pub rest : s' ≡ record s { refusals = s'.refusals; was_refusal = true }
 
 -- Every connection was asked, and has nothing.
 pub record IsQuiet (now : ℕ) (s s' : Streams) : Type 0 where
   pub setup : SameSetup s s'
   pub each : (j : ℕ) → StaysOrQuiets now s s' j
   pub empty : s'.ready.count ≡ 0
-  pub refusal : s'.refusal ≡ s.refusal
+  pub refusals : s'.refusals ≡ s.refusals
   -- Nobody was forgotten.
   pub went : (j k : ℕ) → Waits s.ready j k → HasNothing now s s' j
   pub rests : (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true → HasNothing now s s' j ⊎ Sleeps (now + 1) c
@@ -326,15 +337,15 @@ pub record IsQuiet (now : ℕ) (s s' : Streams) : Type 0 where
 -- A RST has its turn after each packet of a connection, or if there is none. So strangers can't take more than every
 -- other packet from the connections, however many RSTs they cause.
 abbrev pub Transmits : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
-Transmits now s s' out none = IsQuiet now s s' × (s.refusal ≡ none)
+Transmits now s s' out none = IsQuiet now s s' × (s.refusals.count ≡ 0)
 Transmits now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s'
     × (((s.was_refusal ≡ false) × SendsRefusal s s' out len)
-      ⊎ (((s.was_refusal ≡ true) ⊎ (s.refusal ≡ none)) × (s'.was_refusal ≡ false) × (s'.refusal ≡ s.refusal) × Sends now s s' out len)
+      ⊎ (((s.was_refusal ≡ true) ⊎ (s.refusals.count ≡ 0)) × (s'.was_refusal ≡ false) × (s'.refusals ≡ s.refusals) × Sends now s s' out len)
       ⊎ ((mid : Streams) × IsQuiet now s mid × SendsRefusal mid s' out len))
 
 -- Nothing has to be sent before then, if nothing else happens. It is 0 only if something waits, or a host would spin.
 abbrev pub IsDeadline : Streams → ℕ → Type 0
-IsDeadline s at = ((at ≡ 0) × ((s.refusal ≢ none) ⊎ (0 < s.ready.count))) ⊎ ((at ≡ s.wake) × (s.refusal ≡ none) × (s.ready.count ≡ 0)
+IsDeadline s at = ((at ≡ 0) × ((0 < s.refusals.count) ⊎ (0 < s.ready.count))) ⊎ ((at ≡ s.wake) × (s.refusals.count ≡ 0) × (s.ready.count ≡ 0)
     × ((i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Sleeps at c))
 
 -- ---- Parts of the calls
@@ -342,14 +353,14 @@ IsDeadline s at = ((at ≡ 0) × ((s.refusal ≢ none) ⊎ (0 < s.ready.count)))
 abbrev pub config_for : Streams → Addresses → Config
 config_for s a = family s.config4 s.config6 a
 
--- Only the memory of the last segment differs.
+-- Only the memory of the last segment differs, and that it has its place among those that are refused.
 pub record SameButLast (s s' : Streams) : Type 0 where
   pub setup : SameSetup s s'
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
   pub listening : s'.listening ≡ s.listening
   pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
-  pub refusal : (s'.refusal ≡ s.refusal) × (s'.was_refusal ≡ s.was_refusal)
+  pub refusals : (s'.refusals ≡ taking s.refusals none) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
 
 -- Only the listeners and their table differ.
@@ -359,12 +370,12 @@ pub record SameButLists (s s' : Streams) : Type 0 where
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
   pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
-  pub refusal : (s'.refusal ≡ s.refusal) × (s'.was_refusal ≡ s.was_refusal)
+  pub refusals : (s'.refusals ≡ s.refusals) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
   pub last : (s'.last ≡ s.last) × (s'.last_owner ≡ s.last_owner)
 
 abbrev pub refusing : Streams → Option Refusal → Streams
-refusing s r = record s { refusal = r }
+refusing s r = record s { refusals = putting s.refusals r }
 
 -- What becomes of a segment that is for no connection.
 abbrev pub Unknown : (s s' : Streams) → (now random : ℕ) → Addresses → Header → (len : ℕ) → Event → Type 0
@@ -373,8 +384,15 @@ Unknown s s' now random a h len (Was_changed i) = ⊥
 Unknown s s' now random a h len (Began i) = (l : ℕ) × ListensTo s a h.destination_port (some l)
     × Joins s s' now i (swapped a) h.destination_port h.source_port true
         (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) (base_of random) h (Ok e))
-Unknown s s' now random a h len Unowned = Refuses s s' a h len
+Unknown s s' now random a h len Unowned = Refuses s s' a h len (putting s.refusals)
 Unknown s s' now random a h len Full = (h.ack ≡ false) × NoPlace s × SameSetup s s' × (s'.connections ≡ s.connections)
+
+abbrev pub LeavesRefusals : (s s' : Streams) → Event → Type 0
+LeavesRefusals s s' Unowned = ⊤
+LeavesRefusals s s' Broken = ⊤
+LeavesRefusals s s' (Was_changed i) = ⊤
+LeavesRefusals s s' (Began i) = s'.refusals ≡ s.refusals
+LeavesRefusals s s' Full = s'.refusals ≡ s.refusals
 
 -- Everybody keeps the place in line, and some may be behind them.
 pub record Wakes (now : ℕ) (s s' : Streams) : Type 0 where
@@ -388,7 +406,7 @@ pub record Asked (now : ℕ) (s s' : Streams) (i : ℕ) (c c' : Connection) : Ty
   pub here : (conn s i ≡ some c) × (conn s' i ≡ some c')
   pub others : Others i s s'
   pub closer : (j k : ℕ) → Waits s.ready j (k + 1) → Waits s'.ready j k
-  pub refusal : s'.refusal ≡ s.refusal
+  pub refusals : s'.refusals ≡ s.refusals
   pub over : (j k : ℕ) → Waits s.over j k → Waits s'.over j k
 
 abbrev pub Asks : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
@@ -401,9 +419,9 @@ Asks now s s' out (some len) = (i : ℕ) × (c : Connection) × (c' : Connection
     × ((k : ℕ) × Waits s'.ready i k)
 
 abbrev pub Serves : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
-Serves now s s' out none = SameSetup s s' × ((j : ℕ) → StaysOrQuiets now s s' j) × (s'.ready.count ≡ 0) × (s'.refusal ≡ s.refusal)
+Serves now s s' out none = SameSetup s s' × ((j : ℕ) → StaysOrQuiets now s s' j) × (s'.ready.count ≡ 0) × (s'.refusals ≡ s.refusals)
     × ((j k : ℕ) → Waits s.ready j k → HasNothing now s s' j)
-Serves now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s' × (s'.refusal ≡ s.refusal) × Sends now s s' out len
+Serves now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s' × (s'.refusals ≡ s.refusals) × Sends now s s' out len
 
 -- ---- For the application
 

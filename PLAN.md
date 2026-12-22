@@ -255,7 +255,7 @@ protocol that nobody here speaks. `receive` says what came of it:
 |---|---|---|
 | `Udp(Taken)`, `Udp(Dropped)` | A socket has the datagram, or had no room and counted it | The application |
 | `Udp(Unowned)` | No socket has that port | ICMP's "port unreachable" |
-| `Tcp(event)` | A connection changed or began, or nobody was there and a RST waits in the one place for it | The application |
+| `Tcp(event)` | A connection changed or began, or nobody was there and a RST waits for it | The application |
 | `Other` | It is for us, and of another protocol | ICMP and ICMPv6 |
 | `Foreign` | It is for another address | Broadcast, multicast |
 | `Broken` | A malformed packet, or a fragment | `link::host`, which joins fragments |
@@ -291,7 +291,9 @@ the application can write and read in place.
 - `close` is half a close, without a limit, as the peer may send on (RFC 9293, 3.6). `release` is for an application that is
   done: it closes too, and aborts after a time that the caller gives (`PATIENCE` is a minute), whatever the peer does.
 - `ended` tells the application once of each connection that is over, and why. Its place stays taken until `release`.
-- One RST waits at most, and a newer one replaces it. After it a connection has its turn, so strangers get at most every
+- One RST waits a- 32 RSTs wait at most. Every segment that comes takes a place, also one for a connection, and so a RST is lost after 32
+  others have come, whatever became of those (`others-leave-it`). With a place for RSTs only, whoever forged a segment
+  right after one of his own saw in his RST whether the other was for a connection, and so found others' ports. After it a connection has its turn, so strangers get at most every
   other packet.
 - Free ports come from 49152 to 65535, by RFC 6056's algorithm 1. One is found if there is any.
 

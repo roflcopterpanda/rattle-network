@@ -83,6 +83,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("SYN-ACKs to one address come to an end", test_syn_acks_end),
     ("what we make up is random", test_random),
     ("TIME-WAIT gives way", test_time_wait_gives_way),
+    ("a RST doesn't tell of others' connections", test_rst_tells_nothing),
 ];
 
 /// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
@@ -209,26 +210,31 @@ fn test_time_wait_gives_way(calls: Calls) {
     assert_ne!(host.receive(100_001, 77, &segment(&[10, 0, 0, 3], 1, &HOST, 80, [5, 0], SYN, b"")) & BEGAN, 0);
 }
 
-/// Off path. The attacker's own segment to a closed port gets a RST only if the one that it forges right behind it is for a
-/// connection that exists. So it learns the port of somebody else's connection.
-fn finds_port(calls: Calls) -> Vec<u16> {
-    let peer = [10, 0, 0, 2];
-    let attacker = [10, 9, 9, 9];
+/// Off path. A stranger's RST for a segment to a closed port doesn't show what became of the segments that he forged
+/// around it. If it did, he found the ports of others' connections.
+fn test_rst_tells_nothing(calls: Calls) {
+    let (peer, attacker) = ([10, 0, 0, 2], [10, 9, 9, 9]);
     let mut host = listening(calls, 4);
     host.receive(1, 77, &segment(&peer, 50_123, &HOST, 80, [5, 0], SYN, b""));
     drain(&mut host, 1);
     host.receive(1, 77, &segment(&peer, 50_123, &HOST, 80, [6, 78], ACK, b""));
     drain(&mut host, 1);
-    let mut found = vec![];
-    for port in 49_152..=65_535 {
-        let now = 2 + u64::from(port);
+    let mut now = 1;
+    let mut gets = |port: u16, before: usize, after: usize, text: &[u8]| {
+        now += 1_000_000;
+        let forged = segment(&peer, port, &HOST, 80, [0x4000_0000, 0x4000_0000], ACK, text);
+        (0..before).for_each(|_| _ = host.receive(now, 77, &forged));
         host.receive(now, 77, &segment(&attacker, 9, &HOST, 81, [5, 6], ACK, b""));
-        host.receive(now, 77, &segment(&peer, port, &HOST, 80, [0x4000_0000, 0x4000_0000], ACK, b""));
-        if drain(&mut host, now).iter().any(|p| p[16..20] == attacker) {
-            found.push(port);
+        (0..after).for_each(|_| _ = host.receive(now, 77, &forged));
+        drain(&mut host, now).iter().filter(|p| p[16..20] == attacker).count()
+    };
+    for text in [&[][..], &[7; 1000], &[7; 5000]] {
+        for (before, after) in [0, 1, 2, 40].into_iter().flat_map(|b| (0..70).map(move |a| (b, a))) {
+            let [open, closed] = [50_123, 50_124].map(|port| gets(port, before, after, text));
+            assert_eq!(open, closed, "{before} before, {after} after, {} bytes", text.len());
+            assert_eq!(open, usize::from(after < 32), "{before} before, {after} after, {} bytes", text.len());
         }
     }
-    found
 }
 
 /// What one SYN costs, in ns, when each takes the oldest half-open place, and one segment of an established connection.
@@ -348,7 +354,6 @@ pub fn run() {
     if let Some(which) = std::env::args().nth(2) {
         return careless(calls, &which);
     }
-    println!("ports of the peer's connection that a stranger finds: {:?} (it is 50123)", finds_port(calls));
     println!("30 s after a connect (our state, the server's): {:?}, and with one forged SYN: {:?}", simultaneous(calls, false), simultaneous(calls, true));
     for (trip, rate) in [(50_000, 500), (50_000, 1200), (50_000, 1400), (50_000, 5000)] {
         println!("a client {trip} us away, in a flood of {rate} SYNs a second: connected in 50 tries: {}", connects_in_flood(calls, trip, rate));

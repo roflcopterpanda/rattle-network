@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.net.specs.Refusals use AreResets, Gives, Sound, at, filled, latest, one, taking
+from Rattle.net.types use refusals-Refusal as Refusal, refusals-Refusals as Refusals
+from Rattle.tcp.specs.Endpoint use IsReset
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, replicate, set
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub filled-set : (l : List (Option Refusal)) (p : ℕ) (x : Option Refusal) → p < length l
+    → filled (set l p x) + one (get_or l p none) ≡ filled l + one x
+filled-set [] p x lt = absurd (omega lt)
+filled-set (r ∷ l) zero x lt = omega
+filled-set (r ∷ l) (suc p) x lt = omega (filled-set l p x (omega lt))
+
+pub filled-none : (l : List (Option Refusal)) → ((p : ℕ) → p < length l → get_or l p none ≡ none) → filled l ≡ 0
+filled-none [] all = refl
+filled-none (r ∷ l) all = omega (ap one (all 0 omega), filled-none l (λ p lt. all (suc p) (omega lt)))
+
+pub resets-set : (r : Refusals) (p : ℕ) (x : Option Refusal) → Sound r → AreResets x → p < 32 → (q : ℕ) → AreResets (get_or (set r.places p x) q none)
+resets-set r p x sound right lt q y is = elim (either p q) [
+    | inl same ↦ right y (sym (get_or-set_same r.places p x none (rw sound.size lt)) ∙ ap (λ q. get_or (set r.places p x) q none) same ∙ is)
+    | inr ne ↦ sound.resets q y (sym (get_or-set-ne r.places p q x none ne) ∙ is)
+  ]
+  where
+    either : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+    either a b = grind
+
+pub set-sound : (r new : Refusals) (p : ℕ) (x : Option Refusal) → Sound r → AreResets x → p < 32 → new.places ≡ set r.places p x
+    → new.next < 32 → new.count + one (at r p) ≡ r.count + one x → Sound new
+set-sound r new p x sound right lt places next count = record
+  { size = ap length places ∙ length-set r.places p x ∙ sound.size
+  ; next = next
+  ; count = omega (count, sound.count, ap filled places, filled-set r.places p x (rw sound.size lt))
+  ; resets = λ q. rw places (resets-set r p x sound right lt q)
+  }
+
+pub all-seen : (r : Refusals) → Sound r → ((i : ℕ) → i < 32 → at r ((r.next + i) % 32) ≡ none) → r.count ≡ 0
+all-seen r sound seen = sound.count ∙ filled-none r.places λ p lt.
+    let small : p < 32 = rw (sym sound.size) lt in
+    ap (at r) (back p small) ∙ seen ((p + 32 - r.next) % 32) omega
+  where
+    back : (p : ℕ) → p < 32 → p ≡ (r.next + (p + 32 - r.next) % 32) % 32
+    back p lt = omega (lt, sound.next)
+
+pub some-count : (l : List (Option Refusal)) (p : ℕ) (x : Refusal) → get_or l p none ≡ some x → 0 < filled l
+some-count [] p x is = absurd (grind_qf only is)
+some-count (r ∷ l) zero x is = omega (ap one is)
+some-count (r ∷ l) (suc p) x is = omega (some-count l p x is)
+
+pub latest-is : (r : Refusals) → r.next < 32 → latest (taking r none) ≡ r.next
+latest-is r lt = grind
+
+pub set-twice : {A : Type 0} (l : List A) (i : ℕ) (x y : A) → set (set l i x) i y ≡ set l i y
+set-twice [] i x y = refl
+set-twice (z ∷ l) zero x y = refl
+set-twice (z ∷ l) (suc i) x y = ap (λ l. z ∷ l) (set-twice l i x y)
+
+pub latest-small : (r : Refusals) → r.next < 32 → latest r < 32
+latest-small r lt = grind
+
+-- ---- What others send doesn't matter
+
+-- Segments come, one after the other, and nothing is sent.
+abbrev pub after_all : Refusals → List (Option Refusal) → Refusals
+after_all r [] = r
+after_all r (x ∷ more) = after_all (taking r x) more
+
+-- What waits still does after fewer than 32 others have come, whatever became of them. So nobody learns that from his RST.
+pub others-leave-it : (r : Refusals) (x : Option Refusal) (others : List (Option Refusal)) → Sound r → length others < 32
+    → at (after_all (taking r x) others) r.next ≡ x
+others-leave-it r x others sound few =
+  stays (taking r x) others r.next sound.next (length others) refl
+      (ap length refl ∙ length-set r.places r.next x ∙ sound.size) (small sound.next) (omega (few, gap sound.next))
+    ∙ get_or-set_same r.places r.next x none (rw sound.size sound.next)
+  where
+    small : r.next < 32 → (taking r x).next < 32
+    small lt = grind
+    gap : r.next < 32 → (r.next + 32 - (taking r x).next) % 32 ≡ 31
+    gap lt = grind
+    stays : (s : Refusals) (others : List (Option Refusal)) (p : ℕ) → p < 32 → (n : ℕ) → length others ≡ n → length s.places ≡ 32
+        → s.next < 32 → (n ≤ (p + 32 - s.next) % 32) → at (after_all s others) p ≡ at s p
+    stays s [] p lt n is size next far = refl
+    stays s (y ∷ more) p lt n is size next far =
+      stays (taking s y) more p lt (length more) refl (length-set s.places s.next y ∙ size) grind grind
+        ∙ get_or-set-ne s.places s.next p y none (λ same. omega (same, is, far))
+
+pub filled-le : (l : List (Option Refusal)) → filled l ≤ length l
+filled-le [] = omega
+filled-le (none ∷ l) = omega (filled-le l)
+filled-le (some x ∷ l) = omega (filled-le l)
+
+pub count-le : (r : Refusals) → Sound r → r.count ≤ 32
+count-le r sound = omega (sound.count, filled-le r.places, sound.size)
+
+pub one-is : (o : Option Refusal) → (elim o [ some _ ↦ true | none ↦ false ] ≡ true → one o ≡ 1) × (elim o [ some _ ↦ true | none ↦ false ] ≡ false → one o ≡ 0)
+one-is none = (λ is. absurd (grind_qf only is), λ is. refl)
+one-is (some x) = (λ is. refl, λ is. absurd (grind_qf only is))
+
+pub one-at : (r : Refusals) (p : ℕ) → Sound r → one (at r p) ≤ r.count
+one-at r p sound = elim (look (at r p)) [
+    | inl is ↦ omega (ap one is)
+    | inr (x, is) ↦ omega (ap one is, sound.count, some-count r.places p x is)
+  ]
+  where
+    look : (o : Option Refusal) → (o ≡ none) ⊎ ((x : Refusal) × (o ≡ some x))
+    look none = inl refl
+    look (some x) = inr (x, refl)
+
+pub item-at : (l : List (Option Refusal)) (p : ℕ) (x : Option Refusal) → get_elem? l p ≡ some x → get_or l p none ≡ x
+item-at [] p x is = absurd (grind_qf only is)
+item-at (r ∷ l) zero x is = grind_qf only is
+item-at (r ∷ l) (suc p) x is = item-at l p x is
+
+pub none-is : (o : Option Refusal) → (elim o [ some _ ↦ false | none ↦ true ] ≡ true → one o ≡ 0) × (elim o [ some _ ↦ false | none ↦ true ] ≡ false → one o ≡ 1)
+none-is none = (λ is. refl, λ is. absurd (grind_qf only is))
+none-is (some x) = (λ is. absurd (grind_qf only is), λ is. refl)
+
+pub is-none : (o : Option Refusal) → elim o [ some _ ↦ true | none ↦ false ] ≡ false → o ≡ none
+is-none none is = refl
+is-none (some x) is = absurd (grind_qf only is)
+
+pub next-small : (r : Refusals) → r.next < 32 → cond (eqb (r.next + 1) 32) 0 (r.next + 1) < 32
+next-small r lt = grind
+
+pub only-reset : (x : Refusal) → IsReset x.segment → AreResets (some x)
+only-reset x reset y is = subst (λ (x : Refusal). IsReset x.segment) {x = x} {y = y} (grind_qf only is) reset
+
+nowhere : (n p : ℕ) (x : Refusal) → get_or (replicate n none) p none ≢ some x
+unfolding replicate
+nowhere zero p x is = grind_qf only is
+nowhere (suc n) zero x is = grind_qf only is
+nowhere (suc n) (suc p) x is = nowhere n p x is
+
+none-filled : (n : ℕ) → filled (replicate n none) ≡ 0
+unfolding replicate
+none-filled zero = refl
+none-filled (suc n) = omega (none-filled n)
+
+pub new-sound : Sound (record { places = replicate 32 none; next = 0; count = 0 })
+unfolding replicate
+new-sound = record { size = refl; next = omega; count = sym (none-filled 32); resets = λ p x is. absurd (nowhere 32 p x is) }
+
+-- The first `i` places from the oldest on have none.
+abbrev pub Seen : Refusals → (i : ℕ) → Type 0
+Seen r i = (j : ℕ) → j < i → at r ((r.next + j) % 32) ≡ none
+
+pub seen-more : (r : Refusals) (i : ℕ) → Seen r i → at r ((r.next + i) % 32) ≡ none → Seen r (i + 1)
+seen-more r i seen is j lt = elim (either j i lt) [ | inl less ↦ seen j less | inr same ↦ rw same is ]
+  where
+    either : (j i : ℕ) → j < i + 1 → (j < i) ⊎ (j ≡ i)
+    either j i lt = grind
+
+pub gives-first : (r new : Refusals) (x : Option Refusal) (i : ℕ) → i < 32 → Seen r i → at r ((r.next + i) % 32) ≡ x
+    → elim x [ some _ ↦ true | none ↦ false ] ≡ true → new ≡ record { places = set r.places ((r.next + i) % 32) none; next = r.next; count = r.count - 1 }
+    → Gives r new x
+gives-first r new none i lt seen here is new_is = absurd (grind_qf only is)
+gives-first r new (some x) i lt seen here is new_is = (i, lt, here, seen, new_is)

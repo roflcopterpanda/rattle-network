@@ -1,0 +1,130 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Refusals ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌%◌
+from Rattle.net.crate.needs use
+    refusals-impl-Refusals-first-loop-i-preserved-goal,
+    refusals-impl-Refusals-first-returns-clause-done-goal,
+    refusals-impl-Refusals-first-returns-then-is_some-clause-done-goal,
+    refusals-impl-Refusals-first-returns-then-is_some-clause-sound-goal,
+    refusals-impl-Refusals-new-returns-goal,
+    refusals-impl-Refusals-put-overflow_add-count-goal,
+    refusals-impl-Refusals-put-returns-clause-done-goal,
+    refusals-impl-Refusals-put-returns-clause-sound-goal,
+    refusals-impl-Refusals-take-overflow_add-count-goal,
+    refusals-impl-Refusals-take-overflow_sub-count-goal,
+    refusals-impl-Refusals-take-returns-clause-done-goal,
+    refusals-impl-Refusals-take-returns-clause-sound-goal
+from Rattle.net.specs.Lemmas.Lists use next-is
+from Rattle.net.specs.Lemmas.Refusals use all-seen, count-le, gives-first, is-none, item-at, latest-small, new-sound, next-small, none-is, one-at, one-is, only-reset, seen-more, set-sound
+from Rattle.net.specs.Refusals use at, latest, one
+from RattleLanguage.Target use address_space
+from RattleGenerated.Prelude use inl, inr, ◌≡◌
+from native.List use set
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌
+
+pub refusals-impl-Refusals-new-returns {𝓁} : refusals-impl-Refusals-new-returns-goal {𝓁}
+refusals-impl-Refusals-new-returns known = (new-sound, refl)
+
+pub refusals-impl-Refusals-take-overflow_sub-count {𝓁} : refusals-impl-Refusals-take-overflow_sub-count-goal {𝓁}
+refusals-impl-Refusals-take-overflow_sub-count known =
+  let r = known.args.self.old in
+  let here = item-at r.places r.next known.element-self-places.value known.element-self-places.is in
+  omega (one-at r r.next known.requires.sound, ap one here,
+    (one-is known.element-self-places.value).0 (sym known.is_some.ensures.value ∙ known.if-is_some.is))
+
+pub refusals-impl-Refusals-take-overflow_add-count {𝓁} : refusals-impl-Refusals-take-overflow_add-count-goal {𝓁}
+refusals-impl-Refusals-take-overflow_add-count known =
+  let r = known.args.self.old in
+  elim known.if-is_some.branch [
+    | inl way ↦ omega (way.self-count-is, count-le r known.requires.sound, known.wide_words.address_space)
+    | inr way ↦ omega (way.self-count-is, count-le r known.requires.sound, known.wide_words.address_space)
+  ]
+
+pub refusals-impl-Refusals-take-returns-clause-done {𝓁} : refusals-impl-Refusals-take-returns-clause-done-goal {𝓁}
+refusals-impl-Refusals-take-returns-clause-done known =
+  let r = known.args.self.old in
+  let here = item-at r.places r.next known.element-self-places.value known.element-self-places.is in
+  let was = one-is known.element-self-places.value in
+  let is = one-is known.args.refusal in
+  let before : known.if-is_some.self-count ≡ r.count - one (at r r.next) = elim known.if-is_some.branch [
+      | inl way ↦ omega (way.self-count-is, ap one here, was.0 (sym known.is_some.ensures.value ∙ way.if-is_some.is))
+      | inr way ↦ omega (way.self-count-is, ap one here, was.1 (sym known.is_some.ensures.value ∙ way.if-is_some.is))
+    ] in
+  let count : known.if-is_some-2.self-count ≡ r.count - one (at r r.next) + one known.args.refusal = elim known.if-is_some-2.branch [
+      | inl way ↦ omega (way.self-count-is, before, is.0 (sym known.is_some-2.ensures.value ∙ way.if-is_some-2.is))
+      | inr way ↦ omega (way.self-count-is, before, is.1 (sym known.is_some-2.ensures.value ∙ way.if-is_some-2.is))
+    ] in
+  elim known.if-at-eq32.branch [
+    | inl way ↦ grind_qf (known.end-self, count, way.value-is, way.if-at-eq32.is)
+    | inr way ↦ grind_qf (known.end-self, count, way.value-is, way.if-at-eq32.is)
+  ]
+
+pub refusals-impl-Refusals-take-returns-clause-sound {𝓁} : refusals-impl-Refusals-take-returns-clause-sound-goal {𝓁}
+refusals-impl-Refusals-take-returns-clause-sound known =
+  let r = known.args.self.old in
+  let done = refusals-impl-Refusals-take-returns-clause-done known in
+  set-sound r known.args.self.new r.next known.args.refusal known.requires.sound known.requires.reset known.requires.sound.next
+    (ap (λ r. r.places) done) (rw done (next-small r known.requires.sound.next))
+    (omega (ap (λ r. r.count) done, one-at r r.next known.requires.sound))
+
+pub refusals-impl-Refusals-put-overflow_add-count {𝓁} : refusals-impl-Refusals-put-overflow_add-count-goal {𝓁}
+refusals-impl-Refusals-put-overflow_add-count known =
+  omega (count-le known.args.self.old known.requires.sound, known.wide_words.address_space)
+
+pub refusals-impl-Refusals-put-returns-clause-done {𝓁} : refusals-impl-Refusals-put-returns-clause-done-goal {𝓁}
+refusals-impl-Refusals-put-returns-clause-done known =
+  let r = known.args.self.old in
+  let sound = known.requires.sound in
+  let place : known.if-next-eq0.at ≡ latest r = elim known.if-next-eq0.branch [
+      | inl way ↦ grind_qf (way.at-is, way.at.is, way.if-next-eq0.is)
+      | inr way ↦ grind_qf (way.at-is, way.at.is, way.if-next-eq0.is)
+    ] in
+  let here : at r (latest r) ≡ known.element-self-places.value =
+      ap (at r) (sym place) ∙ item-at r.places known.if-next-eq0.at known.element-self-places.value known.element-self-places.is in
+  let was = none-is known.element-self-places.value in
+  let count : known.if-is_none.self-count ≡ r.count - one (at r (latest r)) + 1 = elim known.if-is_none.branch [
+      | inl way ↦ omega (way.self-count-is, ap one here, was.0 (sym known.is_none.ensures.value ∙ way.if-is_none.is))
+      | inr way ↦ omega (way.self-count-is, ap one here, was.1 (sym known.is_none.ensures.value ∙ way.if-is_none.is), one-at r (latest r) sound)
+    ] in
+  known.end-self ∙ ap₂ (λ p n. record { places = set r.places p (some known.args.refusal); next = r.next; count = n }) place count
+
+pub refusals-impl-Refusals-put-returns-clause-sound {𝓁} : refusals-impl-Refusals-put-returns-clause-sound-goal {𝓁}
+refusals-impl-Refusals-put-returns-clause-sound known =
+  let r = known.args.self.old in
+  let sound = known.requires.sound in
+  let done = refusals-impl-Refusals-put-returns-clause-done known in
+  set-sound r known.args.self.new (latest r) (some known.args.refusal) sound (only-reset known.args.refusal known.requires.reset) (latest-small r sound.next)
+    (ap (λ r. r.places) done) (rw done sound.next) (omega (ap (λ r. r.count) done, one-at r (latest r) sound))
+
+pub refusals-impl-Refusals-first-loop-i-preserved {𝓁} : refusals-impl-Refusals-first-loop-i-preserved-goal {𝓁}
+refusals-impl-Refusals-first-loop-i-preserved known =
+  let r = known.args.self.old in
+  let here = ap (at r) (sym known.at.is) ∙ item-at r.places known.at.result known.element-self-places.value known.element-self-places.is in
+  rw (next-is known.loop-i.i (address_space known.target) (omega known.loop-i-test.is) known.wide_words.address_space)
+    (seen-more r known.loop-i.i known.loop-i.invariant (here ∙ is-none known.element-self-places.value (sym known.is_some.ensures.value ∙ known.if-is_some.is)))
+
+pub refusals-impl-Refusals-first-returns-then-is_some-clause-done {𝓁} : refusals-impl-Refusals-first-returns-then-is_some-clause-done-goal {𝓁}
+refusals-impl-Refusals-first-returns-then-is_some-clause-done known =
+  let r = known.args.self.old in
+  let here = ap (at r) (sym known.at.is) ∙ item-at r.places known.at.result known.element-self-places.value known.element-self-places.is in
+  gives-first r known.args.self.new known.element-self-places.value known.loop-i.i known.loop-i-test.is known.loop-i.invariant here
+    (sym known.is_some.ensures.value ∙ known.if-is_some.is)
+    (known.end-self ∙ ap (λ p. record { places = set r.places p none; next = r.next; count = r.count - 1 }) known.at.is)
+
+pub refusals-impl-Refusals-first-returns-then-is_some-clause-sound {𝓁} : refusals-impl-Refusals-first-returns-then-is_some-clause-sound-goal {𝓁}
+refusals-impl-Refusals-first-returns-then-is_some-clause-sound known =
+  let r = known.args.self.old in
+  let sound = known.requires in
+  let here = item-at r.places known.at.result known.element-self-places.value known.element-self-places.is in
+  let was = (one-is known.element-self-places.value).0 (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+  set-sound r known.args.self.new known.at.result none sound (λ x is. absurd (grind_qf only is)) (omega known.at.is)
+    (ap (λ r. r.places) known.end-self) (rw known.end-self sound.next)
+    (omega (ap (λ r. r.count) known.end-self, ap one here, was, one-at r known.at.result sound))
+
+pub refusals-impl-Refusals-first-returns-clause-done {𝓁} : refusals-impl-Refusals-first-returns-clause-done-goal {𝓁}
+refusals-impl-Refusals-first-returns-clause-done known =
+  (known.end-self, all-seen known.args.self.old known.requires (λ i lt. known.loop-i.invariant i (omega (lt, known.loop-i-test.is))))
