@@ -432,28 +432,103 @@ pub fn test() {
     println!("CUBIC's cwnd after a pause of 0 and 60 s, and after 1 s more: {short:?} {long:?}");
     assert!(long.0 == short.0 && long.1 > long.0 && long.1 <= short.1 * 11 / 10);
     test_windows_of_random_senders();
+    test_repeats();
+    test_which_window_counts();
 }
 
-/// Text from before the window: each segment draws an ACK, and tells the peer of any range that the sender chose.
-fn forged_repeats() {
+/// Text from before the window, which anybody may forge who guesses an ACK number, `every` so many microseconds. Gives how
+/// many ACKs go out in `turns` of them, and all the blocks in these, counted back from RCV.NXT.
+fn forged_repeats(sack: bool, is_right: bool, every: u64, turns: u32) -> (u32, Vec<(i32, i32)>) {
+    let mut p = open(settings(sack, true, false), 65536);
+    p.end.write(&[1; 5000]);
+    while p.maybe().is_some() {}
+    let (mut n, mut seen) = (0, vec![]);
+    for k in 0..turns {
+        p.put(seg("A", R.wrapping_sub(1 + k * 2_000_000), if is_right { L } else { L.wrapping_add(4_000_000 + k * 4_000_000) }, 1, &[7]));
+        while let Some(s) = p.maybe() {
+            // Our own text goes out again meanwhile.
+            n += u32::from(s.text.is_empty());
+            seen.extend(s.sack.iter().map(|b| (b.0.wrapping_sub(R) as i32, b.1.wrapping_sub(R) as i32)));
+        }
+        p.now += every;
+    }
+    (n, seen)
+}
+
+/// One byte from `behind` before RCV.NXT, after `before` others: all blocks that the peer hears of.
+fn told_of(behind: u32, before: u32, is_right: bool) -> Vec<(u32, u32)> {
+    let mut p = open(settings(true, true, false), 65536);
+    for _ in 0..before {
+        p.put(seg("A", R.wrapping_sub(2_000_000), L, 65535, &[7]));
+        assert_eq!(p.get().sack, vec![], "the block of a segment from long ago");
+    }
+    p.put(seg("A", R.wrapping_sub(behind), if is_right { L } else { L + 9000 }, 65535, &[7]));
+    // Something else that needs an ACK would take along a block that waits.
+    let mut all: Vec<Seg> = std::iter::from_fn(|| p.maybe()).collect();
+    p.put(seg("A", R, L, 65535, &[8]));
+    p.put(seg("A", R + 1, L, 65535, &[9]));
+    p.now += 1000 * MS;
+    all.extend(std::iter::from_fn(|| p.maybe()));
+    assert_eq!(all.last().map(|s| s.ack), Some(R + 2));
+    all.into_iter().flat_map(|s| s.sack).collect()
+}
+
+fn show_repeats() {
     println!("\n== 1000 forged segments with any old sequence number, with one byte");
     for (sack, is_right) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut p = open(settings(sack, true, false), 65536);
-        p.end.write(&[1; 5000]);
-        while p.maybe().is_some() {}
-        let (mut into, mut out, mut n) = (0, 0, 0);
-        let mut seen = vec![];
-        for k in 0..1000u32 {
-            p.put(seg("A", R.wrapping_sub(1 + k * 2_000_000), if is_right { L } else { L.wrapping_add(4_000_000 + k * 4_000_000) }, 1, &[7]));
-            into += 41;
-            while let Some(s) = p.maybe() {
-                n += 1;
-                out += 40 + if s.sack.is_empty() { 0 } else { 4 + 8 * s.sack.len() };
-                if seen.len() < 3 { seen.push(s.sack.iter().map(|b| (b.0.wrapping_sub(R) as i32, b.1.wrapping_sub(R) as i32)).collect::<Vec<_>>()) }
-            }
-        }
-        println!("SACK {sack}, ACK number right {is_right}: {n} ACKs to the peer within 0 ms, {into} bytes in, {out} out; the first blocks, from RCV.NXT: {seen:?}");
+        println!("SACK {sack}, ACK number right {is_right}: (ACKs, blocks) {:?}", forged_repeats(sack, is_right, 0, 1000));
     }
+}
+
+fn test_repeats() {
+    for sack in [false, true] {
+        for is_right in [false, true] {
+            let (n, blocks) = forged_repeats(sack, is_right, 0, 1000);
+            assert!((1..=11).contains(&n), "SACK {sack}: {n} ACKs at once");
+            assert!(blocks.iter().all(|b| b.0 >= -65536), "{blocks:?}");
+            let (n, _) = forged_repeats(sack, is_right, 10 * MS, 1000);
+            // An ACK may also go with text of ours. A challenge has a limit of its own, of one in a second (RFC 5961, 7).
+            let some = if is_right { 90..=110 } else { 5..=11 };
+            assert!(some.contains(&n), "SACK {sack}: {n} ACKs in 10 s");
+        }
+    }
+    let block = |behind| vec![(R.wrapping_sub(behind), R.wrapping_sub(behind - 1))];
+    for behind in [1, 1000, 65536] {
+        assert_eq!(told_of(behind, 0, true), block(behind));
+        assert_eq!(told_of(behind, 9, true), block(behind));
+        assert_eq!(told_of(behind, 10, true), [], "without its ACK");
+        assert_eq!(told_of(behind, 0, false), [], "with a wrong ACK number");
+    }
+    for behind in [65537, 2_000_000, 1 << 30] {
+        assert_eq!(told_of(behind, 0, true), []);
+    }
+}
+
+/// The peer's text and our ACKs cross, and a part of its text comes late. That part has the newest ACK, but an old number.
+/// The window that it has counts, and nothing goes beyond that.
+fn test_which_window_counts() {
+    let mut p = open(settings(true, true, false), 65536);
+    p.put(seg("A", R + 100, L, 40, b""));
+    p.end.write(&[1; 60_000]);
+    let mut end = 0;
+    let mut sent = |p: &mut Play| {
+        while let Some(s) = p.maybe() {
+            end = end.max(s.seq.wrapping_sub(L) + s.text.len() as u32);
+        }
+        end
+    };
+    assert_eq!(sent(&mut p), 5000, "a window of 40 * 128");
+    p.put(seg("A", R, L + 4000, 9, &[7; 100]));
+    assert_eq!(sent(&mut p), 5000, "a window of 9 * 128 from 4000 on");
+    p.put(seg("A", R + 100, L + 5000, 30, b""));
+    assert_eq!(sent(&mut p), 8000, "a window of 30 * 128 from 5000 on");
+    // Two ACKs with the same numbers that come in the wrong order: the peer has taken nothing back.
+    p.put(seg("A", R + 100, L + 8000, 40, b""));
+    p.put(seg("A", R + 100, L + 8000, 10, b""));
+    assert_eq!(sent(&mut p), 13_000, "a window of 40 * 128 from 8000 on");
+    p.put(seg("A", R + 100, L + 13_000, 40, b""));
+    p.put(seg("A", R + 100, L + 13_000, 0, b""));
+    assert_eq!(sent(&mut p), 13_000, "a window that shuts");
 }
 
 /// Blocks in segments with other acknowledgment or sequence numbers.
@@ -683,7 +758,7 @@ pub fn show(which: Option<&str>) {
         ("overshoot", || drop(overshoot())),
         ("storms", storms),
         ("threshold", threshold_of_a_timeout), ("holes", many_holes), ("trip", inflated_round_trip), ("optimistic", optimistic),
-        ("little", little_text), ("repeats", forged_repeats), ("blind", blind_blocks), ("never", never_acknowledged),
+        ("little", little_text), ("repeats", show_repeats), ("blind", blind_blocks), ("never", never_acknowledged),
         ("waits", waits), ("clocks", late_clocks),
     ];
     for (name, f) in all {

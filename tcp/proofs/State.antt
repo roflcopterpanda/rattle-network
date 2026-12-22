@@ -29,7 +29,7 @@ from Rattle.tcp.crate.needs use
     state-listen-returns-then-not-syn-clause-declines-goal, state-listen-returns-else-options-clause-declines-goal
 from Rattle.tcp.specs.State.Declined use answers, ignores
 from Rattle.tcp.types.state-Reply use NoReply
-from Rattle.tcp.specs.Lemmas.State use acceptable-is, beyond-is, acked-none, acked-some, is-acknowledged, newer-is, window-fits, with_window, with_ack, with_syn, with_text, bytes_of
+from Rattle.tcp.specs.Lemmas.State use acceptable-is, beyond-is, acked-none, acked-some, is-acknowledged, moved-is, newer-is, window-fits, with_window, with_ack, with_syn, with_text, bytes_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.State use PassesSyn, no_ack, received-wrong_ack, wrong_ack, Acknowledged, Is, accepts, after_close, after_wait, drops, largest_window, max, one, opened, refuses, closed, finished, is_acceptable, is_admitted, is_only_ack, longest_text, proceeds, segment, size, after_text, takes_fin, not_acceptable, sent-synchronized, inexact_reset, inexact_malformed, exact_reset, exact_malformed
 from native.Bool use eqb, leb, ltb
@@ -217,8 +217,9 @@ state-impl-Connection-proceed-returns-in-Closed known t is seq ack at_seq at_ack
       = grind only (before.acceptable, passes.before.not_syn, known.requires) in
     let updated = known.update_window.ensures.value (with_ack t ack) covered.0 seq ack at_seq near.0 near.1 grind in
     let bytes = known.acknowledge-bytes.result.0 in
-    let u = with_window (with_ack t ack) seq ack header.window (leb t.una ack) in
-    let is_u : Is known.args.self.new u = grind only (updated, covered.2, known.end-self) in
+    let moved = moved-is t.una ack known.args.self.old.unacked known.borrow-acknowledge.new.unacked is.una covered.0.una at_ack.2 in
+    let u = with_window (with_ack t ack) seq ack header.window (leb t.una ack) (ltb t.una ack) in
+    let is_u : Is known.args.self.new u = grind only (updated, covered.2, moved, known.end-self) in
     let does : Acknowledged t g u bytes = is-acknowledged t g bytes covered.1 is.valid.updated.2 in
     (u, is_u, finished passes.before passes.has_ack grind passes.acceptable grind does grind)
 
@@ -233,8 +234,9 @@ state-impl-Connection-proceed-returns known t is seq ack at_seq at_ack passes =
       = grind only (before.acceptable, passes.before.not_syn, known.requires) in
     let updated = known.update_window.ensures.value (with_ack t ack) covered.0 seq ack at_seq near.0 near.1 grind in
     let bytes = known.acknowledge-bytes.result.0 in
-    let u = with_window (with_ack t ack) seq ack header.window (leb t.una ack) in
-    let is_u : Is known.borrow-update_window.new u = grind only (updated, covered.2) in
+    let moved = moved-is t.una ack known.args.self.old.unacked known.borrow-acknowledge.new.unacked is.una covered.0.una at_ack.2 in
+    let u = with_window (with_ack t ack) seq ack header.window (leb t.una ack) (ltb t.una ack) in
+    let is_u : Is known.borrow-update_window.new u = grind only (updated, covered.2, moved) in
     let does : Acknowledged t g u bytes = is-acknowledged t g bytes covered.1 is.valid.updated.2 in
     let alive : u.state ≢ Closed = grind in
     elim known.if-is_receiving.branch [
@@ -304,7 +306,7 @@ state-impl-Connection-in_order-returns known t is seq ack at_seq at_ack =
     let covers : (ack ≡ t.una + count) × (ack ≤ t.nxt) = grind in
     let newer = newer-is t.wl1 seq known.args.self.old.updated_at header.sequence is.wl1 at_seq.0 (omega (is.valid.updated, is.valid.windows, next)) (omega (is.valid.updated, is.valid.windows, next)) in
     let fits = window-fits header.window t.terms.send_scale grind is.valid.scales.0 in
-    let u = with_window (with_ack t ack) seq ack header.window (leb t.una ack) in
+    let u = with_window (with_ack t ack) seq ack header.window (leb t.una ack) (ltb t.una ack) in
     let text : bytes_of t ack count = grind in
     let does : Acknowledged t g u count = is-acknowledged t g count text is.valid.updated.2 in
     ( with_text u g

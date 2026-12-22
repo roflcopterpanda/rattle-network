@@ -372,13 +372,16 @@ impl Connection {
         self.unacked = header.acknowledgment;
         self.expected = self.expected.wrapping_add(len);
         self.receive_window -= len;
-        self.updated_at = header.sequence;
         // The scale is at most 14.
         let window = (header.window as u32) << (self.terms.send_scale as u32 % 16);
-        self.send_window = window;
-        if self.max_send_window < window {
-            self.max_send_window = window;
+        // Else the segment was sent before another one with the same numbers.
+        if acked != 0 || window > self.send_window || header.sequence != self.updated_at || header.window == 0 {
+            self.send_window = window;
+            if self.max_send_window < window {
+                self.max_send_window = window;
+            }
         }
+        self.updated_at = header.sequence;
         let mut out = only(false, if len == 0 { Reply::NoReply } else { Reply::Later });
         out.acked = acked;
         out.part.keep = len;
@@ -541,8 +544,9 @@ impl Connection {
     {
         let was_open = is_open(self.state);
         let waited = is_time_wait(self.state);
+        let unacked = self.unacked;
         let (bytes, current) = self.acknowledge(header.acknowledgment);
-        self.update_window(header.sequence, header.window, current);
+        self.update_window(header.sequence, header.window, current, self.unacked != unacked);
         let mut out = only(false, Reply::NoReply);
         out.acked = bytes;
         out.heard = true;
@@ -579,20 +583,22 @@ impl Connection {
         (count.wrapping_sub(syn as u32).wrapping_sub(fin as u32), true)
     }
 
-    /// The window of a segment, if it is newer than the one that we have.
-    fn update_window(&mut self, sequence: u32, window: u16, current: bool)
-        ensures { parts.UpdatesWindow self.old sequence window current self.new }
+    /// The window of a segment, if it is newer than the one that we have. `current` says that its ACK isn't older than
+    /// those before it, and `moved` that it is newer.
+    fn update_window(&mut self, sequence: u32, window: u16, current: bool, moved: bool)
+        ensures { parts.UpdatesWindow self.old sequence window current moved self.new }
     {
-        if sequence.wrapping_sub(self.updated_at) >= 2147483648 {
-            return;
+        let ahead = sequence.wrapping_sub(self.updated_at);
+        // The scale is at most 14.
+        let bytes = (window as u32) << (self.terms.send_scale as u32 % 16);
+        let is_later = ahead < 2147483648 && (ahead != 0 || bytes > self.send_window || window == 0);
+        if ahead < 2147483648 {
+            self.updated_at = sequence;
         }
-        self.updated_at = sequence;
-        if current {
-            // The scale is at most 14.
-            let window = (window as u32) << (self.terms.send_scale as u32 % 16);
-            self.send_window = window;
-            if self.max_send_window < window {
-                self.max_send_window = window;
+        if current && (moved || is_later) {
+            self.send_window = bytes;
+            if self.max_send_window < bytes {
+                self.max_send_window = bytes;
             }
         }
     }

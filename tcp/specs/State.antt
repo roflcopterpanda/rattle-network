@@ -308,17 +308,26 @@ after_ack CloseWait _ = CloseWait
 after_ack TimeWait _ = TimeWait
 after_ack Closed _ = Closed
 
--- SND.WL1 < SEG.SEQ, or SND.WL1 = SEG.SEQ and SND.WL2 =< SEG.ACK
+-- Whether the peer's window is that of `g`, which has a good ACK. "If SND.UNA =< SEG.ACK =< SND.NXT, the send window should be
+-- updated", but only by what was sent after all that we know. RFC 9293 goes by SND.WL1 < SEG.SEQ, or SND.WL1 = SEG.SEQ and
+-- SND.WL2 =< SEG.ACK, and errs twice:
+-- - What acknowledges something new was sent later, whatever its number: it may be text of before that comes again. Without
+--   its window, the old one would move along with SND.UNA, and we would send beyond what the peer takes.
+-- - Two segments with the same numbers may come in the wrong order. The peer never takes back what it once offered (3.8.6),
+--   so the larger window is the later one. With the smaller one, SND.UNA + SND.WND could be before the peer's RCV.NXT, and
+--   there the peer takes no ACK. Two sides that do this to each other never get on again. Only a window of 0 counts, since
+--   some peers do take back all of it.
+-- Linux decides in the same way.
 abbrev pub is_newer : Tcb → Segment → Bool
-is_newer t g = ltb t.wl1 g.seq || (eqb t.wl1 g.seq && leb t.wl2 g.ack)
+is_newer t g = ltb t.una g.ack
+    || (eqb t.una g.ack && (ltb t.wl1 g.seq || (eqb t.wl1 g.seq && (ltb t.wnd (window_of t g) || eqb g.window 0))))
 
--- The window of `u` after `g`, where `t` is from before.
--- "If SND.UNA =< SEG.ACK =< SND.NXT, the send window should be updated", and an older ACK changes no window.
--- But it does move SND.WL1, which would otherwise fall behind by more than 2 ^ 31 in the end.
+-- The window of `u` after `g`, where `t` is from before. Even an older ACK moves SND.WL1, which would otherwise fall behind
+-- by more than 2 ^ 31 in the end.
 pub record Window (t : Tcb) (g : Segment) (u : Tcb) : Type 0 where
-  pub taken : is_newer t g ≡ true → t.una ≤ g.ack → (u.wnd ≡ window_of t g) × (u.wl1 ≡ g.seq) × (u.wl2 ≡ g.ack)
-  pub too_old : is_newer t g ≡ true → g.ack < t.una → (u.wnd ≡ t.wnd) × (u.wl1 ≡ g.seq) × (u.wl2 ≡ t.wl2)
-  pub kept : is_newer t g ≡ false → (u.wnd ≡ t.wnd) × (u.wl1 ≡ t.wl1) × (u.wl2 ≡ t.wl2)
+  pub taken : is_newer t g ≡ true → (u.wnd ≡ window_of t g) × (u.wl2 ≡ g.ack)
+  pub kept : is_newer t g ≡ false → (u.wnd ≡ t.wnd) × (u.wl2 ≡ t.wl2)
+  pub wl1 : u.wl1 ≡ max t.wl1 g.seq
   pub largest : u.max_wnd ≡ max t.max_wnd u.wnd
 
 -- `u` is `t` after the ACK, which newly covers `bytes` of our text: SYN and FIN aren't text.
