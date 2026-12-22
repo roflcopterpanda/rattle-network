@@ -52,6 +52,12 @@ abbrev pub early_of : (is_sack : Bool) (duplicates mss : ℕ) → ℕ
 early_of true duplicates mss = 0
 early_of false duplicates mss = duplicates * mss
 
+-- What was in the network at most, for ssthresh. RFC 5681, 3.1: "FlightSize is the amount of outstanding data in the
+-- network". SND.NXT - SND.UNA also has what the peer holds beyond a gap. In fast recovery without selective acknowledgments,
+-- cwnd has a segment more for each of these, and only ssthresh doesn't.
+abbrev pub loaded : Congestion → (flight : ℕ) → ℕ
+loaded c flight = min flight (cond (is_recovery c.phase) (min c.window c.threshold) c.window)
+
 -- All but what `Seeks` finds. cwnd is always at least one segment, and ssthresh at least two.
 pub record Holds (c : Congestion) : Type 0 where
   pub mss : (0 < c.mss) × (c.mss ≤ 65535)
@@ -249,7 +255,7 @@ Selects old edges blocks unacked flight new resend =
 pub record TimesOut (old : Congestion) (flight : ℕ) (new : Congestion) : Type 0 where
   pub sound : Sound new
   pub same : Same old new
-  pub threshold : old.is_repeated ≡ false → (new.threshold ≡ reduced old.is_cubic flight old.mss) × TimesOutCubic old.cubic new.cubic old.window
+  pub threshold : old.is_repeated ≡ false → (new.threshold ≡ reduced old.is_cubic (loaded old flight) old.mss) × TimesOutCubic old.cubic new.cubic old.window
   -- "When the segment has already been retransmitted at least once, the value of ssthresh is held constant."
   pub held : old.is_repeated ≡ true → (new.threshold ≡ old.threshold) × (new.cubic ≡ old.cubic)
   pub is_repeated : new.is_repeated ≡ true
@@ -280,7 +286,9 @@ limit c flight rwnd =
 pub record Allows (c : Congestion) (flight rwnd room : ℕ) : Type 0 where
   -- Never beyond the peer's window.
   pub peer : 0 < room → place c flight + room ≤ rwnd
-  -- What is in the network, together with it, is never more than cwnd.
+  -- What is in the network, together with it, is never more than cwnd. This rests on a peer that tells the truth: `credit`
+  -- has what it says that it holds beyond SND.UNA. One that claims what never came gets us to send more than that, though
+  -- never beyond the window that it offers. An ACK of what never came does the same with any TCP.
   pub window : 0 < room → c.is_on ≡ true → flight + room ≤ c.window + c.credit
   -- What is sent again ends where the peer has something.
   pub again : is_repeating c ≡ true → c.again + room ≤ c.hole
