@@ -100,6 +100,22 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
 | **M8** | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast |
 
+### The AF_XDP driver shares Linux's address (planned)
+
+Linux keeps the card, the IP address and all that belongs to them. We only take the traffic of our own ports, connections and
+groups.
+
+- **ARP, neighbor discovery, ping, DHCP and DNS are Linux's.** The XDP program passes them on to Linux, so forged ones never
+  reach our code. `link`'s own ARP stays for a station with an address of its own, such as with TAP.
+- **The Ethernet address of the next hop comes from Linux.** We read its neighbor table over netlink, follow its changes, and
+  ask Linux to find a neighbor that it doesn't know yet. The same goes for its routes. No proof covers what Linux tells us.
+- **To be settled before the driver is written:**
+  - Linux must not use our ports, nor answer their segments with a RST. A socket of Linux's that holds each port may do.
+  - A later fragment has no port, so the XDP program can't tell whose it is.
+  - Linux and we would both answer IGMP and MLD questions with the same address. Either Linux joins our groups for us, or it
+    has to stay silent about them.
+  - Path MTU: Linux gets the ICMP errors about our connections.
+
 ### Features, against smoltcp 0.14.0
 
 | Feature of smoltcp | Here |
