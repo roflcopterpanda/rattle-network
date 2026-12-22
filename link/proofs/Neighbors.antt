@@ -1,0 +1,61 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Neighbors ⦃this_target : ThisTarget⦄ where
+
+from Rattle.link.crate.needs use
+    neighbors-impl-Neighbors-next_request-returns-clause-done-goal, neighbors-impl-Neighbors-next_request-returns-clause-sound-goal,
+    neighbors-impl-Neighbors-next_request-returns-else-found-clause-done-goal,
+    neighbors-impl-Neighbors-next_request-returns-else-found-clause-sound-goal, neighbors-impl-Neighbors-set-returns-clause-sound-goal
+from Rattle.link.specs.Lemmas.Neighbors use asked-sound, set-sound
+from Rattle.link.specs.Neighbors use newcomer
+from Prim.Native.Nat use ◌≤◌, ◌<◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
+from native.List use get_elem?, length, set
+from RattleGenerated.Prelude use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+
+pub neighbors-impl-Neighbors-set-returns-clause-sound {𝓁} : neighbors-impl-Neighbors-set-returns-clause-sound-goal {𝓁}
+neighbors-impl-Neighbors-set-returns-clause-sound known =
+  let old = known.args.self.old in
+  set-sound old known.args.self.new known.args.i known.args.it known.requires.sound grind_qf grind_qf (λ _ _. grind_qf)
+
+pub neighbors-impl-Neighbors-next_request-returns-else-found-clause-sound {𝓁} : neighbors-impl-Neighbors-next_request-returns-else-found-clause-sound-goal {𝓁}
+neighbors-impl-Neighbors-next_request-returns-else-found-clause-sound known =
+  let (_, asking) = known.loop-i.invariant in
+  let past : length known.args.self.old.all ≤ known.loop-i.i = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
+  rw known.end-self (record { wake = λ j x at used tries.
+    let lt = at_bound known.args.self.old.all j at in
+    elim (asking.others j x (omega (lt, past)) at used tries) [ inl same ↦ absurd (grind_qf only (same, known.in-None.is)) | inr le ↦ le ] })
+
+pub neighbors-impl-Neighbors-next_request-returns-else-found-clause-done {𝓁} : neighbors-impl-Neighbors-next_request-returns-else-found-clause-done-goal {𝓁}
+neighbors-impl-Neighbors-next_request-returns-else-found-clause-done known =
+  let (_, asking) = known.loop-i.invariant in
+  let past : length known.args.self.old.all ≤ known.loop-i.i = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
+  (ap (λ n. n.all) known.end-self, λ j x at used tries.
+    let lt = at_bound known.args.self.old.all j at in
+    asking.nobody known.in-None.is j x (omega (lt, past)) at used tries)
+
+pub neighbors-impl-Neighbors-next_request-returns-clause-sound {𝓁} : neighbors-impl-Neighbors-next_request-returns-clause-sound-goal {𝓁}
+neighbors-impl-Neighbors-next_request-returns-clause-sound known =
+  let (_, asking) = known.loop-i.invariant in
+  let past : length known.args.self.old.all ≤ known.loop-i.i = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
+  asked-sound known.args.self.old known.args.self.new known.in-Some.field-0 known.borrow-it.new known.loop-i.wake grind_qf
+    (λ j x at used tries ne.
+      let lt = at_bound known.args.self.old.all j at in
+      elim (asking.others j x (omega (lt, past)) at used tries) [
+        | inl same ↦ absurd (ne (grind_qf only (same, known.in-Some.is)))
+        | inr le ↦ le
+      ])
+    grind_qf (λ _ _. grind_qf)
+
+pub neighbors-impl-Neighbors-next_request-returns-clause-done {𝓁} : neighbors-impl-Neighbors-next_request-returns-clause-done-goal {𝓁}
+neighbors-impl-Neighbors-next_request-returns-clause-done known =
+  let (_, asking) = known.loop-i.invariant in
+  let i = known.in-Some.field-0 in
+  let (inside, x, at, used, tries, due) = asking.somebody i known.in-Some.is in
+  let same : x ≡ known.element-value.value = grind_qf only (at, known.element-value.is, known.deref_mut-it.ensures.before) in
+  let there = at_set_same known.args.self.old.all i known.borrow-it.new inside in
+  (i, x, record { inside = inside; at = at; used = used; hop_is = grind_qf }, tries, due, record { inside = inside; was = at; now_is = grind_qf })

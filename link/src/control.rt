@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT
+
+//! The ICMP and ICMPv6 messages that wait to be sent, and how many errors we may still send.
+
+use net::packet;
+use udp::queue::{Path, Queue};
+use wire::checksum;
+use wire::icmp::{self, Header};
+use wire::pseudo::Addresses;
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Control as spec };
+ghost { use Rattle.udp.specs.Queue as queue_spec };
+
+/// The TTL or hop limit of our messages.
+pub const HOP_LIMIT: u8 = 64;
+
+/// RFC 1812, 4.3.2.8 and RFC 4443, 2.4(f) want a limit on how many errors go out. This is for each second.
+pub const ERRORS: u32 = 100;
+const SECOND: u64 = 1_000_000;
+
+#[derive(Drop)]
+pub struct Control {
+    /// Each datagram in it is a whole message. Its ports are 0 and mean nothing.
+    pub queue: Queue,
+    /// How many errors may still go out in the second that began at `since`.
+    pub errors: u32,
+    pub since: u64,
+}
+
+#[inline(always)]
+pub fn protocol(addresses: &Addresses) -> u8
+    ensures { result ≡ spec.protocol addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => icmp::V4,
+        Addresses::V6(_, _) => icmp::V6,
+    }
+}
+
+impl Control {
+    pub fn new(queue: Queue) -> Control
+        requires { queue_spec.Sound queue }
+        ensures { spec.Sound result × (result.queue ≡ queue) }
+    {
+        Control { queue, errors: ERRORS, since: 0 }
+    }
+
+    /// Queues a message, or changes nothing if there is no room.
+    pub fn push(&mut self, addresses: &Addresses, header: &Header, body: &[u8]) -> bool
+        requires sound { spec.Sound self.old }
+        requires len { 8 + length body.now ≤ 65535 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Pushes self.old self.new addresses.now header.now body.now result }
+    {
+        let path = Path { addresses: *addresses, source_port: 0, destination_port: 0 };
+        let Some(room) = self.queue.grant(&path, 8 + body.len()) else {
+            return false;
+        };
+        let (head, text) = room.split_at_mut(8);
+        let sum = checksum::copy(text, body);
+        head.copy_from_slice(&icmp::emit(addresses, header, body.len(), sum));
+        true
+    }
+
+    /// Whether one more error may go out now. If so, it is counted.
+    pub fn may_fail(&mut self, now: u64) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Allows self.old self.new now result }
+    {
+        if now < self.since || now - self.since >= SECOND {
+            self.since = now;
+            self.errors = ERRORS;
+        }
+        if self.errors == 0 {
+            return false;
+        }
+        self.errors -= 1;
+        true
+    }
+
+    /// Writes the next message's packet at the start of `out`. One that doesn't fit is dropped.
+    pub fn transmit(&mut self, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Transmits self.old self.new out.new result }
+    {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let (path, message) = self.queue.receive();
+        let ip = packet::header_len(&path.addresses);
+        let len = message.len();
+        if len > 65535 - ip || ip + len > out.len() {
+            return None;
+        }
+        let (front, rest) = out.split_at_mut(ip);
+        rest[..len].copy_from_slice(message);
+        packet::close(&path.addresses, protocol(&path.addresses), HOP_LIMIT, len, front);
+        Some(ip + len)
+    }
+}

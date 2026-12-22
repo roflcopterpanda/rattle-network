@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: MIT
+
+-- Whose Ethernet address belongs to which IP address (RFC 826, RFC 1122, 2.3.2, RFC 4861, 7).
+--
+-- Each call changes one entry at most, and says which. So the number of entries never changes, and what holds of the
+-- others still does. In short:
+-- * `Knows`: only an entry whose time isn't over is used.
+-- * `Learns`: an answer counts only within 3 seconds of our own request for this very address.
+-- * `Meets`: a request that was sent to us never changes an entry that is still right, nor takes its slot.
+-- * `Requests`: an entry is asked for at its `ask_at` at the earliest, and that is then a second later.
+-- * `IsVictim`: an entry that we are asking for keeps its slot. So there is at most one request a second for each slot.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.link.types use neighbors-Hop as Hop, neighbors-Neighbor as Neighbor, neighbors-Neighbors as Neighbors
+from RattleGenerated.Prelude use min, ⊤, ◌⊎◌
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub later : (now by : ℕ) → ℕ
+later now by = min (now + by) 18446744073709551615
+
+-- The entries from the `wake` on may have to be asked.
+pub record Sound (n : Neighbors) : Type 0 where
+  pub wake : (i : ℕ) (x : Neighbor) → get_elem? n.all i ≡ some x → x.is_used ≡ true → 0 < x.tries → n.wake ≤ x.ask_at
+
+pub record IsAt (n : Neighbors) (i : ℕ) (hop : Hop) (x : Neighbor) : Type 0 where
+  pub inside : i < length n.all
+  pub at : get_elem? n.all i ≡ some x
+  pub used : x.is_used ≡ true
+  pub hop_is : x.hop ≡ hop
+
+-- Not a group's address, nor all zeros.
+abbrev pub is_station : List ℕ → Bool
+is_station mac = eqb (get_or mac 0 0 % 2) 0
+    && not (eqb (get_or mac 0 0) 0 && eqb (get_or mac 1 0) 0 && eqb (get_or mac 2 0) 0 && eqb (get_or mac 3 0) 0
+      && eqb (get_or mac 4 0) 0 && eqb (get_or mac 5 0) 0)
+
+-- ---- Using it
+
+abbrev pub Knows : Neighbors → (now : ℕ) → Hop → Option (List ℕ) → Type 0
+Knows n now hop none = (i : ℕ) (x : Neighbor) → IsAt n i hop x → x.until ≤ now
+Knows n now hop (some mac) = (i : ℕ) × (x : Neighbor) × IsAt n i hop x × (now < x.until) × (x.mac ≡ mac)
+
+abbrev pub Finds : Neighbors → Hop → Option ℕ → Type 0
+Finds n hop none = (i : ℕ) (x : Neighbor) → ¬ IsAt n i hop x
+Finds n hop (some i) = (x : Neighbor) × IsAt n i hop x
+
+-- All but this entry are as they were.
+pub record Changes (old new : Neighbors) (i : ℕ) (x x' : Neighbor) : Type 0 where
+  pub inside : i < length old.all
+  pub was : get_elem? old.all i ≡ some x
+  pub now_is : new.all ≡ set old.all i x'
+
+-- ---- Asking
+
+pub record Asks (old new : Neighbors) (i tries : ℕ) : Type 0 where
+  pub change : (x : Neighbor) × Changes old new i x (record x { tries = tries })
+
+-- Who may lose his slot.
+abbrev pub IsVictim : Neighbors → (now : ℕ) → (is_urgent : Bool) → Option ℕ → Type 0
+IsVictim n now is_urgent none = ⊤
+IsVictim n now is_urgent (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x)
+    × ((x.is_used ≡ false) ⊎ ((x.tries ≡ 0) × (x.ask_at ≤ now) × ((is_urgent ≡ true) ⊎ (x.until ≤ now))))
+
+abbrev pub newcomer : (now : ℕ) → Hop → Neighbor
+newcomer now hop = record {
+  is_used = true; hop = hop; mac = [ 0, 0, 0, 0, 0, 0 ]; until = 0; asked_until = 0; tries = 3; ask_at = now }
+
+-- He is asked again for `hop`, or somebody else loses his slot to him, or there is no slot or no need.
+abbrev pub Wants : (old new : Neighbors) → (now : ℕ) → Hop → Type 0
+Wants old new now hop =
+    (new.all ≡ old.all)
+    ⊎ ((i : ℕ) × (tries : ℕ) × (x : Neighbor) × IsAt old i hop x × Changes old new i x (record x { tries = tries }))
+    ⊎ ((i : ℕ) × (x : Neighbor) × IsVictim old now true (some i) × Changes old new i x (newcomer now hop))
+
+abbrev pub Requests : (old new : Neighbors) → (now : ℕ) → Option Hop → Type 0
+Requests old new now none = (new.all ≡ old.all)
+    × ((i : ℕ) (x : Neighbor) → get_elem? old.all i ≡ some x → x.is_used ≡ true → 0 < x.tries → now < x.ask_at)
+Requests old new now (some hop) = (i : ℕ) × (x : Neighbor) × IsAt old i hop x × (0 < x.tries) × (x.ask_at ≤ now)
+    × Changes old new i x (record x { tries = x.tries - 1; ask_at = later now 1000000; asked_until = later now 3000000 })
+
+-- ---- Being told
+
+-- `mac` is right for a minute. When he may be asked again stays as it was.
+pub record Puts (old new : Neighbors) (i now : ℕ) (hop : Hop) (mac : List ℕ) : Type 0 where
+  pub change : (x : Neighbor) × Changes old new i x (record {
+      is_used = true; hop = hop; mac = mac; until = later now 60000000; asked_until = 0; tries = 0; ask_at = x.ask_at })
+
+abbrev pub Learns : (old new : Neighbors) (now : ℕ) → Hop → (mac : List ℕ) → (is_override : Bool) → Bool → Type 0
+Learns old new now hop mac is_override false = new ≡ old
+Learns old new now hop mac is_override true = (i : ℕ) × (x : Neighbor) × IsAt old i hop x × (now < x.asked_until)
+    × (is_station mac ≡ true) × ((is_override ≡ true) ⊎ (x.until ≤ now) ⊎ (x.mac ≡ mac)) × Puts old new i now hop mac
+
+abbrev pub Meets : (old new : Neighbors) (now : ℕ) → Hop → (mac : List ℕ) → Bool → Type 0
+Meets old new now hop mac false = new ≡ old
+Meets old new now hop mac true = (i : ℕ) × (is_station mac ≡ true)
+    × (((x : Neighbor) × IsAt old i hop x × (x.until ≤ now)) ⊎ (Finds old hop none × IsVictim old now false (some i)))
+    × Puts old new i now hop mac
