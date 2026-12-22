@@ -205,9 +205,26 @@ impl Family {
         }
     }
 
-    /// Which of our addresses a packet for `to` leaves from.
+    /// Which of our addresses a packet for `to` leaves from. If we have only one, there is no need to look at the routes.
     #[inline(always)]
     pub fn source(&self, to: u128) -> Option<u128>
+        ensures { result ≡ spec.source self.now to }
+    {
+        let mut sole: Option<u128> = None;
+        for slot in self.own.iter() {
+            if let Some(own) = slot {
+                if sole.is_some() {
+                    return self.choose(to);
+                }
+                sole = Some(own.address);
+            }
+        }
+        sole
+    }
+
+    /// The best one of several.
+    #[inline(never)]
+    fn choose(&self, to: u128) -> Option<u128>
         ensures { result ≡ spec.source self.now to }
     {
         let near = self.hop(to).unwrap_or(to);

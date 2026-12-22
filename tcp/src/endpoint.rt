@@ -124,7 +124,7 @@ fn ticks(now: u64) -> u32
 
 /// The least shift count with which a header can say `size`.
 fn scale_for(size: u32) -> u8
-    ensures { result ≤ 14 }
+    ensures { spec.IsScaleFor size result }
 {
     let mut scale: u8 = 0;
     'scale: while scale < 14 && size >> (scale as u32) > 65535 {
@@ -228,6 +228,7 @@ impl Endpoint {
         requires tcb { parts.HasTcb connection }
         ensures { parts.StartsWith config.now connection iss result }
         ensures ends { spec.HasPatience config.now now result }
+        ensures keeps { (result.connection ≡ connection) × (result.stamps.base ≡ base) }
     {
         let mut timer = Timer::new(&config.timers);
         timer.open(now, &config.timers);
@@ -267,6 +268,10 @@ impl Endpoint {
         ensures { spec.Accepts config.now incoming iss header.now result }
         ensures declines { (r : _) → result ≡ Err r → spec.Declines header.now len r }
         ensures ends { (e : types.endpoint-Endpoint) → result ≡ Ok e → spec.HasPatience config.now now e }
+        ensures learns {
+            (e : types.endpoint-Endpoint) → result ≡ Ok e
+            → (first : _) × (first.base ≡ base) × (e.stamps ≡ spec.learned first now e.connection.terms.timestamps header.now)
+        }
     {
         let size = incoming as u32;
         match state::listen(size, offer(config, size), iss, header, len) {
@@ -350,6 +355,7 @@ impl Endpoint {
     }
 
     /// Gives the connection up. `next` has a RST for the peer.
+    #[inline(never)]
     pub fn abort(&mut self)
         ensures ends { spec.Ends self.old self.new (λ old new. new ≡ state_spec.closed old) }
         ensures tells { self.new.answer ≡ types.endpoint-Answer.Refusal (state_spec.aborts_with self.old.connection.state self.old.connection.next) }
@@ -493,10 +499,17 @@ impl Endpoint {
     }
 
     /// After a segment in SYN-SENT, which may have been the peer's SYN.
+    #[inline(never)]
     fn opens(&mut self, config: &Config, now: u64, header: &Header)
         requires config { spec.IsConfig config.now }
         ensures none { (self.old.connection.state ≡ types.state-State.SynSent) ⊎ (self.old.connection.state ≡ types.state-State.Closed) → self.new ≡ self.old }
         ensures opens { self.old.connection.state ≢ types.state-State.SynSent → self.old.connection.state ≢ types.state-State.Closed → parts.Reopens config.now self.old self.new }
+        ensures learns {
+            self.old.connection.state ≢ types.state-State.SynSent → self.old.connection.state ≢ types.state-State.Closed
+            → (self.new.stamps ≡ spec.learned (spec.with_acked self.old.stamps self.old.connection.expected) now self.old.connection.terms.timestamps header.now)
+              × (self.new.edge ≡ (self.old.connection.expected + timer_spec.min self.old.connection.receive_window 65535) % 4294967296)
+              × (self.old.timer.syn_resent ≡ true → self.new.congestion.window ≡ self.new.congestion.mss)
+        }
     {
         if matches!(self.connection.state, State::SynSent | State::Closed) {
             return;
@@ -698,6 +711,7 @@ impl Endpoint {
             && !self.is_closed()
     }
 
+    #[inline(never)]
     fn unusual(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment>
         requires config { spec.IsConfig config.now }
         requires soon { now < timer_spec.latest }
@@ -765,6 +779,9 @@ impl Endpoint {
         requires tcb { parts.HasTcb self.old.connection }
         ensures times { parts.TimesOut config.now self.old self.new }
         ensures syn { self.old.connection.syn_acked ≡ false → self.new.answer ≡ types.endpoint-Answer.Syn }
+        // RFC 5681, 3.1: "If the SYN or SYN/ACK is lost, the initial window used by a sender after a correctly transmitted
+        // SYN MUST be one segment".
+        ensures small { self.old.connection.syn_acked ≡ false → self.new.congestion.window ≡ self.old.congestion.mss }
         ensures sides { (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
         ensures lost { self.old.connection.syn_acked ≡ true → parts.IsLost self.new }
         ensures backs_off {
@@ -794,6 +811,15 @@ impl Endpoint {
         ensures options { (s : types.endpoint-Segment) → result ≡ Some s → (s.control.syn ≡ true) × spec.HasOptions config.now self.old.connection s }
         ensures same { (self.new.send ≡ self.old.send) × (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
         ensures asks { parts.Asks self.old self.new result }
+        // A SYN-ACK acknowledges what an ACK would, and the first SYN has its round trip taken.
+        ensures acks {
+            self.old.answer ≡ types.endpoint-Answer.Syn → self.old.connection.state ≢ types.state-State.SynSent
+            → self.new.timer.ack_at ≡ timer_spec.never
+        }
+        ensures timed {
+            self.old.answer ≡ types.endpoint-Answer.Syn → self.old.timer.syn_resent ≡ false → self.old.timer.is_timing ≡ false
+            → (self.new.timer.is_timing ≡ true) × (self.new.timer.timed_at ≡ now) × (self.new.timer.timed_end ≡ self.old.connection.next)
+        }
     {
         if !matches!(self.answer, Answer::Syn) {
             return None;
@@ -1072,7 +1098,7 @@ impl Endpoint {
 
 /// The timestamps after the peer's SYN.
 fn learned(stamps: Stamps, now: u64, terms: &Terms, header: &Header) -> Stamps
-    ensures { result.is_on ≡ true → terms.now.timestamps ≡ true }
+    ensures { result ≡ spec.learned stamps now terms.now.timestamps header.now }
 {
     let mut stamps = stamps;
     stamps.is_on = false;

@@ -5,7 +5,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.net.crate.given use
     routes-add-given, routes-impl-Family-has-given, routes-impl-Family-hop-given, routes-impl-Family-is_net_broadcast-given,
-    routes-impl-Family-source-given, setup-connections-given, setup-repeat-given, setup-sockets-given,
+    routes-impl-Family-choose-given, routes-impl-Family-source-given, setup-connections-given, setup-repeat-given, setup-sockets-given,
     datagrams-impl-Datagrams-free_port-given, streams-impl-Streams-free_port-given, streams-impl-Streams-free-given, streams-impl-Streams-oldest-given, streams-impl-Streams-ended-given,
     streams-impl-Streams-serve-given, streams-impl-Streams-wake_up-given,
     table-impl-Table-close-given, table-impl-Table-has_more-given, table-impl-Table-find-given, table-impl-Table-insert-given, table-impl-Table-remove-given
@@ -15,14 +15,15 @@ from Rattle.net.specs.Lemmas.Lists use Tried
 from Rattle.net.specs.Lemmas.Setup use AreAll, AreFree, AreFresh
 from Rattle.net.specs.Lemmas.Streams use IsOldestOf, Served, Told, Waking
 from Rattle.net.specs.Lemmas.Table use Closing, Crowded, NoneYet, Passed
-from Rattle.net.specs.Routes use by_route, choose, directly, has, is_net_broadcast, way
+from Rattle.net.specs.Routes use by_route, address_of, choose, hop, or, directly, has, is_net_broadcast, way
 from Rattle.net.specs.Streams use Nobody, conn
 from Rattle.net.types use connection-Connection as Connection
+from Rattle.net.types use routes-Choice as Choice
 from Rattle.net.specs.Streams use Sound as Streams-are-sound
 from Rattle.net.specs.Table use Sound
 from Prim.Native.Nat use ◌≤◌, ◌%◌, ◌-◌, ◌<◌
 from native.List use get_elem?, length
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
 abbrev pub table-impl-Table-find {𝓁} : table-impl-Table-find-given {𝓁, _}
@@ -44,7 +45,8 @@ abbrev pub streams-impl-Streams-wake_up {𝓁} : streams-impl-Streams-wake_up-gi
 streams-impl-Streams-wake_up = record { loop-i = λ now. Waking now.args.now now.i now.args.self.old now.self.old.ready now.wake }
 
 abbrev pub streams-impl-Streams-serve {𝓁} : streams-impl-Streams-serve-given {𝓁, _}
-streams-impl-Streams-serve = record { loop-_n = λ now. Streams-are-sound now.self.old × Served now.args.now now._n now.args.self.old now.self.old }
+streams-impl-Streams-serve = record { loop-_n = λ now. Streams-are-sound now.self.old × Served now.args.now now._n now.args.self.old now.self.old
+    × (now.args.now < now.args.self.old.wake → now.args.now < now.self.old.wake) }
 
 abbrev pub datagrams-impl-Datagrams-free_port {𝓁} : datagrams-impl-Datagrams-free_port-given {𝓁, _}
 datagrams-impl-Datagrams-free_port = record { loop-n = λ now. Tried (now.args.random % 16384) now.n (IsTaken now.args.self.now now.args.local.now) }
@@ -82,9 +84,15 @@ routes-impl-Family-hop = record {
   loop-slot-2 = λ now. by_route now.slot-iterator now.to now.best ≡ way now.self.now now.to;
 }
 
+abbrev pub routes-impl-Family-choose {𝓁} : routes-impl-Family-choose-given {𝓁, _}
+routes-impl-Family-choose = record {
+  loop-slot = λ now. choose now.slot-iterator now.near now.to now.best ≡ choose now.self.now.own now.near now.to none }
+
 abbrev pub routes-impl-Family-source {𝓁} : routes-impl-Family-source-given {𝓁, _}
 routes-impl-Family-source = record {
-  loop-slot = λ now. choose now.slot-iterator now.near now.to now.best ≡ choose now.self.now.own now.near now.to none }
+  loop-slot = λ now. (best : Option Choice) × (address_of best ≡ now.sole)
+      × (choose now.slot-iterator (or (hop now.self.now now.to) now.to) now.to best
+        ≡ choose now.self.now.own (or (hop now.self.now now.to) now.to) now.to none) }
 
 -- All connections so far are in use.
 abbrev pub streams-impl-Streams-free {𝓁} : streams-impl-Streams-free-given {𝓁, _}

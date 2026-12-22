@@ -15,7 +15,7 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-less-goal,
     endpoint-impl-Endpoint-unusual-returns-in_err-offset-clause-rests-goal,
     endpoint-impl-Endpoint-unusual-returns-clause-minds-goal,
-    endpoint-impl-Endpoint-accept-returns-goal, endpoint-impl-Endpoint-accept-start-endpoint-requires-clause-tcb-goal,
+    endpoint-impl-Endpoint-accept-returns-clause-learns-goal, endpoint-impl-Endpoint-accept-returns-goal, endpoint-impl-Endpoint-accept-start-endpoint-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-connect-returns-goal, endpoint-impl-Endpoint-connect-start-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-fresh-returns-clause-picks-goal, endpoint-impl-Endpoint-lost-returns-clause-picks-goal,
     endpoint-impl-Endpoint-lost-returns-then-window-ne0-clause-picks-goal, endpoint-impl-Endpoint-probe-returns-clause-picks-goal,
@@ -58,7 +58,7 @@ from Rattle.tcp.specs.Lemmas.Endpoint use
     no-news, restarted, with_timer, answered-sound, Case, Counts, Forgotten, keeps-it, keeps-it-off, remembers-it, Keeps, Learnt, Prepares, Settles, counts-connection, counts-same, arrives, counts-timer, drops-old, goes_on, heard_again,
     keeps-both, silent, may-count, may-take, some-injective, neither, opens_maybe, replied, prepares, progressed, settles,
     settles-none, some-case
-from Rattle.tcp.specs.Lemmas.Endpoint use IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
+from Rattle.tcp.specs.Lemmas.Endpoint use learned-on, IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
 from Rattle.tcp.specs.Timer use never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.specs.Endpoint use is_due, is_refusal, is_pending, spend, waits_for, Accepts, IsReset, is_following, same
@@ -121,17 +121,26 @@ endpoint-impl-Endpoint-accept-returns known = elim known.match-listen.branch [
             (segment known.args.header.now known.args.len seq known.args.header.now.acknowledgment)
             (rw way.in-Ok.is at listens) in
         let fresh = at.fresh is in
+        let on-only : way.learned-stamps.result.is_on ≡ true → way.in-Ok.field-0.terms.timestamps ≡ true
+            = λ on. learned-on way.start-endpoint.result.stamps known.args.now way.in-Ok.field-0.terms.timestamps known.args.header.now
+                (ap (λ s. s.is_on) (sym way.learned-stamps.ensures.value) ∙ on) in
         let begins = way.start-endpoint.ensures.value known.args.incoming at.tcb known.requires.size at.is
             (record { state = fresh.state; sent = fresh.sent; received = fresh.received ∙ ap (λ n. min n largest_window) known.size.is }) in
         (at.flags.0, at.flags.1, at.flags.2, (at.tcb,
           stamped known.args.config.now known.args.incoming way.start-endpoint.result way.learned-stamps.result at.tcb begins
-            (rw at.is.terms at way.learned-stamps.ensures.value),
+            (rw at.is.terms at on-only),
           at.numbers.0, at.state, at.numbers.1))
   ]
   where
     refused : (r : Option Segment) → ((s : Segment) → r ≡ some s → IsReset s) → Accepts known.args.config.now known.args.incoming known.args.iss known.args.header.now (Err r)
     refused none is = tt
     refused (some s) is = is s refl
+
+pub endpoint-impl-Endpoint-accept-returns-clause-learns {𝓁} : endpoint-impl-Endpoint-accept-returns-clause-learns-goal {𝓁}
+endpoint-impl-Endpoint-accept-returns-clause-learns known = elim known.match-listen.branch [
+    | inl way ↦ rw way.value-is λ e is. absurd (grind only (is))
+    | inr way ↦ rw way.value-is λ e is. (way.start-endpoint.result.stamps, way.start-endpoint.ensures.keeps.1, grind only (is, way.learned-stamps.ensures.value, way.start-endpoint.ensures.keeps))
+  ]
 
 pub endpoint-impl-Endpoint-read-returns-clause-reads {𝓁} : endpoint-impl-Endpoint-read-returns-clause-reads-goal {𝓁}
 endpoint-impl-Endpoint-read-returns-clause-reads known =

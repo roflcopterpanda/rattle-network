@@ -97,6 +97,10 @@ impl Connection {
             self.now.end.connection.state ≢ tcp_types.state-State.Closed
               → (at : ℕ) × timer_spec.IsNext self.now.end.timer at × (result ≤ at) × (result ≤ self.now.leave_at)
         }
+        ensures exact {
+            self.now.end.connection.state ≢ tcp_types.state-State.Closed
+              → (at : ℕ) × timer_spec.IsNext self.now.end.timer at × ((result ≡ at) ⊎ (result ≡ self.now.leave_at))
+        }
     {
         let at = self.end.deadline();
         if self.leave_at < at && !self.end.is_closed() { self.leave_at } else { at }
@@ -141,6 +145,10 @@ impl Connection {
         requires used { self.old.is_used ≡ true }
         ensures sound { spec.Sound config.now self.new }
         ensures next { spec.Goes config.now now self.old self.new result }
+        ensures later {
+            result ≡ None → self.new.end.connection.state ≢ tcp_types.state-State.Closed
+            → (now < self.new.leave_at) × (now < self.new.end.timer.at) × (now < self.new.end.timer.give_up_at) × (now < self.new.end.timer.ack_at)
+        }
     {
         let size = self.incoming.len();
         let is_done = matches!(self.end.connection.state, State::TimeWait);
@@ -188,6 +196,7 @@ impl Connection {
 }
 
 /// Writes a RST's packet at the start of `out`, and gives its length.
+#[inline(never)]
 pub fn put_reset(addresses: &Addresses, port: u16, remote_port: u16, segment: &Segment, out: &mut [u8]) -> usize
     requires reset { endpoint_spec.IsReset segment.now }
     requires room { spec.packet_len addresses.now segment.now ≤ length out.old }
