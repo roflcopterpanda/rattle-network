@@ -67,29 +67,26 @@ fn test_dropped_leaves_nothing(calls: Calls) {
 
 pub const RULES: &[(&str, fn(Calls))] = &[
     ("a segment that is dropped leaves nothing behind", test_dropped_leaves_nothing),
+    ("connect finds a place in a SYN flood", test_connect_in_flood),
+    ("TIME-WAIT gives way", test_time_wait_gives_way),
 ];
 
-/// Off path. As many SYNs from invented addresses as there are places, once, and we can't connect to anybody any more.
-fn no_connect(calls: Calls, user_timeout: u64) -> Vec<(u64, bool)> {
-    let mut host = listening_with(calls, 64, user_timeout);
-    let mut now = 1;
-    for i in 0..64 {
-        host.receive(now, 77, &segment(&[10, 9, 9, i], 1000, &HOST, 80, [5, 0], SYN, b""));
+/// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
+/// SYN. And no SYN takes the place of ours.
+fn test_connect_in_flood(calls: Calls) {
+    let mut host = listening(calls, 64);
+    let syn = |host: &mut Host, now, a: u8, b| host.receive(now, 77, &segment(&[10, 9, a, b], 1000, &HOST, 80, [5, 0], SYN, b""));
+    let taken: Vec<usize> = (0..64).map(|i| syn(&mut host, 1 + u64::from(i), 0, i) - BEGAN).collect();
+    let ours: Vec<usize> = (0..10).map(|k| connect(&mut host, 100, &[10, 0, 0, 2], 50_000 + k)).collect();
+    assert_eq!(ours, taken[..10], "connections in the places of the oldest SYNs");
+    for k in 0..200u8 {
+        assert!(!ours.contains(&(syn(&mut host, 200 + u64::from(k), 1, k) - BEGAN)));
     }
-    let mut result = vec![];
-    let mut port = 50_000;
-    for minutes in [0, 2, 10, 24 * 60, 7 * 24 * 60] {
-        let end = 1 + minutes * 60_000_000;
-        let ms = (end - now) / 1000;
-        pass(&mut host, &mut now, ms);
-        port += 1;
-        let got = connect(&mut host, now, &[10, 0, 0, 2], port);
-        result.push((minutes, got != NONE));
-        if got != NONE {
-            break;
-        }
-    }
-    result
+    assert_eq!(ours.iter().map(|&i| host.state(i)).collect::<Vec<_>>(), [0; 10], "SYN-SENT");
+    // Those are the application's, so nobody takes them, and then there is no place.
+    let more = (10..80).take_while(|&k| connect(&mut host, 500, &[10, 0, 0, 2], 50_000 + k) != NONE).count();
+    assert_eq!(more, 54);
+    assert_eq!(syn(&mut host, 501, 2, 0), 7, "a SYN when all places are the application's");
 }
 
 /// How many SYN-ACKs one SYN from a forged address sends there in a day.
@@ -105,36 +102,62 @@ fn syn_acks(calls: Calls) -> usize {
     count
 }
 
-/// A client that opens connections and lets us close first. `Full` stands for a SYN that nobody answers.
-fn time_wait(calls: Calls) -> (usize, Vec<u32>, u64) {
-    let mut host = listening(calls, 64);
-    let mut now = 1;
-    let mut open = 0;
+/// The client `from` connects, and we end the connection first, or the client does, which then never answers our FIN.
+fn opens_and_ends(host: &mut Host, now: u64, from: &[u8], port: u16, first: bool, is_released: bool) -> usize {
+    let got = host.receive(now, 77, &segment(from, port, &HOST, 80, [5, 0], SYN, b""));
+    assert_ne!(got & BEGAN, 0, "a SYN finds no place: {got}");
+    let i = got - BEGAN;
+    drain(host, now);
+    host.receive(now, 77, &segment(from, port, &HOST, 80, [6, 78], ACK, b"GET"));
+    if !first {
+        host.receive(now, 77, &segment(from, port, &HOST, 80, [9, 78], ACK | FIN, b""));
+    }
+    if is_released {
+        unsafe { (host.calls.release)(host.it, now, i, 60_000_000) };
+    } else {
+        unsafe { (host.calls.end)(host.it, i, 0) };
+    }
+    drain(host, now);
+    if first {
+        host.receive(now, 77, &segment(from, port, &HOST, 80, [9, 79], ACK | FIN, b""));
+        drain(host, now);
+    }
+    i
+}
+
+/// RFC 9293, 3.6.1 has whoever ends first wait. One client that ends many connections had all others wait too.
+fn test_time_wait_gives_way(calls: Calls) {
+    let mut host = listening(calls, 8);
     let client = [10, 0, 0, 2];
-    loop {
-        let port = 1000 + open as u16;
-        now += 100;
-        let got = host.receive(now, 77, &segment(&client, port, &HOST, 80, [5, 0], SYN, b""));
-        if got == 7 {
-            break;
-        }
-        let i = got - BEGAN;
-        drain(&mut host, now);
-        host.receive(now, 77, &segment(&client, port, &HOST, 80, [6, 78], ACK, b"GET"));
-        // The server has its answer out, and is done with it.
-        unsafe { (calls.release)(host.it, now, i, 60_000_000) };
-        drain(&mut host, now);
-        host.receive(now, 77, &segment(&client, port, &HOST, 80, [9, 79], ACK | FIN, b""));
-        drain(&mut host, now);
-        open += 1;
+    // 0 to 2 are in TIME-WAIT, and 1 is still the application's. 3 waits for the client's ACK, and 4 is half-open.
+    assert_eq!(opens_and_ends(&mut host, 10, &client, 1000, true, true), 0);
+    assert_eq!(opens_and_ends(&mut host, 5, &client, 1001, true, false), 1);
+    assert_eq!(opens_and_ends(&mut host, 20, &client, 1002, true, true), 2);
+    assert_eq!(opens_and_ends(&mut host, 30, &client, 1003, false, true), 3);
+    assert_eq!(host.receive(1, 77, &segment(&client, 1004, &HOST, 80, [5, 0], SYN, b"")), BEGAN + 4);
+    assert_eq!([0, 1, 2, 3, 4].map(|i| host.state(i)), [8, 8, 8, 7, 1]);
+    let mut n = 0;
+    let mut syn = |host: &mut Host| {
+        n += 1;
+        host.receive(100, 77, &segment(&[10, 0, 0, 3], n, &HOST, 80, [5, 0], SYN, b""))
+    };
+    assert_eq!([(); 3].map(|_| syn(&mut host)), [5, 6, 7].map(|i| BEGAN + i), "free places first");
+    assert_eq!(syn(&mut host), BEGAN, "then the one that has been longest in TIME-WAIT");
+    assert_eq!(connect(&mut host, 101, &client, 50_000), 2, "for our own connections too");
+    assert_eq!(syn(&mut host), BEGAN + 4, "then the oldest half-open one");
+    for _ in 0..100 {
+        let got = syn(&mut host);
+        assert!(got & BEGAN != 0 && ![1, 2, 3].contains(&(got - BEGAN)), "{got}");
     }
-    let states = (0..64).map(|i| host.state(i)).collect();
-    // How long another client is refused.
-    let start = now;
-    while host.receive(now, 77, &segment(&[10, 0, 0, 3], 1, &HOST, 80, [5, 0], SYN, b"")) == 7 {
-        pass(&mut host, &mut now, 100);
+    assert_eq!([1, 2, 3].map(|i| host.state(i)), [8, 0, 7]);
+    let mut text = [0; 9];
+    assert_eq!(unsafe { (calls.read)(host.it, 1, text.as_mut_ptr(), 9) }, 3, "what the application has yet to read");
+    // A client in a hurry gets all the connections that it wants, and so does everybody else.
+    let mut host = listening(calls, 8);
+    for k in 0..1000 {
+        opens_and_ends(&mut host, 100 * u64::from(k) + 1, &client, 1000 + k, true, true);
     }
-    (open, states, (now - start) / 1000)
+    assert_ne!(host.receive(100_001, 77, &segment(&[10, 0, 0, 3], 1, &HOST, 80, [5, 0], SYN, b"")) & BEGAN, 0);
 }
 
 /// Off path. The attacker's own segment to a closed port gets a RST only if the one that it forges right behind it is for a
@@ -276,11 +299,7 @@ pub fn run() {
     if let Some(which) = std::env::args().nth(2) {
         return careless(calls, &which);
     }
-    println!("64 forged SYNs, (minutes later, we can connect), no user timeout: {:?}", no_connect(calls, 0));
-    println!("the same with a user timeout of 60 s:                             {:?}", no_connect(calls, 60_000_000));
     println!("SYN-ACKs to one forged address in a day: {}", syn_acks(calls));
-    let (open, states, ms) = time_wait(calls);
-    println!("a client opens and ends {open} connections in {} ms, then all are in state {:?} and others are refused for {ms} ms", open / 10, states.iter().collect::<HashSet<_>>());
     println!("ports of the peer's connection that a stranger finds: {:?} (it is 50123)", finds_port(calls));
     println!("30 s after a connect (our state, the server's): {:?}, and with one forged SYN: {:?}", simultaneous(calls, false), simultaneous(calls, true));
     for (trip, rate) in [(50_000, 500), (50_000, 1200), (50_000, 1400), (50_000, 5000)] {

@@ -5,13 +5,15 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.net.specs.Key use hash
 from Rattle.net.specs.Lemmas.Key use hash-lt
+from Rattle.net.specs.Lemmas.Ready use trues-lt, trues-more
+from Rattle.net.specs.Ready use trues
 from Rattle.net.specs.Table use Finds, Has, Inserts, HasEmpty, IsFull, IsNew, Reached, Removes, Sound, gap, home, place, slot, start
 from Rattle.net.types use key-Key as Key, key-Seed as Seed, table-Slot as Slot, table-Table as Table
 from Rattle.net.types.table-Slot use Empty, Live
 from RattleGenerated.Prelude use false, inl, inr, true, ◌↔◌, ◌≢◌, ◌⊎◌
-from std.Bool use true≢false
+from std.Bool use Bool, true≢false
 from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
-from std.List use List
+from std.List use List, [], ◌∷◌
 from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -639,3 +641,66 @@ mod _ (t : Table) (from : ℕ) (slots : List Slot) (hole at i : ℕ) (sound : So
         where
           there : (j : ℕ) → place (length (set slots hole Empty)) (start (with_slots t (set slots hole Empty)) k) j ≡ place (length slots) (start t k) j
           there j = ap (λ n. place n (home n (hash t.seed k)) j) same_size ∙ ap (λ n. place (length slots) (home n (hash t.seed k)) j) closing.size
+
+-- ---- Room
+
+isnt : (b : Bool) → (b ≡ true → b ≡ false) → b ≡ false
+isnt true why = why refl
+isnt false _ = refl
+
+either : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+either a b = grind
+
+abbrev falses : ℕ → List Bool
+falses zero = []
+falses (suc n) = false ∷ falses n
+
+length-falses : (n : ℕ) → length (falses n) ≡ n
+length-falses zero = refl
+length-falses (suc n) = ap suc (length-falses n)
+
+no-trues : (n i : ℕ) → get_or (falses n) i false ≡ false
+no-trues zero i = refl
+no-trues (suc n) zero = refl
+no-trues (suc n) (suc i) = no-trues n i
+
+-- If a table has more slots than there are values, each value is there at most once, and one isn't there, then it has room.
+mod _ (t : Table) (count : ℕ) (sound : Sound t) (more : count < length t.slots)
+    (inside : (k : Key) (v : ℕ) → Has t k v → v < count) (one : (k l : Key) (v : ℕ) → Has t k v → Has t l v → k ≡ l)
+    (absent : ℕ) (within : absent < count) (nobody : (k : Key) → ¬ Has t k absent) (full : IsFull t) where
+  -- The values in the first `n` slots, of which one may be empty.
+  record Marked (n : ℕ) : Type 0 where
+    pub marks : List Bool
+    pub size : length marks ≡ count
+    pub all : (n ≤ trues marks) ⊎ ((full.last < n) × (n ≤ trues marks + 1))
+    pub from : (v : ℕ) → get_or marks v false ≡ true → (p : ℕ) × (p < n) × (k : Key) × (slot t.slots p ≡ Live k v)
+
+  marked : (n : ℕ) → n ≤ length t.slots → Marked n
+  marked zero le = record { marks = falses count; size = length-falses count; all = inl omega
+    ; from = λ v is. absurd (true≢false (sym is ∙ no-trues count v)) }
+  marked (suc n) le = let m = marked n (omega le) in elim (either n full.last) [
+      | inl is ↦ record { marks = m.marks; size = m.size
+          ; all = elim m.all [ inl all ↦ inr (omega is, omega all) | inr (lt, _) ↦ absurd (omega (lt, is)) ]
+          ; from = λ v on. let (p, lt, k, at) = m.from v on in (p, omega lt, k, at) }
+      | inr ne ↦
+        let (k, v, at) = full.others n (omega le) ne in
+        let v_in : v < count = inside k v (record { at = n; inside = omega le; live = at }) in
+        let off : get_or m.marks v false ≡ false = isnt (get_or m.marks v false) λ on.
+            let (p, lt, l, there) = m.from v on in
+            let same_key = one k l v (record { at = n; inside = omega le; live = at }) (record { at = p; inside = omega (lt, le); live = there }) in
+            absurd (omega (lt, sound.unique n p k v v (omega le) (omega (lt, le)) at (there ∙ ap (λ k. Live k v) (sym same_key)))) in
+        record { marks = set m.marks v true; size = length-set m.marks v true ∙ m.size
+          ; all = let up = trues-more m.marks v (rw m.size v_in) off in elim m.all [ inl all ↦ inl (omega (all, up)) | inr (lt, all) ↦ inr (omega lt, omega (all, up)) ]
+          ; from = λ w on. elim (either w v) [
+              | inl is ↦ (n, omega, k, rw is at)
+              | inr ne ↦ let (p, lt, l, there) = m.from w (sym (get_or-set-ne m.marks v w true false (λ same. ne (sym same))) ∙ on) in (p, omega lt, l, there)
+            ] }
+    ]
+
+  pub has-room : ⊥
+  has-room =
+    let m = marked (length t.slots) omega in
+    let off : get_or m.marks absent false ≡ false = isnt (get_or m.marks absent false) λ on.
+        let (p, lt, k, at) = m.from absent on in absurd (nobody k (record { at = p; inside = lt; live = at })) in
+    let few = trues-lt m.marks absent (rw m.size within) off in
+    elim m.all [ inl all ↦ omega (all, few, m.size, more) | inr (_, all) ↦ omega (all, few, m.size, more) ]

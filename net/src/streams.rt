@@ -78,7 +78,7 @@ pub enum Event {
     Began(usize),
     /// Nobody waits for it. A RST goes out if one is due.
     Unowned,
-    /// Every connection is in use, and none is half-open.
+    /// Every connection is in use, and none gives way.
     Full,
     Broken,
 }
@@ -98,12 +98,12 @@ pub enum ConnectError {
     NoPort,
     /// There is such a connection already.
     InUse,
-    /// Every connection is in use.
+    /// Every connection is in use, and none gives way.
     NoRoom,
 }
 
 impl Streams {
-    /// `known` and `listening` have to be empty.
+    /// `known` and `listening` have to be empty, and `known` has to have more slots than there are connections.
     pub fn new(
         mtu: usize, config4: Config, config6: Config, connections: Vec<Connection>, listeners: Vec<Listener>, known: Table,
         listening: Table, ready: Ready, over: Ready,
@@ -114,6 +114,7 @@ impl Streams {
         requires few { length listeners ≤ 1073741824 }
         requires listeners { (i : ℕ) → i < length listeners → spec.listener_at listeners i ≡ owners_spec.unbound }
         requires known { table_spec.Sound known × ((key : _) (value : ℕ) → ¬ table_spec.Has known key value) }
+        requires room { length connections < length known.slots }
         requires listening { table_spec.Sound listening × ((key : _) (value : ℕ) → ¬ table_spec.Has listening key value) }
         requires ready { ready_spec.Sound (length connections) ready × ready_spec.Sound (length connections) over }
         ensures sound { spec.Sound result }
@@ -168,44 +169,39 @@ impl Streams {
 
     // ---- New connections
 
-    /// A connection that nobody uses.
-    fn free(&self) -> Option<usize>
+    /// The place for a new connection. If all are taken, it is that of the one that has been longest in TIME-WAIT and that
+    /// the application has let go of, or else of the half-open one that began first. The contract says why.
+    fn place(&self) -> Option<usize>
         requires { spec.Sound self.now }
-        ensures some { (i : ℕ) → result ≡ Some i → (c : _) × (spec.conn self.now i ≡ Some c) × (c.is_used ≡ false) }
-        ensures full { result ≡ None → spec.IsCrowded self.now }
+        ensures some { (i : ℕ) → result ≡ Some i → (c : _) × spec.IsPlace self.now i c }
+        ensures full { result ≡ None → spec.NoPlace self.now }
     {
-        for i in 0..self.connections.len() {
-            if !self.connections[i].is_used {
-                return Some(i);
-            }
-        }
-        None
-    }
-
-    /// The half-open connection that began first. SYNs without an end can come from anywhere. If they took all places,
-    /// nobody else could connect, and so the newest take those of the oldest (RFC 4987, 3.4).
-    fn oldest(&self) -> Option<usize>
-        requires { spec.Sound self.now }
-        ensures some { (i : ℕ) → result ≡ Some i → spec.IsOldest self.now i }
-        ensures full { result ≡ None → (j : ℕ) (c : _) → spec.conn self.now j ≡ Some c → ¬ connection_spec.IsHalfOpen c }
-    {
-        let mut oldest: Option<usize> = None;
-        let mut first = 0;
+        let mut spent: Option<usize> = None;
+        let mut until = 0;
+        let mut open: Option<usize> = None;
+        let mut began = 0;
         for i in 0..self.connections.len() {
             let it = &self.connections[i];
-            if it.is_new && it.is_known && (oldest.is_none() || it.began_at < first) {
-                oldest = Some(i);
-                first = it.began_at;
+            if !it.is_used {
+                return Some(i);
+            }
+            if it.is_new && it.is_known && (open.is_none() || it.began_at < began) {
+                open = Some(i);
+                began = it.began_at;
+            }
+            if it.is_spent() && (spent.is_none() || it.end.timer.at < until) {
+                spent = Some(i);
+                until = it.end.timer.at;
             }
         }
-        oldest
+        if spent.is_some() { spent } else { open }
     }
 
-    /// Forgets a half-open connection.
+    /// Forgets a connection that gives way.
     #[inline(never)]
     fn evict(&mut self, i: usize)
         requires sound { spec.Sound self.old }
-        requires open { (c : _) × (spec.conn self.old i ≡ Some c) × connection_spec.IsHalfOpen c }
+        requires open { (c : _) × (spec.conn self.old i ≡ Some c) × (c.is_known ≡ true) }
         ensures sound { spec.Sound self.new }
         ensures evicts { spec.Evicts self.old self.new i }
     {
@@ -217,24 +213,21 @@ impl Streams {
         self.last_owner = None;
     }
 
-    /// Puts a new connection in a free place, unless the table is full.
+    /// Puts a new connection in a free place. The table has room for it.
     fn begin(
         &mut self, now: u64, i: usize, key: &Key, end: Endpoint, addresses: &Addresses, port: u16, remote_port: u16,
         is_new: bool,
-    ) -> bool
+    )
         requires sound { spec.Sound self.old }
         requires free { (c : _) × (spec.conn self.old i ≡ Some c) × (c.is_used ≡ false) × connection_spec.StartsWell (spec.config_for self.old addresses.now) c end }
         requires key { key.now ≡ key_spec.exact_key (connection_spec.swapped addresses.now) remote_port port }
         requires pair { connection_spec.ArePair addresses.now }
         requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
         ensures sound { spec.Sound self.new }
-        ensures begun { result ≡ true → spec.Begun self.old self.new i addresses.now port remote_port is_new now (λ _ e. e ≡ end) }
-        ensures full { result ≡ false → (self.new ≡ self.old) × table_spec.IsFull self.old.known }
-        ensures turn { result ≡ true → spec.HasTurn self.old self.new i }
+        ensures begun { spec.Begun self.old self.new i addresses.now port remote_port is_new now (λ _ e. e ≡ end) }
+        ensures turn { spec.HasTurn self.old self.new i }
     {
-        if !self.known.insert(key, i as u32) {
-            return false;
-        }
+        self.known.insert(key, i as u32);
         let it = &mut self.connections[i];
         it.end = end;
         it.is_used = true;
@@ -249,7 +242,26 @@ impl Streams {
         it.remote_port = remote_port;
         self.last_owner = None;
         self.ready.push(i as u32);
-        true
+    }
+
+    /// The same in a `place`, whose connection gives way.
+    fn join(
+        &mut self, now: u64, i: usize, key: &Key, end: Endpoint, addresses: &Addresses, port: u16, remote_port: u16,
+        is_new: bool,
+    )
+        requires sound { spec.Sound self.old }
+        requires place { (c : _) × spec.IsPlace self.old i c × connection_spec.StartsWell (spec.config_for self.old addresses.now) c end }
+        requires key { key.now ≡ key_spec.exact_key (connection_spec.swapped addresses.now) remote_port port }
+        requires pair { connection_spec.ArePair addresses.now }
+        requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
+        ensures sound { spec.Sound self.new }
+        ensures joins { spec.Joins self.old self.new now i addresses.now port remote_port is_new (λ _ e. e ≡ end) }
+        ensures turn { spec.HasTurn self.old self.new i }
+    {
+        if self.connections[i].is_used {
+            self.evict(i);
+        }
+        self.begin(now, i, key, end, addresses, port, remote_port, is_new)
     }
 
     /// Opens a connection. `addresses` are ours and the peer's. `random` should be hard to guess (RFC 6528).
@@ -271,13 +283,14 @@ impl Streams {
         if self.known.find(&key).is_some() {
             return Err(ConnectError::InUse);
         }
-        let Some(i) = self.free() else {
+        let Some(i) = self.place() else {
             return Err(ConnectError::NoRoom);
         };
         let config = family(&self.config4, &self.config6, addresses);
         let size = self.connections[i].incoming.len();
         let end = Endpoint::connect(config, now, size, (random % 4294967296) as u32, (random / 4294967296) as u32);
-        if self.begin(now, i, &key, end, addresses, port, remote_port, false) { Ok(i) } else { Err(ConnectError::NoRoom) }
+        self.join(now, i, &key, end, addresses, port, remote_port, false);
+        Ok(i)
     }
 
     /// A port of ours that has no connection to the peer's yet, by RFC 6056, 3.3.1. `random` should be hard to guess.
@@ -398,8 +411,7 @@ impl Streams {
             self.refuse(addresses, header, endpoint::refusal(state::refuse(header, len)));
             return Event::Unowned;
         }
-        let found = self.free();
-        let Some(i) = (if found.is_some() { found } else { self.oldest() }) else {
+        let Some(i) = self.place() else {
             return Event::Full;
         };
         let config = family(&self.config4, &self.config6, addresses);
@@ -410,14 +422,8 @@ impl Streams {
                 Event::Unowned
             }
             Ok(end) => {
-                if self.connections[i].is_used {
-                    self.evict(i);
-                }
-                if self.begin(now, i, key, end, &swapped(addresses), header.destination_port, header.source_port, true) {
-                    Event::Began(i)
-                } else {
-                    Event::Full
-                }
+                self.join(now, i, key, end, &swapped(addresses), header.destination_port, header.source_port, true);
+                Event::Began(i)
             }
         }
     }

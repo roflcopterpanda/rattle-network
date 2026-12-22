@@ -3,17 +3,18 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
-from Rattle.net.specs.Connection use IsHalfOpen, SameButFree
+from Rattle.net.specs.Connection use IsHalfOpen, IsSpent, SameButFree
 from Rattle.net.specs.Connection use ArePair, Goes, IsNamed, Packs, Quiets, SameOwner, StartsWell, family, forgotten, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Key use destination, exact_key, source
 from Rattle.net.specs.Lemmas.Ready use trues-le
+from Rattle.net.specs.Lemmas.Table use has-room
 from Rattle.net.specs.Owners use Keeps, Owns
 from Rattle.net.specs.Ready use Pops, Pushes, Waits
 from Rattle.net.specs.Ready use at as at_ready
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
 from Rattle.net.specs.Streams use
-    Arrived, Asked, Asks, Begun, Changed, Evicts, IsPlace, IsQuiet, NoPlace, SendsRefusal, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
+    Arrived, Asked, Asks, Begun, Changed, Evicts, GivesWay, IsFirst, Joins, NoneIs, IsPlace, began, waits_until, IsQuiet, NoPlace, SendsRefusal, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
     StaysOrQuiets, Transmits, Unknown, Wakes, binding_of, config_for, config_of, conn, iss_of, key_of, listener_at, listeners_of,
     no_listener, refused, refusing, reply_to
 from Rattle.net.specs.Table use Finds, Has, Inserts, IsFull, Removes
@@ -109,7 +110,7 @@ Entry l key i = (c : Connection) × (get_elem? l i ≡ some c) × (c.is_known �
 
 pub knows-kept : (t : Table) (l : List Connection) (i : ℕ) (c c' : Connection) → Knows t l → get_elem? l i ≡ some c
     → c'.is_known ≡ c.is_known → key_of c' ≡ key_of c → Knows t (set l i c')
-knows-kept t l i c c' k here known key_is = record { sound = k.sound; has = λ key j. (forth key j, back key j) }
+knows-kept t l i c c' k here known key_is = record { room = rw (length-set l i c') k.room; sound = k.sound; has = λ key j. (forth key j, back key j) }
   where
     forth : (key : Key) (j : ℕ) → Has t key j → Entry (set l i c') key j
     forth key j has =
@@ -136,7 +137,7 @@ no-both b is isnt = grind_qf only (is, isnt)
 pub knows-begun : (t t' : Table) (l : List Connection) (i : ℕ) (c c' : Connection) → Knows t l → get_elem? l i ≡ some c
     → c.is_known ≡ false → c'.is_known ≡ true → Inserts t t' (key_of c') i true → Knows t' (set l i c')
 knows-begun t t' l i c c' k here unknown known inserts =
-  record { sound = (inserts.done refl).0; has = λ key j. (forth key j, back key j) }
+  record { room = rw (length-set l i c', (inserts.done refl).1) k.room; sound = (inserts.done refl).0; has = λ key j. (forth key j, back key j) }
   where
     has : (key : Key) (v : ℕ) → Has t' key v ↔ (Has t key v ⊎ ((key ≡ key_of c') × (v ≡ i)))
     has = (inserts.done refl).2
@@ -160,7 +161,7 @@ knows-begun t t' l i c c' k here unknown known inserts =
 pub knows-gone : (t t' : Table) (l : List Connection) (i : ℕ) (c c' : Connection) → Knows t l → get_elem? l i ≡ some c
     → c.is_known ≡ true → c'.is_known ≡ false → Removes t t' (key_of c) → Knows t' (set l i c')
 knows-gone t t' l i c c' k here known unknown removes =
-  record { sound = removes.sound; has = λ key j. (forth key j, back key j) }
+  record { room = rw (length-set l i c', removes.size) k.room; sound = removes.sound; has = λ key j. (forth key j, back key j) }
   where
     forth : (key : Key) (j : ℕ) → Has t' key j → Entry (set l i c') key j
     forth key j there =
@@ -178,6 +179,20 @@ knows-gone t t' l i c c' k here known unknown removes =
             (removes.has key j).1 (old, λ same. ne (one-owner t k.sound (key_of c) j i
               (subst (λ key. Has t key j) same old) ((k.has (key_of c) i).1 (c, here, known, refl))))
       ]
+
+pub surely : (b : Bool) → (b ≡ false → ⊥) → b ≡ true
+surely true why = refl
+surely false why = absurd (why refl)
+
+-- A free place is all that a new connection needs.
+pub table-has-room : (s : Streams) (i : ℕ) (c : Connection) → Sound s → conn s i ≡ some c → c.is_used ≡ false → ¬ IsFull s.known
+table-has-room s i c sound here free = has-room s.known (length s.connections) sound.knows.sound sound.knows.room
+  (λ k v has. let (d, at, _, _) = (sound.knows.has k v).0 has in inside s.connections v d at)
+  (λ k l v has more. let (d, at, _, is) = (sound.knows.has k v).0 has in let (e, at', _, is') = (sound.knows.has l v).0 more in
+    is ∙ ap key_of (one-item (conn s v) d e at at') ∙ sym is')
+  i (inside s.connections i c here)
+  (λ k has. let (d, at, live, _) = (sound.knows.has k i).0 has in
+    no-both c.is_used ((sound.each i c here).known (ap (λ c. c.is_known) (one-item (conn s i) c d here at) ∙ live)) free)
 
 -- ---- Whose a segment is
 
@@ -772,24 +787,34 @@ listens old mid a p o same l = subst (λ ls. Owns (length ls) (listener_at ls) (
 conn-was : (old mid : Streams) (j : ℕ) (c : Connection) → mid.connections ≡ old.connections → conn old j ≡ some c → conn mid j ≡ some c
 conn-was old mid j c same at = ap (λ l. get_elem? l j) same ∙ at
 
+first-was : {P : Connection → Type 0} {time : Connection → ℕ} (old mid : Streams) (i : ℕ) → mid.connections ≡ old.connections
+    → IsFirst P time mid i → IsFirst P time old i
+first-was old mid i same o = record
+  { it = o.it
+  ; here = ap (λ l. get_elem? l i) (sym same) ∙ o.here
+  ; is = o.is
+  ; first = λ j d at. o.first j d (conn-was old mid j d same at)
+  }
+
+none-was : {P : Connection → Type 0} (old mid : Streams) → mid.connections ≡ old.connections → NoneIs P mid → NoneIs P old
+none-was old mid same nobody_is = λ j d at. nobody_is j d (conn-was old mid j d same at)
+
 place-was : (old mid : Streams) (i : ℕ) (c : Connection) → SameButLast old mid → IsPlace mid i c → IsPlace old i c
 place-was old mid i c same is = record
   { here = ap (λ l. get_elem? l i) (sym same.connections) ∙ is.here
   ; free = elim is.free [
       | inl free ↦ inl free
-      | inr (crowded, o) ↦ inr ((λ j d at. crowded j d (conn-was old mid j d same.connections at)), record
-          { it = o.it
-          ; here = ap (λ l. get_elem? l i) (sym same.connections) ∙ o.here
-          ; open_ = o.open_
-          ; first = λ j d at. o.first j d (conn-was old mid j d same.connections at)
-          })
+      | inr (crowded, gives) ↦ inr ((λ j d at. crowded j d (conn-was old mid j d same.connections at)), elim gives [
+            | inl spent ↦ inl (first-was old mid i same.connections spent)
+            | inr (none_spent, open_) ↦ inr (none-was old mid same.connections none_spent, first-was old mid i same.connections open_)
+          ])
     ]
   }
 
-no-place-was : (old mid : Streams) → SameButLast old mid → NoPlace mid ⊎ IsFull mid.known → NoPlace old ⊎ IsFull old.known
-no-place-was old mid same (inl (crowded, none_open)) = inl
-  ((λ j d at. crowded j d (conn-was old mid j d same.connections at)), λ j d at. none_open j d (conn-was old mid j d same.connections at))
-no-place-was old mid same (inr full) = inr (rw (sym same.known) full)
+no-place-was : (old mid : Streams) → SameButLast old mid → NoPlace mid → NoPlace old
+no-place-was old mid same (crowded, none_spent, none_open) =
+  ((λ j d at. crowded j d (conn-was old mid j d same.connections at)), none-was old mid same.connections none_spent,
+    none-was old mid same.connections none_open)
 
 others-since : (old mid new : Streams) (i : ℕ) → mid.connections ≡ old.connections → SameSetup old mid → Others i mid new → Others i old new
 others-since old mid new i connections setup others = record
@@ -821,7 +846,6 @@ evicts-since old mid new i same e = record
   ; ready = e.ready ∙ same.ready.0
   ; refusal = e.refusal ∙ same.refusal.0
   ; fewer = λ key v has. rw (sym same.known) (e.fewer key v has)
-  ; room = e.room
   }
 
 pub unknown-is : (old mid new : Streams) (now random : ℕ) (a : Addresses) (h : Header) (bytes : List ℕ) (len : ℕ) (e : Event)
@@ -923,7 +947,6 @@ evicted s s' i c c' sound x known is removes listening ready wake refusal over l
       ; ready = ready
       ; refusal = refusal
       ; fewer = λ key v has. ((removes.has key v).0 has).0
-      ; room = removes.room i (has-known s i c sound x.here known)
       })
   where
     was : Connection-is-sound (config_of s c) c
@@ -1010,32 +1033,53 @@ turned now s mid new out (some len) quiet nothing sends =
     setup-kept : (s s' : Streams) → SameSetup s s' → SameSetup s (record s' { refusal = none; was_refusal = true })
     setup-kept s s' same = record { mtu = same.mtu; configs = same.configs; listeners = same.listeners; count = same.count }
 
--- The oldest half-open one so far.
-abbrev pub IsOldestOf : (s : Streams) (n first : ℕ) → Option ℕ → Type 0
-IsOldestOf s n first none = (j : ℕ) (c : Connection) → conn s j ≡ some c → j < n → ¬ IsHalfOpen c
-IsOldestOf s n first (some i) = (it : Connection) × (conn s i ≡ some it) × IsHalfOpen it × (first ≡ it.began_at)
-    × ((j : ℕ) (c : Connection) → conn s j ≡ some c → j < n → IsHalfOpen c → first ≤ c.began_at)
+-- A place that is free or given up, for any kind of new connection.
+pub joins-by : (old new : Streams) (i : ℕ) (a : Addresses) (p rp : ℕ) (is_new : Bool) (at : ℕ) (end : Endpoint) (Starts : ℕ → Endpoint → Type 0)
+    → Joins old new at i a p rp is_new (λ _ e. e ≡ end) → ((c : Connection) → conn old i ≡ some c → Starts (length c.incoming) end)
+    → Joins old new at i a p rp is_new Starts
+joins-by old new i a p rp is_new at end Starts (c, is, inl b) starts =
+  (c, is, inl (begun-by old new i a p rp is_new at end c Starts is.here b (starts c is.here)))
+joins-by old new i a p rp is_new at end Starts (c, is, inr (mid, e, b)) starts =
+  (c, is, inr (mid, e, begun-by mid new i a p rp is_new at end (record e.was { is_used = false; is_known = false }) Starts e.now b (starts e.was e.here)))
 
-pub oldest-now : (s : Streams) (n first : ℕ) (o : Option ℕ) (c : Connection) → conn s n ≡ some c → IsHalfOpen c → IsOldestOf s n first o
-    → (o ≡ none) ⊎ (c.began_at < first) → IsOldestOf s (n + 1) c.began_at (some n)
-oldest-now s n first o c here half was why = (c, here, half, refl, λ j d at lt is_half. elim (same_or_not j n) [
-    | inl is ↦ rw (one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here) omega
-    | inr ne ↦ before o was why j d at (omega (lt, ne)) is_half
-  ])
-  where
-    before : (o : Option ℕ) → IsOldestOf s n first o → (o ≡ none) ⊎ (c.began_at < first)
-        → (j : ℕ) (d : Connection) → conn s j ≡ some d → j < n → IsHalfOpen d → c.began_at ≤ d.began_at
-    before none was why j d at lt is_half = absurd (was j d at lt is_half)
-    before (some i) was (inl isnt) j d at lt is_half = absurd (grind_qf only (isnt))
-    before (some i) (_, _, _, _, all) (inr less) j d at lt is_half = omega (less, all j d at lt is_half)
+-- The first so far of those that are `P`.
+abbrev pub IsFirstOf : (P : Connection → Type 0) (time : Connection → ℕ) (s : Streams) (n first : ℕ) → Option ℕ → Type 0
+IsFirstOf P time s n first none = (j : ℕ) (c : Connection) → conn s j ≡ some c → j < n → ¬ P c
+IsFirstOf P time s n first (some i) = (it : Connection) × (conn s i ≡ some it) × P it × (first ≡ time it)
+    × ((j : ℕ) (c : Connection) → conn s j ≡ some c → j < n → P c → first ≤ time c)
 
-pub oldest-still : (s : Streams) (n first : ℕ) (o : Option ℕ) (c : Connection) → conn s n ≡ some c
-    → (IsHalfOpen c → (o ≢ none) × (first ≤ c.began_at)) → IsOldestOf s n first o → IsOldestOf s (n + 1) first o
-oldest-still s n first none c here later was = λ j d at lt half. elim (same_or_not j n) [
-    | inl is ↦ (later (subst IsHalfOpen (one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here) half)).0 refl
-    | inr ne ↦ was j d at (omega (lt, ne)) half
-  ]
-oldest-still s n first (some i) c here later (it, there, open_, first_is, all) = (it, there, open_, first_is, λ j d at lt half. elim (same_or_not j n) [
-    | inl is ↦ let same = one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here in rw same (later (subst IsHalfOpen same half)).1
-    | inr ne ↦ all j d at (omega (lt, ne)) half
-  ])
+mod _ (P : Connection → Type 0) (time : Connection → ℕ) (s : Streams) where
+  pub first-now : (n first : ℕ) (o : Option ℕ) (c : Connection) → conn s n ≡ some c → P c → IsFirstOf P time s n first o
+      → (o ≡ none) ⊎ (time c < first) → IsFirstOf P time s (n + 1) (time c) (some n)
+  first-now n first o c here half was why = (c, here, half, refl, λ j d at lt is_half. elim (same_or_not j n) [
+      | inl is ↦ rw (one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here) omega
+      | inr ne ↦ before o was why j d at (omega (lt, ne)) is_half
+    ])
+    where
+      before : (o : Option ℕ) → IsFirstOf P time s n first o → (o ≡ none) ⊎ (time c < first)
+          → (j : ℕ) (d : Connection) → conn s j ≡ some d → j < n → P d → time c ≤ time d
+      before none was why j d at lt is_half = absurd (was j d at lt is_half)
+      before (some i) was (inl isnt) j d at lt is_half = absurd (grind_qf only (isnt))
+      before (some i) (_, _, _, _, all) (inr less) j d at lt is_half = omega (less, all j d at lt is_half)
+
+  pub first-still : (n first : ℕ) (o : Option ℕ) (c : Connection) → conn s n ≡ some c
+      → (P c → (o ≢ none) × (first ≤ time c)) → IsFirstOf P time s n first o → IsFirstOf P time s (n + 1) first o
+  first-still n first none c here later was = λ j d at lt half. elim (same_or_not j n) [
+      | inl is ↦ (later (subst P (one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here) half)).0 refl
+      | inr ne ↦ was j d at (omega (lt, ne)) half
+    ]
+  first-still n first (some i) c here later (it, there, is_it, first_is, all) = (it, there, is_it, first_is, λ j d at lt half. elim (same_or_not j n) [
+      | inl is ↦ let same = one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here in rw same (later (subst P same half)).1
+      | inr ne ↦ all j d at (omega (lt, ne)) half
+    ])
+
+  pub first-is : (n first i : ℕ) (o : Option ℕ) → ((j : ℕ) (c : Connection) → conn s j ≡ some c → j < n) → o ≡ some i
+      → IsFirstOf P time s n first o → IsFirst P time s i
+  first-is n first i none all_in is was = absurd (grind_qf only (is))
+  first-is n first i (some k) all_in is was = let (it, there, is_it, time_is, all) = subst (IsFirstOf P time s n first) is was in
+    record { it = it; here = there; is = is_it; first = λ j c at p. rw (sym time_is) (all j c at (all_in j c at) p) }
+
+  pub first-none : (n first : ℕ) (o : Option ℕ) → ((j : ℕ) (c : Connection) → conn s j ≡ some c → j < n) → o ≡ none
+      → IsFirstOf P time s n first o → NoneIs P s
+  first-none n first none all_in is was = λ j c at. was j c at (all_in j c at)
+  first-none n first (some k) all_in is was = absurd (grind_qf only (is))
