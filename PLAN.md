@@ -383,7 +383,7 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
 - A packet that waits takes an empty slot, or if there is none, that of the oldest for its own hop, or if there is none
   either, that of the oldest of all (RFC 1122, 2.3.2.2).
 - `transmit` gives nothing only if there is nothing, or after 16 steps that sent no frame. `deadline` is 0 only if an
-  answer, an ICMP message or a released packet waits, or if `net`'s own is 0.
+  answer, an ICMP message or a released packet waits, or a datagram, a RST or a connection that is in line to be asked.
 - If packets wait whose next hops are known, `transmit` sends the oldest of these, and never one that waited for 4 seconds.
 - All that `net` proves about UDP and TCP holds, as its own calls and invariants are used and not changed.
 
@@ -394,7 +394,6 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
 - Which of several slots is taken where more than one would be right: of the neighbors with the lowest rank, of the free
   slots, of the empty ones, of those that are due to be asked, and of packets that are equally old. It is the first.
 - That `wake` isn't too early. Then `transmit` would look for somebody to ask, find nobody and set it right.
-- That `net`'s own deadline is 0 only for a reason. Its specification allows 0 always, and `Host` and `Station` pass it on.
 - That a peer finds us, or we him, over a network that loses frames: there is no theorem over two stations and
   Ethernet, as `tcp` has over a lossy network.
 - What Linux does with the calls of `drivers/tap`: that `read` and `write` move whole frames, the clock, and `getrandom`.
@@ -427,6 +426,18 @@ With Linux over TAP (`tools/interop.sh bulk`), at MTU 1500, without offloads and
 
 There every frame costs a system call, and these take most of the time. The rounds differ by up to 1.5x, so of this
 table only the first row says something, and the round trips are mostly Linux waking up processes.
+
+**What the routes cost.** Small datagrams over IP packets, before there were routes and now, by the best of 7 runs in turns:
+
+| | before | now | smoltcp |
+|---|---|---|---|
+| IPv4, round trip, 18 bytes | 105 ns | 108 ns | 199 ns |
+| IPv4, one way, 18 bytes | 23.1 M/s | 23.4 M/s | 11.0 M/s |
+| IPv6, round trip, 18 bytes | 117 ns | 132 ns | 234 ns |
+| IPv6, one way, 18 bytes | 20.6 M/s | 17.6 M/s | 9.2 M/s |
+
+A host with one address of a version doesn't look at the routes to choose it. That made up for all but 2% with IPv4. With IPv6
+12 to 15% of the time is still lost, and we don't know yet where.
 
 **What we believe.** ARP and neighbor discovery have no protection, so the question is only when to listen.
 - We take the answer to our own question, with neighbor discovery only if it is marked as solicited. Without its
