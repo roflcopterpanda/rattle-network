@@ -1,0 +1,94 @@
+-- SPDX-License-Identifier: MIT
+
+-- The messages of IGMP and MLD. Both have ICMP's first 8 bytes, with the same checksum: a kind, a code that is a query's
+-- longest time in IGMP and else 0, the checksum, and two halves of a word.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.wire.specs.Icmp use decode as decode_front
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
+from Rattle.wire.specs.Pseudo use bytes32
+from Rattle.wire.types use icmp-Header as Header, membership-Query as Query, pseudo-Address as Address, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- "If Max Resp Code >= 128, Max Resp Code represents a floating-point value ... Max Response Time = (mant | 0x10) <<
+-- (exp + 3)", with 4 bits of mantissa and 3 of exponent. It is in tenths of a second (RFC 9776, 4.1.1).
+abbrev pub wait4 : ℕ → ℕ
+wait4 code = cond (ltb code 128) code ((code % 16 + 16) * 2 ^ (code / 16 % 8 + 3))
+
+-- "Maximum Response Delay = (mant | 0x1000) << (exp+3)" from 32768 on, with 12 bits of mantissa. It is in milliseconds
+-- (RFC 9777, 5.1.3).
+abbrev pub wait6 : ℕ → ℕ
+wait6 code = cond (ltb code 32768) code ((code % 4096 + 4096) * 2 ^ (code / 4096 % 8 + 3))
+
+abbrev pub group4 : ℕ → Option Address
+group4 number = cond (eqb number 0) none (some (V4 number))
+
+abbrev pub group6 : List ℕ → Option Address
+group6 address = cond (eqb (of_big_endian address) 0) none (some (V6 address))
+
+-- "IGMPv1 Query: length = 8 octets AND Max Resp Code field is zero. IGMPv2 Query: length = 8 octets AND Max Resp Code field
+-- is non-zero. IGMPv3 Query: length >= 12 octets. Query Messages that do not match any of the above conditions (e.g., a
+-- Query of length 10 octets) MUST be silently ignored" (RFC 9776, 7.1). An IGMPv1 query's time "MUST be interpreted as a
+-- value of 100 (10 seconds)", and for an IGMPv2 one "the exponential algorithm described in Section 4.1.1 is not used"
+-- (7.2.1). One that has fewer sources than it says is malformed, and is ignored.
+abbrev pub query4 : Header → List ℕ → Option Query
+query4 h message =
+    let group = group4 (h.first * 65536 + h.second) in
+    let sources = u16_at message 10 in
+    cond (eqb h.kind 17)
+      (cond (eqb (length message) 8)
+        (cond (eqb h.code 0)
+          (some record { version = 1; wait = 10000; group = group; sources = 0 })
+          (some record { version = 2; wait = h.code * 100; group = group; sources = 0 }))
+        (cond (leb 12 (length message) && leb (12 + 4 * sources) (length message))
+          (some record { version = 3; wait = wait4 h.code * 100; group = group; sources = sources })
+          none))
+      none
+
+-- "MLDv1 Query: length = 24 octets. MLDv2 Query: length >= 28 octets", and no other. The time of an MLDv1 query is linear
+-- (RFC 9777, 8.1 and 8.2.1).
+abbrev pub query6 : Header → List ℕ → Option Query
+query6 h message =
+    let group = group6 (take 16 (drop 8 message)) in
+    let sources = u16_at message 26 in
+    cond (eqb h.kind 130)
+      (cond (eqb (length message) 24)
+        (some record { version = 2; wait = h.first; group = group; sources = 0 })
+        (cond (leb 28 (length message) && leb (28 + 16 * sources) (length message))
+          (some record { version = 3; wait = wait6 h.first; group = group; sources = sources })
+          none))
+      none
+
+abbrev pub query : Addresses → List ℕ → Option Header → Option Query
+query _ message none = none
+query (Both4 _ _) message (some h) = query4 h message
+query (Both6 _ _) message (some h) = query6 h message
+
+abbrev pub decode : Addresses → List ℕ → Option Query
+decode a message = query a message (decode_front a message)
+
+-- ---- A query's sources
+
+abbrev pub first : Addresses → ℕ
+first (Both4 _ _) = 12
+first (Both6 _ _) = 28
+
+abbrev pub width : Addresses → ℕ
+width (Both4 _ _) = 4
+width (Both6 _ _) = 16
+
+-- ---- A record of a report: "Record Type, Aux Data Len, Number of Sources (N), Multicast Address, Source Address [i]"
+-- (RFC 9776, 4.2, and RFC 9777, 5.2)
+
+abbrev pub record4 : (kind group count : ℕ) → List ℕ
+record4 kind group count = [ kind, 0, count / 256, count % 256 ] ++ bytes32 group
+
+abbrev pub record6 : (kind : ℕ) (group : List ℕ) (count : ℕ) → List ℕ
+record6 kind group count = [ kind, 0, count / 256, count % 256 ] ++ group

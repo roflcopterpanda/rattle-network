@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT
+
+//! The IP headers around IGMP and MLD: they have the Router Alert option (RFC 2113, RFC 2711), and go one hop.
+
+use crate::checksum::checksum;
+use crate::ipv6;
+
+ghost { from native.List use length };
+ghost { use Rattle.wire.specs.Alert as spec };
+
+/// IPv4's protocol number for IGMP.
+pub const IGMP: u8 = 2;
+/// The next header that says that hop-by-hop options follow.
+pub const HOP_BY_HOP: u8 = 0;
+
+/// Whether the options of an IPv4 header, which are what follows its first 20 bytes, have a Router Alert.
+pub fn is_in4(options: &[u8]) -> bool
+    ensures { result ≡ spec.is_in4 options.now }
+{
+    let mut at = 0;
+    let mut steps = options.len();
+    while steps > 0 {
+        let rest = &options[at..];
+        if rest.len() == 0 {
+            return false;
+        }
+        let kind = rest[0];
+        if kind == 0 {
+            return false;
+        }
+        let mut size = 1;
+        if kind != 1 {
+            if rest.len() < 2 {
+                return false;
+            }
+            size = rest[1] as usize;
+            if size < 2 || size > rest.len() {
+                return false;
+            }
+            if kind == 148 {
+                return size == 4;
+            }
+        }
+        at += size;
+        steps -= 1;
+    }
+    false
+}
+
+/// Whether the options of a hop-by-hop header, which are what follows its first 2 bytes, have a Router Alert for MLD.
+pub fn is_in6(options: &[u8]) -> bool
+    ensures { result ≡ spec.is_in6 options.now }
+{
+    let mut at = 0;
+    let mut steps = options.len();
+    while steps > 0 {
+        let rest = &options[at..];
+        if rest.len() == 0 {
+            return false;
+        }
+        let kind = rest[0];
+        let mut size = 1;
+        if kind != 0 {
+            if rest.len() < 2 {
+                return false;
+            }
+            size = rest[1] as usize + 2;
+            if size > rest.len() {
+                return false;
+            }
+            if kind == 5 {
+                if size != 4 {
+                    return false;
+                }
+                if rest[2] != 0 {
+                    return false;
+                }
+                return rest[3] == 0;
+            }
+        }
+        at += size;
+        steps -= 1;
+    }
+    false
+}
+
+/// Where the ICMPv6 message begins in the payload of an IPv6 packet, if that has hop-by-hop options with a Router Alert
+/// first, and then the message.
+pub fn message6(payload: &[u8]) -> Option<usize>
+    ensures value { result ≡ spec.message6 payload.now }
+    ensures inside { (at : ℕ) → result ≡ Some at → at ≤ length payload.now }
+{
+    if payload.len() < 8 {
+        return None;
+    }
+    let size = (payload[1] as usize + 1) * 8;
+    if payload[0] != 58 || size > payload.len() {
+        return None;
+    }
+    if is_in6(&payload[2..size]) { Some(size) } else { None }
+}
+
+/// The header of an IPv4 packet with an IGMP message of `len` bytes.
+pub fn emit4(source: u32, destination: u32, len: u16) -> [u8; 24]
+    requires { 24 + len ≤ 65535 }
+    ensures { result ≡ spec.encode4 source destination len }
+{
+    let [l0, l1] = (24 + len).to_be_bytes();
+    let [s0, s1, s2, s3] = source.to_be_bytes();
+    let [d0, d1, d2, d3] = destination.to_be_bytes();
+    let mut bytes = [
+        70, 192, l0, l1, 0, 0, 64, 0, 1, IGMP, 0, 0, s0, s1, s2, s3, d0, d1, d2, d3, 148, 4, 0, 0,
+    ];
+    let [sum_high, sum_low] = checksum(&bytes).to_be_bytes();
+    bytes[10] = sum_high;
+    bytes[11] = sum_low;
+    bytes
+}
+
+/// The headers of an IPv6 packet with an MLD message of `len` bytes.
+pub fn emit6(source: &[u8; 16], destination: &[u8; 16], len: u16) -> [u8; 48]
+    requires { 8 + len ≤ 65535 }
+    ensures { result ≡ spec.encode6 source.now destination.now len }
+{
+    let header = ipv6::Header {
+        traffic_class: 0,
+        flow_label: 0,
+        payload_len: 8 + len,
+        next_header: HOP_BY_HOP,
+        hop_limit: 1,
+        source: *source,
+        destination: *destination,
+    };
+    let mut bytes = [0; 48];
+    let (head, options) = bytes.split_at_mut(40);
+    head.copy_from_slice(&ipv6::emit(&header));
+    options.copy_from_slice(&[58, 0, 5, 2, 0, 0, 1, 0]);
+    bytes
+}
