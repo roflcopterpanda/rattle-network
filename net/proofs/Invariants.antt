@@ -4,7 +4,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.net.crate.given use
-    setup-connections-given, setup-repeat-given, setup-sockets-given,
+    routes-add-given, routes-impl-Family-has-given, routes-impl-Family-hop-given, routes-impl-Family-is_net_broadcast-given,
+    routes-impl-Family-source-given, setup-connections-given, setup-repeat-given, setup-sockets-given,
     datagrams-impl-Datagrams-free_port-given, streams-impl-Streams-free_port-given, streams-impl-Streams-serve-given, streams-impl-Streams-wake_up-given,
     table-impl-Table-clear-given, table-impl-Table-find-given, table-impl-Table-insert-given, table-impl-Table-remove-given
 from Rattle.net.specs.Connection use swapped
@@ -13,11 +14,13 @@ from Rattle.net.specs.Lemmas.Lists use Tried
 from Rattle.net.specs.Lemmas.Setup use AreAll, AreFree, AreFresh
 from Rattle.net.specs.Lemmas.Streams use Served, Waking
 from Rattle.net.specs.Lemmas.Table use Clearing, Crowded, Passed
+from Rattle.net.specs.Routes use by_route, choose, directly, has, is_net_broadcast, way
 from Rattle.net.specs.Streams use Nobody
 from Rattle.net.specs.Streams use Sound as Streams-are-sound
 from Rattle.net.specs.Table use Sound
-from Prim.Native.Nat use ◌%◌
-from native.List use length
+from Prim.Native.Nat use ◌%◌, ◌-◌, ◌<◌
+from native.List use get_elem?, length
+from std.Option use none, some
 from std.Path use ◌≡◌
 
 abbrev pub table-impl-Table-find {𝓁} : table-impl-Table-find-given {𝓁, _}
@@ -53,3 +56,27 @@ setup-sockets = record { loop-sizes = λ now. AreFresh now.all × (length now.al
 
 abbrev pub setup-connections {𝓁} : setup-connections-given {𝓁, _}
 setup-connections = record { loop-sizes = λ now. AreFree now.all × (length now.all ≡ now.for-counter) }
+
+abbrev pub routes-add {𝓁} : (generics : _) → routes-add-given {𝓁, _} generics
+routes-add generics = record {
+  loop-i = λ now. (now.slots.old ≡ now.args.slots.old)
+      × ((j : _) → j < now.i → ¬ (get_elem? now.slots.old j ≡ some none));
+  loop-i-measure = λ now. length now.slots - now.i;
+}
+
+abbrev pub routes-impl-Family-has {𝓁} : routes-impl-Family-has-given {𝓁, _}
+routes-impl-Family-has = record { loop-slot = λ now. has now.slot-iterator now.address ≡ has now.self.now.own now.address }
+
+abbrev pub routes-impl-Family-is_net_broadcast {𝓁} : routes-impl-Family-is_net_broadcast-given {𝓁, _}
+routes-impl-Family-is_net_broadcast = record {
+  loop-slot = λ now. is_net_broadcast now.slot-iterator now.to ≡ is_net_broadcast now.self.now.own now.to }
+
+abbrev pub routes-impl-Family-hop {𝓁} : routes-impl-Family-hop-given {𝓁, _}
+routes-impl-Family-hop = record {
+  loop-slot = λ now. directly now.slot-iterator now.to now.best ≡ directly now.self.now.own now.to none;
+  loop-slot-2 = λ now. by_route now.slot-iterator now.to now.best ≡ way now.self.now now.to;
+}
+
+abbrev pub routes-impl-Family-source {𝓁} : routes-impl-Family-source-given {𝓁, _}
+routes-impl-Family-source = record {
+  loop-slot = λ now. choose now.slot-iterator now.near now.to now.best ≡ choose now.self.now.own now.near now.to none }

@@ -4,18 +4,20 @@
 //!
 //! The caller gives it the packets that arrive, the time and random numbers, and asks it for the packets to send.
 //!
-//! `receive` takes only what is for one of our two addresses, so no broadcast or multicast yet. What it returns says
-//! what else there is to do: `Other` has another protocol, such as ICMP, and `Udp(Unowned)` wants a "port unreachable".
-//! Ethernet, ARP, neighbor discovery and routes belong between this and the caller.
+//! `receive` takes only what is for one of our addresses, and datagrams for an IPv4 broadcast address. What it returns
+//! says what else there is to do: `Other` has another protocol, such as ICMP, and `Udp(Unowned)` wants a "port
+//! unreachable". The `link` crate does that, and has Ethernet, ARP and neighbor discovery.
 
 use crate::datagrams::{Arrival, Datagrams, SendError};
 use crate::packet;
+use crate::routes::Routes;
 use crate::streams::{ConnectError, Event, Streams};
 use wire::pseudo::{Address, Addresses};
 
 ghost { from native.List use length };
 ghost { use Rattle.net.specs.Datagrams as datagrams_spec };
 ghost { use Rattle.net.specs.Interface as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
 ghost { use Rattle.net.specs.Streams as streams_spec };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
 
@@ -23,8 +25,7 @@ ghost { use Rattle.tcp.specs.Timer as timer_spec };
 pub struct Interface {
     /// The longest packet, up to 65535 bytes.
     pub mtu: usize,
-    pub own4: Option<u32>,
-    pub own6: Option<[u8; 16]>,
+    pub routes: Routes,
     pub datagrams: Datagrams,
     pub streams: Streams,
     pub is_udp_next: bool,
@@ -44,29 +45,33 @@ pub enum Received {
 
 impl Interface {
     /// Both have to have been made for the same `mtu`.
-    pub fn new(mtu: usize, own4: Option<u32>, own6: Option<[u8; 16]>, datagrams: Datagrams, streams: Streams) -> Interface
+    pub fn new(mtu: usize, routes: Routes, datagrams: Datagrams, streams: Streams) -> Interface
         requires datagrams { datagrams_spec.Sound datagrams × (datagrams.mtu ≡ mtu) }
         requires streams { streams_spec.Sound streams × (streams.mtu ≡ mtu) }
+        requires routes { routes_spec.Sound routes }
         ensures sound { spec.Sound result }
         ensures parts { (result.datagrams ≡ datagrams) × (result.streams ≡ streams) }
-        ensures own { (result.own4 ≡ own4) × (result.own6 ≡ own6) × (result.mtu ≡ mtu) }
+        ensures own { (result.routes ≡ routes) × (result.mtu ≡ mtu) }
     {
-        Interface { mtu, own4, own6, datagrams, streams, is_udp_next: false }
+        Interface { mtu, routes, datagrams, streams, is_udp_next: false }
     }
 
     #[inline(always)]
-    fn is_ours(&self, addresses: &Addresses) -> bool
+    pub fn is_ours(&self, addresses: &Addresses) -> bool
         ensures { result ≡ true ↔ spec.IsOurs self.now addresses.now }
     {
         match addresses {
-            Addresses::V4(_, destination) => match self.own4 {
-                Some(own) => own == *destination,
-                None => false,
-            },
-            Addresses::V6(_, destination) => match self.own6 {
-                Some(own) => u128::from_be_bytes(own) == u128::from_be_bytes(*destination),
-                None => false,
-            },
+            Addresses::V4(_, destination) => self.routes.four.has(*destination as u128),
+            Addresses::V6(_, destination) => self.routes.six.has(u128::from_be_bytes(*destination)),
+        }
+    }
+
+    pub fn is_broadcast(&self, addresses: &Addresses) -> bool
+        ensures { result ≡ true ↔ spec.IsBroadcast self.now addresses.now }
+    {
+        match addresses {
+            Addresses::V4(_, destination) => self.routes.is_broadcast(&Address::V4(*destination)),
+            Addresses::V6(_, _) => false,
         }
     }
 
@@ -82,7 +87,7 @@ impl Interface {
         let Some(it) = packet::open(bytes) else {
             return Received::Broken;
         };
-        if !self.is_ours(&it.addresses) {
+        if !self.is_ours(&it.addresses) && !(it.protocol == packet::UDP && self.is_broadcast(&it.addresses)) {
             return Received::Foreign;
         }
         let payload = &bytes[it.start..it.end];
@@ -130,31 +135,15 @@ impl Interface {
 
     // ---- For the application, which uses `datagrams` and `streams` for all that needs no address of ours
 
-    #[inline(always)]
-    fn addresses_to(&self, to: &Address) -> Option<Addresses>
-        ensures { result ≡ spec.addresses_to self.now to.now }
-    {
-        match to {
-            Address::V4(peer) => {
-                let own = self.own4?;
-                if *peer == 0 { None } else { Some(Addresses::V4(own, *peer)) }
-            }
-            Address::V6(peer) => {
-                let own = self.own6?;
-                if u128::from_be_bytes(*peer) == 0 { None } else { Some(Addresses::V6(own, *peer)) }
-            }
-        }
-    }
-
     /// Queues a datagram from a UDP socket.
     #[inline(always)]
     pub fn send(&mut self, socket: usize, to: &Address, port: u16, payload: &[u8]) -> Result<(), SendError>
         requires sound { spec.Sound self.old }
         requires inside { socket < length self.old.datagrams.sockets }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Sent self.old self.new socket (spec.addresses_to self.old to.now) port payload.now result }
+        ensures done { spec.Sent self.old self.new socket (routes_spec.addresses_to self.old.routes to.now) port payload.now result }
     {
-        let Some(addresses) = self.addresses_to(to) else {
+        let Some(addresses) = self.routes.addresses_to(to) else {
             return Err(SendError::NoAddress);
         };
         self.datagrams.send(socket, &addresses, port, payload)
@@ -167,11 +156,11 @@ impl Interface {
         requires inside { socket < length self.old.datagrams.sockets }
         ensures sound { spec.Sound self.new }
         ensures done {
-            spec.SentWith self.old self.new socket (spec.addresses_to self.old to.now) port len (datagrams_spec.map_ok (λ r. r.new) result)
+            spec.SentWith self.old self.new socket (routes_spec.addresses_to self.old.routes to.now) port len (datagrams_spec.map_ok (λ r. r.new) result)
         }
         ensures len { (r : _) → result ≡ Ok r → length r.old ≡ len }
     {
-        let Some(addresses) = self.addresses_to(to) else {
+        let Some(addresses) = self.routes.addresses_to(to) else {
             return Err(SendError::NoAddress);
         };
         self.datagrams.send_with(socket, &addresses, port, len)
@@ -182,10 +171,10 @@ impl Interface {
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Opens self.old self.new (spec.addresses_to self.old to.now) port remote_port (streams_spec.iss_of random) result }
+        ensures done { spec.Opens self.old self.new (routes_spec.addresses_to self.old.routes to.now) port remote_port (streams_spec.iss_of random) result }
         ensures turn { (i : ℕ) → result ≡ Ok i → streams_spec.HasTurn self.old.streams self.new.streams i }
     {
-        let Some(addresses) = self.addresses_to(to) else {
+        let Some(addresses) = self.routes.addresses_to(to) else {
             return Err(ConnectError::NoAddress);
         };
         self.streams.connect(now, &addresses, port, remote_port, random)

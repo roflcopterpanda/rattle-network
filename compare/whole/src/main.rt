@@ -10,6 +10,7 @@
 
 use net::interface::Interface;
 use net::key::Seed;
+use net::routes::Routes;
 use net::setup::{Sizes, interface};
 use std::hint::black_box;
 use std::time::Instant;
@@ -129,12 +130,14 @@ fn host(case: &Case, is_server: bool, sockets: usize, connections: usize) -> Int
 {
     let config4 = config((case.mtu - 40) as u16);
     let config6 = config((case.mtu - 60) as u16);
-    let (own4, own6) = match own(case.is_v6, is_server) {
-        Address::V4(own) => (Some(own), None),
-        Address::V6(own) => (None, Some(own)),
-    };
+    let mut routes = Routes::new(1, 0);
+    if case.is_v6 {
+        routes.add_own(&own(true, is_server), 64);
+    } else {
+        routes.add_own(&own(false, is_server), 24);
+    }
     let sizes = Sizes { sockets, datagrams: 256, datagram_bytes: case.buffer, connections, stream_bytes: case.buffer, listeners: 1 };
-    interface(case.mtu, own4, own6, config4, config6, [seed(1), seed(2), seed(3)], &sizes)
+    interface(case.mtu, routes, config4, config6, [seed(1), seed(2), seed(3)], &sizes)
 }
 
 impl World {
@@ -238,7 +241,8 @@ fn send(it: &mut Interface, i: usize, is_server: bool, text: &[u8]) -> bool
     requires { spec.Sound it.old }
     ensures { spec.Sound it.new }
 {
-    let to = own(it.own6.is_some(), !is_server);
+    let is_v6 = if let Some(Some(_)) = it.routes.six.own.first() { true } else { false };
+    let to = own(is_v6, !is_server);
     i < it.datagrams.sockets.len() && it.send(i, &to, 1000 + (i % 60000) as u16, text).is_ok()
 }
 

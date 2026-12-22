@@ -39,13 +39,11 @@ unsafe fn address(start: *const u8, len: usize) -> Address {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_host_open(own: *const u8, own_len: usize, mtu: usize, sizes: *const [usize; 6]) -> *mut Interface {
     let [sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners] = unsafe { *sizes };
-    let (own4, own6) = match unsafe { address(own, own_len) } {
-        Address::V4(own) => (Some(own), None),
-        Address::V6(own) => (None, Some(own)),
-    };
+    let mut routes = Routes::new(1, 0);
+    routes.add_own(&unsafe { address(own, own_len) }, if own_len == 4 { 24 } else { 64 });
     let sizes = Sizes { sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners };
     let seeds = [seed(5), seed(6), seed(7)];
-    Box::leak(Box::new(interface(mtu, own4, own6, config(mtu - 40), config(mtu - 60), seeds, &sizes)))
+    Box::leak(Box::new(interface(mtu, routes, config(mtu - 40), config(mtu - 60), seeds, &sizes)))
 }
 
 #[unsafe(no_mangle)]
@@ -180,10 +178,8 @@ pub unsafe extern "C" fn rattle_host_port(host: *const Interface, peer: *const u
         let port = if peer_len == 0 {
             (*host).datagrams.free_port(&None, random)
         } else {
-            let addresses = match (address(peer, peer_len), (*host).own4, (*host).own6) {
-                (Address::V4(peer), Some(own), _) => Addresses::V4(own, peer),
-                (Address::V6(peer), _, Some(own)) => Addresses::V6(own, peer),
-                _ => return 0,
+            let Some(addresses) = (*host).routes.addresses_to(&address(peer, peer_len)) else {
+                return 0;
             };
             (*host).streams.free_port(&addresses, remote_port, random)
         };
