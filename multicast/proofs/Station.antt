@@ -1,0 +1,83 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Station ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.fragments.types use piece-Piece as Piece
+from Rattle.multicast.crate.needs use
+    station-impl-Station-from_groups-returns-clause-done-goal, station-impl-Station-join-returns-clause-done-goal,
+    station-impl-Station-transmit-returns-clause-done-goal, station-impl-Station-transmit-returns-then-had_group-clause-done-goal
+from Rattle.multicast.specs.Groups use Transmits as Groups-transmits
+from Rattle.multicast.specs.Station use FromGroups, FromGroupsAs, FromLink, IsKept, IsRead, SameButGroups, header, is_udp
+from Rattle.multicast.specs.Station.Transmits use first_groups, first_link, then_groups, then_link
+from Rattle.link.specs.Station use Transmits as Link-transmits
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from RattleGenerated.Prelude use inl, inr, ◌≢◌
+from native.List use drop, length, take
+from std.Bool use false, true
+from std.List use ◌++◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.fragments.specs.Piece as piece
+use Rattle.wire.specs.Ethernet as ethernet
+
+pub station-impl-Station-from_groups-returns-clause-done {𝓁} : station-impl-Station-from_groups-returns-clause-done-goal {𝓁}
+station-impl-Station-from_groups-returns-clause-done known =
+  let front = known.split_at_mut-head.result.0.new in
+  let back = known.split_at_mut-head.result.1.new in
+  let whole : known.args.out.new ≡ front ++ back = grind_qf in
+  let written : front ≡ known.emit.result = grind_qf in
+  let len : length front ≡ 14 = grind_qf only (written, known.emit.range-length) in
+  let rest : drop 14 known.args.out.new ≡ known.borrow-transmit.new = ap (drop 14) whole ∙ drop-front front back 14 len ∙ known.end-packet in
+  let head : take 14 known.args.out.new ≡ front = ap (take 14) whole ∙ take-front front back 14 len in
+  rw known.end-self record
+  { does =
+      ( record
+        { packet_len = known.in_ok-len.field-0
+        ; len_is = refl
+        ; sends = rw rest (subst (Groups-transmits known.args.self.old.groups known.borrow-transmit-2.new known.args.now known.borrow-transmit.new) known.in_ok-len.is known.transmit-len.ensures.done)
+        ; begins = head ∙ written ∙ known.emit.ensures.value ∙ ap ethernet.encode (known.header.ensures.value ∙ ap (λ p. header p known.args.self.old.link.mac) (sym rest)) }
+      , refl)
+  ; rest = (refl, refl) }
+
+pub station-impl-Station-transmit-returns-then-had_group-clause-done {𝓁} : station-impl-Station-transmit-returns-then-had_group-clause-done-goal {𝓁}
+station-impl-Station-transmit-returns-then-had_group-clause-done known =
+  then_groups (record { link = known.borrow-transmit-then-had_group.new; groups = known.args.self.old.groups; parts = known.args.self.old.parts; had_group = false })
+    known.borrow-transmit.new known.if-had_group.is
+    record { does = subst (Link-transmits known.args.now known.args.self.old.link known.borrow-transmit-then-had_group.new known.borrow-transmit.new) known.in-None.is known.transmit.ensures.done; rest = (refl, refl, refl) }
+    (rw known.end-out known.from_groups.ensures.done)
+
+pub station-impl-Station-transmit-returns-clause-done {𝓁} : station-impl-Station-transmit-returns-clause-done-goal {𝓁}
+station-impl-Station-transmit-returns-clause-done known =
+  let old = known.args.self.old in
+  let mid = known.borrow-from_groups-3.new in
+  let had = known.if-had_group.is in
+  let from : FromGroups old mid known.args.now known.borrow-from_groups-2.new none =
+      subst (FromGroups old mid known.args.now known.borrow-from_groups-2.new) known.in-None-from_groups.is known.from_groups-2.ensures.done in
+  then_link mid known.borrow-from_groups-2.new had from
+    (rw known.end-self record { does = rw known.end-out known.transmit-2.ensures.done; rest = (refl, refl, from.does.1 ∙ had) })
+
+pub station-impl-Station-join-returns-clause-done {𝓁} : station-impl-Station-join-returns-clause-done-goal {𝓁}
+station-impl-Station-join-returns-clause-done known =
+  let old = known.args.self.old in
+  let p = known.in-Some.field-0 in
+  let kept : IsKept old.groups known.args.packet.now p = record
+      { is = sym known.open-it.ensures.value ∙ known.in-Some.is
+      ; udp = sym known.is_udp.ensures.value ∙ known.if-not-is_udp.is
+      ; read = known.wants.ensures.value.0 known.if-not-wants.is } in
+  let hears = known.receive.ensures.done in
+  elim known.match-receive.branch [
+    | inl way ↦
+        let whole : way.index-whole.result.now ≡ drop way.in-Whole.start (take way.in-Whole.end known.borrow-receive.new.whole) = grind_qf in
+        rw way.value-is (rw known.end-self (inr (p, way.in-Whole.start, way.in-Whole.end, kept
+          , rw (sym way.in-Whole.is) hears
+          , rw (way.self-groups-is, sym whole) way.receive-in-Whole.ensures.done
+          , record { link = refl; had = refl })))
+    | inr way ↦
+        rw way.value-is (rw known.end-self (p, known.receive.result, kept, hears
+          , λ start end is. elim way.in_default.is [
+              | inl a ↦ absurd (grind only (is, a.is))
+              | inr b ↦ elim b [ | inl c ↦ absurd (grind only (is, c.is)) | inr c ↦ elim c [ | inl d ↦ absurd (grind only (is, d.is)) | inr d ↦ absurd (grind only (is, d.is)) ] ] ]
+          , way.self-groups-is, record { link = refl; had = refl }))
+  ]

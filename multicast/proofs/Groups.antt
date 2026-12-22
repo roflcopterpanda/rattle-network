@@ -33,8 +33,11 @@ from Rattle.multicast.crate.needs use
     groups-impl-Groups-transmit-returns-in-Some-clause-done-goal,
     groups-impl-Groups-transmit_datagram-returns-clause-done-goal,
     groups-impl-Groups-transmit_report-returns-in-Some-2-clause-done-goal,
-    groups-impl-Groups-transmit_report-returns-in-Some-clause-done-goal
+    groups-impl-Groups-transmit_report-returns-in-Some-clause-done-goal,
+    groups-impl-Groups-wants-knows-requires-goal,
+    groups-impl-Groups-wants-returns-goal
 from Rattle.multicast.specs.Address use is_group, number
+from Rattle.multicast.specs.Group use Knows
 from Rattle.multicast.specs.Group use Sound as Group-is-sound
 from Rattle.multicast.specs.Groups use
     AllFit, Fits, Reports, Sound, TransmitsDatagram, TransmitsReport, most, next, old_packet, querier, to_routers, with_changes, with_interface, with_outgoing, with_querier, with_sockets
@@ -43,19 +46,21 @@ from Rattle.multicast.specs.Interface use Finds, Is, at
 from Rattle.multicast.specs.Lemmas.Groups use
     behind-front, body-between, counted-sound, due-now, first-rest, fit-more, front-small, head-small, mtu-same, not-due, nothing-behind, one-sound, outgoing-same, outgoing-sound,
     packed-inside, reports-out, self-sockets, set-one, set-same-socket, socket-is
-from Rattle.multicast.specs.Lemmas.Interface use at-is
+from Rattle.multicast.specs.Lemmas.Interface use at-is, one-slot
 from Rattle.multicast.specs.Look use Looks, source
 from Rattle.multicast.specs.Message use front, packet
 from Rattle.multicast.specs.Querier use Hears, is_old
 from Rattle.multicast.specs.Round use OldNext, OldOne, Packs, encode_all
+from Rattle.multicast.specs.Station use IsRead
 from Rattle.multicast.specs.Sockets use Sound as Socket-is-sound
 from Rattle.multicast.specs.Sockets use at as socket_at
+from Rattle.net.specs.Key use IsUnicast, destination
 from Rattle.net.specs.Packet use head_len
 from Rattle.udp.specs.Queue use Grants, datagram, waiting
 from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.types use icmp-Header as Header
 from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
-from RattleGenerated.Prelude use inl, inr
+from RattleGenerated.Prelude use inl, inr, ◌↔◌
 from native.List use drop, get_elem?, length, length-drop, length-take, length-take_of_le, set, take
 from std.Bool use cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -607,4 +612,33 @@ groups-put_old-returns-clause-packet known =
             (body-between way.borrow-split_at_mut.new f group way.split_at_mut-body.result.1.new 56 16 text size sixteen)
         ∙ ap₂ (λ t k. packet (Both6 own6 t) (h k) group) to kind
         ∙ ap (λ a. old_packet a leave known.args.oldest known.args.own4 own6) (sym way.in-V6.is)
+  ]
+
+pub groups-impl-Groups-wants-knows-requires {𝓁} : groups-impl-Groups-wants-knows-requires-goal {𝓁}
+groups-impl-Groups-wants-knows-requires known =
+  let n = known.args.self.now.interface in
+  let i = known.in-Some.field-0 in
+  let here : at n i ≡ known.element-value.value = at-is n i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
+  subst Group-is-sound here (known.requires.interface.groups i (subst (Finds n known.destination.result) known.in-Some.is known.find.ensures.value).inside).sound
+
+pub groups-impl-Groups-wants-returns {𝓁} : groups-impl-Groups-wants-returns-goal {𝓁}
+groups-impl-Groups-wants-returns known =
+  let n = known.args.self.now.interface in
+  let a = known.args.addresses.now in
+  let to = known.destination.ensures.value in
+  let from = known.source-from.ensures.value in
+  let sender : IsUnicast (source a) = subst IsUnicast from (known.is_unicast.ensures.value.0 known.if-not-is_unicast.is) in
+  elim known.match-find.branch [
+    | inl way ↦
+        let i = way.in-Some.field-0 in
+        let is : Is n i (destination a) = subst (Is n i) to (subst (Finds n known.destination.result) way.in-Some.is known.find.ensures.value) in
+        let here : at n i ≡ way.element-value.value = at-is n i way.deref.result.now way.element-value.value grind_qf way.element-value.is in
+        let who : way.number.result ≡ number (source a) = way.number.ensures.value ∙ ap number from in
+        let knows : way.knows.result ≡ true ↔ Knows (at n i) (some (number (source a))) =
+            rw here (subst (λ s. way.knows.result ≡ true ↔ Knows way.element-value.value (some s)) who way.knows.ensures.value) in
+        rw way.value-is (λ yes_it. record { sender = sender; slot = i; is = is; knows = knows.0 yes_it }
+          , λ r. knows.1 (subst (λ k. Knows (at n k) (some (number (source a)))) (one-slot n (destination a) r.slot i known.requires.interface r.is is) r.knows))
+    | inr way ↦
+        let nobody = subst (Finds n known.destination.result) way.in-None.is known.find.ensures.value in
+        rw way.value-is (λ yes_it. absurd (grind only (yes_it)), λ r. absurd (nobody r.slot (subst (Is n r.slot) (sym to) r.is)))
   ]

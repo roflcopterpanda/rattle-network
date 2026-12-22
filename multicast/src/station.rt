@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+
+//! A station on Ethernet that also receives and sends multicast.
+//!
+//! Frames for groups go to `groups`, and all others to `link`, so for those nothing is different. The application calls
+//! the two themselves: `link.host` for TCP and UDP with one peer, and `groups` for groups.
+//!
+//! No ICMP error ever answers what comes for a group, and no TCP is spoken with it (RFC 1122, 3.2.2 and 4.2.3.10).
+
+use crate::groups::Groups;
+use crate::look::{byte, Seen};
+use fragments::piece::{self, Piece};
+use fragments::reassembly::{self, Reassembly};
+use link::host::Heard;
+use link::station;
+use net::interface::Received;
+use wire::ethernet::{self, Header};
+use wire::pseudo::Addresses;
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Station as spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+#[derive(Drop)]
+pub struct Station {
+    pub link: station::Station,
+    pub groups: Groups,
+    /// Fragments of datagrams for groups. Those that `link` joins are elsewhere, so neither can push the other's out.
+    pub parts: Reassembly,
+    /// Whether the last frame was for a group. Then `link` goes first, so that neither keeps the other silent.
+    pub had_group: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Got {
+    Link(station::Got),
+    /// It went to a group, or it was a question about groups. If the datagram came in fragments, its bytes are in
+    /// `parts.whole` until the next frame.
+    Group(Seen),
+    /// It is a part of a datagram that somebody here wants, and the rest hasn't come, or it was of no use.
+    Part,
+}
+
+/// Whether a frame is for `groups`: UDP, IGMP, MLD and fragments. All else that goes to a group, such as neighbor
+/// discovery, is for `link`.
+#[inline(always)]
+fn is_ours(frame: &[u8]) -> bool
+    ensures { result ≡ spec.is_ours frame.now }
+{
+    if byte(frame, 0) % 2 == 0 {
+        return false;
+    }
+    is_ours4(frame) || is_ours6(frame)
+}
+
+#[inline(always)]
+fn is_ours4(frame: &[u8]) -> bool
+    ensures { result ≡ spec.is_ours4 frame.now }
+{
+    frame.len() >= 34 && byte(frame, 0) == 1 && byte(frame, 1) == 0 && byte(frame, 2) == 94 && byte(frame, 3) < 128
+        && byte(frame, 12) == 8 && byte(frame, 13) == 0
+}
+
+#[inline(always)]
+fn is_ours6(frame: &[u8]) -> bool
+    ensures { result ≡ spec.is_ours6 frame.now }
+{
+    frame.len() >= 54 && byte(frame, 0) == 51 && byte(frame, 1) == 51 && byte(frame, 12) == 134 && byte(frame, 13) == 221
+        && (byte(frame, 20) == 17 || byte(frame, 20) == 0 || byte(frame, 20) == 44)
+}
+
+/// Whether a frame was for our station, but `link` had no use for the packet.
+#[inline(always)]
+fn is_left(got: &station::Got) -> bool
+    ensures { result ≡ spec.is_left got.now }
+{
+    match got {
+        station::Got::Host(Heard::Ignored) => true,
+        station::Got::Host(Heard::Ip(Received::Foreign)) => true,
+        _ => false,
+    }
+}
+
+/// Whether a fragment can be one of UDP. For IPv6 only the first fragment says so (RFC 8200, 4.5).
+fn is_udp(it: &Piece) -> bool
+    ensures { result ≡ spec.is_udp it.now }
+{
+    match it.addresses {
+        Addresses::V4(_, _) => it.protocol == 17,
+        Addresses::V6(_, _) => it.at != 0 || it.protocol == 17,
+    }
+}
+
+/// The header of a frame for a packet that goes to a group.
+#[inline(always)]
+fn header(packet: &[u8], source: &[u8; 6]) -> Header
+    ensures { result ≡ spec.header packet.now source.now }
+{
+    if byte(packet, 0) / 16 == 6 {
+        let destination = [51, 51, byte(packet, 36), byte(packet, 37), byte(packet, 38), byte(packet, 39)];
+        Header { destination, source: *source, ether_type: ethernet::IPV6 }
+    } else {
+        let destination = [1, 0, 94, byte(packet, 17) % 128, byte(packet, 18), byte(packet, 19)];
+        Header { destination, source: *source, ether_type: ethernet::IPV4 }
+    }
+}
+
+impl Station {
+    pub fn new(link: station::Station, groups: Groups, parts: Reassembly) -> Station
+        requires { spec.AreSound link groups parts }
+        ensures sound { spec.Sound result }
+        ensures same { (result.link ≡ link) × (result.groups ≡ groups) }
+    {
+        Station { link, groups, parts, had_group: false }
+    }
+
+    /// A frame has come. `time` is what each socket in a group gets with a datagram, such as when the driver saw it.
+    /// `random` should be hard to guess, since it may start a connection.
+    #[inline(always)]
+    pub fn receive(&mut self, now: u64, time: u64, random: u64, frame: &[u8]) -> Got
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Receives self.old self.new now time random frame.now result }
+    {
+        if !is_ours(frame) || frame.len() < 14 {
+            let got = self.link.receive(now, random, frame);
+            if is_left(&got) && frame.len() >= 14 {
+                return self.left(now, time, random, &frame[14..], got);
+            }
+            return Got::Link(got);
+        }
+        let packet = &frame[14..];
+        let seen = self.groups.receive(now, time, random, &self.link.host.ip.routes, packet);
+        if let Seen::Other = seen {
+            return self.join(now, time, random, packet);
+        }
+        Got::Group(seen)
+    }
+
+    /// A router may ask us alone, and some switches send a group's packets in frames to each station that wants them.
+    #[inline(never)]
+    fn left(&mut self, now: u64, time: u64, random: u64, packet: &[u8], got: station::Got) -> Got
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Leaves self.old self.new now time packet.now got result }
+    {
+        let seen = self.groups.receive(now, time, random, &self.link.host.ip.routes, packet);
+        if let Seen::Other = seen {
+            return Got::Link(got);
+        }
+        Got::Group(seen)
+    }
+
+    /// Perhaps a fragment. We only keep those of datagrams that a socket wants from this source, so a stranger's take no
+    /// room.
+    #[inline(never)]
+    fn join(&mut self, now: u64, time: u64, random: u64, packet: &[u8]) -> Got
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Joins self.old self.new now time packet.now result }
+    {
+        let Some(it) = piece::open(packet) else {
+            return Got::Group(Seen::Other);
+        };
+        if !is_udp(&it) || !self.groups.wants(&it.addresses) {
+            return Got::Group(Seen::Other);
+        }
+        match self.parts.receive(now, &it, packet) {
+            reassembly::Heard::Whole { start, end } => {
+                let whole = &self.parts.whole[start..end];
+                Got::Group(self.groups.receive(now, time, random, &self.link.host.ip.routes, whole))
+            }
+            _ => Got::Part,
+        }
+    }
+
+    /// Writes the next frame at the start of `out`, and gives its length. If it gives nothing, `deadline` says when to
+    /// ask again.
+    #[inline(always)]
+    pub fn transmit(&mut self, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires room { (14 + self.old.link.host.ip.mtu ≤ length out.old) × (14 + self.old.groups.mtu ≤ length out.old) }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Transmits self.old self.new now out.new result }
+    {
+        if self.had_group {
+            self.had_group = false;
+            if let Some(len) = self.link.transmit(now, out) {
+                return Some(len);
+            }
+            return self.from_groups(now, random, out);
+        }
+        if let Some(len) = self.from_groups(now, random, out) {
+            return Some(len);
+        }
+        self.link.transmit(now, out)
+    }
+
+    #[inline(always)]
+    fn from_groups(&mut self, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires room { 14 + self.old.groups.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.FromGroups self.old self.new now out.new result }
+        ensures size { length out.new ≡ length out.old }
+    {
+        let (head, packet) = out.split_at_mut(14);
+        let len = self.groups.transmit(now, random, packet)?;
+        head.copy_from_slice(&ethernet::emit(&header(packet, &self.link.mac)));
+        self.had_group = true;
+        Some(14 + len)
+    }
+
+    /// When `transmit` may next have something, if nothing else happens before.
+    #[inline(always)]
+    pub fn deadline(&self) -> u64
+        requires { spec.Sound self.now }
+        ensures { spec.IsDeadline self.now result }
+    {
+        let a = self.link.deadline();
+        let b = self.groups.deadline();
+        if a < b { a } else { b }
+    }
+}

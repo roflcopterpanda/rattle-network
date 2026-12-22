@@ -2,15 +2,16 @@
 
 //! The groups of one interface, for all its sockets: what comes, what is sent, and what is told to routers.
 
-use crate::address::is_group;
+use crate::address::{is_group, number};
 use crate::group::{JoinError, PAUSE};
 use crate::interface::Interface;
-use crate::look::{Asked, Seen};
+use crate::look::{source, Asked, Seen};
 use crate::message::{finish, front};
 use crate::querier::{Querier, PRESENT};
 use crate::report::delay;
 use crate::sockets::{deliver, Socket};
 use net::packet::{header_len, put_udp};
+use net::key::is_unicast;
 use net::owners::destination;
 use net::routes::Routes;
 use udp::queue::{Path, Queue};
@@ -24,6 +25,7 @@ ghost { use Rattle.multicast.specs.Groups as spec };
 ghost { use Rattle.multicast.specs.Interface as interface_spec };
 ghost { use Rattle.multicast.specs.Querier as querier_spec };
 ghost { use Rattle.multicast.specs.Sockets as sockets_spec };
+ghost { use Rattle.multicast.specs.Station as station_spec };
 ghost { use Rattle.udp.specs.Queue as queue_spec };
 ghost { use std.Option as option };
 
@@ -115,6 +117,21 @@ impl Groups {
                     self.interface.ask(i, now + delay(random, most));
                 }
             }
+        }
+    }
+
+    /// Whether a socket is in the group that a datagram goes to, for its source.
+    pub fn wants(&self, addresses: &Addresses) -> bool
+        requires { spec.Sound self.now }
+        ensures { result ≡ true ↔ station_spec.IsRead self.now addresses.now }
+    {
+        let from = source(addresses);
+        if !is_unicast(&from) {
+            return false;
+        }
+        match self.interface.find(&destination(addresses)) {
+            Some(i) => self.interface.groups[i].knows(&Some(number(&from))),
+            None => false,
         }
     }
 
@@ -239,7 +256,7 @@ impl Groups {
         ensures done { spec.Echoes self.old self.new now path.now payload.now }
     {
         if let Some(i) = self.interface.find(&destination(&path.addresses)) {
-            let source = crate::address::number(&crate::look::source(&path.addresses));
+            let source = number(&source(&path.addresses));
             deliver(&mut self.sockets, &self.interface.groups[i], source, path, now, payload);
         }
     }
