@@ -1,0 +1,50 @@
+-- SPDX-License-Identifier: MIT
+
+mod Setup where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.multicast.specs.Interface use IsFresh, at_list, no_group
+from Rattle.multicast.specs.Sockets use at, no_socket
+from Rattle.multicast.specs.Sockets use IsFresh as IsNew
+from Rattle.multicast.types use group-Group as Group, setup-Sizes as Sizes, sockets-Socket as Socket
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.List use get_or, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub record Fit (s : Sizes) : Type 0 where
+  pub groups : s.groups ≤ 268435456
+  pub members : s.members ≤ 64
+  pub sockets : s.sockets ≤ 1073741824
+  pub incoming : (0 < s.datagrams) × (s.datagrams ≤ 1073741824) × (s.bytes ≤ 1073741824)
+  pub outgoing : (0 < s.outgoing) × (s.outgoing ≤ 1073741824) × (s.outgoing_bytes ≤ 1073741824)
+  pub parts : (0 < s.parts) × (s.part_bytes < 65536)
+
+abbrev pub AreFresh : List Group → Type 0
+AreFresh groups = (i : ℕ) → i < length groups → IsFresh (at_list groups i)
+
+abbrev pub AreNew : List Socket → Type 0
+AreNew sockets = (i : ℕ) → i < length sockets → IsNew (at sockets i)
+
+snoc-get : {A : Type 0} (all : List A) (value other : A) (i : ℕ) → i < length (all ++ [ value ])
+    → ((i < length all) × (get_or (all ++ [ value ]) i other ≡ get_or all i other)) ⊎ (get_or (all ++ [ value ]) i other ≡ value)
+snoc-get [] value other zero lt = inr refl
+snoc-get [] value other (suc i) lt = absurd (omega lt)
+snoc-get (x ∷ all) value other zero lt = inl (omega, refl)
+snoc-get (x ∷ all) value other (suc i) lt = elim (snoc-get all value other i (omega lt)) [ | inl (low, same) ↦ inl (omega low, same) | inr is ↦ inr is ]
+
+snoc-length : {A : Type 0} (all : List A) (value : A) → length (all ++ [ value ]) ≡ length all + 1
+snoc-length [] value = refl
+snoc-length (x ∷ all) value = (let rest = snoc-length all value in omega rest)
+
+pub fresh-more : (all all' : List Group) (value : Group) (n : ℕ) → AreFresh all × (length all ≡ n) → all' ≡ all ++ [ value ] → IsFresh value
+    → AreFresh all' × (length all' ≡ n + 1)
+fresh-more all all' value n (each, size) more fresh = rw more
+  ( (λ i lt. elim (snoc-get all value no_group i lt) [ | inl (low, same) ↦ rw same (each i low) | inr is ↦ rw is fresh ])
+  , snoc-length all value ∙ ap (λ k. k + 1) size )
+
+pub new-more : (all all' : List Socket) (value : Socket) (n : ℕ) → AreNew all × (length all ≡ n) → all' ≡ all ++ [ value ] → IsNew value
+    → AreNew all' × (length all' ≡ n + 1)
+new-more all all' value n (each, size) more fresh = rw more
+  ( (λ i lt. elim (snoc-get all value no_socket i lt) [ | inl (low, same) ↦ rw same (each i low) | inr is ↦ rw is fresh ])
+  , snoc-length all value ∙ ap (λ k. k + 1) size )

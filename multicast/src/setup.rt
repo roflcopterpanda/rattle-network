@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT
+
+//! Groups, or a station that has them, with room of their own from the heap. After this nothing allocates.
+
+use crate::group::{Group, Member};
+use crate::groups::Groups;
+use crate::interface::Interface;
+use crate::sockets::Socket;
+use crate::station::Station;
+use link::setup::parts;
+use link::station;
+use net::key::Seed;
+use net::setup::{queue, repeat, table};
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Station as link_spec };
+ghost { use Rattle.multicast.specs.Groups as groups_spec };
+ghost { use Rattle.multicast.specs.Interface as interface_spec };
+ghost { use Rattle.multicast.specs.Lemmas.Setup as spec };
+ghost { use Rattle.multicast.specs.Sockets as sockets_spec };
+ghost { use Rattle.multicast.specs.Station as station_spec };
+
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    /// How many groups we can be in.
+    pub groups: usize,
+    /// How many members a group can have, up to 64. A socket is one for each source that it names, or one for any
+    /// source. The RFC wants room for 64 sources: "that limit MUST NOT be less than 64 addresses per list" (RFC 9776, 2).
+    pub members: usize,
+    pub sockets: usize,
+    /// How many datagrams can wait in a socket, and how many bytes they can have together. Each needs 8 more for its time.
+    pub datagrams: usize,
+    pub bytes: usize,
+    /// How many datagrams of all sockets can wait to be sent, and how many bytes they can have together. Each needs one
+    /// more for its hop limit.
+    pub outgoing: usize,
+    pub outgoing_bytes: usize,
+    /// How many datagrams can be joined from fragments at a time, and how long they can be, without the IP header.
+    pub parts: usize,
+    pub part_bytes: usize,
+}
+
+fn all_groups(sizes: &Sizes) -> Vec<Group>
+    requires { spec.Fit sizes.now }
+    ensures { spec.AreFresh result × (length result ≡ sizes.now.groups) }
+{
+    let mut all = Vec::new();
+    for _ in 0..sizes.groups {
+        all.push(Group::new(repeat(Member { socket: 0, source: None }, sizes.members)));
+    }
+    all
+}
+
+fn all_sockets(sizes: &Sizes) -> Vec<Socket>
+    requires { spec.Fit sizes.now }
+    ensures { spec.AreNew result × (length result ≡ sizes.now.sockets) }
+{
+    let mut all = Vec::new();
+    for _ in 0..sizes.sockets {
+        all.push(Socket::new(queue(sizes.datagrams, sizes.bytes)));
+    }
+    all
+}
+
+/// The groups of an interface, which is in none yet. Reports come from `own4` and `own6`. `seed` should be hard to guess,
+/// so that nobody can choose groups that the table is slow for.
+pub fn groups(mtu: usize, own4: u32, own6: [u8; 16], seed: Seed, sizes: &Sizes) -> Groups
+    requires mtu { (1280 ≤ mtu) × (mtu ≤ 65535) }
+    requires own { groups_spec.MaySpeak own6 }
+    requires sizes { spec.Fit sizes.now }
+    ensures sound { groups_spec.Sound result }
+    ensures groups { spec.AreFresh result.interface.groups × (length result.interface.groups ≡ sizes.now.groups) }
+    ensures sockets { spec.AreNew result.sockets × (length result.sockets ≡ sizes.now.sockets) }
+    ensures mtu { result.mtu ≡ mtu }
+{
+    let interface = Interface::new(all_groups(sizes), table(seed, sizes.groups));
+    Groups::new(interface, all_sockets(sizes), own4, own6, mtu, queue(sizes.outgoing, sizes.outgoing_bytes))
+}
+
+/// A station that has groups beside its link.
+pub fn station(link: station::Station, own4: u32, own6: [u8; 16], seed: Seed, sizes: &Sizes) -> Station
+    requires link { link_spec.Sound link }
+    requires mtu { (1280 ≤ link.host.ip.mtu) × (link.host.ip.mtu ≤ 65535) }
+    requires own { groups_spec.MaySpeak own6 }
+    requires sizes { spec.Fit sizes.now }
+    ensures sound { station_spec.Sound result }
+    ensures link { result.link ≡ link }
+    ensures groups { spec.AreFresh result.groups.interface.groups × (length result.groups.interface.groups ≡ sizes.now.groups) }
+    ensures sockets { spec.AreNew result.groups.sockets × (length result.groups.sockets ≡ sizes.now.sockets) }
+    ensures mtu { result.groups.mtu ≡ link.host.ip.mtu }
+{
+    let groups = groups(link.host.ip.mtu, own4, own6, seed, sizes);
+    Station::new(link, groups, parts(sizes.parts, sizes.part_bytes))
+}
