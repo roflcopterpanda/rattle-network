@@ -244,13 +244,14 @@ pub record Receives (s : Settings) (old : Timer) (now len mss : ℕ) (new : Time
   pub same : SameRtt old new × SameTiming old new × SameWait old new × SameRest old new
   pub sound : Sound s new
 
-abbrev pub untimed : Timer → Timer
-untimed t = record {
-  wait = t.wait; at = t.at; give_up_at = t.give_up_at; ack_at = t.ack_at; unanswered = t.unanswered;
-  timeout = t.timeout; probe_delay = t.probe_delay; is_timing = false; timed_end = t.timed_end; timed_at = t.timed_at;
-  syn_resent = t.syn_resent; estimate = t.estimate;
-  sent_at = t.sent_at; challenge_at = t.challenge_at;
-}
+-- RFC 6298, 5: time the next retransmission from the most recent send, even after fast retransmit.
+pub record ResendsEarly (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
+  pub flight : old.wait ≡ Flight → new.at ≡ now + old.timeout
+  pub other : old.wait ≢ Flight → new.at ≡ old.at
+  pub untimed : new.is_timing ≡ false
+  pub same : (new.wait ≡ old.wait) × (new.give_up_at ≡ old.give_up_at) × SameRtt old new × SameAck old new
+      × SameRest old new × (new.timed_end ≡ old.timed_end) × (new.timed_at ≡ old.timed_at)
+  pub sound : (s : Settings) → Sound s old → Sound s new
 
 abbrev pub with_ack_at : Timer → ℕ → Timer
 with_ack_at t ack_at = record {

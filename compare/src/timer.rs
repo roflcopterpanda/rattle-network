@@ -91,8 +91,8 @@ impl Both {
     fn resent(&mut self, now: u64, is_syn: bool) {
         self.call(7, now, [is_syn as u64, 0, 0, 0]);
     }
-    fn resent_early(&mut self) {
-        self.call(8, 0, [0; 4]);
+    fn resent_early(&mut self, now: u64) {
+        self.call(8, now, [0; 4]);
     }
     fn probed(&mut self, now: u64) {
         self.call(9, now, [0; 4]);
@@ -189,7 +189,7 @@ fn round_trips() {
         assert_eq!(t.timeout(), 1500);
         // Karn: what was sent twice gives no round trip.
         t.sent(1000, start.wrapping_add(30));
-        t.resent_early();
+        t.resent_early(1001);
         t.acknowledged(1001, start.wrapping_add(30), None);
         assert_eq!(t.timeout(), 1500);
     }
@@ -218,6 +218,16 @@ fn retransmission() {
     assert_eq!((t.timeout(), t.deadline()), (1000 * MS, at + 1100 * MS));
     t.wait_for(at + 100 * MS, IDLE);
     assert_eq!((t.due(1 << 62), t.deadline()), (NOT_YET, NEVER));
+
+    // Fast retransmit restarts the RTO, but neither backs it off nor buys more time from the user.
+    let mut settings = USUAL;
+    settings[3] = 1500 * MS;
+    let mut t = Both::new(settings, false, 1024);
+    t.sent(0, 7);
+    t.wait_for(0, FLIGHT);
+    t.resent_early(990 * MS);
+    assert_eq!((t.timeout(), t.deadline()), (1000 * MS, 1500 * MS));
+    assert_eq!((t.due(1000 * MS), t.due(1500 * MS)), (NOT_YET, GIVE_UP));
 
     // [retransmit_timer_restart_on_partial_ack]
     let mut t = Both::new(USUAL, false, 1024);
@@ -548,7 +558,7 @@ fn transfer(random: &mut Random, is_on: bool, has_stamps: bool, loss: usize, tot
             at == una && nxt > una && s.duplicate(nxt - una)
         };
         if again {
-            s.resent_early();
+            s.resent_early(now);
             network.extend(put(random, now, false, una, mss.min(nxt - una), now));
         }
     }

@@ -357,11 +357,15 @@ impl Timer {
         self.syn_resent = self.syn_resent || is_syn;
     }
 
-    /// Something was sent again before the timer expired, by fast retransmit.
+    /// Fast retransmit starts a full RTO from this send, without backoff (RFC 6298, 5).
     #[inline(always)]
-    pub fn resent_early(&mut self)
-        ensures { self.new ≡ spec.untimed self.old }
+    pub fn resent_early(&mut self, now: u64)
+        requires { now < spec.latest }
+        ensures { spec.ResendsEarly self.old now self.new }
     {
+        if let Wait::Flight = self.wait {
+            self.at = now + self.timeout as u64;
+        }
         self.is_timing = false;
     }
 
