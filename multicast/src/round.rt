@@ -23,11 +23,13 @@ pub enum Old {
     Report,
 }
 
-/// Another random number.
+/// Another random number for each slot. The golden ratio's multiples lie far from each other, and their low bits are the
+/// worst.
 #[inline(always)]
-fn mix(random: u64, i: usize) -> u64 {
-    let n = (random ^ i as u64).wrapping_mul(11400714819323198485);
-    n ^ (n >> 29)
+fn mix(random: u64, i: usize) -> u64
+    ensures { result ≡ spec.mix random i }
+{
+    random.wrapping_add(i as u64).wrapping_mul(11400714819323198485) / 1048576
 }
 
 impl Interface {
@@ -65,6 +67,7 @@ impl Interface {
         ensures sound { interface_spec.Sound self.new }
         ensures others { interface_spec.Others self.old self.new i }
         ensures done { report_spec.Settles (interface_spec.at self.old i) (interface_spec.at self.new i) now }
+        ensures drawn { report_spec.Drawn (interface_spec.at self.old i) (interface_spec.at self.new i) now random }
     {
         self.groups[i].settle(now, random);
     }

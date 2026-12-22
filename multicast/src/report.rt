@@ -72,7 +72,8 @@ fn put_all(out: &mut [u8], at: usize, six: bool, sources: &[u128]) -> usize
 #[inline(always)]
 pub fn delay(random: u64, most: u64) -> u64
     requires { 0 < most }
-    ensures { (0 < result) × (result ≤ most) }
+    ensures range { (0 < result) × (result ≤ most) }
+    ensures drawn { result ≡ random % most + 1 }
 {
     random % most + 1
 }
@@ -154,17 +155,19 @@ impl Group {
         put_one(out, at, &self.address, if is_change { TO_IN } else { IS_IN }, &list[..n])
     }
 
-    /// It is told. A change is told once more after a while.
+    /// It is told. A change is told once more after a while, which is `random`, so that neither the same gap of the link nor
+    /// all other hosts' reports meet it again.
     pub fn settle(&mut self, now: u64, random: u64)
         requires sound { group_spec.Sound self.old }
         requires due { spec.IsDue self.old now }
         requires time { now < 2 ^ 63 }
         ensures sound { group_spec.Sound self.new }
         ensures done { spec.Settles self.old self.new now }
+        ensures drawn { spec.Drawn self.old self.new now random }
     {
         if self.is_change_due(now) {
             self.left -= 1;
-            self.change_at = if self.left == 0 { NEVER } else { now + delay(random, AGAIN) };
+            self.change_at = if self.left == 0 { NEVER } else { now + PAUSE + delay(random, AGAIN - PAUSE) };
         } else {
             self.answer_at = NEVER;
             self.answer_from = now + PAUSE;
