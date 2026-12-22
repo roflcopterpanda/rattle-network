@@ -48,6 +48,22 @@ tools/compare.sh ethernet                 # and over Ethernet, with ARP and neig
 tools/compare.sh stack                    # the same with ours unproved, and in one program
 ```
 
+## Calling it
+
+The proofs hold for callers that keep to each function's `requires`. A caller in Rattle that is proved itself can't break
+them. **Anybody else has to check them, since the code doesn't**, and what happens otherwise can be a read or write
+outside of memory. Make everything with the functions in `net::setup` and `link::setup`. Then:
+
+- An index is one that the library gave you, or is below the number of sockets or listeners. `write`, `read`, `close`, `abort`
+  and `release` take only a connection that is in use, so not after `release`, or `close` and its end.
+- `out` in `transmit` holds the MTU, and 14 bytes more for a `Station`. A packet for `receive` has at most 65,535 bytes.
+- `now` is in microseconds, below 2^63, and never goes back.
+- A prefix is no longer than its address, and a hop limit isn't 0.
+- `random`, `seed` and the keys are from the system's generator, and checked: with zeros all works, and anybody can guess our
+  sequence numbers. Nothing can prove this, so it is in no contract. `drivers/tap` stops if Linux gives none.
+- The user timeout is off by default. Without one, a peer that keeps answering, or never closes, holds its connection as
+  long as it likes. A server needs a user timeout, and a limit of its own for idle connections, which it aborts.
+
 ## Trying it with Linux
 
 `examples/host` is a proved program with a small web server, echo servers and a few clients. As root, in a network

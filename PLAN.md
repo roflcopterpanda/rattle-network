@@ -204,7 +204,10 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 
 **Where `state` had to choose.** `tcp/specs/State.antt` has a rule for each case, and these are not the RFC's only way:
 - Malformed options reset a connection only at exactly RCV.NXT, like a RST. Elsewhere in the window they get a challenge ACK.
-- A SYN in SYN-RECEIVED gets a challenge ACK, and never sends a passive connection back to LISTEN.
+- A SYN in SYN-RECEIVED gets a challenge ACK, and never sends a passive connection back to LISTEN. But a SYN-ACK that has our
+  ISS is the answer to our SYN, and the SYN that came before it was maybe somebody else's. So it is taken as in SYN-SENT, with its
+  own number, options and window (`is_our_answer`). Peers that open simultaneously notice nothing of this. A forged SYN
+  can still end an attempt of ours whose own SYN was lost: the listener answers our SYN-ACK with a RST.
 - A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - A FIN behind a gap isn't remembered, so the peer sends it again. smoltcp does the same.
@@ -277,8 +280,23 @@ promised either: `is_usual` in `endpoint.rt` may send any call the long way, and
 **Turns.** Whoever may have something to send is in a line (`ready.rt`), once. `transmit` asks the first and puts it at
 the end again if it sent. UDP and TCP have a line each and take turns. Proved: everybody in a line is asked after at
 most as many packets of that line as it has others, a connection that is touched gets into line, and none leaves it
-before it has nothing to send. So a call costs the same with one connection as with thousands. All timers are looked
-through only when the earliest one is due.
+before it has nothing to send. So the packets of others don't cost more with thousands of
+connections. But all timers are looked through when the earliest one is due, and a new connection looks through all
+places for a free one. That is little up to some hundred places (a SYN 0.7 us with 64, a segment 0.4 us) and too much
+with thousands (81 us and 135 us with 16,384), where strangers could keep us busy. It needs a list of free places and a
+heap of deadlines. Until then have at most about 1000 places.
+
+**What strangers can still do.** The tests in `compare/stack/src/strangers.rs` say what they can't.
+- **SYN floods.** A SYN always finds a place, for the oldest half-open connection gives way. So a client gets through if fewer SYNs
+  than there are places come during its round trip. With more, only far clients are kept out. SYN cookies (RFC 4987, 3.6) would
+  help, and would need the time and a hash in the ISS, and to give up the options that don't fit.
+- **Connections that stand still.** A peer whose window is 0 and who answers the probes has to be kept (MUST-37), and one that is
+  silent on an idle connection is only noticed with keep-alive. Without a user timeout, also one that never takes our text.
+  Nothing says yet which connection had no progress for longest. An application that wants to end those has to note itself
+  when each last read or wrote something.
+- **Neighbors.** A packet that we want to send may take the slot of any neighbor. So an application that answers every datagram,
+  as an echo server does, lets whoever forges sources on its net push out others.
+- **Guesses by time.** That a place was taken, or a RST had to wait, still changes how long some answers take.
 
 **UDP.** `Queue` in `udp/src/queue.rt` keeps datagrams in one ring of bytes and one of entries, each in one piece. The
 specification is by the list of datagrams that wait. A datagram that finds no room is dropped whole and counted. One
@@ -401,7 +419,7 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
   none about broadcasts, groups, fragments or ICMP messages. At most 100 go out, and then none until a second after the first.
   How many exactly is random twice, for a stranger whose own errors are fewer could tell from it what others got, and so
   which ports are open (CVE-2020-25705). Now one second says that with probability 0.53, where 0.5 is a guess, so he needs
-  some minutes for 20 ports instead of a second for 100. One that is due and has room is always queued.
+  about a quarter of an hour for 20 ports instead of a second for 100. One that is due and has room is always queued.
 - ICMP and the sockets take turns, and so do our answers to ARP and all the rest: after one of them the others are asked.
 - A frame changes nothing, and is called `Foreign`, only if it isn't Ethernet or is for none of the host, ARP and neighbor
   discovery, each of which has one condition in `Station.antt`. One that is for the host always reaches it.
