@@ -399,7 +399,9 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
   answer always gets one, but if the queue is full or the reply is too long for the link.
 - An error goes out only for a datagram to an address of ours, from a source that is one host and not ours. So there is
   none about broadcasts, groups, fragments or ICMP messages. At most 100 go out, and then none until a second after the first.
-  One that is due and has room is always queued.
+  How many exactly is random twice, for a stranger whose own errors are fewer could tell from it what others got, and so
+  which ports are open (CVE-2020-25705). Now one second says that with probability 0.53, where 0.5 is a guess, so he needs
+  some minutes for 20 ports instead of a second for 100. One that is due and has room is always queued.
 - ICMP and the sockets take turns, and so do our answers to ARP and all the rest: after one of them the others are asked.
 - A frame changes nothing, and is called `Foreign`, only if it isn't Ethernet or is for none of the host, ARP and neighbor
   discovery, each of which has one condition in `Station.antt`. One that is for the host always reaches it.
@@ -548,14 +550,16 @@ can be joined at a time and wait to be split, and nothing is allocated after tha
 - Every call that sends a fragment sends some of the first datagram that waits (`goes-down`). So each goes out to its last
   fragment, and all fragments of one have the same number.
 - Fragments and all other packets take turns, one each. So a long datagram delays an ordinary packet by one packet.
-- The numbers go through a permutation, so one comes again only after 65,536 (IPv4) or 2,147,483,648 (IPv6) datagrams that were split.
+- The numbers go through a permutation, so one comes again only after 49,152 (IPv4) or 2,147,483,647 (IPv6) other datagrams that
+  were split. IPv4's permutation changes after each 16,384, since whoever has seen all 65,536 would know the rest for ever.
+  Even so, somebody who has seen them all has 1 chance in 16,384 to guess the next one.
 
 **What isn't proved.** These are tested, or only meant so:
 
 - That nobody can guess the next number. The permutation is Feistel's with secret keys and rounds of the generator "Squares", which
   is no cipher. Our test found that a first version, with one multiplication, was too regular.
 - That IPv4's numbers don't repeat while old fragments may still be on their way (RFC 6864, 4.3). They do if we split more than
-  65,536 datagrams in two minutes, which at 8 KB each is 35 Mbit/s. The checksum of UDP then has to notice (RFC 4963). Send less
+  49,152 datagrams in two minutes, which at 8 KB each is 26 Mbit/s. The checksum of UDP then has to notice (RFC 4963). Send less
   at a time, or use IPv6.
 - That `give_up` finds the first fragment readable that it wrote itself. The contract allows it to send no error if it isn't. The lemmas
   `read4` and `read6` say that it is, but aren't used there.

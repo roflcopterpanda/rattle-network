@@ -493,10 +493,6 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("strangers") {
         tests::strangers::run();
-        #[cfg(feature = "frames")]
-        if std::env::args().nth(2).is_none() {
-            frames::strangers_link::run();
-        }
         return;
     }
     #[cfg(feature = "frames")]

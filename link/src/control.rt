@@ -15,7 +15,8 @@ ghost { use Rattle.udp.specs.Queue as queue_spec };
 /// The TTL or hop limit of our messages.
 pub const HOP_LIMIT: u8 = 64;
 
-/// RFC 1812, 4.3.2.8 and RFC 4443, 2.4(f) want a limit on how many errors go out. This is for each second.
+/// RFC 1812, 4.3.2.8 and RFC 4443, 2.4(f) want a limit on how many errors go out. No more than this go out in a second. Nobody
+/// may know how many exactly, and so each second begins with fewer, and each error counts as one to four.
 pub const ERRORS: u32 = 100;
 const SECOND: u64 = 1_000_000;
 
@@ -25,9 +26,11 @@ pub struct Control {
     pub mtu: usize,
     /// Each datagram in it is a whole message. Its ports are 0 and mean nothing.
     pub queue: Queue,
-    /// How many errors may still go out in the second that began at `since`.
+    /// What is left for the second that began at `since`.
     pub errors: u32,
     pub since: u64,
+    /// The last random number that `may_fail` had.
+    pub noise: u64,
 }
 
 #[inline(always)]
@@ -46,7 +49,7 @@ impl Control {
         requires queue { queue_spec.Sound queue × (queue.count ≡ 0) }
         ensures { spec.Sound result × (result.queue ≡ queue) × (result.mtu ≡ mtu) × (result.errors ≡ 100) }
     {
-        Control { mtu, queue, errors: ERRORS, since: 0 }
+        Control { mtu, queue, errors: ERRORS, since: 0, noise: 0 }
     }
 
     /// Queues a message, or changes nothing if there is no room or it is too long.
@@ -69,20 +72,22 @@ impl Control {
         true
     }
 
-    /// Whether one more error may go out now. If so, it is counted.
-    pub fn may_fail(&mut self, now: u64) -> bool
+    /// Whether one more error may go out now. If so, it is counted. `random` should be hard to guess.
+    pub fn may_fail(&mut self, now: u64, random: u64) -> bool
         requires { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Allows self.old self.new now result }
+        ensures done { spec.Allows self.old self.new now random result }
     {
         if now < self.since || now - self.since >= SECOND {
             self.since = now;
-            self.errors = ERRORS;
+            self.errors = ERRORS - (random / 4 % 64) as u32;
         }
         if self.errors == 0 {
             return false;
         }
-        self.errors -= 1;
+        let cost = 1 + (random % 4) as u32;
+        self.errors = if self.errors < cost { 0 } else { self.errors - cost };
+        self.noise = random;
         true
     }
 

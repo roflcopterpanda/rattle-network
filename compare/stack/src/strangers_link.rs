@@ -15,8 +15,9 @@ fn station(calls: Frames, neighbors: usize, waiting: usize) -> Station {
     station
 }
 
-/// The numbers of the replies to pings that need fragments. The first 65,536 say what all later ones are.
-fn idents(calls: Frames) -> (usize, usize) {
+/// The numbers of the replies to pings that need fragments. Whoever has seen all 65,536 can't tell the later ones from them,
+/// and yet none comes twice within 49,152.
+fn test_idents(calls: Frames) {
     let mut it = station(calls, 8, 4);
     let peer = [10, 0, 0, 2];
     it.meet(2, false, PEER);
@@ -34,9 +35,19 @@ fn idents(calls: Frames) -> (usize, usize) {
         let first = sent.iter().find(|f| f[12..14] == [8, 0]).expect("a reply");
         u16::from_be_bytes([first[18], first[19]])
     };
-    let seen: Vec<u16> = (0..65536).map(&mut next).collect();
-    let right = (0..5000).filter(|&k| next(65536 + k) == seen[k as usize]).count();
-    (right, 5000)
+    let seen: Vec<u16> = (0..200_000).map(&mut next).collect();
+    let mut last = vec![None; 65536];
+    for (k, &number) in seen.iter().enumerate() {
+        if let Some(before) = last[usize::from(number)].replace(k) {
+            assert!(k - before > 49_152, "{number} came after {}", k - before);
+        }
+    }
+    // The same place in the cycle before, and the same step from the number before.
+    let same = (65_536..200_000).filter(|&k| seen[k] == seen[k - 65_536]).count();
+    let mut after = vec![0; 65536];
+    seen.windows(2).take(65_535).for_each(|w| after[usize::from(w[0])] = w[1]);
+    let follows = (65_536..200_000).filter(|&k| after[usize::from(seen[k - 1])] == seen[k]).count();
+    assert!(same < 40 && follows < 40, "{same} at the same place and {follows} after the same number, of {}", 200_000 - 65_536);
 }
 
 /// Something comes from an address of our own net that somebody forged, `gap` us apart: a ping, a SYN, or a datagram to a
@@ -130,44 +141,52 @@ fn test_dead_neighbors(calls: Frames) {
     assert!(reached.is_some_and(|after| after <= 3 * SECOND), "reached after {reached:?} us");
 }
 
-/// SAD DNS (CVE-2020-25705). The limit on errors is one for all. So 100 datagrams with somebody else's address as their
-/// source, and then one of the attacker's own, say whether one of 100 ports is open. Gives the blocks of 100 that it finds.
-fn sad_dns(calls: Frames) -> Vec<u16> {
+/// SAD DNS (CVE-2020-25705). The limit on errors is one for all. So datagrams with somebody else's address as their source,
+/// and then the attacker's own, said whether one of the ports was open: he got one error more. Gives how many errors he gets
+/// in each second, when 20 forged datagrams come first, of which one is for an open port or none.
+fn own_errors(calls: Frames, is_open: bool, rounds: usize) -> Vec<usize> {
     let mut it = station(calls, 8, 4);
-    it.meet(2, false, PEER);
-    it.meet(3, false, OTHER);
     it.bind(0, 50_123);
+    let mut random = Random(if is_open { 5 } else { 6 });
     let (resolver, attacker) = ([10, 0, 0, 2], [10, 0, 0, 3]);
-    let mut found = vec![];
-    for block in 0..50 {
+    let mut own = Vec::new();
+    for round in 0..rounds {
         it.now += SECOND + 1;
-        let first = 48_000 + 100 * block;
-        for port in first..first + 100 {
-            it.receive(&packet(OURS, PEER, &datagram(&resolver, 53, &HOST, port, b"")));
-            it.all();
-        }
-        it.receive(&packet(OURS, OTHER, &datagram(&attacker, 53, &HOST, 1, b"")));
-        if it.all().iter().any(|f| f[..6] == OTHER) {
-            found.push(first);
-        }
-        if block % 20 == 19 {
-            it.now += 60 * SECOND;
+        if round % 20 == 0 {
             it.meet(2, false, PEER);
             it.meet(3, false, OTHER);
         }
+        let mut count = [0; 2];
+        for k in 0..220 {
+            let first = if is_open { 50_110 } else { 50_010 };
+            let frame = if k < 20 {
+                packet(OURS, PEER, &datagram(&resolver, 53, &HOST, first + k, b""))
+            } else {
+                packet(OURS, OTHER, &datagram(&attacker, 53, &HOST, 1, b""))
+            };
+            it.receive_with(random.next(), &frame);
+            it.all().iter().for_each(|f| count[usize::from(f[..6] == OTHER)] += 1);
+        }
+        assert!((9..=100).contains(&(count[0] + count[1])), "errors in a second: {count:?}");
+        own.push(count[1]);
     }
-    found
+    own
+}
+
+fn test_errors_tell_nothing(calls: Frames) {
+    let rounds = 3000;
+    let [open, closed] = [true, false].map(|is_open| own_errors(calls, is_open, rounds));
+    // Whoever takes more than `least` for an open port is right this often, at best.
+    let right = |least| open.iter().filter(|&&n| n > least).count() + closed.iter().filter(|&&n| n <= least).count();
+    let best = (0..100).map(right).max().unwrap() as f64 / (2 * rounds) as f64;
+    assert!(best < 0.57, "a second says whether a port is open with probability {best}");
+    println!("a second of errors for a stranger says whether one of 20 ports is open with probability {best:.3}");
 }
 
 pub(super) fn test(calls: Frames) {
     test_neighbor_flood(calls);
     test_dead_neighbors(calls);
+    test_errors_tell_nothing(calls);
+    test_idents(calls);
     println!("what strangers send doesn't keep our own from its neighbors");
-}
-
-pub fn run() {
-    let calls = Frames::load(Calls::load());
-    let (right, of) = idents(calls);
-    println!("numbers of fragmented datagrams that are guessed after 65536 were seen: {right} of {of}");
-    println!("blocks of 100 ports with an open one, by the limit on errors: {:?} (it is 50123)", sad_dns(calls));
 }

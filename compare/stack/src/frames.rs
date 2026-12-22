@@ -93,9 +93,12 @@ impl Station {
         unsafe { (self.calls.route)(self.it, net.as_ptr(), net.len(), bits, gateway.as_ptr()) }
     }
     fn receive(&mut self, frame: &[u8]) -> usize {
+        self.receive_with(99, frame)
+    }
+    fn receive_with(&mut self, random: u64, frame: &[u8]) -> usize {
         // Exactly as long as the frame, so that a read past its end would be past the allocation's.
         let frame = frame.to_vec().into_boxed_slice();
-        unsafe { (self.calls.receive)(self.it, self.now, 99, frame.as_ptr(), frame.len(), &mut self.more) }
+        unsafe { (self.calls.receive)(self.it, self.now, random, frame.as_ptr(), frame.len(), &mut self.more) }
     }
     fn next(&mut self) -> Option<Vec<u8>> {
         let mut out = vec![0xee; 1514];

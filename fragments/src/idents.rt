@@ -3,7 +3,8 @@
 //! The identifications of datagrams that are split.
 //!
 //! A counter goes through a permutation that secret keys choose. So nobody can tell the next number from the last ones,
-//! as RFC 7739, 3 and 5.3 want, and none comes again before all others have.
+//! as RFC 7739, 3 and 5.3 want. For IPv6 none comes again before all others have. IPv4 has only 65,536 numbers, so whoever
+//! has seen them all would know the rest. There, the permutation is another one after every 16,384 numbers.
 
 ghost { use Rattle.fragments.specs.Idents as spec };
 
@@ -20,15 +21,22 @@ pub struct Idents {
 /// are not linear, as one multiplication would be: then the numbers' differences would soon give the next one.
 #[inline(always)]
 fn mix(key: u64, half: u32, size: u32) -> u32
-    requires { (size ≡ 256) ⊎ (size ≡ 65536) }
+    requires { spec.IsSize size }
     ensures value { result ≡ spec.mix key half size }
     ensures small { result < size }
 {
+    (squares(key, half) / 281474976710656) as u32 % size
+}
+
+#[inline(always)]
+fn squares(key: u64, at: u32) -> u64
+    ensures { result ≡ spec.squares key at }
+{
     let key = spread(key);
-    let start = key.wrapping_mul(half as u64);
+    let start = key.wrapping_mul(at as u64);
     let first = swap(square(start, start));
     let second = swap(square(first, start.wrapping_add(key)));
-    (square(second, start) / 281474976710656) as u32 % size
+    square(second, start)
 }
 
 #[inline(always)]
@@ -55,7 +63,7 @@ fn spread(key: u64) -> u64
 
 /// A permutation of the numbers below `size` squared: Feistel's, with four rounds.
 fn permute(keys: &[u64; 4], number: u32, size: u32) -> u32
-    requires size { (size ≡ 256) ⊎ (size ≡ 65536) }
+    requires size { spec.IsSize size }
     requires number { number < size * size }
     ensures { result ≡ spec.permute keys.now number size }
 {
@@ -67,6 +75,16 @@ fn permute(keys: &[u64; 4], number: u32, size: u32) -> u32
     let e = (c + mix(k2, d, size)) % size;
     let f = (d + mix(k3, e, size)) % size;
     e * size + f
+}
+
+/// The keys for IPv4's numbers from `block * 16384` on.
+fn renewed(keys: &[u64; 4], block: u32) -> [u64; 4]
+    requires { block < 262144 }
+    ensures { result ≡ spec.renewed keys.now block }
+{
+    let [k0, k1, k2, k3] = *keys;
+    let at = 65536 + block;
+    [squares(k0, at), squares(k1, at), squares(k2, at), squares(k3, at)]
 }
 
 impl Idents {
@@ -87,7 +105,9 @@ impl Idents {
         if is_v6 {
             permute(&self.keys, count % 2147483648 * 2 + self.is_odd as u32, 65536)
         } else {
-            permute(&self.keys, count % 65536, 256)
+            let block = count / 16384;
+            let place = permute(&renewed(&self.keys, block), count % 16384, 128);
+            permute(&self.keys, block % 4 * 16384 + place, 256)
         }
     }
 }
