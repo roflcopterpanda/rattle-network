@@ -9,6 +9,8 @@
 //! unreachable". The `link` crate does that, and has Ethernet, ARP and neighbor discovery.
 
 use crate::datagrams::{Arrival, Datagrams, SendError};
+use crate::key::is_unicast;
+use crate::owners;
 use crate::packet;
 use crate::routes::Routes;
 use crate::streams::{ConnectError, Event, Streams};
@@ -39,7 +41,7 @@ pub enum Received {
     Other,
     /// It isn't for us.
     Foreign,
-    /// Its IP header is wrong, or it is a fragment.
+    /// Its IP header is wrong, or it is a fragment, or it is UDP's or TCP's and its source isn't another host.
     Broken,
 }
 
@@ -75,6 +77,19 @@ impl Interface {
         }
     }
 
+    /// Whether an address can be that of one other host. RFC 1122, 3.2.1.3, has us drop what claims to come from any
+    /// other address, and RFC 9293, MUST-46 and MUST-63, open no connection with one.
+    #[inline(always)]
+    pub fn is_other_host(&self, address: &Address) -> bool
+        ensures { result ≡ true ↔ spec.IsOtherHost self.now address.now }
+    {
+        is_unicast(address)
+            && match address {
+                Address::V4(a) => !self.routes.four.has(*a as u128) && !self.routes.is_broadcast(address),
+                Address::V6(a) => !self.routes.six.has(u128::from_be_bytes(*a)),
+            }
+    }
+
     /// A packet has come. `random` should be hard to guess, since it may start a connection.
     #[inline(always)]
     pub fn receive(&mut self, now: u64, random: u64, bytes: &[u8]) -> Received
@@ -90,13 +105,17 @@ impl Interface {
         if !self.is_ours(&it.addresses) && !(it.protocol == packet::UDP && self.is_broadcast(&it.addresses)) {
             return Received::Foreign;
         }
+        if it.protocol != packet::TCP && it.protocol != packet::UDP {
+            return Received::Other;
+        }
+        if !self.is_other_host(&owners::source(&it.addresses)) {
+            return Received::Broken;
+        }
         let payload = &bytes[it.start..it.end];
         if it.protocol == packet::TCP {
             Received::Tcp(self.streams.arrives(now, random, &it.addresses, payload))
-        } else if it.protocol == packet::UDP {
-            Received::Udp(self.datagrams.arrives(&it.addresses, payload))
         } else {
-            Received::Other
+            Received::Udp(self.datagrams.arrives(&it.addresses, payload))
         }
     }
 
@@ -171,9 +190,12 @@ impl Interface {
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Opens self.old self.new (routes_spec.addresses_to self.old.routes to.now) port remote_port (streams_spec.iss_of random) result }
+        ensures done { spec.Opens self.old self.new to.now (routes_spec.addresses_to self.old.routes to.now) port remote_port (streams_spec.iss_of random) result }
         ensures turn { (i : ℕ) → result ≡ Ok i → streams_spec.HasTurn self.old.streams self.new.streams i }
     {
+        if !self.is_other_host(to) {
+            return Err(ConnectError::NoAddress);
+        }
         let Some(addresses) = self.routes.addresses_to(to) else {
             return Err(ConnectError::NoAddress);
         };

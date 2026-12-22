@@ -7,6 +7,7 @@ use ::net::interface::{Interface, Received};
 use ::net::key::Seed;
 use ::net::routes::Routes;
 use ::net::setup::{Sizes, interface};
+use ::net::connection::End;
 use ::net::streams::Event;
 use ::tcp::endpoint::Config;
 use ::tcp::state::State;
@@ -15,7 +16,7 @@ use core::slice::{from_raw_parts, from_raw_parts_mut};
 use wire::pseudo::{Address, Addresses};
 
 pub(crate) fn config(mss: usize) -> Config {
-    let timers = Settings { min_timeout: 200_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout: None, keep_alive: None };
+    let timers = Settings { min_timeout: 200_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout: Some(900_000_000), keep_alive: None };
     Config { timers, mss: (mss % 65536) as u16, usual_mss: 536, timestamps: true, is_congestion_on: true, nagle: true }
 }
 
@@ -217,18 +218,33 @@ pub unsafe extern "C" fn rattle_host_read(host: *mut Interface, i: usize, out: *
     unsafe { (*host).streams.read(i, from_raw_parts_mut(out, len)) }
 }
 
-/// Closes, aborts or releases a connection.
+/// Closes or aborts a connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_host_end(host: *mut Interface, i: usize, how: u32) -> bool {
     let streams = unsafe { &mut (*host).streams };
     if how == 0 {
         streams.close(i);
         true
-    } else if how == 1 {
+    } else {
         streams.abort(i);
         true
-    } else {
-        streams.release(i)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_release(host: *mut Interface, now: u64, i: usize, patience: u64) {
+    unsafe { (*host).streams.release(now, i, patience) }
+}
+
+/// The next connection that is over, and the reason from bit 16 on, or all ones.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_ended(host: *mut Interface) -> usize {
+    match unsafe { (*host).streams.ended() } {
+        Some(it) => {
+            let reason = match it.reason { End::Done => 0, End::Reset => 1, End::TimedOut => 2, End::Aborted => 3 };
+            reason * 65536 + it.connection
+        }
+        None => usize::MAX,
     }
 }
 

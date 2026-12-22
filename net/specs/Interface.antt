@@ -9,6 +9,7 @@ from Rattle.net.specs.Datagrams use Granted, Queued, unsent
 from Rattle.net.specs.Datagrams use Arrived as Datagram-arrived
 from Rattle.net.specs.Datagrams use Sound as Datagrams-are-sound
 from Rattle.net.specs.Datagrams use Transmits as Datagrams-transmit
+from Rattle.net.specs.Key use IsUnicast, source
 from Rattle.net.specs.Packet use opened, payload
 from Rattle.net.specs.Routes use has, is_broadcast
 from Rattle.net.specs.Routes use Sound as Routes-are-sound
@@ -54,6 +55,11 @@ abbrev pub IsBroadcast : Interface → Addresses → Type 0
 IsBroadcast n (Both4 _ destination) = is_broadcast n.routes (V4 destination) ≡ true
 IsBroadcast n (Both6 _ _) = ⊥
 
+-- The address of one host, and that isn't us.
+abbrev pub IsOtherHost : Interface → Address → Type 0
+IsOtherHost n (V4 a) = IsUnicast (V4 a) × (has n.routes.four.own a ≡ false) × (is_broadcast n.routes (V4 a) ≡ false)
+IsOtherHost n (V6 a) = IsUnicast (V6 a) × (has n.routes.six.own (of_big_endian a) ≡ false)
+
 -- Only UDP takes a broadcast (RFC 1122, 4.2.3.10).
 abbrev pub IsWanted : Interface → Opened → Type 0
 IsWanted n o = IsOurs n o.addresses ⊎ ((o.protocol ≡ 17) × IsBroadcast n o.addresses)
@@ -64,15 +70,16 @@ pub record IsFor (n : Interface) (bytes : List ℕ) (o : Opened) : Type 0 where
   pub ours : IsWanted n o
 
 abbrev pub Receives : (n n' : Interface) → (now random : ℕ) → (bytes : List ℕ) → Received → Type 0
-Receives n n' now random bytes Broken = (opened bytes ≡ none) × (n' ≡ n)
+Receives n n' now random bytes Broken = (n' ≡ n)
+    × ((opened bytes ≡ none) ⊎ ((o : Opened) × IsFor n bytes o × ((o.protocol ≡ 6) ⊎ (o.protocol ≡ 17)) × ¬ IsOtherHost n (source o.addresses)))
 Receives n n' now random bytes Foreign = (o : Opened) × (opened bytes ≡ some o) × ¬ IsWanted n o × (n' ≡ n)
 Receives n n' now random bytes Other =
     (o : Opened) × IsFor n bytes o × (o.protocol ≢ 6) × (o.protocol ≢ 17) × (n' ≡ n)
 Receives n n' now random bytes (Udp what) =
-    (o : Opened) × IsFor n bytes o × (o.protocol ≡ 17) × SameSetup n n' × (n'.streams ≡ n.streams)
+    (o : Opened) × IsFor n bytes o × (o.protocol ≡ 17) × IsOtherHost n (source o.addresses) × SameSetup n n' × (n'.streams ≡ n.streams)
     × Datagram-arrived n.datagrams n'.datagrams o.addresses (payload bytes o) what
 Receives n n' now random bytes (Tcp what) =
-    (o : Opened) × IsFor n bytes o × (o.protocol ≡ 6) × SameSetup n n' × (n'.datagrams ≡ n.datagrams)
+    (o : Opened) × IsFor n bytes o × (o.protocol ≡ 6) × IsOtherHost n (source o.addresses) × SameSetup n n' × (n'.datagrams ≡ n.datagrams)
     × Segment-arrived n.streams n'.streams now random o.addresses (payload bytes o) what
 
 -- ---- Going out
@@ -116,7 +123,8 @@ abbrev pub SentWith : (n n' : Interface) (i : ℕ) → Option Addresses → (por
 SentWith n n' i none port len result = (n' ≡ n) × (result ≡ Err NoAddress)
 SentWith n n' i (some a) port len result = SameButDatagrams n n' × Granted n.datagrams n'.datagrams i a port len result
 
-abbrev pub Opens : (n n' : Interface) → Option Addresses → (port remote_port iss : ℕ) → Result ℕ ConnectError → Type 0
-Opens n n' none port remote_port iss result = (n' ≡ n) × (result ≡ Err No_address)
-Opens n n' (some a) port remote_port iss result = SameSetup n n' × (n'.datagrams ≡ n.datagrams)
-    × Connected n.streams n'.streams a port remote_port iss result
+abbrev pub Opens : (n n' : Interface) → Address → Option Addresses → (port remote_port iss : ℕ) → Result ℕ ConnectError → Type 0
+Opens n n' to none port remote_port iss result = (n' ≡ n) × (result ≡ Err No_address)
+Opens n n' to (some a) port remote_port iss result = ((n' ≡ n) × (result ≡ Err No_address) × ¬ IsOtherHost n to)
+    ⊎ (IsOtherHost n to × SameSetup n n' × (n'.datagrams ≡ n.datagrams)
+        × Connected n.streams n'.streams a port remote_port iss result)

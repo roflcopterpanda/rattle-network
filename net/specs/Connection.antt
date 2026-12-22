@@ -3,25 +3,30 @@
 -- One TCP connection in its room, and the packets that carry its segments. What a connection does is TCP's contract, which
 -- holds here for the ring sizes and the configuration that the connection has.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.net.specs.Key use IsAddress, destination, source
 from Rattle.net.specs.Packet use head, head_len
-from Rattle.net.types use connection-Connection as Connection
-from Rattle.tcp.specs.Endpoint use Arrived, HeaderOf, IsSize, IsSound, Nexts, Urges, header_len
+from Rattle.net.types use connection-Connection as Connection, connection-End as End
+from Rattle.net.types.connection-End use Done, Reset, TimedOut
+from Rattle.tcp.specs.Endpoint use Arrived, Ends, HeaderOf, IsSize, IsSound, Nexts, Urges, header_len
 from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
 from Rattle.tcp.specs.Send use Carries
-from Rattle.tcp.specs.State use Near, Tcb
+from Rattle.tcp.specs.State use Near, Tcb, closed
 from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment
-from Rattle.tcp.types.state-State use Closed
+from Rattle.tcp.types use state-State as State
+from Rattle.tcp.types.state-State use Closed, TimeWait
 from Rattle.wire.specs.Tcp use Encodes, encode
 from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header
 from Rattle.wire.types.pseudo-Addresses use V4, V6
 from native.List use length
-from std.Bool use false, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌
 from std.Option use Option, none, some
 from RattleGenerated.Prelude use ◌⊎◌
 from std.Path use ◌≡◌
+
+abbrev pub is_over : Endpoint → Bool
+is_over e = elim e.connection.state [ Closed ↦ true | _ ↦ false ]
 
 abbrev pub swapped : Addresses → Addresses
 swapped (V4 a b) = V4 b a
@@ -30,6 +35,15 @@ swapped (V6 a b) = V6 b a
 abbrev pub family : (config4 config6 : Config) → Addresses → Config
 family config4 config6 (V4 _ _) = config4
 family config4 config6 (V6 _ _) = config6
+
+-- Nobody but us and maybe a peer knows of it yet: a listener got a SYN, and the handshake isn't over.
+pub record IsHalfOpen (c : Connection) : Type 0 where
+  pub new : c.is_new ≡ true
+  pub known : c.is_known ≡ true
+
+-- The application has it. So it hears of the end, and the room is taken until it lets go.
+abbrev pub is_held : Connection → Bool
+is_held c = not (c.is_new || c.is_left)
 
 pub record Sound (config : Config) (c : Connection) : Type 0 where
   pub sizes : IsSize (length c.incoming) × IsSize (length c.outgoing)
@@ -59,29 +73,64 @@ pub record SameOwner (old new : Connection) : Type 0 where
   pub ports : (new.port ≡ old.port) × (new.remote_port ≡ old.remote_port)
   pub sizes : (length new.incoming ≡ length old.incoming) × (length new.outgoing ≡ length old.outgoing)
 
+-- Why it is over, as the application hears it. Only the first reason counts.
+abbrev pub first_reason : Option End → End → Option End
+first_reason none reason = some reason
+first_reason (some was) reason = some was
+
+abbrev pub reason_after : Notices → Option End → Option End
+reason_after n was = cond n.closed (first_reason was (cond n.reset Reset Done)) was
+
+-- What a call can't change unless it says so.
+pub record SameHolder (old new : Connection) : Type 0 where
+  pub left : new.is_left ≡ old.is_left
+  pub until : new.leave_at ≡ old.leave_at
+
 -- A segment has come, by the contract of TCP's `arrives`.
 pub record Hears (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (old new : Connection) : Type 0 where
   pub owner : SameOwner old new
   pub known : new.is_known ≡ old.is_known
+  pub holder : SameHolder old new
   pub outgoing : new.outgoing ≡ old.outgoing
-  pub step : (n : Notices) × ((t : Tcb) → Endpoint-is-sound config (length old.incoming) (length old.outgoing) old.end t
+  pub step : (n : Notices)
+    -- With the handshake over, it is the application's.
+    × (new.is_new ≡ cond n.connected false old.is_new)
+    × (new.reason ≡ reason_after n old.reason)
+    × ((t : Tcb) → Endpoint-is-sound config (length old.incoming) (length old.outgoing) old.end t
     → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
     → (t' : Tcb) × Arrived config now (length old.incoming) (length old.outgoing) old.end new.end old.incoming new.incoming
         h text n t seq ack t')
+
+-- An endpoint whose time since `release` is over is aborted, in whatever state, and any other stays.
+abbrev pub Timely : (now : ℕ) (old : Connection) → Endpoint → Type 0
+Timely now old e = (((now < old.leave_at) ⊎ (old.end.connection.state ≡ Closed)) × (e ≡ old.end))
+    ⊎ ((old.leave_at ≤ now) × Ends old.end e (λ t u. u ≡ closed t))
+
+-- If only the timers end it, it was TIME-WAIT, or else the peer is silent.
+abbrev pub reason_of : State → End
+reason_of TimeWait = Done
+reason_of _ = TimedOut
 
 -- It was asked for a segment, by the contract of TCP's `next`.
 pub record Goes (config : Config) (now : ℕ) (old new : Connection) (result : Option Segment) : Type 0 where
   pub owner : SameOwner old new
   pub known : new.is_known ≡ old.is_known
+  pub holder : (new.is_new ≡ old.is_new) × (new.is_left ≡ old.is_left)
   pub rings : (new.incoming ≡ old.incoming) × (new.outgoing ≡ old.outgoing)
+  pub from : Endpoint
+  pub timely : Timely now old from
   pub step : (outgoing : ℕ) (t : Tcb) → Endpoint-is-sound config (length old.incoming) outgoing old.end t
-    → (t' : Tcb) × Nexts config (length old.incoming) outgoing old.end new.end result t t'
-  pub urges : Urges config now (length old.incoming) old.end new.end result
+    → (u : Tcb) × Endpoint-is-sound config (length old.incoming) outgoing from u
+      × (t' : Tcb) × Nexts config (length old.incoming) outgoing from new.end result u t'
+  pub urges : Urges config now (length old.incoming) from new.end result
+  -- What is over has a reason.
+  pub reason : new.reason ≡ cond (is_over new.end) (first_reason old.reason (reason_of old.end.connection.state)) old.reason
 
+-- It is no longer known by its addresses and ports. Unless the application has it, its room is free.
 abbrev pub forgotten : Connection → Connection
-forgotten c = record c { is_known = false }
+forgotten c = record c { is_known = false; is_used = c.is_used && is_held c }
 
--- It had nothing to send. If it is over, then it is no longer known by its addresses and ports.
+-- It had nothing to send. If it is over, then nothing finds it any more.
 pub record Quiets (config : Config) (now : ℕ) (c c' : Connection) : Type 0 where
   pub after : Connection
   pub goes : Goes config now c after none

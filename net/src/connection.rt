@@ -4,6 +4,8 @@
 
 use crate::packet;
 use tcp::endpoint::{Config, Endpoint, Segment};
+use tcp::state::State;
+use tcp::timer::NEVER;
 use wire::pseudo::Addresses;
 use wire::tcp::{self as header, Header};
 
@@ -15,6 +17,20 @@ ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
 ghost { use Rattle.tcp.specs.Send as send_spec };
 ghost { use Rattle.wire.specs.Checksum as sums };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
+ghost { use Rattle.tcp.types as tcp_types };
+
+/// How a connection ended.
+#[derive(Clone, Copy)]
+pub enum End {
+    /// Both sides closed, and each knows that the other has all.
+    Done,
+    /// The peer reset it, or refused it.
+    Reset,
+    /// The peer said nothing for too long.
+    TimedOut,
+    /// The application gave it up.
+    Aborted,
+}
 
 /// It can be used again and again.
 #[derive(Drop)]
@@ -24,6 +40,13 @@ pub struct Connection {
     pub is_used: bool,
     /// Whether segments for it are looked up.
     pub is_known: bool,
+    /// Whether a listener got it, and the handshake isn't over. It isn't the application's yet, and may vanish.
+    pub is_new: bool,
+    /// Whether the application has let go of it. It is gone at `leave_at` at the latest.
+    pub is_left: bool,
+    pub leave_at: u64,
+    /// Why it is over, once it is.
+    pub reason: Option<End>,
     /// Ours and the peer's.
     pub addresses: Addresses,
     pub port: u16,
@@ -61,7 +84,31 @@ impl Connection {
         ensures { spec.IsFree result }
     {
         Connection {
-            end, is_used: false, is_known: false, addresses: Addresses::V4(0, 0), port: 0, remote_port: 0, incoming, outgoing,
+            end, is_used: false, is_known: false, is_new: false, is_left: false, leave_at: NEVER, reason: None,
+            addresses: Addresses::V4(0, 0), port: 0, remote_port: 0, incoming, outgoing,
+        }
+    }
+
+    /// When `next` may have something to do, if nothing else happens before.
+    #[inline(always)]
+    pub fn deadline(&self) -> u64
+        ensures closed { self.now.end.connection.state ≡ tcp_types.state-State.Closed → result ≡ timer_spec.never }
+        ensures open {
+            self.now.end.connection.state ≢ tcp_types.state-State.Closed
+              → (at : ℕ) × timer_spec.IsNext self.now.end.timer at × (result ≤ at) × (result ≤ self.now.leave_at)
+        }
+    {
+        let at = self.end.deadline();
+        if self.leave_at < at && !self.end.is_closed() { self.leave_at } else { at }
+    }
+
+    /// Notes why it ended, if nothing else is known to have ended it.
+    #[inline(always)]
+    pub fn ends(&mut self, reason: End)
+        ensures { self.new ≡ record self.old { reason = spec.first_reason self.old.reason reason } }
+    {
+        if self.reason.is_none() {
+            self.reason = Some(reason);
         }
     }
 
@@ -76,7 +123,13 @@ impl Connection {
         ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
     {
         let size = self.outgoing.len();
-        self.end.arrives(config, now, size, &mut self.incoming, header, text);
+        let notices = self.end.arrives(config, now, size, &mut self.incoming, header, text);
+        if notices.connected {
+            self.is_new = false;
+        }
+        if notices.closed {
+            self.ends(if notices.reset { End::Reset } else { End::Done });
+        }
     }
 
     /// The next segment to send. If there is none, a connection that is over is no longer known.
@@ -90,7 +143,15 @@ impl Connection {
         ensures next { spec.Goes config.now now self.old self.new result }
     {
         let size = self.incoming.len();
-        self.end.next(config, now, size)
+        let is_done = matches!(self.end.connection.state, State::TimeWait);
+        if self.leave_at <= now && !self.end.is_closed() {
+            self.end.abort();
+        }
+        let segment = self.end.next(config, now, size);
+        if self.end.is_closed() {
+            self.ends(if is_done { End::Done } else { End::TimedOut });
+        }
+        segment
     }
 
     /// Copies some of the text that has been written, if any is wanted, and gives its sum.

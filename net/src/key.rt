@@ -6,6 +6,24 @@ use wire::pseudo::{Address, Addresses};
 
 ghost { use Rattle.net.specs.Key as spec };
 
+/// Whether an address can be that of one host (RFC 1122, 3.2.1.3, and RFC 4291, 2). Nothing comes from any other, and no
+/// connection goes to one: not from this network or to this host, 0/8 and 127/8, nor multicast, broadcast or 240/4.
+#[inline(always)]
+pub fn is_unicast(address: &Address) -> bool
+    ensures { result ≡ true ↔ spec.IsUnicast address.now }
+{
+    match address {
+        Address::V4(a) => {
+            let net = *a / 16777216;
+            net != 0 && net != 127 && net < 224
+        }
+        Address::V6(a) => {
+            let number = u128::from_be_bytes(*a);
+            number > 1 && number / 1329227995784915872903807060280344576 != 255
+        }
+    }
+}
+
 /// A connection has both addresses and ports. A listener or a UDP socket has only its own, and maybe no address.
 #[derive(Clone, Copy)]
 pub struct Key {

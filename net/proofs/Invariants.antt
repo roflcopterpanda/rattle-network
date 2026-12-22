@@ -1,24 +1,26 @@
 -- SPDX-License-Identifier: MIT
 
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use Option, ThisTarget, ℕ, true
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.net.crate.given use
     routes-add-given, routes-impl-Family-has-given, routes-impl-Family-hop-given, routes-impl-Family-is_net_broadcast-given,
     routes-impl-Family-source-given, setup-connections-given, setup-repeat-given, setup-sockets-given,
-    datagrams-impl-Datagrams-free_port-given, streams-impl-Streams-free_port-given, streams-impl-Streams-serve-given, streams-impl-Streams-wake_up-given,
+    datagrams-impl-Datagrams-free_port-given, streams-impl-Streams-free_port-given, streams-impl-Streams-free-given, streams-impl-Streams-oldest-given, streams-impl-Streams-ended-given,
+    streams-impl-Streams-serve-given, streams-impl-Streams-wake_up-given,
     table-impl-Table-close-given, table-impl-Table-has_more-given, table-impl-Table-find-given, table-impl-Table-insert-given, table-impl-Table-remove-given
 from Rattle.net.specs.Connection use swapped
 from Rattle.net.specs.Datagrams use IsTaken
 from Rattle.net.specs.Lemmas.Lists use Tried
 from Rattle.net.specs.Lemmas.Setup use AreAll, AreFree, AreFresh
-from Rattle.net.specs.Lemmas.Streams use Served, Waking
+from Rattle.net.specs.Lemmas.Streams use IsOldestOf, Served, Told, Waking
 from Rattle.net.specs.Lemmas.Table use Closing, Crowded, NoneYet, Passed
 from Rattle.net.specs.Routes use by_route, choose, directly, has, is_net_broadcast, way
-from Rattle.net.specs.Streams use Nobody
+from Rattle.net.specs.Streams use Nobody, conn
+from Rattle.net.types use connection-Connection as Connection
 from Rattle.net.specs.Streams use Sound as Streams-are-sound
 from Rattle.net.specs.Table use Sound
-from Prim.Native.Nat use ◌%◌, ◌-◌, ◌<◌
+from Prim.Native.Nat use ◌≤◌, ◌%◌, ◌-◌, ◌<◌
 from native.List use get_elem?, length
 from std.Option use none, some
 from std.Path use ◌≡◌
@@ -83,3 +85,14 @@ routes-impl-Family-hop = record {
 abbrev pub routes-impl-Family-source {𝓁} : routes-impl-Family-source-given {𝓁, _}
 routes-impl-Family-source = record {
   loop-slot = λ now. choose now.slot-iterator now.near now.to now.best ≡ choose now.self.now.own now.near now.to none }
+
+-- All connections so far are in use.
+abbrev pub streams-impl-Streams-free {𝓁} : streams-impl-Streams-free-given {𝓁, _}
+streams-impl-Streams-free = record
+  { loop-i = λ now. (j : ℕ) (c : Connection) → conn now.self.now j ≡ some c → j < now.i → c.is_used ≡ true }
+
+abbrev pub streams-impl-Streams-oldest {𝓁} : streams-impl-Streams-oldest-given {𝓁, _}
+streams-impl-Streams-oldest = record { loop-i = λ now. IsOldestOf now.self.now now.i now.first now.oldest }
+
+abbrev pub streams-impl-Streams-ended {𝓁} : streams-impl-Streams-ended-given {𝓁, _}
+streams-impl-Streams-ended = record { loop-_n = λ now. Told now._n now.args.self.old now.self.old.over }

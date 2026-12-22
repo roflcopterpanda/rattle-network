@@ -13,6 +13,7 @@ use link::station::{Got, Station};
 use net::key::Seed;
 use net::routes::Routes;
 use net::setup::{Sizes, interface};
+use net::streams::PATIENCE;
 use std::hint::black_box;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -78,6 +79,7 @@ fn read(it: &mut Station, i: usize, out: &mut [u8]) -> usize
     if let Some(connection) = it.host.ip.streams.connections.get(i) && connection.is_used { it.host.ip.streams.read(i, out) } else { 0 }
 }
 
+/// Half a close: the peer may go on, and has to be read. It is for one that still wants an answer.
 fn close(it: &mut Station, i: usize)
     requires { spec.Sound it.old }
     ensures { spec.Sound it.new }
@@ -87,17 +89,20 @@ fn close(it: &mut Station, i: usize)
     }
 }
 
-fn release(it: &mut Station, i: usize) -> bool
+/// Done with it. What is written still goes out, and a minute later it is over whatever the peer does.
+fn release(it: &mut Station, now: u64, i: usize)
     requires { spec.Sound it.old }
     ensures { spec.Sound it.new }
 {
-    if let Some(connection) = it.host.ip.streams.connections.get(i) && connection.is_used { it.host.ip.streams.release(i) } else { false }
+    if let Some(connection) = it.host.ip.streams.connections.get(i) && connection.is_used {
+        it.host.ip.streams.release(now, i, PATIENCE);
+    }
 }
 
-/// The state and our port, if the connection is used.
+/// The state and our port, if the connection is ours: a listener's is not until it is open, nor is one that we released.
 fn look(it: &Station, i: usize) -> Option<(State, u16)> {
     match it.host.ip.streams.connections.get(i) {
-        Some(connection) if connection.is_used => Some((connection.end.connection.state, connection.port)),
+        Some(connection) if connection.is_used && !connection.is_new && !connection.is_left => Some((connection.end.connection.state, connection.port)),
         _ => None,
     }
 }
@@ -167,22 +172,20 @@ fn answer(task: &mut Task) {
 }
 
 #[unconfined]
-fn serve(it: &mut Station, i: usize, task: &mut Task, buffer: &mut [u8], pattern: &[u8])
+fn serve(it: &mut Station, now: u64, i: usize, task: &mut Task, buffer: &mut [u8], pattern: &[u8])
     requires { spec.Sound it.old }
     ensures { spec.Sound it.new }
 {
     let Some((state, port)) = look(it, i) else {
         return;
     };
-    if release(it, i) {
+    if let State::Closed = state {
+        release(it, now, i);
         *task = Task::new();
         return;
     }
-    if let State::Closed = state {
-        return;
-    }
     for _ in 0..16 {
-        if port == SOURCE && !task.is_closed {
+        if port == SOURCE {
             task.left = u64::MAX;
         }
         let before = task.made;
@@ -195,9 +198,9 @@ fn serve(it: &mut Station, i: usize, task: &mut Task, buffer: &mut [u8], pattern
         let count = read(it, i, buffer);
         task.got = task.got.wrapping_add(count as u64);
         if count == 0 {
-            if (task.is_answered || has_ended(&state)) && !task.is_closed {
-                task.is_closed = true;
-                close(it, i);
+            if task.is_answered || has_ended(&state) {
+                release(it, now, i);
+                *task = Task::new();
             }
             return;
         }
@@ -372,7 +375,7 @@ fn run_servers(tap: &mut Tap, it: &mut Station)
             }
         }
         for (i, task) in tasks.iter_mut().enumerate() {
-            serve(it, i, task, &mut buffer, &pattern);
+            serve(it, tap.now(), i, task, &mut buffer, &pattern);
         }
     }
 }

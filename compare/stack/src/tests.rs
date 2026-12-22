@@ -55,6 +55,8 @@ pub struct Calls {
     pub write: unsafe extern "C" fn(Raw, usize, *const u8, usize) -> usize,
     pub read: unsafe extern "C" fn(Raw, usize, *mut u8, usize) -> usize,
     pub end: unsafe extern "C" fn(Raw, usize, u32) -> bool,
+    pub release: unsafe extern "C" fn(Raw, u64, usize, u64),
+    pub ended: unsafe extern "C" fn(Raw) -> usize,
     pub state: unsafe extern "C" fn(Raw, usize) -> u32,
 }
 
@@ -93,6 +95,8 @@ impl Calls {
                 write: transmute(find("write")),
                 read: transmute(find("read")),
                 end: transmute(find("end")),
+                release: transmute(find("release")),
+                ended: transmute(find("ended")),
                 state: transmute(find("state")),
             }
         }
@@ -1026,10 +1030,10 @@ pub fn run() {
              arrivals of {datagrams} datagrams"
         );
     }
-    findings(calls);
+    rules(calls);
 }
 
-// ---- Bugs that a review found. Each of these fails until its bug is fixed.
+// ---- Rules of the RFCs that no random run is sure to need. Each was broken once.
 
 const SYN: u8 = 2;
 const RST: u8 = 4;
@@ -1057,7 +1061,7 @@ fn pass(host: &mut Host, now: &mut u64, ms: u64) {
 
 /// RFC 1122, 3.2.1.3: "A host MUST silently discard an incoming datagram containing an IP source address that is invalid",
 /// and RFC 9293, MUST-63.
-fn finding_invalid_sources(calls: Calls) {
+fn test_invalid_sources(calls: Calls) {
     let own = address(false, 1);
     let mut wrong = vec![];
     for source in [[255, 255, 255, 255], [224, 0, 0, 1], [0, 0, 0, 0], [10, 0, 0, 1], [127, 0, 0, 1]] {
@@ -1087,46 +1091,108 @@ fn finding_invalid_sources(calls: Calls) {
 
 /// RFC 9293, MUST-46: "reject as an error a local OPEN call for an invalid remote IP address (e.g., a broadcast or
 /// multicast address)".
-fn finding_open_to_multicast(calls: Calls) {
-    for to in [[255, 255, 255, 255], [224, 0, 0, 1]] {
+fn test_connect_to_no_host(calls: Calls) {
+    for to in [[255, 255, 255, 255], [224, 0, 0, 1], [240, 0, 0, 1], [127, 0, 0, 1], [0, 0, 0, 0], [10, 0, 0, 1], [10, 0, 0, 255]] {
         let host = listening(calls, 4);
         let got = unsafe { (calls.connect)(host.it, 1, to.as_ptr(), 4, 50_000, 80, 7) };
         assert_eq!(got, NONE, "a connection to {to:?}");
     }
 }
 
-/// Four SYNs, whose senders never answer, take the four places for good.
-fn finding_syn_flood(calls: Calls) {
+/// Four SYNs, whose senders never answer, take the four places. They are free again after a while, and until then the next
+/// SYN takes the place of the oldest, but never that of an established connection. (RFC 4987, 3.4.)
+fn test_syn_flood(calls: Calls) {
     let own = address(false, 1);
     let mut host = listening(calls, 4);
     let mut now = 1;
     for i in 0..4 {
         assert_ne!(host.receive(now, 77, &segment(&[10, 9, 9, i], 1000, &own, 80, [5, 0], SYN, b"")) & BEGAN, 0);
     }
-    pass(&mut host, &mut now, 24 * 3600 * 1000);
-    let got = host.receive(now, 77, &segment(&[10, 0, 0, 2], 1000, &own, 80, [5, 0], SYN, b""));
-    assert_ne!(got & BEGAN, 0, "a day later, the states are {:?}", [0, 1, 2, 3].map(|i| host.state(i)));
+    pass(&mut host, &mut now, 16 * 60 * 1000);
+    assert_eq!([0, 1, 2, 3].map(|i| host.state(i)), [99; 4], "past the user timeout");
+
+    let mut open = [0; 4];
+    for i in 0..4 {
+        now += 1000;
+        open[i as usize] = host.receive(now, 77, &segment(&[10, 9, 9, i], 1000, &own, 80, [5, 0], SYN, b"")) - BEGAN;
+        drain(&mut host, now);
+        if i == 1 {
+            let place = open[1];
+            host.receive(now, 77, &segment(&[10, 9, 9, 1], 1000, &own, 80, [6, 78], ACK, b""));
+            assert_eq!(host.state(place), 2);
+        }
+    }
+    let flood: Vec<usize> = (0..7u8).map(|i| {
+        now += 1000;
+        let got = host.receive(now, 77, &segment(&[10, 8, 8, i], 1000, &own, 80, [5, 0], SYN, b""));
+        assert_ne!(got & BEGAN, 0, "SYN {i} of the flood is refused");
+        got - BEGAN
+    }).collect();
+    assert_eq!(flood, [open[0], open[2], open[3], open[0], open[2], open[3], open[0]]);
+    assert_eq!(host.state(open[1]), 2, "the established connection");
+    assert_eq!(unsafe { (calls.ended)(host.it) }, usize::MAX, "nobody hears of half-open ones");
 }
 
-/// The application has closed and released, and the peer acknowledges the FIN and is gone.
-fn finding_fin_wait_2_forever(calls: Calls) {
+/// The application has released, and the peer acknowledges the FIN and is gone. After its patience the place is free, and
+/// the peer gets a RST. A connection that is only closed stays, since the peer may send for as long as it wants.
+fn test_release(calls: Calls) {
     let (own, peer) = (address(false, 1), address(false, 2));
-    let mut host = listening(calls, 1);
-    let mut now = 1;
-    host.receive(now, 77, &segment(&peer, 1000, &own, 80, [5, 0], SYN, b""));
-    drain(&mut host, now);
-    host.receive(now, 77, &segment(&peer, 1000, &own, 80, [6, 78], ACK, b""));
-    assert_eq!(host.state(0), 2);
-    unsafe { (calls.end)(host.it, 0, 0) };
-    drain(&mut host, now);
-    host.receive(now, 77, &segment(&peer, 1000, &own, 80, [6, 79], ACK, b""));
-    assert_eq!(host.state(0), 4);
-    pass(&mut host, &mut now, 24 * 3600 * 1000);
-    assert_ne!(host.state(0), 4, "FIN-WAIT-2 for a day");
+    for is_released in [false, true] {
+        let mut host = listening(calls, 1);
+        let mut now = 1;
+        host.receive(now, 77, &segment(&peer, 1000, &own, 80, [5, 0], SYN, b""));
+        drain(&mut host, now);
+        host.receive(now, 77, &segment(&peer, 1000, &own, 80, [6, 78], ACK, b""));
+        assert_eq!(host.state(0), 2);
+        if is_released { unsafe { (calls.release)(host.it, now, 0, 60_000_000) } } else { unsafe { (calls.end)(host.it, 0, 0) }; }
+        drain(&mut host, now);
+        host.receive(now, 77, &segment(&peer, 1000, &own, 80, [6, 79], ACK, b""));
+        assert_eq!(host.state(0), 4);
+        pass(&mut host, &mut now, 59_990);
+        assert_eq!(host.state(0), 4);
+        pass(&mut host, &mut now, 24 * 3600 * 1000);
+        assert_eq!(host.state(0), if is_released { 99 } else { 4 }, "FIN-WAIT-2 for a day");
+        assert_eq!(unsafe { (calls.ended)(host.it) }, usize::MAX);
+    }
+}
+
+/// RFC 9293, 3.9.1 and MUST-20: the application hears once that a connection is over, and why, and can still read what came.
+fn test_reasons(calls: Calls) {
+    let (own, peer) = (address(false, 1), address(false, 2));
+    for (reason, what) in ["done", "a RST", "silence", "abort"].into_iter().enumerate() {
+        let mut host = listening(calls, 1);
+        let mut now = 1;
+        host.receive(now, 77, &segment(&peer, 1000, &own, 80, [5, 0], SYN, b""));
+        drain(&mut host, now);
+        host.receive(now, 77, &segment(&peer, 1000, &own, 80, [6, 78], ACK, b"text"));
+        assert_eq!(unsafe { (calls.ended)(host.it) }, usize::MAX);
+        match reason {
+            0 => {
+                host.receive(now, 77, &segment(&peer, 1000, &own, 80, [10, 78], ACK | 1, b""));
+                unsafe { (calls.end)(host.it, 0, 0) };
+                drain(&mut host, now);
+                host.receive(now, 77, &segment(&peer, 1000, &own, 80, [11, 79], ACK, b""));
+            }
+            1 => _ = host.receive(now, 77, &segment(&peer, 1000, &own, 80, [10, 78], RST, b"")),
+            2 => {
+                unsafe { (calls.write)(host.it, 0, b"hello".as_ptr(), 5) };
+                pass(&mut host, &mut now, 3600 * 1000);
+            }
+            _ => _ = unsafe { (calls.end)(host.it, 0, 1) },
+        }
+        drain(&mut host, now);
+        assert_eq!(host.state(0), 9, "{what}");
+        assert_eq!(unsafe { (calls.ended)(host.it) }, reason * 65536, "{what}");
+        assert_eq!(unsafe { (calls.ended)(host.it) }, usize::MAX, "{what}, twice");
+        let mut text = [0; 9];
+        assert_eq!(unsafe { (calls.read)(host.it, 0, text.as_mut_ptr(), 9) }, 4, "{what}");
+        unsafe { (calls.release)(host.it, now, 0, 0) };
+        assert_eq!(host.state(0), 99);
+    }
 }
 
 /// A driver that sends one packet for each that comes, as one with a full ring does.
-fn finding_refusals_starve_connections(calls: Calls) {
+fn test_refusals_take_turns(calls: Calls) {
     let (own, peer) = (address(false, 1), address(false, 2));
     let mut host = listening(calls, 1);
     host.receive(1, 77, &segment(&peer, 1000, &own, 80, [5, 0], SYN, b""));
@@ -1144,7 +1210,7 @@ fn finding_refusals_starve_connections(calls: Calls) {
 
 /// The plan says that a search takes a bounded number of steps on average, since tables are at most half full. Slots that
 /// are `Gone` aren't counted there, and connections that come and go leave more and more of them.
-fn finding_slow_table(calls: Calls) {
+fn test_table_stays_fast(calls: Calls) {
     let own = address(false, 1);
     let count = 512;
     let mut host = Host::new(calls, &own, 1500, [1, 4, 4096, count, 64, 1]);
@@ -1179,7 +1245,7 @@ fn finding_slow_table(calls: Calls) {
         let (address, port) = from(old);
         host.receive(1, 77, &segment(&address, port, &own, 80, [6, 0], RST, b""));
         drain(&mut host, 1);
-        assert!(unsafe { (calls.end)(host.it, i, 2) });
+        assert_eq!(host.state(i), 99, "a half-open connection that was reset");
         add(&mut host, &mut open, n);
         drain(&mut host, 1);
     }
@@ -1189,16 +1255,17 @@ fn finding_slow_table(calls: Calls) {
 }
 
 /// Runs all of them, and then fails if any did.
-fn findings(calls: Calls) {
-    let all: [(&str, fn(Calls)); 6] = [
-        ("invalid source addresses", finding_invalid_sources),
-        ("OPEN to a multicast address", finding_open_to_multicast),
-        ("a SYN flood takes the pool for good", finding_syn_flood),
-        ("FIN-WAIT-2 without an end", finding_fin_wait_2_forever),
-        ("refusals starve connections", finding_refusals_starve_connections),
-        ("the table gets slow", finding_slow_table),
+fn rules(calls: Calls) {
+    let all: [(&str, fn(Calls)); 7] = [
+        ("invalid source addresses", test_invalid_sources),
+        ("OPEN to what is no other host", test_connect_to_no_host),
+        ("a SYN flood", test_syn_flood),
+        ("FIN-WAIT-2 after a release", test_release),
+        ("why a connection is over", test_reasons),
+        ("refusals take turns with connections", test_refusals_take_turns),
+        ("the table stays fast", test_table_stays_fast),
     ];
     let failed: Vec<&str> =
         all.iter().filter(|(_, run)| std::panic::catch_unwind(|| run(calls)).is_err()).map(|(name, _)| *name).collect();
-    assert!(failed.is_empty(), "{} of {} findings: {failed:#?}", failed.len(), all.len());
+    assert!(failed.is_empty(), "{} of {} rules are broken: {failed:#?}", failed.len(), all.len());
 }

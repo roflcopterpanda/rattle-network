@@ -2,9 +2,9 @@
 
 //! The TCP connections and listeners, and which of them a segment is for.
 
-use crate::connection::{self, Connection, family, swapped};
+use crate::connection::{self, Connection, End, family, swapped};
 use crate::datagrams::BindError;
-use crate::key::Key;
+use crate::key::{Key, is_unicast};
 use crate::owners;
 use crate::ready::Ready;
 use crate::table::Table;
@@ -24,6 +24,9 @@ ghost { use Rattle.net.specs.Streams as spec };
 ghost { use Rattle.net.specs.Table as table_spec };
 ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+/// A minute, for `release`.
+pub const PATIENCE: u64 = 60_000_000;
 
 #[derive(Clone, Copy)]
 pub struct Listener {
@@ -53,6 +56,10 @@ pub struct Streams {
     pub listening: Table,
     pub ready: Ready,
     pub refusal: Option<Refusal>,
+    /// Whether the last packet was a refusal, so that a connection comes before the next.
+    pub was_refusal: bool,
+    /// Those that are over, until the application hears of it.
+    pub over: Ready,
     /// No connection that isn't in `ready` has anything to send before this.
     pub wake: u64,
     /// The last segment's key, and whose it was.
@@ -64,18 +71,26 @@ pub struct Streams {
 pub enum Event {
     /// Something happened to this connection.
     Changed(usize),
-    /// A listener has this new one, which isn't open yet.
+    /// A listener has this new one, which isn't open yet. It is the application's once it is established, which comes
+    /// with a `Changed`. Before that it can vanish without a word, and its place can go to another.
     Began(usize),
     /// Nobody waits for it. A RST goes out if one is due.
     Unowned,
-    /// Every connection is in use.
+    /// Every connection is in use, and none is half-open.
     Full,
     Broken,
 }
 
+/// A connection that is over, and why.
+#[derive(Clone, Copy)]
+pub struct Ending {
+    pub connection: usize,
+    pub reason: End,
+}
+
 #[derive(Clone, Copy)]
 pub enum ConnectError {
-    /// We have no address of that IP version, or the peer's is unspecified.
+    /// We have no address of that IP version, or the peer's isn't that of one other host.
     NoAddress,
     /// A port is 0.
     NoPort,
@@ -89,7 +104,7 @@ impl Streams {
     /// `known` and `listening` have to be empty.
     pub fn new(
         mtu: usize, config4: Config, config6: Config, connections: Vec<Connection>, listeners: Vec<Listener>, known: Table,
-        listening: Table, ready: Ready,
+        listening: Table, ready: Ready, over: Ready,
     ) -> Streams
         requires mtu { mtu ≤ 65535 }
         requires configs { spec.FitsIn mtu 20 config4 × spec.FitsIn mtu 40 config6 }
@@ -98,13 +113,13 @@ impl Streams {
         requires listeners { (i : ℕ) → i < length listeners → spec.listener_at listeners i ≡ owners_spec.unbound }
         requires known { table_spec.Sound known × ((key : _) (value : ℕ) → ¬ table_spec.Has known key value) }
         requires listening { table_spec.Sound listening × ((key : _) (value : ℕ) → ¬ table_spec.Has listening key value) }
-        requires ready { ready_spec.Sound (length connections) ready }
+        requires ready { ready_spec.Sound (length connections) ready × ready_spec.Sound (length connections) over }
         ensures sound { spec.Sound result }
         ensures value { (result.connections ≡ connections) × (result.listeners ≡ listeners) × (result.mtu ≡ mtu) }
     {
         Streams {
-            mtu, config4, config6, connections, listeners, known, listening, ready, refusal: None, wake: NEVER,
-            last: Key::any(0), last_owner: None,
+            mtu, config4, config6, connections, listeners, known, listening, ready, refusal: None, was_refusal: false, over,
+            wake: NEVER, last: Key::any(0), last_owner: None,
         }
     }
 
@@ -153,7 +168,9 @@ impl Streams {
 
     /// A connection that nobody uses.
     fn free(&self) -> Option<usize>
+        requires { spec.Sound self.now }
         ensures some { (i : ℕ) → result ≡ Some i → (c : _) × (spec.conn self.now i ≡ Some c) × (c.is_used ≡ false) }
+        ensures full { result ≡ None → spec.IsCrowded self.now }
     {
         for i in 0..self.connections.len() {
             if !self.connections[i].is_used {
@@ -163,16 +180,52 @@ impl Streams {
         None
     }
 
+    /// The half-open connection that began first. SYNs without an end can come from anywhere. If they took all places,
+    /// nobody else could connect, and so the newest take those of the oldest (RFC 4987, 3.4).
+    fn oldest(&self) -> Option<usize>
+        requires { spec.Sound self.now }
+        ensures some { (i : ℕ) → result ≡ Some i → spec.IsOldest self.now i }
+        ensures full { result ≡ None → (j : ℕ) (c : _) → spec.conn self.now j ≡ Some c → ¬ connection_spec.IsHalfOpen c }
+    {
+        let mut oldest: Option<usize> = None;
+        let mut first = 0;
+        for i in 0..self.connections.len() {
+            let it = &self.connections[i];
+            if it.is_new && it.is_known && (oldest.is_none() || it.end.timer.give_up_at < first) {
+                oldest = Some(i);
+                first = it.end.timer.give_up_at;
+            }
+        }
+        oldest
+    }
+
+    /// Forgets a half-open connection.
+    fn evict(&mut self, i: usize)
+        requires sound { spec.Sound self.old }
+        requires open { (c : _) × (spec.conn self.old i ≡ Some c) × connection_spec.IsHalfOpen c }
+        ensures sound { spec.Sound self.new }
+        ensures evicts { spec.Evicts self.old self.new i }
+    {
+        let it = &mut self.connections[i];
+        let key = Key::exact(&swapped(&it.addresses), it.remote_port, it.port);
+        it.is_used = false;
+        it.is_known = false;
+        self.known.remove(&key);
+        self.last_owner = None;
+    }
+
     /// Puts a new connection in a free place, unless the table is full.
-    fn begin(&mut self, i: usize, key: &Key, end: Endpoint, addresses: &Addresses, port: u16, remote_port: u16) -> bool
+    fn begin(
+        &mut self, i: usize, key: &Key, end: Endpoint, addresses: &Addresses, port: u16, remote_port: u16, is_new: bool,
+    ) -> bool
         requires sound { spec.Sound self.old }
         requires free { (c : _) × (spec.conn self.old i ≡ Some c) × (c.is_used ≡ false) × connection_spec.StartsWell (spec.config_for self.old addresses.now) c end }
         requires key { key.now ≡ key_spec.exact_key (connection_spec.swapped addresses.now) remote_port port }
         requires pair { connection_spec.ArePair addresses.now }
         requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
         ensures sound { spec.Sound self.new }
-        ensures begun { result ≡ true → spec.Begun self.old self.new i addresses.now port remote_port (λ _ e. e ≡ end) }
-        ensures full { result ≡ false → self.new ≡ self.old }
+        ensures begun { result ≡ true → spec.Begun self.old self.new i addresses.now port remote_port is_new (λ _ e. e ≡ end) }
+        ensures full { result ≡ false → (self.new ≡ self.old) × table_spec.IsFull self.old.known }
         ensures turn { result ≡ true → spec.HasTurn self.old self.new i }
     {
         if !self.known.insert(key, i as u32) {
@@ -182,6 +235,10 @@ impl Streams {
         it.end = end;
         it.is_used = true;
         it.is_known = true;
+        it.is_new = is_new;
+        it.is_left = false;
+        it.leave_at = NEVER;
+        it.reason = None;
         it.addresses = *addresses;
         it.port = port;
         it.remote_port = remote_port;
@@ -201,6 +258,10 @@ impl Streams {
         if port == 0 || remote_port == 0 {
             return Err(ConnectError::NoPort);
         }
+        // RFC 9293, 3.9.2.3, MUST-46.
+        if !is_unicast(&owners::destination(addresses)) {
+            return Err(ConnectError::NoAddress);
+        }
         let key = Key::exact(&swapped(addresses), remote_port, port);
         if self.known.find(&key).is_some() {
             return Err(ConnectError::InUse);
@@ -211,7 +272,7 @@ impl Streams {
         let config = family(&self.config4, &self.config6, addresses);
         let size = self.connections[i].incoming.len();
         let end = Endpoint::connect(config, now, size, (random % 4294967296) as u32, (random / 4294967296) as u32);
-        if self.begin(i, &key, end, addresses, port, remote_port) { Ok(i) } else { Err(ConnectError::NoRoom) }
+        if self.begin(i, &key, end, addresses, port, remote_port, false) { Ok(i) } else { Err(ConnectError::NoRoom) }
     }
 
     /// A port of ours that has no connection to the peer's yet, by RFC 6056, 3.3.1. `random` should be hard to guess.
@@ -290,7 +351,8 @@ impl Streams {
             self.refuse(addresses, header, endpoint::refusal(state::refuse(header, len)));
             return Event::Unowned;
         }
-        let Some(i) = self.free() else {
+        let found = self.free();
+        let Some(i) = (if found.is_some() { found } else { self.oldest() }) else {
             return Event::Full;
         };
         let config = family(&self.config4, &self.config6, addresses);
@@ -301,7 +363,10 @@ impl Streams {
                 Event::Unowned
             }
             Ok(end) => {
-                if self.begin(i, key, end, &swapped(addresses), header.destination_port, header.source_port) {
+                if self.connections[i].is_used {
+                    self.evict(i);
+                }
+                if self.begin(i, key, end, &swapped(addresses), header.destination_port, header.source_port, true) {
                     Event::Began(i)
                 } else {
                     Event::Full
@@ -333,7 +398,7 @@ impl Streams {
         let mut wake = NEVER;
         for i in 0..self.connections.len() {
             if self.connections[i].is_used {
-                let deadline = self.connections[i].end.deadline();
+                let deadline = self.connections[i].deadline();
                 if deadline <= now {
                     self.ready.push(i as u32);
                 } else if deadline < wake {
@@ -361,13 +426,18 @@ impl Streams {
         }
         let config = family(&self.config4, &self.config6, &it.addresses);
         let Some(segment) = it.next(config, now) else {
-            let deadline = it.end.deadline();
+            let deadline = it.deadline();
             if deadline < self.wake {
                 self.wake = deadline;
             }
             if it.is_known && it.end.is_closed() {
                 it.is_known = false;
                 let key = Key::exact(&swapped(&it.addresses), it.remote_port, it.port);
+                if it.is_new || it.is_left {
+                    it.is_used = false;
+                } else {
+                    self.over.push(i);
+                }
                 self.known.remove(&key);
                 self.last_owner = None;
             }
@@ -394,7 +464,23 @@ impl Streams {
         None
     }
 
-    /// Writes the next segment's packet at the start of `out`, and gives its length.
+    /// Sends the RST that waits.
+    #[inline(always)]
+    fn turn_away(&mut self, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires room { self.old.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures none { result ≡ None → (self.new ≡ self.old) × (self.old.refusal ≡ None) }
+        ensures some { (len : ℕ) → result ≡ Some len → (len ≤ self.old.mtu) × spec.SendsRefusal self.old self.new out.new len }
+    {
+        let refusal = self.refusal?;
+        self.refusal = None;
+        self.was_refusal = true;
+        Some(connection::put_reset(&refusal.addresses, refusal.port, refusal.remote_port, &refusal.segment, out))
+    }
+
+    /// Writes the next segment's packet at the start of `out`, and gives its length. Strangers can cause a RST with each
+    /// packet, so there is never more than one between two packets of connections that have any.
     #[inline(always)]
     pub fn transmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize>
         requires sound { spec.Sound self.old }
@@ -403,14 +489,34 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits now self.old self.new out.new result }
     {
-        if let Some(refusal) = self.refusal {
-            self.refusal = None;
-            return Some(connection::put_reset(&refusal.addresses, refusal.port, refusal.remote_port, &refusal.segment, out));
+        if self.refusal.is_some() && !self.was_refusal {
+            return self.turn_away(out);
         }
         if self.wake <= now {
             self.wake_up(now);
         }
-        self.serve(now, out)
+        if let Some(len) = self.serve(now, out) {
+            self.was_refusal = false;
+            return Some(len);
+        }
+        self.turn_away(out)
+    }
+
+    /// The next connection that is over and that the application hasn't released, with the reason. Each comes once. `read`
+    /// still gives what came before the end, until `release`.
+    pub fn ended(&mut self) -> Option<Ending>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Ended self.old self.new result }
+    {
+        for _n in 0..self.over.count {
+            let i = self.over.pop() as usize;
+            let it = &self.connections[i];
+            if it.is_used && !it.is_known && let Some(reason) = it.reason {
+                return Some(Ending { connection: i, reason });
+            }
+        }
+        None
     }
 
     /// When `transmit` may next have something, if nothing else happens before.
@@ -473,23 +579,32 @@ impl Streams {
         ensures done { spec.Does self.old self.new i spec.AbortIt }
         ensures turn { spec.HasTurn self.old self.new i }
     {
-        self.connections[i].end.abort();
+        let it = &mut self.connections[i];
+        it.end.abort();
+        it.ends(End::Aborted);
         self.ready.push(i as u32);
     }
 
-    /// Frees the room of a connection that is over, and gives false if it isn't yet. `transmit` has to have seen that it
-    /// is closed.
-    pub fn release(&mut self, i: usize) -> bool
+    /// The application lets go of a connection, and doesn't use its number again. If it isn't over, it is closed, and has
+    /// `patience` microseconds for what is left to send and for the peer's FIN. After that it is aborted, whatever the peer
+    /// does, and its room is free. [`PATIENCE`] is usual.
+    ///
+    /// `close` alone sets no limit: RFC 9293, 3.6, lets the peer send on for as long as it wants.
+    pub fn release(&mut self, now: u64, i: usize, patience: u64)
         requires sound { spec.Sound self.old }
         requires used { spec.InUse_at self.old i }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Releases self.old self.new i result }
+        ensures done { spec.Does self.old self.new i (spec.Releases now patience) }
+        ensures turn { (c : _) → spec.conn self.old i ≡ Some c → c.is_known ≡ true → spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
-        if it.is_known {
-            return false;
+        if !it.is_known {
+            it.is_used = false;
+            return;
         }
-        it.is_used = false;
-        true
+        it.end.close();
+        it.is_left = true;
+        it.leave_at = now.saturating_add(patience);
+        self.ready.push(i as u32);
     }
 }

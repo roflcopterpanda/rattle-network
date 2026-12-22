@@ -1,22 +1,31 @@
 -- SPDX-License-Identifier: MIT
 
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ThisTarget, inl, inr
 mod Connection ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.net.crate.needs use
-    connection-impl-Connection-arrives-returns-clause-sound-goal, connection-impl-Connection-next-returns-clause-sound-goal,
-    connection-impl-Connection-put-returns-clause-packet-goal, connection-put_reset-returns-clause-packet-goal
-from Rattle.net.specs.Connection use tcp_packet
+    connection-impl-Connection-arrives-returns-clause-sound-goal,
+    connection-impl-Connection-next-next-segment-requires-clause-sound-goal,
+    connection-impl-Connection-next-returns-clause-next-goal,
+    connection-impl-Connection-next-returns-clause-sound-goal,
+    connection-impl-Connection-put-returns-clause-packet-goal,
+    connection-put_reset-returns-clause-packet-goal
+from Rattle.net.specs.Connection use first_reason, is_over, reason_of, tcp_packet
+from Rattle.net.specs.Lemmas.Connection use over-is, over-not
 from Rattle.net.specs.Lemmas.Connection use fronted
 from Rattle.net.specs.Lemmas.Packet use put
 from Rattle.net.specs.Packet use head
+from Rattle.tcp.specs.Endpoint use Nexts, Urges
+from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
+from Rattle.tcp.specs.State use Tcb
 from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
 from Rattle.wire.specs.Tcp use Encodes, encode, option_bytes
 from native.List use drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop
+from std.Bool use cond
 from std.List use List, [], ◌++◌, append_assoc
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub connection-impl-Connection-arrives-returns-clause-sound {𝓁} : connection-impl-Connection-arrives-returns-clause-sound-goal {𝓁}
 connection-impl-Connection-arrives-returns-clause-sound known =
@@ -25,22 +34,129 @@ connection-impl-Connection-arrives-returns-clause-sound known =
   let h = known.args.header.now in
   let (seq, is_seq) = near t.rcv h.sequence (omega valid.starts) known.ranges.header-sequence in
   let (ack, is_ack) = near t.una h.acknowledgment (omega (valid.starts, valid.sent)) known.ranges.header-acknowledgment in
-  let (t', arrived) = known.arrives.ensures.value t grind_qf seq ack is_seq is_ack in
-  rw known.end-self record
+  let (t', arrived) = known.arrives-notices.ensures.value t grind_qf seq ack is_seq is_ack in
+  let new = known.args.self.new in
+  let is_now : new ≡ record known.args.self.old { end = known.borrow-arrives.new; incoming = known.borrow-deref_mut.new; is_new = new.is_new; reason = new.reason } = grind_qf in
+  rw is_now record
     { sizes = (grind_qf (known.requires.sound.sizes, arrived.size), known.requires.sound.sizes.1)
     ; known = known.requires.sound.known
     ; end = λ _. (t', grind_qf (arrived.sound, arrived.size))
     }
 
+pub connection-impl-Connection-next-next-segment-requires-clause-sound {𝓁} : connection-impl-Connection-next-next-segment-requires-clause-sound-goal {𝓁}
+connection-impl-Connection-next-next-segment-requires-clause-sound known =
+  let old = known.args.self.old in
+  let now = known.args.now in
+  let from = known.after-if-leave_at-now.self-end in
+  let steps : (outgoing : ℕ) (t : Tcb) → Endpoint-is-sound known.args.config.now (length old.incoming) outgoing old.end t
+      → (u : Tcb) × Endpoint-is-sound known.args.config.now (length old.incoming) outgoing from u = λ outgoing t sound. elim known.after-if-leave_at-now.branch [
+        | inl way ↦ let (u, sound', _) = way.abort.ensures.ends.sound known.args.config.now (length old.incoming) outgoing t sound in (u, rw way.self-end-is sound')
+        | inr way ↦ (t, rw way.self-end-is sound)
+      ] in
+  let (t, sound) = known.requires.sound.end known.requires.used in
+  let (u, sound') = steps (length old.outgoing) t sound in
+  (length old.outgoing, rw known.len-size.ensures.value (u, sound'))
+
 pub connection-impl-Connection-next-returns-clause-sound {𝓁} : connection-impl-Connection-next-returns-clause-sound-goal {𝓁}
 connection-impl-Connection-next-returns-clause-sound known =
   let old = known.args.self.old in
+  let new = known.args.self.new in
+  let now = known.args.now in
+  let from = known.after-if-leave_at-now.self-end in
+  let is_now : new ≡ record old { end = known.borrow-next.new
+      ; reason = cond (is_over known.borrow-next.new) (first_reason old.reason (reason_of old.end.connection.state)) old.reason } =
+      elim known.if-is_closed.branch [
+        | inl way ↦ way.ends.ensures.value ∙ ap (λ r. record old { end = known.borrow-next.new; reason = r })
+            (sym (rw (over-is known.borrow-next.new (known.is_closed-2.ensures.value.0 way.if-is_closed.is))
+              (ap (first_reason old.reason) (elim way.if-is_done.branch [
+                | inl done ↦ rw done.value-is (elim known.matches!match-state.branch [
+                    | inl it ↦ ap reason_of it.matches!in-TimeWait.is
+                    | inr it ↦ absurd (grind_qf only (it.is_done-is, done.if-is_done.is)) ])
+                | inr not_done ↦ rw not_done.value-is (elim known.matches!match-state.branch [
+                    | inl it ↦ absurd (grind_qf only (it.is_done-is, not_done.if-is_done.is))
+                    | inr it ↦ elim it.matches!in_default.is [
+                        | inl s ↦ ap reason_of s.is
+                        | inr (inl s) ↦ ap reason_of s.is
+                        | inr (inr (inl s)) ↦ ap reason_of s.is
+                        | inr (inr (inr (inl s))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inl s)))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inr (inl s))))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inr (inr (inl s)))))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inr (inr (inr (inl s))))))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inr (inr (inr (inr s))))))) ↦ ap reason_of s.is ] ])
+              ]))))
+        | inr way ↦ way.end-self ∙ ap (λ r. record old { end = known.borrow-next.new; reason = r })
+            (sym (rw (over-not known.borrow-next.new known.is_closed-2.result (known.is_closed-2.ensures.value) way.if-is_closed.is) refl))
+      ] in
+  let steps : (outgoing : ℕ) (t : Tcb) → Endpoint-is-sound known.args.config.now (length old.incoming) outgoing old.end t
+      → (u : Tcb) × Endpoint-is-sound known.args.config.now (length old.incoming) outgoing from u = λ outgoing t sound. elim known.after-if-leave_at-now.branch [
+        | inl way ↦ let (u, sound', _) = way.abort.ensures.ends.sound known.args.config.now (length old.incoming) outgoing t sound in (u, rw way.self-end-is sound')
+        | inr way ↦ (t, rw way.self-end-is sound)
+      ] in
   let (t, sound) = known.requires.sound.end known.requires.used in
-  let (t', next) = known.next.ensures.next (length old.outgoing) t grind_qf in
-  rw known.end-self record
+  let (u, sound') = steps (length old.outgoing) t sound in
+  let (t', next) = known.next-segment.ensures.next (length old.outgoing) u (rw known.len-size.ensures.value sound') in
+  rw is_now record
     { sizes = known.requires.sound.sizes
     ; known = known.requires.sound.known
-    ; end = λ _. (t', grind_qf (next.sound))
+    ; end = λ _. (t', subst (λ n. Endpoint-is-sound known.args.config.now n (length old.outgoing) known.borrow-next.new t') known.len-size.ensures.value next.sound)
+    }
+
+pub connection-impl-Connection-next-returns-clause-next {𝓁} : connection-impl-Connection-next-returns-clause-next-goal {𝓁}
+connection-impl-Connection-next-returns-clause-next known =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let now = known.args.now in
+  let from = known.after-if-leave_at-now.self-end in
+  let is_now : new ≡ record old { end = known.borrow-next.new
+      ; reason = cond (is_over known.borrow-next.new) (first_reason old.reason (reason_of old.end.connection.state)) old.reason } =
+      elim known.if-is_closed.branch [
+        | inl way ↦ way.ends.ensures.value ∙ ap (λ r. record old { end = known.borrow-next.new; reason = r })
+            (sym (rw (over-is known.borrow-next.new (known.is_closed-2.ensures.value.0 way.if-is_closed.is))
+              (ap (first_reason old.reason) (elim way.if-is_done.branch [
+                | inl done ↦ rw done.value-is (elim known.matches!match-state.branch [
+                    | inl it ↦ ap reason_of it.matches!in-TimeWait.is
+                    | inr it ↦ absurd (grind_qf only (it.is_done-is, done.if-is_done.is)) ])
+                | inr not_done ↦ rw not_done.value-is (elim known.matches!match-state.branch [
+                    | inl it ↦ absurd (grind_qf only (it.is_done-is, not_done.if-is_done.is))
+                    | inr it ↦ elim it.matches!in_default.is [
+                        | inl s ↦ ap reason_of s.is
+                        | inr (inl s) ↦ ap reason_of s.is
+                        | inr (inr (inl s)) ↦ ap reason_of s.is
+                        | inr (inr (inr (inl s))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inl s)))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inr (inl s))))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inr (inr (inl s)))))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inr (inr (inr (inl s))))))) ↦ ap reason_of s.is
+                        | inr (inr (inr (inr (inr (inr (inr (inr s))))))) ↦ ap reason_of s.is ] ])
+              ]))))
+        | inr way ↦ way.end-self ∙ ap (λ r. record old { end = known.borrow-next.new; reason = r })
+            (sym (rw (over-not known.borrow-next.new known.is_closed-2.result (known.is_closed-2.ensures.value) way.if-is_closed.is) refl))
+      ] in
+  let steps : (outgoing : ℕ) (t : Tcb) → Endpoint-is-sound known.args.config.now (length old.incoming) outgoing old.end t
+      → (u : Tcb) × Endpoint-is-sound known.args.config.now (length old.incoming) outgoing from u = λ outgoing t sound. elim known.after-if-leave_at-now.branch [
+        | inl way ↦ let (u, sound', _) = way.abort.ensures.ends.sound known.args.config.now (length old.incoming) outgoing t sound in (u, rw way.self-end-is sound')
+        | inr way ↦ (t, rw way.self-end-is sound)
+      ] in
+  rw is_now record
+    { owner = record { used = refl; addresses = refl; ports = (refl, refl); sizes = (refl, refl) }
+    ; known = refl
+    ; holder = (refl, refl)
+    ; rings = (refl, refl)
+    ; from = from
+    ; timely = elim known.after-if-leave_at-now.branch [
+        | inl way ↦ rw way.self-end-is (inr (way.if-leave_at-now.is, way.abort.ensures.ends))
+        | inr way ↦ rw way.self-end-is (elim way.not-then-leave_at-now.branch [
+            | inl before ↦ inl (inl before.if-leave_at-now.is, refl)
+            | inr closed_ ↦ inl (inr (closed_.is_closed.ensures.value.0 closed_.if-not-is_closed.is), refl)
+          ])
+      ]
+    ; step = λ outgoing t sound.
+        let (u, sound') = steps outgoing t sound in
+        let (t', next) = known.next-segment.ensures.next outgoing u (rw known.len-size.ensures.value sound') in
+        (u, sound', t', subst (λ n. Nexts known.args.config.now n outgoing from known.borrow-next.new known.next-segment.result u t') known.len-size.ensures.value next)
+    ; urges = subst (λ n. Urges known.args.config.now now n from known.borrow-next.new known.next-segment.result) known.len-size.ensures.value known.next-segment.ensures.urges
+    ; reason = refl
     }
 
 pub connection-impl-Connection-put-returns-clause-packet {𝓁} : connection-impl-Connection-put-returns-clause-packet-goal {𝓁}
