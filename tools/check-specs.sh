@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 #
-# check-specs.sh [ANTT-OPTION...]: checks wire's specs/ and lemmas/ with AnTT alone, so it needs no Rattle compiler.
-# The code in src/ and the answers in proofs/ need the compiler, and aren't checked here.
+# check-specs.sh [ANTT-OPTION...]: checks the specs/ and lemmas/ of wire and udp with AnTT alone, so it needs no Rattle
+# compiler. The code in src/ and the answers in proofs/ need the compiler, and aren't checked here. Neither are tcp and
+# net, which use most of what the compiler generates: `bazel build //tcp //net` checks theirs.
 #
 # RATTLE is a checkout of Rattle, and ANTT the checker that its bootstrap builds in stage 0.
 
@@ -56,3 +57,17 @@ export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$PWD/build/antt-cache}
 sed '/"Rattle.wire"/d; s|"Mounted_wire"|"Mounted_core"|; s|"Rattle.core": "core"|"Rattle.core": "."|' \
   "$out/antt-project.json" > "$out/core/antt-project.json"
 "$ANTT" check "$@" "$out/src"
+
+# The same for udp, on top of wire.
+udp=$out/udp/src
+rm -rf "$out/udp"
+mkdir -p "$udp/specs/Lemmas"
+ln -s "$PWD"/udp/specs/*.antt "$udp/specs/"
+ln -s "$PWD"/udp/lemmas/*.antt "$udp/specs/Lemmas/"
+rm "$udp/specs/Lib.antt"
+ln -s "$PWD/udp/specs/Lib.antt" "$udp/specs.antt"
+ln -s "$PWD/tools/types-udp.antt" "$udp/types.antt"
+printf 'pub mod types\npub mod specs\n' > "$udp/Lib.antt"
+sed 's|"Mounted_wire"|"Mounted_udp"|; s|"Rattle.wire": "."|"Rattle.udp": ".", "Rattle.wire": ".."|; s|"Rattle.core": "core"|"Rattle.core": "../core"|
+  s|"native": |"RattleGenerated": "'"$RATTLE"'/rattle/logic/generated", &|' "$out/antt-project.json" > "$out/udp/antt-project.json"
+"$ANTT" check "$@" "$udp"

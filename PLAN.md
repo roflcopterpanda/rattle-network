@@ -17,8 +17,10 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `tcp/`: sequence numbers, send buffer, receive buffer with reassembly, connection states | Proved, and tested against smoltcp 0.14.0 |
 | `tcp/`: timers and retransmission, congestion control (NewReno) | Proved, and tested in smoltcp's scenarios and over a simulated network with loss |
 | `tcp/`: `endpoint`, the step that joins it all | Proved, up to two endpoints and a lossy network between them. Tested in smoltcp's scenarios, and against itself and smoltcp over a simulated network |
-| UDP sockets, IP fragments, ARP, ICMP, neighbor discovery, Ethernet, the interface, drivers | Not started |
-| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | TCP segments in memory: `compare/stack` runs `endpoint` with small IP and TCP glue next to smoltcp's whole stack, and it is no slower but for some noise at the largest packets. UDP and a whole stack are still to come |
+| `udp/`: queues of whole datagrams, and the socket | Proved, and tested in smoltcp's scenarios and by random operations next to its queue |
+| `net/`: the interface over raw IPv4 and IPv6 packets, with UDP sockets, TCP connections and listeners, and the hash table that finds them | Proved, and tested by random packets given to it and smoltcp, and by streams and datagrams at once over a simulated bad network, with itself and with smoltcp |
+| Ethernet, ARP, neighbor discovery, ICMP, routes, IP fragments, drivers | Not started |
+| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Round trips and packet rates are well ahead for whole stacks over IP packets in memory (section 8), and so is bulk TCP at MTU 1500, by best times. At MTU 9000 and 65535 with buffers of 1 MiB both wait for memory and are level within the noise. Ours is a proved program there. A network card or a TAP device is still to come |
 
 ## 1. What Rattle gives us, and what it doesn't
 
@@ -38,16 +40,17 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
 ## 2. Architecture
 
 ```
-  apps ───▶ api/      TCP and UDP sockets                                     total, proved
-            core/     Interface::poll(now, rx) → (tx batch, events); ARP,     total, proved,
-                      ICMP, neighbor discovery, UDP; fixed pools              no allocation
+  apps ───▶ net/      Interface: receive, transmit, deadline, and the calls   total, proved,
+                      of sockets; finds the socket; fixed pools. To come:     no allocation
+                      ARP, neighbor discovery, ICMP, routes
             tcp/      sequence numbers, buffers, states, timers, congestion   total, proved
+            udp/      queues of datagrams, the socket                         total, proved
             wire/     reading and writing headers in &[u8]                    total, proved
   Linux ◀── drivers/  TAP, AF_PACKET, (later) AF_XDP; the epoll loop          unconfined, thin
             ffi/      C ABI exports, so C and Rust can embed the stack        unproved
 ```
 
-`wire/` and `tcp/` exist. Each crate has its own `specs/` (what is claimed, from the RFCs: review these), `lemmas/`,
+`wire/`, `tcp/`, `udp/` and `net/` exist (`net` was to be `core`, which is the name of Rattle's own library). Each crate has its own `specs/` (what is claimed, from the RFCs: review these), `lemmas/`,
 `src/` and `proofs/`. `compare/` tests and times them against smoltcp, and is no part of the stack.
 
 Design rules:
@@ -69,10 +72,10 @@ Proofs only mean something if the spec is right, so specs stay small, follow the
 | P3 | The fast checksum equals the RFC 1071 reference. Incremental update (RFC 1624) is only needed for forwarding, and isn't planned yet. | `wire/checksum` |
 | P4 | Sequence-number arithmetic modulo 2³² is correct (RFC 9293 §3.4 comparisons). | `tcp/seq` |
 | P5 | The TCP engine **refines** the RFC 9293 event-processing spec: every transition the fast engine makes is one the spec allows. | `tcp/` against `tcp/specs` |
-| P6 | **Stream safety:** bytes delivered to the application are exactly a prefix of the peer's in-order stream. No duplication, no reordering, no gaps. | `tcp/` and `api/` |
-| P7 | The receive window is never exceeded, and no buffer overflows or leaks a connection slot. | `tcp/`, `core/` |
-| P8 | UDP delivers a datagram whole or not at all, and only to the bound socket. | `udp/`, `api/` |
-| P9 | `poll` is total, with work bounded by the batch size. Liveness: timers fire, and RTO backoff is bounded. | `core/` |
+| P6 | **Stream safety:** bytes delivered to the application are exactly a prefix of the peer's in-order stream. No duplication, no reordering, no gaps. | `tcp/`, and `net/` keeps its `Sound` for every connection |
+| P7 | The receive window is never exceeded, and no buffer overflows or leaks a connection slot. | `tcp/`, `net/` |
+| P8 (proved) | UDP delivers a datagram whole or not at all, unchanged, once, in order of arrival, with its true source, and only to the socket bound to its destination. | `udp/`, `net/` |
+| P9 | `poll` is total, with work bounded by the batch size. Liveness: timers fire, and RTO backoff is bounded, and whoever waits to send is asked after a bounded number of packets. | `tcp/`, `net/` |
 
 We do not try to prove performance, timing or side channels (Rattle makes no claims there), or congestion-control fairness.
 
@@ -84,10 +87,10 @@ Each milestone ends with green proofs **and** green interop tests.
 |---|---|---|
 | **M0** | Toolchain and repo: pinned Rattle, Bazel module, CI, a "hello" crate proved and run, a TAP test harness using Linux network namespaces | `bazel test //...` passes in CI |
 | **M1** (part done, see Status) | `wire/`: Ethernet II, ARP, IPv4 (options parsed but not acted on), IPv6 (the fixed header; extension headers not walked), ICMP and ICMPv6 echo, neighbor discovery (RFC 4861), UDP, the TCP header and options (MSS, window scale, SACK-permitted, timestamps), checksum | P1–P3 proved. Round-trips over a pcap corpus pass. Fuzzed differentially against smoltcp's parsers. |
-| **M2** | `core/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
+| **M2** | `net/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
 | **M2b** | Routes, a default gateway and several addresses per interface | Our stack reaches a host behind a router. Proved: the longest matching route is taken |
-| **M3** | UDP and `api::UdpSocket` | A UDP echo server answers `nc -u`. P8 proved. |
-| **M4** (started, before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
+| **M3** (done, but for a driver; before M2) | UDP sockets, the interface over IP packets, and finding the socket | P8 proved. A UDP echo server answers `nc -u`, once there is a TAP driver |
+| **M4** (started before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
 | **M4b** | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200). Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any. Until then, the interface drops fragments | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
@@ -98,7 +101,7 @@ Each milestone ends with green proofs **and** green interop tests.
 
 | Feature of smoltcp | Here |
 |---|---|
-| TCP and UDP over IPv4 and IPv6, window scaling, delayed ACKs, Nagle, keep-alive, probes, Reno | M3 to M5, most of TCP's parts proved |
+| TCP and UDP over IPv4 and IPv6, window scaling, delayed ACKs, Nagle, keep-alive, probes, Reno | Proved |
 | CUBIC | M6 |
 | Ethernet, ARP with a cache, neighbor discovery, echo replies, ICMP errors | M2 |
 | IP fragments | M4b |
@@ -218,3 +221,77 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 
 **The goal** is smoltcp's bandwidth, round-trip time and packet rate in `compare/stack`, or better. So the data path
 copies a byte at most twice from application to application on each side, and allocates nothing.
+
+## 8. Design: UDP, and the interface over IP packets (M3)
+
+**Pure steps.** `Interface` in `net/src/interface.rt` has three calls for the driver: `receive(now, random, packet)`,
+`transmit(now, out)`, which writes one packet and gives its length, and `deadline()`, which says when to ask
+`transmit` again. `random` is only used if the packet begins a connection. Applications call `send`, `send_with` and
+`connect` on it, and the rest on its parts, `datagrams` and `streams`. `net/src/setup.rt` makes one with all of its
+room, and nothing is allocated after that.
+
+**What is accepted.** A packet has to be whole, with a right IPv4 header checksum, a total length that fits (bytes after
+it are ignored, as Ethernet pads short frames), and our own address as its destination. Its source has to be a unicast
+address. Fragments are dropped until M4b, and so are broadcast and multicast until M8. An IPv6 extension header is a
+protocol that nobody here speaks. `receive` says what came of it:
+
+| `Received` | Meaning | For whom it is there |
+|---|---|---|
+| `Udp(Taken)`, `Udp(Dropped)` | A socket has the datagram, or had no room and counted it | The application |
+| `Udp(Unowned)` | No socket has that port | ICMP's "port unreachable" |
+| `Tcp(event)` | A connection changed or began, or nobody was there and a RST waits in the one place for it | The application |
+| `Other` | It is for us, and of another protocol | ICMP and ICMPv6 |
+| `Foreign` | It is for another address | Broadcast, multicast |
+| `Broken` | A malformed packet, or a fragment | Reassembly, for `packet::open`'s fragments |
+
+**Finding the socket.** One table (`table.rt`, open addressing) has TCP's connections by both addresses and ports, one
+the listeners and one the UDP sockets, both by local address and port or by port alone. The local address goes first.
+The proof says that the most specific owner is found, and that nobody is only if there is none. The hash is a sum of
+products with secret words from the caller, so a peer can't aim at one slot. That isn't proved, nor is the time that a
+search takes: tables from `setup.rt` are at most half full, and the last result is kept, which most packets hit.
+
+**Turns.** Whoever may have something to send is in a line (`ready.rt`), once. `transmit` asks the first and puts it at
+the end again if it sent. UDP and TCP have a line each and take turns. Proved: everybody in a line is asked after at
+most as many packets of that line as it has others, a connection that is touched gets into line, and none leaves it
+before it has nothing to send. So a call costs the same with one connection as with thousands. All timers are looked
+through only when the earliest one is due.
+
+**UDP.** `Queue` in `udp/src/queue.rt` keeps datagrams in one ring of bytes and one of entries, each in one piece. The
+specification is by the list of datagrams that wait. A datagram that finds no room is dropped whole and counted. One
+that doesn't fit the MTU is an error, until M4b splits them. `send_with` and `receive` give the queue's own bytes, so
+the application can write and read in place.
+
+**Where we had to choose.**
+- There are no connected UDP sockets. A socket gets what comes to its port, or to its port at one address.
+- UDP over IPv6 without a checksum is refused (RFC 8200, 8.1), which smoltcp accepts. Over IPv4 it is accepted.
+- Closing a UDP socket drops what it received, and still sends what it had accepted.
+- Connections come from a fixed pool. A SYN is dropped if none is free, as the peer tries again. An ACK still gets its RST.
+- One RST waits at most, and a newer one replaces it.
+- Free ports come from 49152 to 65535, by RFC 6056's algorithm 1. One is found if there is any.
+
+**What attaches where.** The link layer goes between the driver and `receive`/`transmit`: it needs the next hop of what
+`transmit` wrote, and routes and the ARP cache decide that. A packet whose next hop isn't known yet should wait there
+and hold nobody else up. ICMP gets a line of its own beside UDP's and TCP's in `transmit`, and its input from `Other` and
+`Udp(Unowned)`.
+
+**Numbers.** `tools/compare.sh whole` runs our side as a proved program and smoltcp's in a process of its own, in turns.
+Both do the same: parse and check IP, find the socket, and copy the application's bytes in and out. Best / median of 11
+rounds, 22 December 2026, on a shared machine whose rounds differ by up to 2x:
+
+| IPv4, medium IP | smoltcp | ours |
+|---|---|---|
+| TCP, MTU 1500, 64 KiB buffers | 44.8 / 43.1 Gbit/s | 56.2 / 40.0 Gbit/s |
+| TCP, MTU 1500, 1 MiB | 33.3 / 26.6 | 41.1 / 38.1 |
+| TCP, MTU 9000, 1 MiB | 27.9 / 25.2 | 30.3 / 24.8 |
+| TCP, MTU 65535, 1 MiB | 29.7 / 27.4 | 31.1 / 29.3 |
+| TCP round trip, 64 bytes | 320 / 325 ns | 181 / 184 ns |
+| UDP round trip, 18 bytes | 200 / 212 ns | 106 / 108 ns |
+| UDP one way, 18 bytes | 10.9 / 10.7 M/s | 23.1 / 22.4 M/s |
+| UDP one way, 1024 bytes | 5.9 / 5.9 M/s | 8.6 / 8.5 M/s |
+| 256 connections: TCP, MTU 1500, 16 KiB | 13.7 / 11.7 Gbit/s | 29.1 / 25.2 Gbit/s |
+| 256 connections: TCP round trip, 64 bytes | 13.6 / 13.9 µs | 0.24 / 0.30 µs |
+| 256 sockets: UDP one way, 18 bytes | 1.1 / 1.1 M/s | 21.3 / 19.5 M/s |
+
+The medians of bulk TCP move most: in an earlier run the first row was 34.5 / 22.7 against 53.5 / 40.1, and MTU 65535
+was 24.8 / 21.0 against 23.5 / 20.0.
+At the two largest MTUs every byte comes from memory, as the packets on their way are more than the cache holds.
