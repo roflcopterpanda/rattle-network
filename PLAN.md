@@ -109,20 +109,21 @@ groups.
   reach our code. `link`'s own ARP stays for a station with an address of its own, such as with TAP.
 - **The Ethernet address of the next hop comes from Linux.** We read its neighbor table over netlink, follow its changes, and
   ask Linux to find a neighbor that it doesn't know yet. The same goes for its routes. No proof covers what Linux tells us.
+- **Multicast groups are ours.** We join and leave them, and answer the routers' questions about them. Linux joins none for us.
 - **To be settled before the driver is written:**
   - Linux must not use our ports, nor answer their segments with a RST. A socket of Linux's that holds each port may do.
   - A later fragment has no port, so the XDP program can't tell whose it is.
-  - Who joins groups. If Linux does, a change takes a system call and waits for Linux's timers. If we do, our report can be
-    the next frame. But then we have to see the routers' questions, which Linux needs too, and the card has to let the
-    groups' Ethernet addresses in. To be measured both ways.
+  - Linux and we both need the routers' IGMP and MLD questions, but the XDP program gives a frame to only one of us. And the
+    card has to let the Ethernet addresses of our groups in, which Linux sets.
   - Path MTU: Linux gets the ICMP errors about our connections.
 
-### Changing groups quickly (planned)
+### Changing groups quickly
 
-A program that changes groups often shouldn't have to wait for the network. Joining takes as long as the switches and routers
-need, whatever we do. So a socket will be able to stay in a group and pause it: the network goes on sending, we drop what
-comes at once, and going on takes effect with the next datagram. The price is the bandwidth of the paused groups.
-To be measured: from the call until the report is sent, and from the call until the first datagram is delivered.
+We really leave a group that isn't wanted, since the bandwidth of unwanted groups may matter more than the time to join again.
+So a change should cost no more than the network needs: the report is the next frame that we send, and a slot whose group was
+left can be used at once. To be measured: from the call until the report is sent, and with a switch until the first datagram.
+
+### One program, one queue
 
 The stack is a library inside the program that uses it, so no other process is between the card and the program. With AF_XDP,
 each program needs a queue of the card of its own, and a frame goes to only one of them.
