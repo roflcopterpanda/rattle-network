@@ -110,14 +110,23 @@ pub record Frees (old new : Interface) (i : ℕ) : Type 0 where
   pub others : Others old new i
   pub free : (at new i).is_used ≡ false
   pub idle : IsIdle (at old i) × IsIdle (at new i)
+  pub pause : (at new i).answer_from ≡ (at old i).answer_from
 
 pub record Took (old new : Interface) (address : Address) (i : ℕ) : Type 0 where
   pub is : Is new i address
   pub others : Others old new i
   pub idle : IsIdle (at old i) × IsIdle (at new i)
+  pub pause : (at new i).answer_from ≡ (at old i).answer_from
+
+-- Nothing is different, but that a slot which nobody needed may have been taken from its group.
+abbrev pub Undone : (old new : Interface) → Type 0
+Undone old new = (length new.groups ≡ length old.groups) × ((i : ℕ) →
+    (at new i ≡ at old i)
+    ⊎ (IsIdle (at old i) × IsIdle (at new i) × ((at new i).answer_from ≡ (at old i).answer_from)))
 
 pub record NoRoom (old new : Interface) : Type 0 where
   pub why : ((i : ℕ) → i < length old.groups → ¬ IsIdle (at old i)) ⊎ IsFull new.table
+  pub undone : Undone old new
   pub same : (socket : ℕ) (address : Address) (source : Option ℕ) → Wants new socket address source ↔ Wants old socket address source
 
 abbrev pub Claims : (old new : Interface) → Address → Option ℕ → Type 0
@@ -136,7 +145,8 @@ pub record Joins (old new : Interface) (now socket : ℕ) (address : Address) (s
   pub slot : ℕ
   pub is : Is new slot address
   pub before : Group
-  pub was : (Is old slot address × (before ≡ at old slot)) ⊎ (((i : ℕ) → ¬ Is old i address) × IsIdle before)
+  pub was : (Is old slot address × (before ≡ at old slot)) ⊎ (((i : ℕ) → ¬ Is old i address) × IsIdle before
+      × IsIdle (at old slot) × (before.answer_from ≡ (at old slot).answer_from))
   pub told : Group-joins before (at new slot) now record { socket = socket; source = source }
   pub others : Others old new slot
 
@@ -162,7 +172,7 @@ CantJoin old new socket address source ManyGroups = NoRoom old new
 abbrev pub Joined : (old new : Interface) (now socket : ℕ) → Address → Option Address → Result ⊤ JoinError → Type 0
 Joined old new now socket address none (Ok _) = Joins old new now socket address none
 Joined old new now socket address (some source) (Ok _) = Joins old new now socket address (some (number source))
-Joined old new now socket address source (Err e) = Same old new × CantJoin old new socket address source e
+Joined old new now socket address source (Err e) = Same old new × Undone old new × CantJoin old new socket address source e
 
 -- ---- Leaving
 

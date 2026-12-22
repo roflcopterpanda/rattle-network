@@ -8,7 +8,7 @@ from Rattle.multicast.specs.Group use
     SameSetup, Sound as Group-is-sound, ToldInTurn
 from Rattle.multicast.specs.Interface use
     Asks, CantJoin, Clears, ClearsAt, Claims, Finds, Frees, Is, IsFine, IsFresh, Joined, JoinedAt, Joins, Leaves, Left, LeftAt, NoRoom, Others, Overlaps, Same,
-    Sound, Took, Wants, at, at_list, binding, bindings, no_group, number_of
+    Sound, Took, Undone, Wants, at, at_list, binding, bindings, no_group, number_of
 from Rattle.multicast.types use group-Group as Group, group-JoinError as JoinError, group-Member as Member, interface-Interface as Interface
 from Rattle.multicast.types.group-JoinError use BadSource, IsMember, ManyGroups, ManyMembers, NeedsSource, NoGroup
 from Rattle.net.specs.Key use IsAddress, bound_key
@@ -262,6 +262,22 @@ meets none b m = inl refl
 meets (some a) none m = inr (inl refl)
 meets (some a) (some b) m = inr (inr (ap some m))
 
+undone-same : (n : Interface) → Undone n n
+undone-same n = (refl, λ i. inl refl)
+
+pub undone-idle : (old new : Interface) (i : ℕ) → Others old new i → IsIdle (at old i) × IsIdle (at new i) → (at new i).answer_from ≡ (at old i).answer_from
+    → Undone old new
+undone-idle old new i o idle pause = (o.count, λ j. elim (same_or_not j i) [ | inl is ↦ rw is (inr (idle.0, idle.1, pause)) | inr ne ↦ inl (o.same j ne) ])
+
+undone-here : (old new : Interface) (i : ℕ) → Others old new i → at new i ≡ at old i → Undone old new
+undone-here old new i o here = (o.count, λ j. inl (elim (same_or_not j i) [ | inl is ↦ rw is here | inr ne ↦ o.same j ne ]))
+
+undone-then : (old mid new : Interface) → Undone old mid → Undone mid new → Undone old new
+undone-then old mid new a b = (b.0 ∙ a.0, λ i. elim (a.1 i) [
+    | inl x ↦ rw (sym x) (b.1 i)
+    | inr x ↦ elim (b.1 i) [ | inl y ↦ inr (rw y x) | inr y ↦ inr (x.0, y.1, y.2 ∙ x.2) ]
+  ])
+
 overlaps : (old mid : Interface) (address : Address) (i socket : ℕ) (source : Option ℕ) → Start old mid address i
     → HasClash (at mid i) record { socket = socket; source = source } → Overlaps old socket address source
 overlaps old mid address i socket source s h =
@@ -288,7 +304,7 @@ join-done old mid new now socket address source r i result asks sound start at_i
       ; before = at mid i
       ; was = elim start.way [
           | inl same ↦ inl (subst (λ n. Is n i address) same start.is, ap (λ n. at n i) same)
-          | inr (took, missing) ↦ inr (missing, took.idle.1)
+          | inr (took, missing) ↦ inr (missing, took.idle.1, took.idle.0, took.pause)
         ]
       ; told = j
       ; others = elim start.way [
@@ -298,6 +314,11 @@ join-done old mid new now socket address source r i result asks sound start at_i
       }
     unchanged : at new i ≡ at mid i → Same old new
     unchanged same = same-then old mid new (start-same old mid address i start) (no-change mid new i at_i.others same)
+    undone : at new i ≡ at mid i → Undone old new
+    undone same = undone-then old mid new (elim start.way [
+        | inl is ↦ rw is (undone-same old)
+        | inr (took, _) ↦ undone-idle old mid i took.others took.idle took.pause
+      ]) (undone-here mid new i at_i.others same)
     many : at new i ≡ at mid i → (at mid i).count ≡ length (at mid i).members → (j : ℕ) × Is new j address × ((at new j).count ≡ length (at new j).members)
     many same full = (i, record { inside = rw at_i.others.count start.is.inside; used = rw same start.is.used; address_is = rw same start.is.address_is }, rw same full)
     by : (source : Option Address) (r' : Option ℕ) (result : Result ⊤ JoinError) → Asks address source (Ok r') → r ≡ r'
@@ -307,11 +328,11 @@ join-done old mid new now socket address source r i result asks sound start at_i
     by (some x) none result a is j = absurd a
     by (some x) (some s) (Ok _) a is j =
       joins (some (number x)) (subst (λ r. Group-joins (at mid i) (at new i) now record { socket = socket; source = r }) (is ∙ ap some a.2) j)
-    by none none (Err IsMember) a is (same, h) = (unchanged same, overlaps old mid address i socket none start (subst (λ r. HasClash (at mid i) record { socket = socket; source = r }) is h))
+    by none none (Err IsMember) a is (same, h) = (unchanged same, undone same, overlaps old mid address i socket none start (subst (λ r. HasClash (at mid i) record { socket = socket; source = r }) is h))
     by (some x) (some s) (Err IsMember) a is (same, h) =
-      (unchanged same, overlaps old mid address i socket (some (number x)) start (subst (λ r. HasClash (at mid i) record { socket = socket; source = r }) (is ∙ ap some a.2) h))
-    by none none (Err ManyMembers) a is (same, h) = (unchanged same, many same h)
-    by (some x) (some s) (Err ManyMembers) a is (same, h) = (unchanged same, many same h)
+      (unchanged same, undone same, overlaps old mid address i socket (some (number x)) start (subst (λ r. HasClash (at mid i) record { socket = socket; source = r }) (is ∙ ap some a.2) h))
+    by none none (Err ManyMembers) a is (same, h) = (unchanged same, undone same, many same h)
+    by (some x) (some s) (Err ManyMembers) a is (same, h) = (unchanged same, undone same, many same h)
     by none none (Err NoGroup) a is (same, h) = absurd h
     by none none (Err NeedsSource) a is (same, h) = absurd h
     by none none (Err BadSource) a is (same, h) = absurd h
@@ -454,6 +475,7 @@ took old mid new i g address f c opens = record
   { is = record { inside = rw (others mid new i g c).count c.inside; used = ap (λ g. g.is_used) there ∙ opens.used; address_is = ap (λ g. g.address) there ∙ opens.address_is }
   ; others = others-then old mid new i f.others (others mid new i g c)
   ; idle = (f.idle.0, rw there (opened-idle (at mid i) g address opens f.idle.1))
+  ; pause = rw there opens.pause ∙ f.pause
   }
   where
     there : at new i ≡ g
@@ -486,4 +508,4 @@ pub cleared-setup : (a b : Group) (w now socket : ℕ) → IsFine w a → w ≤ 
 cleared-setup a b w now socket f small c =
   ( c.same
   , (λ free. let idle = f.free (sym c.same.setup.0 ∙ free) in rw (c.idle idle) idle)
-  , elim c.answers [ | inl same ↦ rw same f.later.1 | inr gone ↦ rw gone small ])
+  , elim c.answers [ | inl same ↦ rw same f.later.1 | inr gone ↦ rw gone.1 small ])
