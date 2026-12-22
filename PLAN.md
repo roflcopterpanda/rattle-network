@@ -231,6 +231,7 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - Nagle's algorithm is a setting. A segment also goes out if it fills half of the peer's largest window.
 - The window's edge never moves back but by rounding: with window scaling a header can't say the last few bytes.
 - A segment without the agreed timestamps is dropped, but for a RST. An old one gets an ACK, at most one a second.
+- An old segment that a peer may send because our ACK was lost gets an ACK, at most 10 a second.
 - TS.Recent also comes from a segment that ends at Last.ACK.sent, so that a segment sent again has its time echoed.
 - What waits behind a gap is forgotten when a FIN arrives, since nothing can come after that.
 - A sender waits at most 200 ms for a window that is large enough (3.8.6.2.1's override timeout), and then sends what fits.

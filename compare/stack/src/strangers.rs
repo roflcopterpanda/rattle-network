@@ -85,6 +85,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("TIME-WAIT gives way", test_time_wait_gives_way),
     ("a RST doesn't tell of others' connections", test_rst_tells_nothing),
     ("a window that opens and shuts holds no connection", test_window_play),
+    ("old segments draw few ACKs", test_repeats_have_a_limit),
 ];
 
 /// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
@@ -318,6 +319,44 @@ fn pass_until(host: &mut Host, now: &mut u64, end: u64, sent: &mut u32) {
         *sent += drain(host, *now).iter().filter(|p| p.len() > 40).count() as u32;
         *now = unsafe { (host.calls.deadline)(host.it) }.clamp(*now + 1, end);
     }
+}
+
+/// Old text draws an ACK, for ours may have been lost, but not one for each segment.
+fn test_repeats_have_a_limit(calls: Calls) {
+    let client = [10, 0, 0, 2];
+    let mut host = listening(calls, 4);
+    let text = |seq: u32, text: &[u8]| segment(&client, 1000, &HOST, 80, [seq, 78], ACK, text);
+    host.receive(1, 77, &segment(&client, 1000, &HOST, 80, [5, 0], SYN, b""));
+    drain(&mut host, 1);
+    host.receive(1, 77, &text(6, b"text"));
+    let mut now = 1;
+    pass(&mut host, &mut now, 1000);
+    // The peer never gets our ACK, and sends the text again after each RTO, of 200 ms and more.
+    for ms in [200, 200, 200, 200, 200, 200, 400, 800] {
+        pass(&mut host, &mut now, ms);
+        host.receive(now, 77, &text(6, b"text"));
+        let sent = drain(&mut host, now);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(inside(&sent[0])[8..12], [0, 0, 0, 10]);
+    }
+    // A flood, all at once and then in a minute.
+    pass(&mut host, &mut now, 2000);
+    let flood = |host: &mut Host, now| {
+        host.receive(now, 77, &text(1_000_000_007u32.wrapping_mul(now as u32) | 1 << 31, b"x"));
+        host.receive(now, 77, &text(6, b"text"));
+        drain(host, now).len()
+    };
+    // Two that come at once share an ACK.
+    let sent: usize = (0..500).map(|_| flood(&mut host, now)).sum();
+    assert!((5..=10).contains(&sent), "{sent} ACKs at once");
+    pass(&mut host, &mut now, 2000);
+    let sent: usize = (0..60_000).map(|_| { now += 1000; flood(&mut host, now) }).sum();
+    assert!((290..=610).contains(&sent), "{sent} ACKs in a minute");
+    // New text has its ACK as ever.
+    now += 1;
+    host.receive(now, 77, &text(10, b"more"));
+    pass(&mut host, &mut now, 1);
+    assert_eq!(read(&mut host, 0), b"textmore");
 }
 
 /// What one SYN costs, in ns, when each takes the oldest half-open place, and one segment of an established connection.

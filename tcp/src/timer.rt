@@ -15,6 +15,8 @@ pub const NEVER: u64 = 18446744073709551615;
 const MAX_TIMEOUT: u32 = 60_000_000;
 /// RFC 9293, 3.8.6.2.1: "The override timeout should be in the range 0.1 - 1.0 seconds."
 const OVERRIDE: u64 = 200_000;
+/// How many ACKs for old segments go out in a second.
+const REPEATS: u32 = 10;
 /// RFC 9293, 3.8.3, MUST-23: "R2 for a SYN segment MUST be set large enough to provide retransmission of the segment for
 /// at least 3 minutes."
 const OPENING: u64 = 180_000_000;
@@ -80,6 +82,16 @@ pub struct Estimate {
     pub is_measured: bool,
 }
 
+/// What keeps strangers and broken peers from drawing an ACK with each segment.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// When we may challenge the peer again.
+    pub challenge_at: u64,
+    /// Until then, `repeats` counts the ACKs for old segments.
+    pub repeats_until: u64,
+    pub repeats: u32,
+}
+
 #[derive(Clone, Copy)]
 pub struct Timer {
     pub wait: Wait,
@@ -100,8 +112,7 @@ pub struct Timer {
     pub timed_at: u64,
     /// When something new was last sent.
     pub sent_at: u64,
-    /// When we may challenge the peer again.
-    pub challenge_at: u64,
+    pub limits: Limits,
     pub syn_resent: bool,
     /// Whether the window has opened after it was 0, and nothing new was acknowledged since.
     pub was_shut: bool,
@@ -241,7 +252,7 @@ impl Timer {
             timed_end: 0,
             timed_at: 0,
             sent_at: 0,
-            challenge_at: 0,
+            limits: Limits { challenge_at: 0, repeats_until: 0, repeats: 0 },
             was_shut: false,
             syn_resent: false,
             estimate: Estimate { smoothed: 0, variation: 0, is_measured: false },
@@ -507,10 +518,27 @@ impl Timer {
         requires { now < spec.latest }
         ensures { spec.Challenges self.old now self.new result }
     {
-        if now < self.challenge_at {
+        if now < self.limits.challenge_at {
             return false;
         }
-        self.challenge_at = now + 1_000_000;
+        self.limits.challenge_at = now + 1_000_000;
+        true
+    }
+
+    /// Whether the ACK for what came before may be sent again, which it may [`REPEATS`] times a second.
+    pub fn may_repeat(&mut self, now: u64) -> bool
+        requires { now < spec.latest }
+        ensures { spec.Repeats self.old now self.new result }
+    {
+        if now >= self.limits.repeats_until {
+            self.limits.repeats_until = now + 1_000_000;
+            self.limits.repeats = 1;
+            return true;
+        }
+        if self.limits.repeats >= REPEATS {
+            return false;
+        }
+        self.limits.repeats += 1;
         true
     }
 }

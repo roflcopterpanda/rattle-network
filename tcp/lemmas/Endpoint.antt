@@ -149,7 +149,7 @@ pub record MayCount (c : Config) (outgoing : ℕ) (x : Endpoint) (count acked : 
 
 pub record Progresses (c : Config) (outgoing : ℕ) (old new : Endpoint) (count acked : ℕ) : Type 0 where
   pub same : SameConnection old new × (new.receive ≡ old.receive) × (new.stamps ≡ old.stamps)
-  pub acks : (new.timer.ack_at ≡ old.timer.ack_at) × (new.timer.challenge_at ≡ old.timer.challenge_at)
+  pub acks : (new.timer.ack_at ≡ old.timer.ack_at) × (new.timer.limits ≡ old.timer.limits)
       × (new.timer.wait ≡ old.timer.wait)
   pub send : FreesSend outgoing old.send new.send acked
   pub timer : IsSoundTimer c.timers new.timer
@@ -1544,21 +1544,22 @@ keeps-both z y w first later =
 
 -- The answers count from the timers that the segment found. Only a segment from the peer may have moved them since.
 pub replied : (c : Config) (now : ℕ) (m m' : Timer) (e : Endpoint) (out : Outcome) → Replies c now m e out
-    → m.ack_at ≡ m'.ack_at → m.challenge_at ≡ m'.challenge_at → m.wait ≡ m'.wait → (out.heard ≡ false → m ≡ m')
+    → m.ack_at ≡ m'.ack_at → m.limits ≡ m'.limits → m.wait ≡ m'.wait → (out.heard ≡ false → m ≡ m')
     → Replies c now m' e out
 replied c now m m' e out is acks challenges waits quiet_ = record {
   unheard = λ silent. rw (quiet_ silent) at is.unheard silent; heard = λ alive. rw waits at is.heard alive;
-  limit = λ reply. rw (acks, challenges) at is.limit reply; at_once = is.at_once; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
+  limit = λ reply. rw (acks, challenges) at is.limit reply; at_once = is.at_once;
+  again = λ reply silent. rw challenges at is.again reply silent; enough = λ reply silent. rw (acks, challenges) at is.enough reply silent; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
   sooner = rw acks at is.sooner; syn = is.syn; reset = is.reset; linger = is.linger;
 }
 
 pub counts-same : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count acked : ℕ) → Counts c outgoing x z count acked
-    → (z.stamps ≡ x.stamps) × (z.timer.ack_at ≡ x.timer.ack_at) × (z.timer.challenge_at ≡ x.timer.challenge_at)
+    → (z.stamps ≡ x.stamps) × (z.timer.ack_at ≡ x.timer.ack_at) × (z.timer.limits ≡ x.timer.limits)
       × (z.timer.wait ≡ x.timer.wait) × (count ≡ 0 → z.timer ≡ x.timer)
 counts-same c outgoing x z count acked (progressed busy makes) =
   (makes.same.2, makes.acks.0, makes.acks.1, makes.acks.2, λ none. absurd (omega (none, busy)))
 counts-same c outgoing x z count acked (heard_again none_new repeats) =
-  (repeats.same.3, ap (λ m. m.ack_at) repeats.same.2, ap (λ m. m.challenge_at) repeats.same.2, ap (λ m. m.wait) repeats.same.2,
+  (repeats.same.3, ap (λ m. m.ack_at) repeats.same.2, ap (λ m. m.limits) repeats.same.2, ap (λ m. m.wait) repeats.same.2,
     λ _. repeats.same.2)
 counts-same c outgoing x z count acked (neither none_new same_x) = rw same_x (refl, refl, refl, refl, λ _. refl)
 
