@@ -22,7 +22,7 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `link/`: Ethernet, ARP, neighbor discovery, ICMP and ICMPv6, and `net`'s routes and several addresses | Proved, and tested by random frames given to it and smoltcp, in smoltcp's scenarios, and with smoltcp over a simulated bad Ethernet |
 | `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
 | IP fragments | Not started |
-| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Round trips and packet rates are well ahead for whole stacks over IP packets in memory (section 8), and so is bulk TCP at MTU 1500, by best times. At MTU 9000 and 65535 with buffers of 1 MiB both wait for memory and are level within the noise. Ours is a proved program there. Over Ethernet in memory and over TAP see section 9 |
+| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Round trips and packet rates are well ahead for whole stacks over IP packets in memory (section 8), and so is bulk TCP at MTU 1500, by best times. At MTU 9000 with buffers of 1 MiB both are level within the noise. At MTU 65535 we are a little behind: by 0 to 10% by best times and by 6 to 9% by medians in the last two runs. So the goal isn't met there yet. Ours is a proved program there. Over Ethernet in memory and over TAP see section 9 |
 
 ## 1. What Rattle gives us, and what it doesn't
 
