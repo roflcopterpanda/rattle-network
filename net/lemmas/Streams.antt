@@ -444,8 +444,8 @@ mod _ (now n size : ℕ) (s cur new : Streams) (sound : Ready-is-sound size s.re
       quiet = elim how [ | inl (_, same) ↦ inl same | inr q ↦ inr (subst (λ g. Quiets g now c c') config q) ]
 
   pub served-sends : (out : List ℕ) (len : ℕ) (segment : Segment) → Goes (config_of cur c) now c c' (some segment)
-      → Packs c' segment (take len out) → Sends now s new out len
-  served-sends out len segment goes packs = record
+      → Packs c' segment (take len out) → ((k : ℕ) × Waits new.ready i k) → Sends now s new out len
+  served-sends out len segment goes packs again = record
     { i = i
     ; segment = segment
     ; was = c
@@ -453,6 +453,7 @@ mod _ (now n size : ℕ) (s cur new : Streams) (sound : Ready-is-sound size s.re
     ; here = (was, asked.here.1)
     ; goes = subst (λ g. Goes g now c c' (some segment)) config goes
     ; packet = packs
+    ; again = again
     ; others = λ j ne. each-still now s cur new j (asked.others.same j ne) (served.each j)
     ; closer = λ j k w ne. elim (place j k n) [
         | inl lt ↦ inl (went-still j k w lt)
@@ -498,6 +499,7 @@ mod _ (now : ℕ) (s woken new : Streams) (sound : Sound woken) (wakes : Wakes n
     , empty
     , calm
     , refusal ∙ ap (λ s. s.refusal) wakes.same ∙ calm
+    , (λ j k w. nothing j (went j k (wakes.stay j k w)))
     , λ j c at used. elim (sound.rests j c (conn_is j ∙ at) used) [
         | inl (k, w) ↦ inl (nothing j (went j k w))
         | inr sleeps ↦ inr (sleeps-less woken.wake (now + 1) c.end (omega wakes.wake) sleeps)
@@ -514,6 +516,7 @@ mod _ (now : ℕ) (s woken new : Streams) (sound : Sound woken) (wakes : Wakes n
         ; here = (sym (conn_is sends.i) ∙ sends.here.0, sends.here.1)
         ; goes = subst (λ g. Goes g now sends.was sends.after (some sends.segment)) (config-same s woken sends.was setup_is) sends.goes
         ; packet = sends.packet
+        ; again = sends.again
         ; others = λ j ne. stays j (sends.others j ne)
         ; closer = λ j k w ne. elim (sends.closer j k (wakes.stay j k w) ne) [
             | inl had ↦ inl (nothing j had)

@@ -114,6 +114,18 @@ pub record Changed (old new : Streams) (i : ℕ) (c c' : Connection) : Type 0 wh
   pub configs : (new.config4 ≡ old.config4) × (new.config6 ≡ old.config6)
   pub listeners : new.listeners ≡ old.listeners
 
+-- Whoever is touched gets a turn, and nobody loses one. So `transmit` asks connection `i` before it gives none.
+pub record HasTurn (s s' : Streams) (i : ℕ) : Type 0 where
+  pub turn : (k : ℕ) × Waits s'.ready i k
+  pub stay : (j k : ℕ) → Waits s.ready j k → Waits s'.ready j k
+
+abbrev pub TurnAfter : (s s' : Streams) → Event → Type 0
+TurnAfter s s' (Was_changed i) = HasTurn s s' i
+TurnAfter s s' (Began i) = HasTurn s s' i
+TurnAfter s s' Broken = s'.ready ≡ s.ready
+TurnAfter s s' Unowned = s'.ready ≡ s.ready
+TurnAfter s s' Full = s'.ready ≡ s.ready
+
 -- ---- Coming in
 
 pub record IsFor (c : Connection) (a : Addresses) (remote_port port : ℕ) : Type 0 where
@@ -199,6 +211,8 @@ pub record Sends (now : ℕ) (s s' : Streams) (out : List ℕ) (len : ℕ) : Typ
   pub goes : Goes (config_of s was) now was after (some segment)
   pub packet : Packs after segment (take len out)
   pub others : (j : ℕ) → j ≢ i → StaysOrQuiets now s s' j
+  -- It may have more, so it is asked again.
+  pub again : (k : ℕ) × Waits s'.ready i k
   -- Whoever had to wait has had its turn, or is closer to it. So each is asked after fewer packets than there are
   -- connections.
   pub closer : (j k : ℕ) → Waits s.ready j k → j ≢ i
@@ -214,13 +228,14 @@ abbrev pub Transmits : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option 
 Transmits now s s' out none =
     SameSetup s s' × ((j : ℕ) → StaysOrQuiets now s s' j) × (s'.ready.count ≡ 0) × (s.refusal ≡ none) × (s'.refusal ≡ none)
     -- Nobody was forgotten.
+    × ((j k : ℕ) → Waits s.ready j k → HasNothing now s s' j)
     × ((j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true → HasNothing now s s' j ⊎ Sleeps (now + 1) c.end)
 Transmits now s s' out (some len) =
     (len ≤ s.mtu) × SameSetup s s' × (SendsRefusal s s' out len ⊎ ((s.refusal ≡ none) × Sends now s s' out len))
 
 -- Nothing has to be sent before then, if nothing else happens.
 abbrev pub IsDeadline : Streams → ℕ → Type 0
-IsDeadline s at = (at ≡ 0) ⊎ ((s.refusal ≡ none)
+IsDeadline s at = (at ≡ 0) ⊎ ((s.refusal ≡ none) × (s.ready.count ≡ 0)
     × ((i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Sleeps at c.end))
 
 -- ---- Parts of the calls
@@ -281,6 +296,7 @@ Asks now s s' out none = (i : ℕ) × (c : Connection) × (c' : Connection) × A
     × (s'.ready.count + 1 ≡ s.ready.count)
 Asks now s s' out (some len) = (i : ℕ) × (c : Connection) × (c' : Connection) × Asked now s s' i c c'
     × (segment : Segment) × Goes (config_of s c) now c c' (some segment) × Packs c' segment (take len out) × (len ≤ s.mtu)
+    × ((k : ℕ) × Waits s'.ready i k)
 
 abbrev pub Serves : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
 Serves now s s' out none = SameSetup s s' × ((j : ℕ) → StaysOrQuiets now s s' j) × (s'.ready.count ≡ 0) × (s'.refusal ≡ s.refusal)

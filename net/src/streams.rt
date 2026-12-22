@@ -173,6 +173,7 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures begun { result ≡ true → spec.Begun self.old self.new i addresses.now port remote_port (λ _ e. e ≡ end) }
         ensures full { result ≡ false → self.new ≡ self.old }
+        ensures turn { result ≡ true → spec.HasTurn self.old self.new i }
     {
         if !self.known.insert(key, i as u32) {
             return false;
@@ -195,6 +196,7 @@ impl Streams {
         requires soon { now < timer_spec.latest }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Connected self.old self.new addresses.now port remote_port (spec.iss_of random) result }
+        ensures turn { (i : ℕ) → result ≡ Ok i → spec.HasTurn self.old self.new i }
     {
         if port == 0 || remote_port == 0 {
             return Err(ConnectError::NoPort);
@@ -255,6 +257,7 @@ impl Streams {
         requires short { length bytes.now ≤ 65535 }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Arrived self.old self.new now random addresses.now bytes.now result }
+        ensures turn { spec.TurnAfter self.old self.new result }
     {
         let Some(header) = header::parse(addresses, bytes) else {
             return Event::Broken;
@@ -279,6 +282,7 @@ impl Streams {
         requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Unknown self.old self.new random addresses.now header.now len result }
+        ensures turn { spec.TurnAfter self.old self.new result }
     {
         // A listener has no use for an ACK either (RFC 9293, 3.10.7.2), and its sender hears so even if we are full.
         let is_unwanted = owners::owner(&self.listening, &owners::destination(addresses), header.destination_port).is_none();
@@ -426,6 +430,7 @@ impl Streams {
         requires used { spec.InUse_at self.old i }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Does self.old self.new i (spec.WritesTo text.now result) }
+        ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
         let count = it.end.write(&mut it.outgoing, text);
@@ -440,6 +445,7 @@ impl Streams {
         requires used { spec.InUse_at self.old i }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Does self.old self.new i (spec.ReadsFrom out.old out.new result) }
+        ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
         let count = it.end.read(&it.incoming, out);
@@ -453,6 +459,7 @@ impl Streams {
         requires used { spec.InUse_at self.old i }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Does self.old self.new i spec.CloseIt }
+        ensures turn { spec.HasTurn self.old self.new i }
     {
         self.connections[i].end.close();
         self.ready.push(i as u32);
@@ -464,6 +471,7 @@ impl Streams {
         requires used { spec.InUse_at self.old i }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Does self.old self.new i spec.AbortIt }
+        ensures turn { spec.HasTurn self.old self.new i }
     {
         self.connections[i].end.abort();
         self.ready.push(i as u32);
