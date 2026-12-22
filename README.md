@@ -26,7 +26,7 @@ You need x86-64 Linux with AVX2, 16 GiB of memory, gcc, rustup, and
 - **Download it.** Anthropic publishes no binary, so for convenience
   [our fork's releases](https://github.com/roflcopterpanda/rattle/releases) have one that GitHub Actions built from the
   same source. Check its SHA-256 and make it executable. Rattle's source has to be the version that it was built
-  from, which is upstream's commit `3237c1496` for `rattle-44b6804acce5-run2`.
+  from. A release's name has the start of that upstream commit: `rattle-3237c1496bb7-run4` is from `3237c1496bb7`.
 
 Nothing here depends on the fork otherwise: it changes none of Rattle, and only adds the jobs that build the compiler.
 

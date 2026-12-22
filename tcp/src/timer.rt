@@ -158,14 +158,14 @@ pub fn needed(is_lingering: bool, is_in_flight: bool, is_waiting: bool, is_shut:
 }
 
 impl Settings {
-    /// smoltcp's, but for a TIME-WAIT of a minute and a user timeout of a quarter of an hour, both about as on Linux.
-    /// Keep-alive is off (RFC 9293, MUST-25).
+    /// smoltcp 0.14.0's: no user timeout, no keep-alive (RFC 9293, MUST-25), and 10 seconds of TIME-WAIT. So a peer that
+    /// falls silent keeps its connection until the application ends it, or for a half-open one until its place is needed.
     pub fn usual() -> Settings
         ensures allowed { spec.IsAllowed result }
-        ensures ends { (after : ℕ) × (result.user_timeout ≡ Some after) × (100000000 ≤ after) }
+        ensures { spec.IsUsual result }
     {
         Settings {
-            min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 60_000_000, user_timeout: Some(900_000_000), keep_alive: None,
+            min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout: None, keep_alive: None,
         }
     }
 }
@@ -304,7 +304,7 @@ impl Timer {
         }
     }
 
-    /// The SYN or the SYN-ACK is to be sent. Its ACK has to come in time, also if there is no user timeout.
+    /// The SYN or the SYN-ACK is to be sent. If there is a user timeout, its ACK has at least [`OPENING`] to come.
     pub fn open(&mut self, now: u64, settings: &Settings)
         requires sound { spec.Sound settings.now self.old }
         requires soon { now < spec.latest }
@@ -312,10 +312,9 @@ impl Timer {
         ensures { spec.OpensFor settings.now self.old now self.new }
     {
         self.start(now, settings, Wait::Flight);
-        self.give_up_at = now + match settings.user_timeout {
-            Some(delay) if delay > OPENING => delay,
-            _ => OPENING,
-        };
+        if let Some(delay) = settings.user_timeout {
+            self.give_up_at = now + if delay > OPENING { delay } else { OPENING };
+        }
     }
 
     /// A segment with something new was sent, and `end` is the number behind it. Not for one that is sent again.

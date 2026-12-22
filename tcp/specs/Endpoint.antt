@@ -18,7 +18,7 @@ from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
-from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameWait, after, latest, max_timeout, never, opening, wait_of
+from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameWait, after, latest, max_timeout, never, opening_end, wait_of
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
     Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, Idle, LastAck, Later, Linger, NoReply, Nothing,
@@ -647,12 +647,10 @@ pub record Begins (c : Config) (incoming : ℕ) (e : Endpoint) (t : Tcb) : Type 
   pub ours : (stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (ring : List ℕ) → Follows stream t.rcv e ring t
 
--- A handshake has 3 minutes (MUST-23) or the user timeout, if that is longer, and then the endpoint gives up. So no peer
--- can leave us with a half-open connection for ever.
+-- With a user timeout, a handshake has that or 3 minutes (MUST-23), whichever is longer, and then the endpoint gives up.
+-- Without one it never does, and a listener that needs the place takes it (`Evicts` in net).
 abbrev pub HasPatience : Config → (now : ℕ) → Endpoint → Type 0
-HasPatience c now e =
-    (now + opening ≤ e.timer.give_up_at)
-      × (e.timer.give_up_at ≤ now + max opening (elim c.timers.user_timeout [ none ↦ 0 | some delay ↦ delay ]))
+HasPatience c now e = e.timer.give_up_at ≡ opening_end c.timers now
 
 -- OPEN.
 abbrev pub Connects : Config → (incoming iss : ℕ) → Endpoint → Type 0
