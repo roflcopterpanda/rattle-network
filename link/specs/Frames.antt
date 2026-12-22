@@ -1,0 +1,35 @@
+-- SPDX-License-Identifier: MIT
+
+-- The frames of ARP and neighbor discovery, from the formats in wire's specs.
+
+from Rattle.link.specs.Control use message
+from Rattle.link.types use frames-Words as Words
+from Rattle.net.specs.Packet use head
+from Rattle.wire.types use arp-Packet as Packet, ethernet-Header as Header, icmp-Header
+from Rattle.wire.types.pseudo-Addresses use V6
+from Prim.Native.Nat use ℕ
+from native.List use drop
+from std.List use List, [], ◌++◌, ◌∷◌
+use Rattle.wire.specs.Arp as arp
+use Rattle.wire.specs.Ethernet as ethernet
+use Rattle.wire.specs.Ndp as ndp
+
+-- ff02::1:ffXX:XXXX with the address's last three bytes (RFC 4291, 2.7.1), and 33:33 with the last four bytes of that
+-- (RFC 2464, 7).
+abbrev pub group : List ℕ → List ℕ
+group address = [ 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255 ] ++ drop 13 address
+
+abbrev pub group_mac : List ℕ → List ℕ
+group_mac address = [ 51, 51, 255 ] ++ drop 13 address
+
+abbrev pub arp_frame : (to : List ℕ) → Packet → List ℕ
+arp_frame to p =
+    ethernet.encode record { destination = to; source = p.source_mac; ether_type = 2054 } ++ arp.encode p
+
+-- "The hop limit is 255", so that no router has passed it on (RFC 4861, 4.3 and 4.4).
+abbrev pub neighbor_frame : Words → List ℕ
+neighbor_frame w =
+    ethernet.encode record { destination = w.to; source = w.from; ether_type = 34525 }
+    ++ (head (V6 w.source w.destination) 58 255 32
+      ++ message (V6 w.source w.destination) (record { kind = w.kind; code = 0; first = w.flags; second = 0 })
+          (w.target ++ ndp.mac_option w.option w.from))

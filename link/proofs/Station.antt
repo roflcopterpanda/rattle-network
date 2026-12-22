@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Station ⦃this_target : ThisTarget⦄ where
+
+from Rattle.link.crate.needs use
+    station-byte-returns-goal, 
+    station-impl-Station-send-returns-clause-done-goal, station-impl-Station-send-returns-else-resolve-clause-done-goal,
+    station-impl-Station-send-returns-in-Nowhere-clause-done-goal, station-impl-Station-transmit-loop-out-init-goal,
+    station-impl-Station-transmit-loop-out-preserved-goal, station-impl-Station-question-returns-then-is_v6-goal, station-put-returns-goal, station-put_header-returns-goal
+from Rattle.link.specs.Host use Transmits as Host-transmits
+from Rattle.link.specs.Neighbors use Knows
+from Rattle.link.specs.Station use Carries, IsTo, Quiet, Steps, ether_type, way
+use Rattle.wire.specs.Ethernet as ethernet
+from Rattle.link.types.station-Way use Everyone, Nowhere, Via
+from Rattle.net.specs.Lemmas.Lists use item-is
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from native.List use drop, length, length-take_of_le, take
+from RattleGenerated.Prelude use inl, inr
+from std.List use ◌++◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub station-byte-returns {𝓁} : station-byte-returns-goal {𝓁}
+station-byte-returns known = sym (item-is known.args.bytes.now known.args.i 0 known.element-bytes.value known.element-bytes.is)
+
+pub station-impl-Station-transmit-loop-out-init {𝓁} : station-impl-Station-transmit-loop-out-init-goal {𝓁}
+station-impl-Station-transmit-loop-out-init known = (known.requires.sound, refl, Quiet.stay known.args.self.old)
+
+pub station-impl-Station-transmit-loop-out-preserved {𝓁} : station-impl-Station-transmit-loop-out-preserved-goal {𝓁}
+station-impl-Station-transmit-loop-out-preserved known =
+  ( known.step.ensures.sound
+  , known.step.ensures.mtu ∙ known.loop-out.invariant.1
+  , Quiet.more known.args.self.old known.loop-out.self known.borrow-step-2.new known.borrow-step.new known.loop-out.invariant.2
+      (subst (Steps known.args.now known.loop-out.self known.borrow-step-2.new known.borrow-step.new) known.in-Again.is known.step.ensures.done))
+
+pub station-put-returns {𝓁} : station-put-returns-goal {𝓁}
+station-put-returns known =
+  let whole : known.args.out.new ≡ known.args.frame.now ++ known.split_at_mut-head.result.1.new = grind_qf in
+  (known.len-4.ensures.value, rw whole (take-front known.args.frame.now known.split_at_mut-head.result.1.new known.len-4.result (sym known.len-4.ensures.value)))
+
+pub station-put_header-returns {𝓁} : station-put_header-returns-goal {𝓁}
+station-put_header-returns known =
+  let front = known.split_at_mut-head.result.0.new in
+  let back = known.split_at_mut-head.result.1.new in
+  let whole : known.args.out.new ≡ front ++ back = grind_qf in
+  let kept : back ≡ drop 14 known.args.out.old = grind_qf in
+  let kept' : known.split_at_mut-head.result.1.old ≡ back = grind_qf in
+  let written : front ≡ known.emit.result = grind_qf in
+  let len : length front ≡ 14 = grind_qf only (written, known.emit.range-length) in
+  record
+  { header = rw whole (take-front front back 14 len ∙ written ∙ known.emit.ensures.value
+      ∙ ap (λ t. ethernet.encode record { destination = known.args.to.now; source = known.args.from.now; ether_type = t })
+          (known.ether_type-ether_type.ensures.value ∙ ap ether_type (kept' ∙ sym (drop-front front back 14 len))))
+  ; rest = rw whole (drop-front front back 14 len) ∙ kept
+  ; len_is = known.ranges.out-last_length }
+
+pub station-impl-Station-send-returns-else-resolve-clause-done {𝓁} : station-impl-Station-send-returns-else-resolve-clause-done-goal {𝓁}
+station-impl-Station-send-returns-else-resolve-clause-done known =
+  let out = known.index.result.new in
+  let packet_is : take known.in-Some.field-0 out ≡ known.index-packet.result.now = grind_qf in
+  let sends = subst (Host-transmits known.args.now known.args.self.old.host known.borrow-transmit.new out) known.in-Some.is (rw known.end-value known.transmit-len.ensures.done) in
+  let on_way : way known.args.self.old.host.ip.routes (take known.in-Some.field-0 out) ≡ Via known.in-Via.field-0 =
+      rw packet_is (rw (sym known.transmit-len.ensures.setup.1) (sym known.way.ensures.value ∙ known.in-Via.is)) in
+  rw known.end-self (inr ( record { mac = refl; answers = refl; released = refl; had = refl }, out, known.in-Some.field-0, sends
+    , inl (known.in-Via.field-0, known.keep.result, on_way
+        , subst (Knows known.args.self.old.neighbors known.args.now known.in-Via.field-0) known.in-None-resolve.is known.resolve-mac.ensures.known
+        , known.resolve-mac.ensures.done, rw packet_is known.keep.ensures.done, refl)))
+
+pub station-impl-Station-send-returns-in-Nowhere-clause-done {𝓁} : station-impl-Station-send-returns-in-Nowhere-clause-done-goal {𝓁}
+station-impl-Station-send-returns-in-Nowhere-clause-done known =
+  let out = known.index.result.new in
+  let packet_is : take known.in-Some.field-0 out ≡ known.index-packet.result.now = grind_qf in
+  let sends = subst (Host-transmits known.args.now known.args.self.old.host known.borrow-transmit.new out) known.in-Some.is (rw known.end-value known.transmit-len.ensures.done) in
+  let on_way : way known.args.self.old.host.ip.routes (take known.in-Some.field-0 out) ≡ Nowhere =
+      rw packet_is (rw (sym known.transmit-len.ensures.setup.1) (sym known.way.ensures.value ∙ known.in-Nowhere.is)) in
+  rw known.end-self (inr ( record { mac = refl; answers = refl; released = refl; had = refl }, out, known.in-Some.field-0, sends
+    , inr (on_way, refl, refl)))
+
+pub station-impl-Station-send-returns-clause-done {𝓁} : station-impl-Station-send-returns-clause-done-goal {𝓁}
+station-impl-Station-send-returns-clause-done known =
+  let old = known.args.self.old in
+  let out = known.index.result.new in
+  let n = known.in-Some.field-0 in
+  let packet_is : take n out ≡ known.index-packet.result.now = grind_qf in
+  let sends = subst (Host-transmits known.args.now old.host known.borrow-transmit.new out) known.in-Some.is (rw known.end-value known.transmit-len.ensures.done) in
+  let front : length (take 14 known.args.out.old) ≡ 14 = length-take_of_le 14 known.args.out.old (omega known.requires.room) in
+  let rest : drop 14 known.args.out.new ≡ out =
+      ap (drop 14) known.end-out ∙ known.put_header.ensures.value.rest ∙ ap (drop 14) known.index.ensures.value.1
+        ∙ drop-front (take 14 known.args.out.old) out 14 front in
+  let way_is : way old.host.ip.routes (take n out) ≡ known.way.result =
+      rw packet_is (rw (sym known.transmit-len.ensures.setup.1) (sym known.way.ensures.value)) in
+  let header : IsTo old known.args.out.new known.match-way.to = rw known.end-out known.put_header.ensures.value.header in
+  let carries : Carries known.args.now old known.args.out.new (take n out) =
+    elim known.match-way.branch [ inl it ↦ inl (way_is ∙ it.in-Everyone.is, subst (IsTo old known.args.out.new) it.to-is header)
+    | inr it ↦ inr (it.in-Via.field-0, it.in-Some-resolve.field-0, way_is ∙ it.in-Via.is
+        , subst (Knows old.neighbors known.args.now it.in-Via.field-0) it.in-Some-resolve.is it.resolve-mac.ensures.known
+        , subst (IsTo old known.args.out.new) it.to-is header) ] in
+  ( rw known.end-self (record { mac = refl; answers = refl; released = refl; had = refl })
+  , n, refl
+  , rw rest (rw known.end-self sends)
+  , subst (λ p. Carries known.args.now old known.args.out.new (take n p)) (sym rest) carries
+  , ap (λ s. s.waiting) known.end-self
+  , ap (λ s. s.lost) known.end-self )
+
+pub station-impl-Station-question-returns-then-is_v6 {𝓁} : station-impl-Station-question-returns-then-is_v6-goal {𝓁}
+station-impl-Station-question-returns-then-is_v6 known =
+  inr (known.neighbor.result
+    , rw known.if-is_v6.is (rw (sym known.source-own.ensures.value) (rw known.in-Some.is (ap some
+        (sym (rw known.neighbor.ensures.value (rw known.group_mac.ensures.value (rw known.group.ensures.value
+          (rw known.to_be_bytes.ensures.value (rw known.to_be_bytes-target.ensures.value refl)))))))))
+    , rw known.end-out known.put.ensures.value)

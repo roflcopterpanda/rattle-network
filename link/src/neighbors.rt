@@ -78,6 +78,19 @@ pub fn later(now: u64, by: u64) -> u64
     now.saturating_add(by)
 }
 
+/// The lowest goes first: an empty slot, then the ones without a right address, by the tries that they have left.
+fn rank(now: u64, it: &Neighbor) -> u64
+    ensures { result ≡ spec.rank now it.now }
+{
+    if !it.is_used {
+        0
+    } else if it.until <= now {
+        1 + it.tries as u64
+    } else {
+        it.until.saturating_add(256)
+    }
+}
+
 impl Neighbors {
     pub fn new(all: Vec<Neighbor>) -> Neighbors
         requires { (i : ℕ) (n : _) → get_elem? all i ≡ Some n → n.is_used ≡ false }
@@ -174,32 +187,48 @@ impl Neighbors {
             self.ask(i, TRIES);
             return;
         }
-        let Some(i) = self.victim(now, true) else {
+        let Some(i) = self.victim(now) else {
             return;
         };
-        self.set(i, Neighbor { is_used: true, hop: *hop, mac: [0, 0, 0, 0, 0, 0], until: 0, asked_until: 0, tries: TRIES, ask_at: now });
+        let at = self.all[i].ask_at;
+        self.set(i, Neighbor {
+            is_used: true, hop: *hop, mac: [0, 0, 0, 0, 0, 0], until: 0, asked_until: 0, tries: TRIES,
+            ask_at: if now < at { at } else { now },
+        });
     }
 
-    /// A slot for somebody new. It is free, or nobody asks for its address and it isn't right any more, or, with
-    /// `is_urgent`, it is the one that ends first of those that nobody asks for.
-    fn victim(&self, now: u64, is_urgent: bool) -> Option<usize>
-        ensures { spec.IsVictim self.now now is_urgent result }
+    /// Who loses his slot to somebody that we want to reach: one that we know nothing right about, if there is one, and
+    /// else the one whose address is right for the shortest time. So those that nobody finds can't fill all slots, nor
+    /// do they take the slot of one that we know while they have others.
+    fn victim(&self, now: u64) -> Option<usize>
+        ensures { spec.IsVictim self.now now result }
     {
         let mut best: Option<usize> = None;
         let mut least = NEVER;
         let mut i = 0;
         while i < self.all.len() {
-            let it = &self.all[i];
-            if !it.is_used {
-                return Some(i);
-            }
-            if it.tries == 0 && it.ask_at <= now && (is_urgent || it.until <= now) && it.until < least {
-                least = it.until;
+            let rank = rank(now, &self.all[i]);
+            if best.is_none() || rank < least {
+                least = rank;
                 best = Some(i);
             }
             i += 1;
         }
         best
+    }
+
+    /// A slot that nobody needs.
+    fn free(&self, now: u64) -> Option<usize>
+        ensures { spec.IsFree self.now now result }
+    {
+        let mut i = 0;
+        while i < self.all.len() {
+            if !self.all[i].is_used || (self.all[i].tries == 0 && self.all[i].until <= now && self.all[i].asked_until <= now) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Whom to ask now, if anybody. Then he isn't asked again for a second.
@@ -271,7 +300,7 @@ impl Neighbors {
                 i
             }
             None => {
-                let Some(i) = self.victim(now, false) else {
+                let Some(i) = self.free(now) else {
                     return false;
                 };
                 i
@@ -294,7 +323,8 @@ impl Neighbors {
     }
 }
 
-fn same(a: &[u8; 6], b: &[u8; 6]) -> bool
+#[inline(always)]
+pub fn same(a: &[u8; 6], b: &[u8; 6]) -> bool
     ensures { result ≡ true ↔ a.now ≡ b.now }
 {
     *a == *b

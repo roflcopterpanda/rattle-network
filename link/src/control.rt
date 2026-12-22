@@ -21,6 +21,8 @@ const SECOND: u64 = 1_000_000;
 
 #[derive(Drop)]
 pub struct Control {
+    /// The most bytes in a packet. No message that is longer is queued.
+    pub mtu: usize,
     /// Each datagram in it is a whole message. Its ports are 0 and mean nothing.
     pub queue: Queue,
     /// How many errors may still go out in the second that began at `since`.
@@ -39,20 +41,24 @@ pub fn protocol(addresses: &Addresses) -> u8
 }
 
 impl Control {
-    pub fn new(queue: Queue) -> Control
-        requires { queue_spec.Sound queue }
-        ensures { spec.Sound result × (result.queue ≡ queue) }
+    pub fn new(mtu: usize, queue: Queue) -> Control
+        requires mtu { mtu ≤ 65535 }
+        requires queue { queue_spec.Sound queue × (queue.count ≡ 0) }
+        ensures { spec.Sound result × (result.queue ≡ queue) × (result.mtu ≡ mtu) }
     {
-        Control { queue, errors: ERRORS, since: 0 }
+        Control { mtu, queue, errors: ERRORS, since: 0 }
     }
 
-    /// Queues a message, or changes nothing if there is no room.
+    /// Queues a message, or changes nothing if there is no room or it is too long.
     pub fn push(&mut self, addresses: &Addresses, header: &Header, body: &[u8]) -> bool
         requires sound { spec.Sound self.old }
-        requires len { 8 + length body.now ≤ 65535 }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Pushes self.old self.new addresses.now header.now body.now result }
     {
+        let ip = packet::header_len(addresses);
+        if self.mtu < ip + 8 || self.mtu - ip - 8 < body.len() {
+            return false;
+        }
         let path = Path { addresses: *addresses, source_port: 0, destination_port: 0 };
         let Some(room) = self.queue.grant(&path, 8 + body.len()) else {
             return false;
@@ -80,9 +86,10 @@ impl Control {
         true
     }
 
-    /// Writes the next message's packet at the start of `out`. One that doesn't fit is dropped.
+    /// Writes the next message's packet at the start of `out`.
     pub fn transmit(&mut self, out: &mut [u8]) -> Option<usize>
         requires sound { spec.Sound self.old }
+        requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits self.old self.new out.new result }
     {
@@ -92,9 +99,6 @@ impl Control {
         let (path, message) = self.queue.receive();
         let ip = packet::header_len(&path.addresses);
         let len = message.len();
-        if len > 65535 - ip || ip + len > out.len() {
-            return None;
-        }
         let (front, rest) = out.split_at_mut(ip);
         rest[..len].copy_from_slice(message);
         packet::close(&path.addresses, protocol(&path.addresses), HOP_LIMIT, len, front);

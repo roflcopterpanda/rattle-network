@@ -10,7 +10,7 @@
 --   and no group, and `may_answer` holds for its source. `Control.Allows` limits how many there are.
 -- * An error that comes changes nothing (`Report` in `Hears`).
 
-from Prim.Native.Nat use ℕ, min, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌/◌
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.link.specs.Control use Allows, Pushes, protocol
 from Rattle.link.specs.Control use Sound as Control-is-sound
@@ -26,7 +26,7 @@ from Rattle.net.specs.Interface use IsOurs
 from Rattle.net.specs.Interface use Receives as Interface-receives
 from Rattle.net.specs.Interface use Sound as Interface-is-sound
 from Rattle.net.specs.Interface use Transmits as Interface-transmits
-from Rattle.net.specs.Packet use head_len, opened, payload
+from Rattle.net.specs.Packet use opened, payload
 from Rattle.net.specs.Routes use is_broadcast, is_ours
 from Rattle.net.types use
     interface-Interface as Interface, packet-Opened as Opened, routes-Routes as Routes
@@ -48,23 +48,28 @@ use Rattle.wire.specs.Icmp as icmp
 pub record AreSound (ip : Interface) (control : Control) : Type 0 where
   pub ip_sound : Interface-is-sound ip
   pub control_sound : Control-is-sound control
+  pub mtu : control.mtu ≡ ip.mtu
 
 abbrev pub Sound : Host → Type 0
 Sound h = AreSound h.ip h.control
 
 -- ---- Whom we answer
 
--- Not 0.0.0.0, nor 224.0.0.0 and above, nor :: or ff00::/8.
+-- No error goes out for "a datagram whose source address does not define a single host -- e.g., a zero address, a
+-- loopback address, a broadcast address, a multicast address, or a Class E address" (RFC 1122, 3.2.2), nor for one
+-- "whose source address does not uniquely identify a single node -- e.g., the IPv6 Unspecified Address, an IPv6 multicast
+-- address" (RFC 4443, 2.4). `net`'s table of routes says which addresses are broadcast on our nets. An address of our
+-- own is nobody else's either.
 abbrev pub is_single : Address → Bool
-is_single (V4 a) = not (eqb a 0) && ltb a 3758096384
-is_single (V6 a) = not (eqb (get_or a 0 0) 255) && not (eqb (of_big_endian a) 0)
+is_single (V4 a) = not (eqb (a / 16777216) 0) && not (eqb (a / 16777216) 127) && ltb (a / 16777216) 224
+is_single (V6 a) = not (eqb (get_or a 0 0) 255) && ltb 1 (of_big_endian a)
 
 abbrev pub source : Addresses → Address
 source (Both4 a _) = V4 a
 source (Both6 a _) = V6 a
 
 abbrev pub may_answer : Routes → Addresses → Bool
-may_answer r a = is_single (source a) && not (is_broadcast r (source a))
+may_answer r a = is_single (source a) && not (is_broadcast r (source a)) && not (is_ours r (source a))
 
 -- ---- The messages
 
@@ -144,17 +149,23 @@ Receives h h' now random bytes heard = Interface-receives h.ip h.ip now random b
 
 -- ---- Going out
 
-abbrev pub ControlSends : (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) → Type 0
-ControlSends now h h' out len = (len ≤ h.ip.mtu) × Control-transmits h.control h'.control (take h.ip.mtu out) (some len)
+-- ICMP sends only if it is its turn, or the sockets have nothing. After that it is their turn.
+pub record ControlSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub sends : Control-transmits h.control h'.control out (some len)
+  pub turn : ((h.is_control_next ≡ true) × (h'.ip ≡ h.ip) × (h'.is_control_next ≡ false))
+      ⊎ ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
 
--- A packet is ICMP's or the interface's, and nothing is sent only if the interface has nothing, or a message is lost
--- since it is longer than a packet may be.
+pub record IpSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub sends : Interface-transmits now h.ip h'.ip out (some len)
+  pub control : h'.control ≡ h.control
+  pub turn : (h.is_control_next ≡ false) ⊎ (waiting h.control.queue ≡ [])
+  pub next : h'.is_control_next ≡ true
+
+-- Nothing is sent only if nobody has anything.
 abbrev pub Transmits : (now : ℕ) (h h' : Host) (out : List ℕ) → Option ℕ → Type 0
-Transmits now h h' out none = ((h'.ip ≡ h.ip) ⊎ ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none))
-    × ((out' : List ℕ) × (length out' ≡ h.ip.mtu) × Control-transmits h.control h'.control out' none)
-Transmits now h h' out (some len) =
-    (((h'.ip ≡ h.ip) ⊎ ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)) × ControlSends now h h' out len)
-    ⊎ (Interface-transmits now h.ip h'.ip out (some len) × (h'.control ≡ h.control))
+Transmits now h h' out none = ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
+    × (h'.control ≡ h.control) × (waiting h.control.queue ≡ [])
+Transmits now h h' out (some len) = ControlSends now h h' out len ⊎ IpSends now h h' out len
 
 -- If nothing else happens, there is nothing to send before then.
 abbrev pub IsNextTime : Host → ℕ → Type 0
@@ -165,5 +176,4 @@ IsNextTime h at = (at ≡ 0) ⊎ ((waiting h.control.queue ≡ []) × Interface-
 abbrev pub Pings : (h h' : Host) → Option Addresses → (ident sequence : ℕ) → (text : List ℕ) → Bool → Type 0
 Pings h h' none ident sequence text result = (h' ≡ h) × (result ≡ false)
 Pings h h' (some a) ident sequence text result = (h'.ip ≡ h.ip)
-    × (((result ≡ false) × (h' ≡ h) × (h.ip.mtu < head_len a + (8 + length text)))
-      ⊎ Pushes h.control h'.control a (request a ident sequence) text result)
+    × Pushes h.control h'.control a (request a ident sequence) text result

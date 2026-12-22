@@ -4,13 +4,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.link.crate.given use
-    neighbors-impl-Neighbors-find-given, neighbors-impl-Neighbors-lookup-given, neighbors-impl-Neighbors-next_request-given,
+    neighbors-impl-Neighbors-find-given, neighbors-impl-Neighbors-free-given, neighbors-impl-Neighbors-lookup-given, neighbors-impl-Neighbors-next_request-given,
     neighbors-impl-Neighbors-resolve-given, neighbors-impl-Neighbors-victim-given,
+    station-impl-Station-transmit-given,
     waiting-impl-Waiting-place-given, waiting-impl-Waiting-release-given
-from Rattle.link.specs.Lemmas.Neighbors use Absent, Asking, IsReady, Unknown
-from Rattle.link.specs.Neighbors use IsVictim
+from Rattle.link.specs.Lemmas.Neighbors use Absent, Asking, IsReady, Least, Unknown
+from Rattle.link.specs.Station use Quiet, Sound
 from Prim.Native.Nat use ◌-◌, ◌<◌
 from native.List use length
+from RattleGenerated.Prelude use ⊤
 from std.Option use some
 from std.Path use ◌≡◌
 
@@ -34,9 +36,12 @@ neighbors-impl-Neighbors-find = record {
 
 abbrev pub neighbors-impl-Neighbors-victim {𝓁} : neighbors-impl-Neighbors-victim-given {𝓁, _}
 neighbors-impl-Neighbors-victim = record {
-  loop-i = λ now. IsVictim now.self.now now.now now.is_urgent now.best;
+  loop-i = λ now. Least now.self.now now.now now.i now.best now.least;
   loop-i-measure = λ now. length now.self.all - now.i;
 }
+
+abbrev pub neighbors-impl-Neighbors-free {𝓁} : neighbors-impl-Neighbors-free-given {𝓁, _}
+neighbors-impl-Neighbors-free = record { loop-i = λ now. ⊤; loop-i-measure = λ now. length now.self.all - now.i }
 
 abbrev pub neighbors-impl-Neighbors-next_request {𝓁} : neighbors-impl-Neighbors-next_request-given {𝓁, _}
 neighbors-impl-Neighbors-next_request = record {
@@ -56,4 +61,10 @@ waiting-impl-Waiting-release = record {
   loop-i = λ now. (now.self.old ≡ now.args.self.old) × (now.out.old ≡ now.args.out.old)
       × ((k : _) (mac : _) → now.found ≡ some (k, mac) → IsReady now.self.old now.now now.neighbors.now (length now.out.old) k mac);
   loop-i-measure = λ now. length now.self.slots - now.i;
+}
+
+abbrev pub station-impl-Station-transmit {𝓁} : station-impl-Station-transmit-given {𝓁, _}
+station-impl-Station-transmit = record {
+  loop-out = λ now. Sound now.self.old × (now.self.old.host.ip.mtu ≡ now.args.self.old.host.ip.mtu)
+      × Quiet now.args.now now.args.self.old now.self.old;
 }

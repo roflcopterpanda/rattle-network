@@ -8,14 +8,15 @@
 -- * `Learns`: an answer counts only within 3 seconds of our own request for this very address.
 -- * `Meets`: a request that was sent to us never changes an entry that is still right, nor takes its slot.
 -- * `Requests`: an entry is asked for at its `ask_at` at the earliest, and that is then a second later.
--- * `IsVictim`: an entry that we are asking for keeps its slot. So there is at most one request a second for each slot.
+-- * `newcomer`: who gets another's slot is asked for when that one might have been. So there is at most one request a
+--   second for each slot.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.link.types use neighbors-Hop as Hop, neighbors-Neighbor as Neighbor, neighbors-Neighbors as Neighbors
-from RattleGenerated.Prelude use min, ⊤, ◌⊎◌
-from native.Bool use eqb
+from RattleGenerated.Prelude use max, min, ⊤, ◌⊎◌
+from native.Bool use eqb, leb
 from native.List use get_elem?, get_or, length, set
-from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -60,26 +61,40 @@ pub record Changes (old new : Neighbors) (i : ℕ) (x x' : Neighbor) : Type 0 wh
 pub record Asks (old new : Neighbors) (i tries : ℕ) : Type 0 where
   pub change : (x : Neighbor) × Changes old new i x (record x { tries = tries })
 
--- Who may lose his slot.
-abbrev pub IsVictim : Neighbors → (now : ℕ) → (is_urgent : Bool) → Option ℕ → Type 0
-IsVictim n now is_urgent none = ⊤
-IsVictim n now is_urgent (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x)
-    × ((x.is_used ≡ false) ⊎ ((x.tries ≡ 0) × (x.ask_at ≤ now) × ((is_urgent ≡ true) ⊎ (x.until ≤ now))))
+-- Who loses his slot first: nobody, then those without a right address, and last those with one, by its end.
+abbrev pub rank : (now : ℕ) → Neighbor → ℕ
+rank now x = cond (not x.is_used) 0 (cond (leb x.until now) (1 + x.tries) (min (x.until + 256) 18446744073709551615))
 
-abbrev pub newcomer : (now : ℕ) → Hop → Neighbor
-newcomer now hop = record {
-  is_used = true; hop = hop; mac = [ 0, 0, 0, 0, 0, 0 ]; until = 0; asked_until = 0; tries = 3; ask_at = now }
+-- Somebody whom we want to reach always gets a slot, if there are any. So nobody can fill all of them for good.
+abbrev pub IsVictim : Neighbors → (now : ℕ) → Option ℕ → Type 0
+IsVictim n now none = length n.all ≡ 0
+IsVictim n now (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x)
+    × ((j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → rank now x ≤ rank now y)
 
--- He is asked again for `hop`, or somebody else loses his slot to him, or there is no slot or no need.
+-- A slot of nobody whose address is right, or whom we ask for.
+abbrev pub IsFree : Neighbors → (now : ℕ) → Option ℕ → Type 0
+IsFree n now none = ⊤
+IsFree n now (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x)
+    × ((x.is_used ≡ false) ⊎ ((x.tries ≡ 0) × (x.until ≤ now) × (x.asked_until ≤ now)))
+
+-- He may be asked at once, or when the one before him might have been.
+abbrev pub newcomer : (now : ℕ) → Hop → (before : Neighbor) → Neighbor
+newcomer now hop before = record {
+  is_used = true; hop = hop; mac = [ 0, 0, 0, 0, 0, 0 ]; until = 0; asked_until = 0; tries = 3; ask_at = max now before.ask_at }
+
+-- He is asked again for `hop`, or somebody else loses his slot to him, or there is no slot or no need. The first case
+-- has no need: his address is right for a while.
 abbrev pub Wants : (old new : Neighbors) → (now : ℕ) → Hop → Type 0
 Wants old new now hop =
-    (new.all ≡ old.all)
-    ⊎ ((i : ℕ) × (tries : ℕ) × (x : Neighbor) × IsAt old i hop x × Changes old new i x (record x { tries = tries }))
-    ⊎ ((i : ℕ) × (x : Neighbor) × IsVictim old now true (some i) × Changes old new i x (newcomer now hop))
+    ((new.all ≡ old.all) × ((length old.all ≡ 0) ⊎ ((i : ℕ) × (x : Neighbor) × IsAt old i hop x × (now < x.until))))
+    ⊎ ((i : ℕ) × (tries : ℕ) × (x : Neighbor) × IsAt old i hop x × (0 < tries) × Changes old new i x (record x { tries = tries }))
+    ⊎ ((i : ℕ) × (x : Neighbor) × IsVictim old now (some i) × Changes old new i x (newcomer now hop x))
 
+-- If there is nobody to ask now, `wake` is later than now. So a caller that comes back then doesn't come for nothing.
 abbrev pub Requests : (old new : Neighbors) → (now : ℕ) → Option Hop → Type 0
 Requests old new now none = (new.all ≡ old.all)
     × ((i : ℕ) (x : Neighbor) → get_elem? old.all i ≡ some x → x.is_used ≡ true → 0 < x.tries → now < x.ask_at)
+    × (now < 18446744073709551615 → now < new.wake)
 Requests old new now (some hop) = (i : ℕ) × (x : Neighbor) × IsAt old i hop x × (0 < x.tries) × (x.ask_at ≤ now)
     × Changes old new i x (record x { tries = x.tries - 1; ask_at = later now 1000000; asked_until = later now 3000000 })
 
@@ -98,5 +113,5 @@ Learns old new now hop mac is_override true = (i : ℕ) × (x : Neighbor) × IsA
 abbrev pub Meets : (old new : Neighbors) (now : ℕ) → Hop → (mac : List ℕ) → Bool → Type 0
 Meets old new now hop mac false = new ≡ old
 Meets old new now hop mac true = (i : ℕ) × (is_station mac ≡ true)
-    × (((x : Neighbor) × IsAt old i hop x × (x.until ≤ now)) ⊎ (Finds old hop none × IsVictim old now false (some i)))
+    × (((x : Neighbor) × IsAt old i hop x × (x.until ≤ now)) ⊎ (Finds old hop none × IsFree old now (some i)))
     × Puts old new i now hop mac

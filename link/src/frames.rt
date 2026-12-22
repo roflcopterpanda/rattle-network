@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT
+
+//! The frames of ARP and of neighbor discovery.
+
+use net::packet;
+use wire::arp::{self, Packet};
+use wire::checksum;
+use wire::ethernet::{self, Header};
+use wire::icmp;
+use wire::ndp;
+use wire::pseudo::Addresses;
+
+ghost { use Rattle.link.specs.Frames as spec };
+
+pub const BROADCAST: [u8; 6] = [255, 255, 255, 255, 255, 255];
+/// For ff02::1, which all have.
+pub const ALL_MAC: [u8; 6] = [51, 51, 0, 0, 0, 1];
+pub const ALL: [u8; 16] = [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+/// The group that every node with this address is in (RFC 4291, 2.7.1).
+pub fn group(address: &[u8; 16]) -> [u8; 16]
+    ensures { result ≡ spec.group address.now }
+{
+    let [_, _, _, _, _, _, _, _, _, _, _, _, _, a, b, c] = *address;
+    [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, a, b, c]
+}
+
+/// The Ethernet address of that group (RFC 2464, 7).
+pub fn group_mac(address: &[u8; 16]) -> [u8; 6]
+    ensures { result ≡ spec.group_mac address.now }
+{
+    let [_, _, _, _, _, _, _, _, _, _, _, _, _, a, b, c] = *address;
+    [51, 51, 255, a, b, c]
+}
+
+/// A frame of ARP, from `packet.source_mac`.
+pub fn arp(to: &[u8; 6], packet: &Packet) -> [u8; 42]
+    ensures { result ≡ spec.arp_frame to.now packet.now }
+{
+    let mut frame = [0; 42];
+    let (head, rest) = frame.split_at_mut(14);
+    head.copy_from_slice(&ethernet::emit(&Header { destination: *to, source: packet.source_mac, ether_type: ethernet::ARP }));
+    rest.copy_from_slice(&arp::emit(packet));
+    frame
+}
+
+/// What a frame of neighbor discovery says.
+#[derive(Clone, Copy)]
+pub struct Words {
+    pub to: [u8; 6],
+    pub from: [u8; 6],
+    pub source: [u8; 16],
+    pub destination: [u8; 16],
+    pub kind: u8,
+    /// An advertisement's three bits, in the first half of a word.
+    pub flags: u16,
+    pub target: [u8; 16],
+    /// Which option has `from`.
+    pub option: u8,
+}
+
+pub fn neighbor(words: &Words) -> [u8; 86]
+    ensures { result ≡ spec.neighbor_frame words.now }
+{
+    let addresses = Addresses::V6(words.source, words.destination);
+    let body = ndp::emit_neighbor(&words.target, words.option, &words.from);
+    let header = icmp::Header { kind: words.kind, code: 0, first: words.flags, second: 0 };
+    let mut frame = [0; 86];
+    let (head, rest) = frame.split_at_mut(14);
+    head.copy_from_slice(&ethernet::emit(&Header { destination: words.to, source: words.from, ether_type: ethernet::IPV6 }));
+    let (ip, rest) = rest.split_at_mut(40);
+    packet::close(&addresses, icmp::V6, 255, 32, ip);
+    let (message, text) = rest.split_at_mut(8);
+    message.copy_from_slice(&icmp::emit(&addresses, &header, 24, checksum::sum(&body)));
+    text.copy_from_slice(&body);
+    frame
+}

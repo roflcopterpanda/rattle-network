@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: MIT
+
+//! One station on an Ethernet, with ARP and neighbor discovery.
+//!
+//! The caller gives it the frames that arrive, and asks it for the frames to send. Duplicate address detection, router
+//! discovery and automatic addresses are not here yet, nor is any group but the solicited-node ones.
+
+use crate::frames::{self, ALL, ALL_MAC, BROADCAST, Words};
+use crate::host::{Heard, Host, is_single, source};
+use crate::neighbors::{Hop, Neighbors, is_station, same};
+use crate::waiting::Waiting;
+use net::packet;
+use net::routes::{Family, Routes};
+use udp::queue::{Path, Queue};
+use wire::arp::{self, Packet};
+use wire::ethernet::{self, Header};
+use wire::icmp;
+use wire::ndp;
+use wire::pseudo::{Address, Addresses};
+
+ghost { from native.List use drop };
+ghost { from native.List use length };
+ghost { from native.List use take };
+ghost { use Rattle.link.specs.Station as spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+ghost { from Rattle.wire.specs.Ipv4 use u8_at };
+
+/// The length of an Ethernet header.
+pub const HEADER: usize = 14;
+
+#[derive(Drop)]
+pub struct Station {
+    pub host: Host,
+    pub mac: [u8; 6],
+    pub neighbors: Neighbors,
+    pub waiting: Waiting,
+    /// Whole frames that answer somebody's question. Their paths mean nothing.
+    pub answers: Queue,
+    /// Whether the last frame was an answer. Then the host is asked first, so that many questions don't keep it silent.
+    pub had_answer: bool,
+    /// Whether a packet that waits may be able to go.
+    pub is_released: bool,
+    /// How many packets had no way to go.
+    pub lost: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Got {
+    /// An IP packet, and what the host says to it. Its bytes are the frame's from 14 on.
+    Host(Heard),
+    /// ARP or neighbor discovery, whether it was of any use or not.
+    Link,
+    /// It isn't for us, or we don't know its type.
+    Foreign,
+}
+
+#[derive(Clone, Copy)]
+pub enum Sent {
+    /// A frame of this length is ready.
+    Frame(usize),
+    /// Something was done, but there is no frame yet. Ask again.
+    Again,
+    Nothing,
+}
+
+/// Who gets a frame.
+#[derive(Clone, Copy)]
+enum Part {
+    Host,
+    Arp,
+    Discovery,
+    Nobody,
+}
+
+/// Where a packet goes on this link.
+#[derive(Clone, Copy)]
+pub enum Way {
+    Everyone,
+    Via(Hop),
+    Nowhere,
+}
+
+#[inline(always)]
+fn byte(bytes: &[u8], i: usize) -> u8
+    requires { i < length bytes.now }
+    ensures { result ≡ u8_at bytes.now i }
+{
+    bytes[i]
+}
+
+/// Whether a payload has an IPv4 packet whose source isn't a group.
+#[inline(always)]
+fn begins4(bytes: &[u8]) -> bool
+    ensures { result ≡ spec.begins4 bytes.now }
+{
+    bytes.len() >= 20 && byte(bytes, 0) / 16 == 4 && byte(bytes, 12) < 224
+}
+
+#[inline(always)]
+fn begins6(bytes: &[u8]) -> bool
+    ensures { result ≡ spec.begins6 bytes.now }
+{
+    bytes.len() >= 40 && byte(bytes, 0) / 16 == 6 && byte(bytes, 8) != 255
+}
+
+/// Whether an IPv6 packet has a neighbor solicitation or advertisement.
+#[inline(always)]
+fn is_discovery(bytes: &[u8]) -> bool
+    ensures { result ≡ spec.is_discovery bytes.now }
+{
+    bytes.len() > 40 && byte(bytes, 6) == icmp::V6
+        && (byte(bytes, 40) == icmp::NEIGHBOR_SOLICITATION || byte(bytes, 40) == icmp::NEIGHBOR_ADVERTISEMENT)
+}
+
+/// The IPv4 destination in a packet's header.
+#[inline(always)]
+fn destination4(packet: &[u8]) -> u32
+    requires { 20 ≤ length packet.now }
+    ensures { result ≡ spec.destination4 packet.now }
+{
+    u32::from_be_bytes([byte(packet, 16), byte(packet, 17), byte(packet, 18), byte(packet, 19)])
+}
+
+#[inline(always)]
+fn destination6(packet: &[u8]) -> [u8; 16]
+    requires { 40 ≤ length packet.now }
+    ensures { result ≡ spec.destination6 packet.now }
+{
+    let mut address = [0; 16];
+    address.copy_from_slice(&packet[24..40]);
+    address
+}
+
+/// By our nets and routes. The only group that packets go to is IPv4's broadcast.
+#[inline(always)]
+fn way(routes: &Routes, packet: &[u8]) -> Way
+    ensures { result ≡ spec.way routes.now packet.now }
+{
+    if packet.len() >= 20 && packet[0] / 16 == 4 {
+        let to = destination4(packet);
+        if routes.is_broadcast(&Address::V4(to)) {
+            return Way::Everyone;
+        }
+        if to >= 3758096384 {
+            return Way::Nowhere;
+        }
+        match routes.four.hop(to as u128) {
+            Some(address) => Way::Via(Hop { is_v6: false, address }),
+            None => Way::Nowhere,
+        }
+    } else if packet.len() >= 40 {
+        let to = destination6(packet);
+        if to[0] == 255 {
+            return Way::Nowhere;
+        }
+        match routes.six.hop(u128::from_be_bytes(to)) {
+            Some(address) => Way::Via(Hop { is_v6: true, address }),
+            None => Way::Nowhere,
+        }
+    } else {
+        Way::Nowhere
+    }
+}
+
+/// Whether an address is another's and one that we reach without a gateway.
+fn is_near(family: &Family, address: u128) -> bool
+    ensures { result ≡ spec.is_near family.now address }
+{
+    !family.has(address) && !family.is_net_broadcast(address) && match family.hop(address) {
+        Some(hop) => hop == address,
+        None => false,
+    }
+}
+
+/// Which version the packet is of, as Ethernet writes it.
+#[inline(always)]
+fn ether_type(packet: &[u8]) -> u16
+    ensures { result ≡ spec.ether_type packet.now }
+{
+    if packet.len() != 0 && byte(packet, 0) / 16 == 6 { ethernet::IPV6 } else { ethernet::IPV4 }
+}
+
+/// Puts a frame's header in front of a packet.
+#[inline(always)]
+fn put_header(out: &mut [u8], to: &[u8; 6], from: &[u8; 6])
+    requires { 14 ≤ length out.old }
+    ensures { spec.PutsHeader out.old out.new to.now from.now }
+{
+    let (head, packet) = out.split_at_mut(14);
+    let ether_type = ether_type(packet);
+    head.copy_from_slice(&ethernet::emit(&Header { destination: *to, source: *from, ether_type }));
+}
+
+impl Station {
+    pub fn new(host: Host, mac: [u8; 6], neighbors: Neighbors, waiting: Waiting, answers: Queue) -> Station
+        requires { spec.AreSound host neighbors answers }
+        ensures { spec.Sound result × (result.host ≡ host) × (result.mac ≡ mac) }
+    {
+        Station { host, mac, neighbors, waiting, answers, had_answer: false, is_released: false, lost: 0 }
+    }
+
+    /// A frame has come. `random` should be hard to guess, since it may start a connection.
+    #[inline(always)]
+    pub fn receive(&mut self, now: u64, random: u64, frame: &[u8]) -> Got
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Receives self.old self.new now random frame.now result }
+    {
+        let Some(head) = ethernet::parse(frame) else {
+            return Got::Foreign;
+        };
+        let bytes = &frame[14..];
+        match self.part(&head, bytes) {
+            Part::Host => Got::Host(self.host.receive(now, random, bytes)),
+            Part::Arp => {
+                self.resolve(now, bytes);
+                Got::Link
+            }
+            Part::Discovery => {
+                self.discover(now, &head.source, bytes);
+                Got::Link
+            }
+            Part::Nobody => Got::Foreign,
+        }
+    }
+
+    /// Who gets a frame.
+    #[inline(always)]
+    fn part(&self, head: &Header, bytes: &[u8]) -> Part
+        ensures { spec.IsPart self.now head.now bytes.now result }
+    {
+        let is_alone = same(&head.destination, &self.mac);
+        if head.ether_type == ethernet::IPV4 {
+            // "A host SHOULD silently discard a datagram that is received via a link-layer broadcast but does not
+            // specify an IP multicast or broadcast destination address" (RFC 1122, 3.3.6).
+            if begins4(bytes) && (is_alone || (same(&head.destination, &BROADCAST)
+                && self.host.ip.routes.is_broadcast(&Address::V4(destination4(bytes)))))
+            {
+                return Part::Host;
+            }
+            return Part::Nobody;
+        }
+        if head.ether_type == ethernet::IPV6 {
+            if !begins6(bytes) {
+                return Part::Nobody;
+            }
+            if is_discovery(bytes) {
+                return if is_alone || is_group(&head.destination) { Part::Discovery } else { Part::Nobody };
+            }
+            return if is_alone { Part::Host } else { Part::Nobody };
+        }
+        if head.ether_type == ethernet::ARP && (is_alone || same(&head.destination, &BROADCAST)) {
+            return Part::Arp;
+        }
+        Part::Nobody
+    }
+
+    /// Queues a frame that answers somebody, if there is room.
+    fn answer(&mut self, frame: &[u8])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Answers self.old self.new frame.now }
+    {
+        self.answers.push(&Path { addresses: Addresses::V4(0, 0), source_port: 0, destination_port: 0 }, frame);
+    }
+
+    /// ARP, by RFC 826 but for what we believe.
+    #[inline(never)]
+    fn resolve(&mut self, now: u64, bytes: &[u8])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Resolves self.old self.new now bytes.now }
+    {
+        let Some(it) = arp::parse(bytes) else {
+            return;
+        };
+        if !self.host.ip.routes.four.has(it.target as u128) {
+            return;
+        }
+        let hop = Hop { is_v6: false, address: it.source as u128 };
+        if it.operation == arp::REPLY {
+            let is_new = self.neighbors.learn(now, &hop, &it.source_mac, true);
+            self.is_released = self.is_released || is_new;
+        } else if it.operation == arp::REQUEST && is_station(&it.source_mac) && !self.host.ip.routes.is_ours(&Address::V4(it.source)) {
+            if is_near(&self.host.ip.routes.four, it.source as u128) {
+                let is_new = self.neighbors.meet(now, &hop, &it.source_mac);
+                self.is_released = self.is_released || is_new;
+            }
+            self.answer(&frames::arp(&it.source_mac, &Packet {
+                operation: arp::REPLY, source_mac: self.mac, source: it.target, target_mac: it.source_mac, target: it.source,
+            }));
+        }
+    }
+
+    /// Neighbor discovery. `from` is the frame's source.
+    #[inline(never)]
+    fn discover(&mut self, now: u64, from: &[u8; 6], bytes: &[u8])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Discovers self.old self.new now from.now bytes.now }
+    {
+        let Some(it) = open_discovery(bytes) else {
+            return;
+        };
+        let target = u128::from_be_bytes(it.neighbor.target);
+        if it.header.kind == icmp::NEIGHBOR_ADVERTISEMENT {
+            // "Solicited flag", and "override flag" (RFC 4861, 4.4).
+            if it.header.first / 16384 % 2 == 1 && let Some(mac) = it.neighbor.options.target_mac {
+                let is_new = self.neighbors.learn(now, &Hop { is_v6: true, address: target }, &mac, it.header.first / 8192 % 2 == 1);
+                self.is_released = self.is_released || is_new;
+            }
+        } else if self.host.ip.routes.six.has(target) {
+            self.advertise(now, from, &it);
+        }
+    }
+
+    /// Answers a solicitation for our address.
+    fn advertise(&mut self, now: u64, from: &[u8; 6], it: &Discovery)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Advertises self.old self.new now from.now it.now }
+    {
+        let peer = u128::from_be_bytes(it.source);
+        if peer == 0 {
+            // Somebody wants to know whether he may have the address (RFC 4862, 5.4). All shall hear that he may not.
+            if it.neighbor.options.source_mac.is_some() {
+                return;
+            }
+            self.answer(&frames::neighbor(&Words {
+                to: ALL_MAC, from: self.mac, source: it.neighbor.target, destination: ALL, kind: icmp::NEIGHBOR_ADVERTISEMENT,
+                flags: 8192, target: it.neighbor.target, option: ndp::TARGET,
+            }));
+            return;
+        }
+        let to = match it.neighbor.options.source_mac {
+            Some(mac) => mac,
+            None => *from,
+        };
+        if !is_station(&to) {
+            return;
+        }
+        if it.neighbor.options.source_mac.is_some() && is_near(&self.host.ip.routes.six, peer) {
+            let is_new = self.neighbors.meet(now, &Hop { is_v6: true, address: peer }, &to);
+            self.is_released = self.is_released || is_new;
+        }
+        self.answer(&frames::neighbor(&Words {
+            to, from: self.mac, source: it.neighbor.target, destination: it.source, kind: icmp::NEIGHBOR_ADVERTISEMENT,
+            flags: 24576, target: it.neighbor.target, option: ndp::TARGET,
+        }));
+    }
+
+    // ---- Going out
+
+    /// Writes the next frame at the start of `out`, and gives its length. After some steps that send no frame it gives
+    /// nothing, and `deadline` is 0 if there may be more.
+    #[inline(always)]
+    pub fn transmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires room { 14 + self.old.host.ip.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Transmits now self.old self.new out.new result }
+    {
+        for _ in 0..16 {
+            match self.step(now, out) {
+                Sent::Frame(len) => return Some(len),
+                Sent::Again => {}
+                Sent::Nothing => return None,
+            }
+        }
+        None
+    }
+
+    /// One step of `transmit`.
+    #[inline(always)]
+    pub fn step(&mut self, now: u64, out: &mut [u8]) -> Sent
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires room { 14 + self.old.host.ip.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Steps now self.old self.new out.new result }
+        ensures mtu { self.new.host.ip.mtu ≡ self.old.host.ip.mtu }
+    {
+        if !self.had_answer && !self.answers.is_empty() {
+            self.send_answer(out)
+        } else if self.neighbors.wake <= now {
+            self.ask(now, out)
+        } else if self.is_released {
+            self.release(now, out)
+        } else {
+            self.send(now, out)
+        }
+    }
+
+    #[inline(never)]
+    fn send_answer(&mut self, out: &mut [u8]) -> Sent
+        requires sound { spec.Sound self.old }
+        requires some { 0 < self.old.answers.count }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.SendsAnswer self.old self.new out.new result }
+    {
+        self.had_answer = true;
+        let (_, frame) = self.answers.receive();
+        put(out, frame)
+    }
+
+    /// Asks for a neighbor's address, if it is time for one.
+    #[inline(never)]
+    fn ask(&mut self, now: u64, out: &mut [u8]) -> Sent
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Asks now self.old self.new out.new result }
+    {
+        let Some(hop) = self.neighbors.next_request(now) else {
+            return Sent::Again;
+        };
+        self.question(&hop, out)
+    }
+
+    /// Asks who has this address. Without an address of the same version there is nobody to answer to.
+    fn question(&self, hop: &Hop, out: &mut [u8]) -> Sent
+        ensures { spec.Questions self.now hop.now out.new result }
+    {
+        if hop.is_v6 {
+            let Some(own) = self.host.ip.routes.six.source(hop.address) else {
+                return Sent::Again;
+            };
+            let target = hop.address.to_be_bytes();
+            return put(out, &frames::neighbor(&Words {
+                to: frames::group_mac(&target), from: self.mac, source: own.to_be_bytes(), destination: frames::group(&target),
+                kind: icmp::NEIGHBOR_SOLICITATION, flags: 0, target, option: ndp::SOURCE,
+            }));
+        }
+        let Some(own) = self.host.ip.routes.four.source(hop.address) else {
+            return Sent::Again;
+        };
+        put(out, &frames::arp(&BROADCAST, &Packet {
+            operation: arp::REQUEST, source_mac: self.mac, source: (own % 4294967296) as u32, target_mac: [0, 0, 0, 0, 0, 0],
+            target: (hop.address % 4294967296) as u32,
+        }))
+    }
+
+    /// Sends a packet that has waited for its next hop.
+    #[inline(never)]
+    fn release(&mut self, now: u64, out: &mut [u8]) -> Sent
+        requires sound { spec.Sound self.old }
+        requires room { 14 ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.ReleasesOne now self.old self.new out.new result }
+    {
+        let Some(it) = self.waiting.release(now, &self.neighbors, &mut out[14..]) else {
+            self.is_released = false;
+            return Sent::Again;
+        };
+        put_header(out, &it.mac, &self.mac);
+        Sent::Frame(14 + it.len)
+    }
+
+    /// Sends the host's next packet to its next hop, or keeps it until we know where that is.
+    #[inline(always)]
+    fn send(&mut self, now: u64, out: &mut [u8]) -> Sent
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires room { 14 + self.old.host.ip.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Sends now self.old self.new out.new result }
+        ensures mtu { self.new.host.ip.mtu ≡ self.old.host.ip.mtu }
+    {
+        self.had_answer = false;
+        let Some(len) = self.host.transmit(now, &mut out[14..]) else {
+            return if self.answers.is_empty() { Sent::Nothing } else { Sent::Again };
+        };
+        let packet = &out[14..14 + len];
+        let to = match way(&self.host.ip.routes, packet) {
+            Way::Everyone => BROADCAST,
+            Way::Via(hop) => {
+                let Some(mac) = self.neighbors.resolve(now, &hop) else {
+                    self.waiting.keep(now, &hop, packet);
+                    return Sent::Again;
+                };
+                mac
+            }
+            Way::Nowhere => {
+                self.lost = self.lost.saturating_add(1);
+                return Sent::Again;
+            }
+        };
+        put_header(out, &to, &self.mac);
+        Sent::Frame(14 + len)
+    }
+
+    /// When `transmit` may next have something, if nothing else happens before.
+    pub fn deadline(&self) -> u64
+        requires { spec.Sound self.now }
+        ensures { spec.IsNextTime self.now result }
+    {
+        if self.is_released || !self.answers.is_empty() {
+            return 0;
+        }
+        let at = self.host.deadline();
+        if at < self.neighbors.wake { at } else { self.neighbors.wake }
+    }
+}
+
+/// Copies a frame, if there is room.
+fn put(out: &mut [u8], frame: &[u8]) -> Sent
+    ensures { spec.Puts out.new frame.now result }
+{
+    if frame.len() > out.len() {
+        return Sent::Again;
+    }
+    let (head, _) = out.split_at_mut(frame.len());
+    head.copy_from_slice(frame);
+    Sent::Frame(frame.len())
+}
+
+/// Whether it is the Ethernet address of a solicited-node group.
+#[inline(always)]
+fn is_group(mac: &[u8; 6]) -> bool
+    ensures { result ≡ spec.is_group mac.now }
+{
+    mac[0] == 51 && mac[1] == 51 && mac[2] == 255
+}
+
+/// A right message of neighbor discovery.
+#[derive(Clone, Copy)]
+pub struct Discovery {
+    pub source: [u8; 16],
+    pub header: icmp::Header,
+    pub neighbor: ndp::Neighbor,
+}
+
+/// Reads one, with all that RFC 4861, 7.1 wants of it.
+fn open_discovery(bytes: &[u8]) -> Option<Discovery>
+    ensures { result ≡ spec.open_discovery bytes.now }
+{
+    let it = packet::open(bytes)?;
+    let Addresses::V6(source, _) = it.addresses else {
+        return None;
+    };
+    if it.protocol != icmp::V6 || bytes[7] != 255 {
+        return None;
+    }
+    let message = &bytes[it.start..it.end];
+    let header = icmp::parse(&it.addresses, message)?;
+    if header.code != 0 {
+        return None;
+    }
+    let neighbor = ndp::read_neighbor(&message[8..])?;
+    if neighbor.target[0] == 255 {
+        return None;
+    }
+    Some(Discovery { source, header, neighbor })
+}

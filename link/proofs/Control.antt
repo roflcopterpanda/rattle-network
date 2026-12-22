@@ -4,15 +4,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod Control ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌≤◌
-from Rattle.link.crate.needs use control-impl-Control-push-returns-clause-done-goal, control-impl-Control-transmit-returns-clause-done-goal
-from Rattle.link.specs.Control use message, path_of, protocol
+from Rattle.link.crate.needs use control-impl-Control-push-returns-clause-done-goal, control-impl-Control-push-returns-clause-sound-goal, control-impl-Control-transmit-returns-clause-done-goal
+from Rattle.link.specs.Control use AllFit, message, path_of, protocol
 from Rattle.net.specs.Packet use head, head_len
 from Rattle.udp.specs.Queue use Grants, datagram, waiting
 from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
 from native.List use drop, length, length-take_of_le, take
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use map
-from Rattle.link.specs.Lemmas.Lists use placed
+from Rattle.link.specs.Lemmas.Lists use fit-more, placed
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub control-impl-Control-push-returns-clause-done {𝓁} : control-impl-Control-push-returns-clause-done-goal {𝓁}
@@ -20,28 +20,47 @@ control-impl-Control-push-returns-clause-done known =
   let a = known.args.addresses.now in
   let h = known.args.header.now in
   let body = known.args.body.now in
-  let written = known.emit.ensures.value body (Bytes-each body known.ranges.body-items) (sym known.len-2.ensures.value) (sym known.copy-sum.ensures.sum) in
+  let written = known.emit.ensures.value body (Bytes-each body known.ranges.body-items) (sym known.len-3.ensures.value) (sym known.copy-sum.ensures.sum) in
   let text : known.in-Some.field-0.new ≡ message a h body = grind_qf only (known.end-room, known.split_at_mut-head.ensures.writes_back,
       known.end-text, known.end-head, known.copy-sum.ensures.copied, known.copy_from_slice.ensures.value, written) in
-  let granted = subst (Grants known.args.self.old.queue known.borrow-grant.new (path_of a) (8 + known.len.result)) (ap (map (λ r. r.new)) known.in-Some.is) known.grant-room.ensures.done in
+  let granted = subst (Grants known.args.self.old.queue known.borrow-grant.new (path_of a) (8 + known.len-2.result)) (ap (map (λ r. r.new)) known.in-Some.is) known.grant-room.ensures.done in
   record {
     taken = λ _. rw known.end-self ((granted.taken refl).0 ∙ ap (λ t. waiting known.args.self.old.queue ++ [ datagram (path_of a) t ]) text);
     left = λ no. absurd (grind no);
+    mtu = ap (λ c. c.mtu) known.end-self;
     budget = rw known.end-self (refl, refl);
   }
+
+pub control-impl-Control-push-returns-clause-sound {𝓁} : control-impl-Control-push-returns-clause-sound-goal {𝓁}
+control-impl-Control-push-returns-clause-sound known =
+  let c = known.args.self.old in
+  let a = known.args.addresses.now in
+  let text = known.in-Some.field-0.new in
+  let granted = subst (Grants c.queue known.borrow-grant.new (path_of a) (8 + known.len-2.result)) (ap (map (λ r. r.new)) known.in-Some.is) known.grant-room.ensures.done in
+  let size : length text ≡ 8 + length known.args.body.now = grind_qf only (known.end-room, known.borrow-split_at_mut.length, known.grant-room.ensures.len known.in-Some.field-0 known.in-Some.is, known.len-2.ensures.value) in
+  rw known.end-self (record {
+    mtu = known.requires.sound.mtu;
+    fit = rw (granted.taken refl).0 (fit-more c.mtu (waiting c.queue) (datagram (path_of a) text) known.requires.sound.fit
+      (omega (size, known.if-mtu-len.is, known.if-mtu-ip.is, known.header_len-ip.ensures.value, known.len.ensures.value)));
+    queue = granted.sound;
+    errors = known.requires.sound.errors;
+  })
 
 pub control-impl-Control-transmit-returns-clause-done {𝓁} : control-impl-Control-transmit-returns-clause-done-goal {𝓁}
 control-impl-Control-transmit-returns-clause-done known =
   let x = datagram known.receive-path.result.0 known.receive-path.result.1.now in
   let a = x.path.addresses in
+  let fits : head_len a + length x.payload ≤ known.args.self.old.mtu =
+      (subst (AllFit known.args.self.old.mtu) known.receive-path.ensures.first known.requires.sound.fit).0 in
   let ip = head a (protocol a) 64 (length x.payload) in
   let front : known.borrow-close.new ≡ ip = grind_qf only (known.close.ensures.value, known.protocol.ensures.value, known.len-len.ensures.value) in
-  let room : known.header_len-ip.result ≤ length known.args.out.old = omega (known.if-ip-len.is, known.len.ensures.value) in
+  let room : known.header_len-ip.result ≤ length known.args.out.old = omega (fits, known.requires.room, known.header_len-ip.ensures.value) in
   let size : length ip ≡ known.header_len-ip.result = ap length (sym front) ∙ known.borrow-close.length ∙ ap length known.split_at_mut-front.ensures.front
       ∙ length-take_of_le known.header_len-ip.result known.args.out.old room in
   (x, record {
+    setup = ap (λ c. c.mtu) known.end-self;
     first = known.receive-path.ensures.first ∙ ap (λ q. x ∷ waiting q) (ap (λ c. c.queue) (sym known.end-self));
     written = placed known.args.out.new known.borrow-close.new known.split_at_mut-front.result.1.new ip x.payload (drop known.len-len.result known.split_at_mut-front.result.1.old)
         known.header_len-ip.result known.len-len.result grind_qf front grind_qf size (sym known.len-len.ensures.value);
-    len_is = (grind_qf only (known.header_len-ip.ensures.value, known.len-len.ensures.value), grind_qf);
+    len_is = (grind_qf only (known.header_len-ip.ensures.value, known.len-len.ensures.value), omega (fits, known.header_len-ip.ensures.value, known.len-len.ensures.value));
   })
