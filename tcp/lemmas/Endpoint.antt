@@ -8,11 +8,11 @@ from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.tcp.specs.Lemmas.Receive use still-holds
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, is_repeating, largest_flight
 from Rattle.tcp.specs.Endpoint use
-    Agrees, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, is_credible, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, waits_for, text_at, window_of
+    Agrees, Connects, StartsOver, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, is_credible, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, waits_for, text_at, window_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, HoldsSame, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
-from Rattle.tcp.specs.State use Arrives, Near, Becomes, Fills, Frees, Is, Listens, Step, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed, is_receiving,
+from Rattle.tcp.specs.State use Suits, Arrives, Near, Becomes, Fills, Frees, Is, Listens, Step, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed, is_receiving,
     closed-refuses, sent-wrong_ack, sent-reset, sent-reset_without_ack, sent-malformed, sent-synchronized,
     sent-other, not_acceptable, exact_reset, inexact_reset, exact_malformed, inexact_malformed,
     unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds, segment
@@ -31,7 +31,7 @@ from Rattle.wire.types use tcp-Header as Header
 from std.List use List
 from native.List use length
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Bits use two-pow-le-two-pow
 from native.Bool use eqb, ltb
 from native.Nat use mul-le-mul_right
@@ -1600,3 +1600,41 @@ probes-shut t now due = shuts t.wait due.1
 
 pub shut-window : (e : Endpoint) → waits_for e ≡ Shut → e.connection.send_window ≡ 0
 shut-window e is = grind only is
+
+-- The text's place comes from numbers that stay.
+over_at : (t u : Tcb) → u.iss ≡ t.iss → u.una ≡ t.una → u.nxt ≡ t.nxt → u.fin_sent ≡ t.fin_sent → text_at u ≡ text_at t
+over_at t u iss una nxt fin = rw (iss, una, nxt, fin) refl
+
+pub starts-over : (c : Config) (incoming : ℕ) (e e' first : Endpoint) → IsSize incoming → e.connection.state ≡ SynReceived
+    → Connects c incoming e.connection.unacked e.stamps.base first → first.connection.terms.timestamps ≡ c.timestamps
+    → e' ≡ record first { send = e.send; timer = e.timer; answer = e.answer; resend = e.resend } → StartsOver c incoming e e'
+starts-over c incoming e e' first size state connects offers is = rw is record
+  { opened = (first, connects, refl)
+  ; offers = offers
+  ; does = λ outgoing t sound.
+      let suits : Suits SynReceived t = subst (λ s. Suits s t) (sym sound.is.state ∙ state) sound.is.valid.suits in
+      let (u, begins, iss, sent, rcv) = connects.1 t.iss sound.is.valid.starts.0 (ap (λ n. n % 4294967296) (sym suits.0) ∙ sound.is.una) in
+      let s = begins.sound 1 (omega, omega) in
+      let new : Suits SynSent u = subst (λ s. Suits s u) sent s.is.valid.suits in
+      let una : u.una ≡ t.una = begins.iss.0 ∙ iss ∙ sym suits.0 in
+      let nxt : u.nxt ≡ t.nxt = begins.iss.1 ∙ ap (λ n. n + 1) iss ∙ sym suits.1 in
+      let fin : u.fin_sent ≡ t.fin_sent = new.2 ∙ sym suits.2 in
+      let same = over_at t u iss una nxt fin in
+      (u, record
+        { is = s.is
+        ; send = sound.send
+        ; sent = nxt ∙ sound.sent ∙ sym (ap₂ (λ (at : ℕ) (f : Bool). at + e.send.sent + one f) same fin)
+        ; last = λ is. sound.last (sym fin ∙ is)
+        ; receive = s.receive
+        ; early = s.early
+        ; room = s.room
+        ; wide = s.wide
+        ; waiting = s.waiting
+        ; congestion = s.congestion
+        ; mss = s.mss
+        ; recover = s.recover
+        ; opening = s.opening
+        ; timer = sound.timer
+        ; stamps = s.stamps
+        }, sent, iss, una, nxt, λ stream ring speaks. subst (λ at. HoldsSent stream at e.send ring) (sym same) speaks)
+  }

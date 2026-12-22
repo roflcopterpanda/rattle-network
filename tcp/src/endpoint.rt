@@ -258,6 +258,7 @@ impl Endpoint {
         requires size { spec.IsSize incoming }
         ensures { spec.Connects config.now incoming iss base result }
         ensures ends { spec.HasPatience config.now true now result }
+        ensures offers { result.connection.terms.timestamps ≡ config.now.timestamps }
     {
         let size = incoming as u32;
         Endpoint::start(config, now, Connection::open(iss, size, offer(config, size)), iss, base, true)
@@ -287,6 +288,32 @@ impl Endpoint {
                 Ok(endpoint)
             }
         }
+    }
+
+    /// Whether a segment is the answer to our SYN, although another SYN came before it.
+    #[inline(always)]
+    pub fn is_our_answer(&self, header: &Header) -> bool
+        ensures { result ≡ spec.is_our_answer self.now header.now }
+    {
+        header.syn && header.ack && !header.rst && header.options.is_some()
+            && matches!(self.connection.state, State::SynReceived) && header.acknowledgment == self.connection.next
+    }
+
+    /// Goes back to SYN-SENT, with the same ISS and all that the application has written.
+    #[inline(never)]
+    pub fn start_over(&mut self, config: &Config, now: u64, incoming: usize)
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires size { spec.IsSize incoming }
+        requires state { self.old.connection.state ≡ types.state-State.SynReceived }
+        ensures { spec.StartsOver config.now incoming self.old self.new }
+    {
+        let first = Endpoint::connect(config, now, incoming, self.connection.unacked, self.stamps.base);
+        self.connection = first.connection;
+        self.receive = first.receive;
+        self.congestion = first.congestion;
+        self.edge = first.edge;
+        self.stamps = first.stamps;
     }
 
     /// SND.NXT - SND.UNA

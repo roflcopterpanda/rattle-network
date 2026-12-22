@@ -8,7 +8,7 @@ from Rattle.net.specs.Key use IsAddress, destination, source
 from Rattle.net.specs.Packet use head, head_len
 from Rattle.net.types use connection-Connection as Connection, connection-End as End
 from Rattle.net.types.connection-End use Done, Reset, TimedOut
-from Rattle.tcp.specs.Endpoint use Arrived, Ends, HeaderOf, IsSize, IsSound, Nexts, Urges, header_len
+from Rattle.tcp.specs.Endpoint use Arrived, Ends, HeaderOf, IsSize, IsSound, Meets, Nexts, Urges, header_len
 from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
 from Rattle.tcp.specs.Receive use HoldsSame
 from Rattle.tcp.specs.Send use Carries
@@ -101,13 +101,14 @@ pub record Hears (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (o
   pub known : new.is_known ≡ old.is_known
   pub holder : SameHolder old new
   pub outgoing : new.outgoing ≡ old.outgoing
-  pub step : (n : Notices)
+  -- `from` is the endpoint as it was, unless this is the answer to our SYN, and somebody else's SYN came before it.
+  pub step : (from : Endpoint) × Meets config (length old.incoming) h old.end from × (n : Notices)
     -- With the handshake over, it is the application's.
     × (new.is_new ≡ cond n.connected false old.is_new)
     × (new.reason ≡ reason_after n old.reason)
-    × ((t : Tcb) → Endpoint-is-sound config (length old.incoming) (length old.outgoing) old.end t
+    × ((t : Tcb) → Endpoint-is-sound config (length old.incoming) (length old.outgoing) from t
     → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
-    → (t' : Tcb) × Arrived config now (length old.incoming) (length old.outgoing) old.end new.end old.incoming new.incoming
+    → (t' : Tcb) × Arrived config now (length old.incoming) (length old.outgoing) from new.end old.incoming new.incoming
         h text n t seq ack t')
 
 -- Its room for what arrives may hold other free bytes. All that it can read, and all else, is as it was.

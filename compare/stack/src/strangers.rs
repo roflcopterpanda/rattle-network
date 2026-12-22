@@ -86,6 +86,8 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("a RST doesn't tell of others' connections", test_rst_tells_nothing),
     ("a window that opens and shuts holds no connection", test_window_play),
     ("old segments draw few ACKs", test_repeats_have_a_limit),
+    ("somebody else's SYN ends no connect", test_forged_syn_ends_no_connect),
+    ("two that connect to each other get one connection", test_simultaneous_open),
 ];
 
 /// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
@@ -425,27 +427,62 @@ fn connects_in_flood(calls: Calls, trip: u64, rate: u64) -> bool {
     false
 }
 
-/// Off path. While we connect, one SYN with the server's address and any sequence number ends the attempt.
-fn simultaneous(calls: Calls, is_attacked: bool) -> (u32, u32) {
+/// Off path. While we connect, one SYN with the server's address and any sequence number began a simultaneous open with
+/// nobody. Then the server's answer was refused, since it has another number, and so was all later.
+fn test_forged_syn_ends_no_connect(calls: Calls) {
     let (server, us) = ([10, 0, 0, 2], [10, 0, 0, 3]);
-    let mut other = Host::new(calls, &server, 1500, [1, 4, 4096, 4, 4096, 1]);
-    assert_eq!(unsafe { (calls.listen)(other.it, 0, std::ptr::null(), 0, 80) }, 0);
-    let mut host = Host::new(calls, &us, 1500, [1, 4, 4096, 4, 4096, 1]);
-    let i = connect(&mut host, 1, &server, 50_000);
-    let mut now = 1;
-    for round in 0..300 {
-        for packet in drain(&mut host, now) {
-            other.receive(now, 99, &packet);
+    for is_attacked in [false, true] {
+        let mut other = Host::new(calls, &server, 1500, [1, 4, 4096, 4, 4096, 1]);
+        assert_eq!(unsafe { (calls.listen)(other.it, 0, std::ptr::null(), 0, 80) }, 0);
+        let mut host = Host::new(calls, &us, 1500, [1, 4, 4096, 4, 4096, 1]);
+        let i = connect(&mut host, 1, &server, 50_000);
+        assert_eq!(unsafe { (calls.write)(host.it, i, b"early".as_ptr(), 5) }, 5);
+        let syn = drain(&mut host, 1);
+        if is_attacked {
+            for sequence in [0x1234_5678, 0x9234_5678, 0] {
+                host.receive(2, 77, &segment(&server, 80, &us, 50_000, [sequence, 0], SYN, b""));
+            }
         }
-        if round == 0 && is_attacked {
-            host.receive(now, 77, &segment(&server, 80, &us, 50_000, [0x1234_5678, 0], SYN, b""));
+        for now in (10..200_000).step_by(1000) {
+            for packet in if now == 10 { syn.clone() } else { drain(&mut host, now) } {
+                other.receive(now, 99, &packet);
+            }
+            for packet in drain(&mut other, now) {
+                host.receive(now, 77, &packet);
+            }
         }
-        for packet in drain(&mut other, now) {
-            host.receive(now, 77, &packet);
-        }
-        now += 100_000;
+        assert_eq!((host.state(i), other.state(0)), (2, 2), "forged SYNs: {is_attacked}");
+        let mut got = [0; 9];
+        assert_eq!(unsafe { (calls.read)(other.it, 0, got.as_mut_ptr(), 9) }, 5);
+        assert_eq!(&got[..5], b"early");
+        // The options are those of the server's SYN. The forged one had none.
+        assert_eq!(unsafe { (calls.write)(host.it, i, b"later".as_ptr(), 5) }, 5);
+        let sent = drain(&mut host, 200_000);
+        assert_eq!((sent.len(), sent[0].len()), (1, 20 + 32 + 5), "timestamps");
     }
-    (host.state(i), other.state(0))
+}
+
+/// Both connect to each other (RFC 9293, 3.5), and any of the first 8 packets are lost.
+fn test_simultaneous_open(calls: Calls) {
+    let names = [[10, 0, 0, 2], [10, 0, 0, 3]];
+    for lost in 0..256u32 {
+        let mut hosts = names.map(|name| Host::new(calls, &name, 1500, [1, 4, 4096, 4, 4096, 1]));
+        assert_eq!(connect(&mut hosts[0], 1, &names[1], 80), 0);
+        assert_eq!(connect(&mut hosts[1], 1, &names[0], 80), 0);
+        let mut count = 0;
+        for now in (1..60_000_000).step_by(100_000) {
+            let sent = hosts.each_mut().map(|host| drain(host, now));
+            for (from, packets) in sent.iter().enumerate() {
+                for packet in packets {
+                    if count >= 8 || lost >> count & 1 == 0 {
+                        hosts[1 - from].receive(now, 77, packet);
+                    }
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!([hosts[0].state(0), hosts[1].state(0)], [2, 2], "lost: {lost:08b}");
+    }
 }
 
 /// What an unproved caller gets that breaks a `requires`: each in a process of its own, since it may crash.
@@ -476,7 +513,6 @@ pub fn run() {
     if let Some(which) = std::env::args().nth(2) {
         return careless(calls, &which);
     }
-    println!("30 s after a connect (our state, the server's): {:?}, and with one forged SYN: {:?}", simultaneous(calls, false), simultaneous(calls, true));
     for (trip, rate) in [(50_000, 500), (50_000, 1200), (50_000, 1400), (50_000, 5000)] {
         println!("a client {trip} us away, in a flood of {rate} SYNs a second: connected in 50 tries: {}", connects_in_flood(calls, trip, rate));
     }

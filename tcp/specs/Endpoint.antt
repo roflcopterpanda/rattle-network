@@ -29,7 +29,7 @@ use Rattle.tcp.types as types
 from Rattle.wire.types use tcp-Header as Header, tcp-Options as Options
 from native.Bool use eqb, leb, ltb
 from native.List use get_or, length
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use not, Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -707,6 +707,35 @@ Accepts c incoming iss base h (Ok e) = (e.stamps.base ≡ base) × (
     → (seq : ℕ) → 2147483648 ≤ seq → seq % 4294967296 ≡ h.sequence
     → (h.syn ≡ true) × (h.ack ≡ false) × (h.rst ≡ false)
       × ((t : Tcb) × Begins c incoming e t × (t.iss ≡ at) × (t.state ≡ SynReceived) × (t.rcv ≡ seq + 1)))
+
+-- ---- The answer to our SYN, after somebody else's
+
+-- In SYN-SENT a SYN without an ACK begins a simultaneous open, which TCP "MUST support" (RFC 9293, 3.5, MUST-10). But nothing
+-- in it shows whether it is the peer's, and somebody else needs only the addresses and ports to forge one. The peer's own
+-- SYN-ACK has our ISS, which only the peer has seen. If it comes in SYN-RECEIVED, then it is an answer to a SYN of ours that
+-- the peer got, and it is taken as in SYN-SENT: with its own sequence number, options and window.
+-- For a peer that opens simultaneously this makes no difference. Its SYN-ACK has the numbers and options of its SYN.
+abbrev pub is_syn_received : State → Bool
+is_syn_received SynReceived = true
+is_syn_received _ = false
+
+abbrev pub is_our_answer : Endpoint → Header → Bool
+is_our_answer e h = h.syn && (h.ack && (not h.rst && (is_some h.options && (is_syn_received e.connection.state
+    && eqb h.acknowledgment e.connection.next))))
+
+-- `e'` is as OPEN made it, with the same ISS. It keeps what the application has written, and the timer: a handshake ends no
+-- later for this.
+pub record StartsOver (c : Config) (incoming : ℕ) (e e' : Endpoint) : Type 0 where
+  pub opened : (first : Endpoint) × Connects c incoming e.connection.unacked e.stamps.base first
+      × (e' ≡ record first { send = e.send; timer = e.timer; answer = e.answer; resend = e.resend })
+  pub offers : e'.connection.terms.timestamps ≡ c.timestamps
+  pub does : (outgoing : ℕ) (t : Tcb) → Sound c incoming outgoing e t
+      → (t' : Tcb) × Sound c incoming outgoing e' t' × (t'.state ≡ SynSent) × (t'.iss ≡ t.iss) × (t'.una ≡ t.una) × (t'.nxt ≡ t.nxt)
+        × ((stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t → Speaks stream e' ring t')
+
+-- What a segment comes to.
+abbrev pub Meets : (c : Config) (incoming : ℕ) (h : Header) (e e' : Endpoint) → Type 0
+Meets c incoming h e e' = ((is_our_answer e h ≡ true) × StartsOver c incoming e e') ⊎ ((is_our_answer e h ≡ false) × (e' ≡ e))
 
 -- ---- The wire
 
