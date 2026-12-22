@@ -277,6 +277,11 @@ is that a removal leaves no trace, so a table is as fast after a million connect
 at the first empty slot, and `remove` moves back what would be cut off. Shortcuts that change only the speed aren't
 promised either: `is_usual` in `endpoint.rt` may send any call the long way, and `copying.rt` reads ahead for the cache.
 
+**The start.** An invariant also holds for a stack that never says a word: with a limit that is used up already, a time far in the
+future, a window of nothing or queues of size 0. So what makes something promises each of its sizes and start values, apart from
+`Sound`: `HasRoom` and `IsQuiet` here, `Untouched`, `IsOffer` and `HasAgreed` for a TCP connection, and the clauses of
+`link::setup`.
+
 **Turns.** Whoever may have something to send is in a line (`ready.rt`), once. `transmit` asks the first and puts it at
 the end again if it sent. UDP and TCP have a line each and take turns. Proved: everybody in a line is asked after at
 most as many packets of that line as it has others, a connection that is touched gets into line, and none leaves it

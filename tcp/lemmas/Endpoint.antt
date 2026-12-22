@@ -8,15 +8,16 @@ from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.tcp.specs.Lemmas.Receive use still-holds
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, is_repeating, largest_flight
 from Rattle.tcp.specs.Endpoint use
-    Agrees, Connects, StartsOver, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, is_credible, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, waits_for, text_at, window_of
+    Agrees, Connects, IsOffer, IsScaleFor, StartsOver, Untouched, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, is_credible, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, waits_for, text_at, window_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, HoldsSame, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
-from Rattle.tcp.specs.State use Suits, Arrives, Near, Becomes, Fills, Frees, Is, Listens, Step, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed, is_receiving,
+from Rattle.tcp.specs.State use Suits, agree, offer, Arrives, Near, Becomes, Fills, Frees, Is, Listens, Step, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed, is_receiving,
     closed-refuses, sent-wrong_ack, sent-reset, sent-reset_without_ack, sent-malformed, sent-synchronized,
     sent-other, not_acceptable, exact_reset, inexact_reset, exact_malformed, inexact_malformed,
     unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds, segment
 from Rattle.tcp.specs.State use Segment as Arrival
+from Rattle.wire.types use tcp-Options as Options
 from Rattle.tcp.specs.Timer use IsDue, Needs, due_of, answered, never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 use Rattle.tcp.types as types
@@ -1606,11 +1607,12 @@ over_at : (t u : Tcb) → u.iss ≡ t.iss → u.una ≡ t.una → u.nxt ≡ t.nx
 over_at t u iss una nxt fin = rw (iss, una, nxt, fin) refl
 
 pub starts-over : (c : Config) (incoming : ℕ) (e e' first : Endpoint) → IsSize incoming → e.connection.state ≡ SynReceived
-    → Connects c incoming e.connection.unacked e.stamps.base first → first.connection.terms.timestamps ≡ c.timestamps
+    → Connects c incoming e.connection.unacked e.stamps.base first → IsOffer c incoming first.connection.terms → Untouched c first
     → e' ≡ record first { send = e.send; timer = e.timer; answer = e.answer; resend = e.resend } → StartsOver c incoming e e'
-starts-over c incoming e e' first size state connects offers is = rw is record
+starts-over c incoming e e' first size state connects offers untouched is = rw is record
   { opened = (first, connects, refl)
   ; offers = offers
+  ; untouched = (first, untouched, refl)
   ; does = λ outgoing t sound.
       let suits : Suits SynReceived t = subst (λ s. Suits s t) (sym sound.is.state ∙ state) sound.is.valid.suits in
       let (u, begins, iss, sent, rcv) = connects.1 t.iss sound.is.valid.starts.0 (ap (λ n. n % 4294967296) (sym suits.0) ∙ sound.is.una) in
@@ -1638,3 +1640,19 @@ starts-over c incoming e e' first size state connects offers is = rw is record
         ; stamps = s.stamps
         }, sent, iss, una, nxt, λ stream ring speaks. subst (λ at. HoldsSent stream at e.send ring) (sym same) speaks)
   }
+
+pub min-is : (n most : ℕ) → n ≤ most → min n most ≡ n
+min-is n most le = grind_qf le
+
+pub offered : (c : Config) (size incoming : ℕ) (terms : Terms) → size ≡ incoming → IsOffer c size terms → IsOffer c incoming (offer terms)
+offered c size incoming terms is ours = record
+  { mss = ours.mss
+  ; scales = (subst (λ n. IsScaleFor n (min terms.receive_scale 14)) is
+        (subst (IsScaleFor size) (sym (min-is terms.receive_scale 14 ours.scales.0.0)) ours.scales.0), refl)
+  ; timestamps = ours.timestamps
+  ; sack = ours.sack
+  }
+
+pub agreed : (window : ℕ) (terms : Terms) (at : ℕ) (g : Arrival) (c : Connection) → Listens window terms at g (Ok c)
+    → (options : Options) × (g.options ≡ some options) × (c.terms ≡ agree (offer terms) options)
+agreed window terms at g c (accepts options t may syn there is made) = (options, there, is.terms ∙ made.terms)

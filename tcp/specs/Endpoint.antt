@@ -13,10 +13,11 @@ from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Congestion use is_loss, is_repeating, limit
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
+from Rattle.tcp.specs.Congestion use Starts as IsNewCongestion
 from Rattle.tcp.specs.Receive use Holds as HoldsReceived, Sound as IsSoundReceive, Within
 from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
-    Declined, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
+    Declined, agree, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
 from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameRtt, SameTiming, SameWait, after, counted, is_owed, latest, max_timeout, never, opening_end, wait_of
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
@@ -24,7 +25,7 @@ from Rattle.tcp.types use
     Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, Idle, LastAck, Later, Linger, NoReply, Nothing,
     Open, Recovery, Refusal, Reset, ResetAck, Shut, Small, SynAck, SynReceived, SynSent, TimeWait,
     endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
-    endpoint-Stamps as Stamps, congestion-Congestion as Congestion, timer-Wait as Wait, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State
+    endpoint-Stamps as Stamps, congestion-Congestion as Congestion, timer-Wait as Wait, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State, state-Terms as Terms
 use Rattle.tcp.types as types
 from Rattle.wire.types use tcp-Header as Header, tcp-Options as Options
 from native.Bool use eqb, leb, ltb
@@ -687,6 +688,29 @@ abbrev pub HasPatience : Config → (is_ours : Bool) → (now : ℕ) → Endpoin
 HasPatience c is_ours now e =
     (e.timer.give_up_at ≡ opening_end c.timers is_ours now) × (e.timer.at ≡ now + e.timer.timeout) × (e.timer.timeout ≡ max c.timers.min_timeout 1000000)
 
+-- The longest text for a segment: what the peer takes and what fits, less the timestamps (RFC 9293, 3.7.1).
+abbrev pub longest_of : Config → Terms → ℕ
+longest_of c terms = max 1 (min terms.mss c.mss - 12 * one terms.timestamps)
+
+-- What `Begins` doesn't say, since no invariant needs it. But a connection that began otherwise would be slow, or silent.
+pub record Untouched (c : Config) (e : Endpoint) : Type 0 where
+  pub limits : e.timer.limits ≡ record { challenge_at = 0; repeats_until = 0; repeats = 0; }
+  pub timer : (e.timer.ack_at ≡ never) × (e.timer.is_timing ≡ false) × (e.timer.wait ≡ Flight)
+  pub congestion : IsNewCongestion c.is_congestion_on (longest_of c e.connection.terms) e.congestion
+  pub edge : e.edge ≡ (e.connection.expected + min e.connection.receive_window 65535) % 4294967296
+  pub resend : e.resend ≡ false
+
+-- What we offer in a SYN, if the ring for what we receive has this size.
+pub record IsOffer (c : Config) (incoming : ℕ) (ours : Terms) : Type 0 where
+  pub mss : ours.mss ≡ c.usual_mss
+  pub scales : IsScaleFor incoming ours.receive_scale × (ours.send_scale ≡ 0)
+  pub timestamps : ours.timestamps ≡ c.timestamps
+  pub sack : ours.sack ≡ false
+
+-- What came of our offer and the options of the peer's SYN.
+abbrev pub HasAgreed : (c : Config) (incoming : ℕ) → Header → Terms → Type 0
+HasAgreed c incoming h terms = (ours : Terms) × IsOffer c incoming ours × (options : Options) × (h.options ≡ some options) × (terms ≡ agree ours options)
+
 -- OPEN. Both `iss` and `base`, which our timestamps count from, are the caller's, and nothing here may put another in their
 -- place: whoever knows the one can forge segments (RFC 6528), and whoever knows the other forges what gets past PAWS, and
 -- learns when we were started (RFC 7323, 5.4 and 7.1).
@@ -728,7 +752,8 @@ is_our_answer e h = h.syn && (h.ack && (not h.rst && (is_some h.options && (is_s
 pub record StartsOver (c : Config) (incoming : ℕ) (e e' : Endpoint) : Type 0 where
   pub opened : (first : Endpoint) × Connects c incoming e.connection.unacked e.stamps.base first
       × (e' ≡ record first { send = e.send; timer = e.timer; answer = e.answer; resend = e.resend })
-  pub offers : e'.connection.terms.timestamps ≡ c.timestamps
+  pub offers : IsOffer c incoming e'.connection.terms
+  pub untouched : (first : Endpoint) × Untouched c first × (e' ≡ record first { send = e.send; timer = e.timer; answer = e.answer; resend = e.resend })
   pub does : (outgoing : ℕ) (t : Tcb) → Sound c incoming outgoing e t
       → (t' : Tcb) × Sound c incoming outgoing e' t' × (t'.state ≡ SynSent) × (t'.iss ≡ t.iss) × (t'.una ≡ t.una) × (t'.nxt ≡ t.nxt)
         × ((stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t → Speaks stream e' ring t')
