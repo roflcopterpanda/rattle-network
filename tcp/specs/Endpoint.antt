@@ -16,7 +16,7 @@ from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
 from Rattle.tcp.specs.Receive use Holds as HoldsReceived, Sound as IsSoundReceive, Within
 from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
-    Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
+    Declined, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
 from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameWait, after, latest, max_timeout, never, opening, wait_of
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
@@ -634,7 +634,10 @@ Connects c incoming iss e =
     (at : ℕ) → 2147483648 ≤ at → at % 4294967296 ≡ iss
     → (t : Tcb) × Begins c incoming e t × (t.iss ≡ at) × (t.state ≡ SynSent) × (t.rcv ≡ 4294967296)
 
--- A listener takes a SYN without an ACK, and refuses others with a RST or not at all.
+-- A listener takes a SYN without an ACK. `Declined` says what it does with others.
+abbrev pub Declines : Header → (len : ℕ) → Option Segment → Type 0
+Declines h len answer = (reply : Reply) × Declined h len reply × (answer ≡ refusal_of reply)
+
 abbrev pub Accepts : Config → (incoming iss : ℕ) → Header → Result Endpoint (Option Segment) → Type 0
 Accepts c incoming iss h (Err none) = ⊤
 Accepts c incoming iss h (Err (some s)) = IsReset s

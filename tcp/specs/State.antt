@@ -579,6 +579,12 @@ pub data Listens (window : ℕ) (terms : Terms) (at : ℕ) (g : Segment) : Resul
     → g.rst || g.has_ack ≡ false → g.syn ≡ true → g.options ≡ some options
     → Is c t → Synchronized (opened at window terms) g options t → Listens window terms at g (Ok c)
 
+-- 3.10.7.2: what a listener doesn't take. A SYN without an ACK or a RST isn't in here, unless its options are malformed.
+pub data Declined (h : Header) (len : ℕ) : Reply → Type 0 where
+  answers : {reply : Reply} → h.rst || h.ack || (h.syn && not (is_some h.options)) ≡ true
+    → reply ≡ refusal h.ack h.rst h.syn h.fin h.sequence h.acknowledgment len → Declined h len reply
+  ignores : {reply : Reply} → h.rst || h.ack || h.syn ≡ false → reply ≡ NoReply → Declined h len reply
+
 abbrev pub Listened : (window : ℕ) → Terms → (iss : ℕ) → Header → (len : ℕ) → Result Connection Reply → Type 0
 Listened window terms iss h len result =
     (at : ℕ) → 2147483648 ≤ at → at % 4294967296 ≡ iss

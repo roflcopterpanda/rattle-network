@@ -25,7 +25,10 @@ from Rattle.tcp.crate.needs use
     state-impl-Connection-update_window-returns-goal,
     state-impl-Connection-close-returns-goal, state-impl-Connection-time_wait_over-returns-goal, state-impl-Connection-sent-returns-goal, state-impl-Connection-filled-returns-goal, state-impl-Connection-freed-returns-goal, state-impl-Connection-in_order-returns-goal,
     state-listen-returns-goal, state-listen-returns-then-ack-goal, state-listen-returns-then-not-syn-goal,
-    state-listen-returns-else-options-goal
+    state-listen-returns-else-options-goal, state-listen-returns-then-ack-clause-declines-goal,
+    state-listen-returns-then-not-syn-clause-declines-goal, state-listen-returns-else-options-clause-declines-goal
+from Rattle.tcp.specs.State.Declined use answers, ignores
+from Rattle.tcp.types.state-Reply use NoReply
 from Rattle.tcp.specs.Lemmas.State use acceptable-is, beyond-is, acked-none, acked-some, is-acknowledged, newer-is, window-fits, with_window, with_ack, with_syn, with_text, bytes_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.State use PassesSyn, no_ack, received-wrong_ack, wrong_ack, Acknowledged, Is, accepts, after_close, after_wait, drops, largest_window, max, one, opened, refuses, closed, finished, is_acceptable, is_admitted, is_only_ack, longest_text, proceeds, segment, size, after_text, takes_fin, not_acceptable, sent-synchronized, inexact_reset, inexact_malformed, exact_reset, exact_malformed
@@ -308,3 +311,18 @@ state-impl-Connection-in_order-returns known t is seq ack at_seq at_ack =
     , grind
     , proceeds grind grind grind grind u grind does grind grind grind
     )
+
+pub state-listen-returns-then-ack-clause-declines {𝓁} : state-listen-returns-then-ack-clause-declines-goal {𝓁}
+state-listen-returns-then-ack-clause-declines known = λ r is.
+  let same : r ≡ known.refuse.result = grind_qf only (is) in
+  answers (elim known.after-if-rst-2.branch [ | inl way ↦ rw way.if-rst.is refl | inr way ↦ grind_qf only (way.if-ack.is) ]) (same ∙ known.refuse.ensures.value)
+
+pub state-listen-returns-then-not-syn-clause-declines {𝓁} : state-listen-returns-then-not-syn-clause-declines-goal {𝓁}
+state-listen-returns-then-not-syn-clause-declines known = λ r is.
+  let same : r ≡ NoReply = grind_qf only (is) in
+  ignores (grind_qf only (known.if-rst.is, known.if-ack.is, known.if-not-syn.is)) same
+
+pub state-listen-returns-else-options-clause-declines {𝓁} : state-listen-returns-else-options-clause-declines-goal {𝓁}
+state-listen-returns-else-options-clause-declines known = λ r is.
+  let same : r ≡ known.refuse-else-options.result = grind_qf only (is) in
+  answers (grind_qf only (known.if-not-syn.is, known.in-None.is)) (same ∙ known.refuse-else-options.ensures.value)
