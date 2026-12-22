@@ -57,6 +57,10 @@ pub struct Congestion {
     pub lost: u32,
     /// How much of the flight isn't in the network any more: `flight - credit` is RFC 6675's pipe.
     pub credit: u32,
+    /// Whether cwnd had no room for another segment when there was last nothing more to send. Only then does it grow.
+    pub is_used: bool,
+    /// Since when that isn't so, if it was before.
+    pub unused_at: u64,
     pub cubic: Cubic,
     pub board: Scoreboard,
 }
@@ -110,6 +114,8 @@ impl Congestion {
             hole: 0,
             lost: 0,
             credit: 0,
+            is_used: false,
+            unused_at: 0,
             cubic: Cubic::new(),
             board: Scoreboard::new(),
         }
@@ -137,6 +143,33 @@ impl Congestion {
         self.cubic.paused();
     }
 
+    /// There is nothing more to send now, whether for cwnd, the peer's window or the application. RFC 9438, 5.8: cwnd and
+    /// CUBIC's time stand still unless it is cwnd.
+    #[inline(always)]
+    pub fn settled(&mut self, now: u64, flight: u32)
+        requires sound { spec.Sound self.old }
+        requires some { flight ≤ spec.largest_flight }
+        ensures { spec.Notes self.old now flight self.new }
+    {
+        let is_used = self.window + self.credit < flight + self.mss;
+        if is_used != self.is_used {
+            self.turns(now, is_used);
+        }
+    }
+
+    #[inline(never)]
+    fn turns(&mut self, now: u64, is_used: bool)
+        requires sound { spec.Sound self.old }
+        ensures { spec.Turns self.old now is_used self.new }
+    {
+        if is_used {
+            self.cubic.resumed(now, self.unused_at);
+        } else {
+            self.unused_at = now;
+        }
+        self.is_used = is_used;
+    }
+
     /// `count` > 0 sequence numbers are newly acknowledged, and `flight` remain. Returns whether the segment at the
     /// new SND.UNA has to be sent again at once. `rtt` is the round trip, in the same unit as `now`.
     #[inline(always)]
@@ -150,7 +183,9 @@ impl Congestion {
         self.is_repeated = false;
         if matches!(self.phase, Phase::Open) && self.board.used == 0 {
             self.credit = 0;
-            self.grow(now, rtt, count);
+            if self.is_used {
+                self.grow(now, rtt, count);
+            }
             return false;
         }
         self.progress(now, rtt, count, flight)
@@ -187,7 +222,9 @@ impl Congestion {
         }
         self.seek();
         if !is_recovery {
-            self.grow(now, rtt, count);
+            if self.is_used {
+                self.grow(now, rtt, count);
+            }
             return false;
         }
         self.counted = 0;

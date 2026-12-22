@@ -12,14 +12,17 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<�
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Blocks use Reports, most_in
-from Rattle.tcp.specs.Congestion use Acknowledges, IsWithin, Selects, is_repeating, limit
+from Rattle.tcp.specs.Congestion use Repeats as RepeatsCongestion
+from Rattle.tcp.specs.Congestion use Acknowledges, IsWithin, Selects, initial_window, is_filled, is_repeating, limit
+from Rattle.tcp.specs.Congestion use TimesOut as TimesOutCongestion
+from Rattle.tcp.specs.Cubic use Resumes
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
 from Rattle.tcp.specs.Receive use IsCovered, Holds as HoldsReceived, Sound as IsSoundReceive, Within
 from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
-from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameWait, after, latest, max_timeout, never, opening_end, wait_of
+from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
     Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, Idle, LastAck, Later, Linger, NoReply, Nothing,
@@ -235,11 +238,37 @@ pub record IsSelective (d : Connection) (h : Header) (o : Options) (out : Outcom
   pub has : (h.options ≡ some o) × (o.sack_blocks ≢ 0) × (h.ack ≡ true) × (h.syn ≡ false) × (h.rst ≡ false)
   pub here : (out.heard ≡ true) × (d.syn_acked ≡ true) × (h.acknowledgment ≡ d.unacked)
 
+-- ---- The round trip that CUBIC goes by
+
+-- Whether an ACK covers the segment whose time is taken.
+abbrev pub ends_timing : Timer → (ack : ℕ) → Bool
+ends_timing m ack = m.is_timing && ltb ((ack + 4294967296 - m.timed_end) % 4294967296) 2147483648
+
+-- Whether anything new was acknowledged.
+abbrev pub has_moved : (e e' : Endpoint) → Bool
+has_moved e e' = cond (eqb e'.connection.unacked e.connection.unacked) false true
+
+-- 8 * SRTT by RFC 6298, 2.2 and 2.3, once it `took` so long again. It is 0 as long as nothing was measured.
+abbrev pub smoothed_with : (trip took : ℕ) → ℕ
+smoothed_with trip took = cond (eqb trip 0) (8 * took) ((7 * trip + 8 * took + 7) / 8)
+
+-- `trip` comes from our own clock alone: it is the time from when we sent a segment, once, until its ACK came (`Times` says
+-- when `timed_at` is set). The timestamp that a peer echoes says what the peer likes, and goes only into RTO, where a wrong
+-- one harms nobody else. With no measurement, `trip` is 0, and CUBIC aims at where its curve is now and not at where it is a
+-- round trip later. The handshake doesn't count, since a SYN-ACK may go out twice without a timeout.
+pub record Measures (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
+  pub trip : e'.trip ≡ cond (e.connection.syn_acked && (has_moved e e' && ends_timing e.timer h.acknowledgment))
+      (smoothed_with e.trip (min (now - e.timer.timed_at) max_timeout)) e.trip
+  -- That segment's time is taken once, and an ACK for what is before it leaves it.
+  pub ends : e'.timer.is_timing ≡ cond (has_moved e e' && ends_timing e.timer h.acknowledgment) false e.timer.is_timing
+  pub same : (e'.timer.timed_at ≡ e.timer.timed_at) × (e'.timer.timed_end ≡ e.timer.timed_end)
+
 -- What an ACK of `count` sequence numbers makes of congestion control, before its selective acknowledgments.
-pub record IsAcked (now count flight : ℕ) (old new : Congestion) (resend : Bool) : Type 0 where
-  pub some : 0 < count → (rtt : ℕ) × Acknowledges old now rtt count flight new resend
+pub record IsAcked (now rtt count flight : ℕ) (old new : Congestion) (resend : Bool) : Type 0 where
+  pub some : 0 < count → Acknowledges old now rtt count flight new resend
   -- Without SACK it may be a duplicate ACK.
   pub none : count ≡ 0 → old.is_sack ≡ true → new ≡ old
+  pub repeated : count ≡ 0 → old.is_sack ≡ false → (new ≡ old) ⊎ ((is_third : Bool) × RepeatsCongestion old flight new is_third)
 
 -- When to send the segment at SND.UNA again before its timer says so.
 pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
@@ -251,7 +280,7 @@ pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out :
   -- RFC 6675, 5: by the selective acknowledgments, once `x` is what the ACK itself made of congestion control.
   pub selective : e.connection.syn_acked ≡ true → (count : ℕ)
     → (count + e.connection.unacked) % 4294967296 ≡ e'.connection.unacked → count < 4294967296
-    → (x : Congestion) × (early : Bool) × IsAcked now count (flight_of e'.connection) e.congestion x early
+    → (x : Congestion) × (early : Bool) × IsAcked now (e'.trip / 8) count (flight_of e'.connection) e.congestion x early
       × (0 < count → early ≡ true → e'.resend ≡ true)
       × ((o : Options) → e.congestion.is_sack ≡ true → IsSelective e'.connection h o out
         → (resend : Bool)
@@ -290,6 +319,7 @@ later new old = elim new [ none ↦ old | some told ↦ some told ]
 pub record Answers (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   pub replies : Replies c now e.timer e' out
   pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h len out.reply
+  pub measures : Measures now e e' h
   pub hastens : e.connection.state ≢ SynSent → Hastens now e e' h len out
   -- RFC 6298, 5.3: "when an ACK is received that acknowledges new data, restart the retransmission timer so that it will
   -- expire after RTO seconds (for the current value of RTO)".
@@ -313,6 +343,7 @@ pub record Drops (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
   pub asks : has_times h ≡ true → e.timer.challenge_at ≤ now → e'.timer.ack_at ≤ now
   -- It may be anyone's, so nothing else is put off.
   pub waits : SameWait e.timer e'.timer
+  pub paces : (e'.trip ≡ e.trip) × SameTiming e.timer e'.timer × (e'.congestion ≡ e.congestion)
 
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
 -- segment before that.
@@ -559,6 +590,44 @@ pub record Minds (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Seg
   pub rearms : Awaits e Flight → e.resend ≡ true → e.connection.syn_acked ≡ true → now < e.timer.at → now < e.timer.give_up_at
     → (e'.timer.timeout ≡ e.timer.timeout) × (e'.timer.at ≡ now + e'.timer.timeout)
 
+-- When the time of a segment is taken, by which `Measures` goes.
+pub record Times (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+  pub trip : e'.trip ≡ e.trip
+  -- A time starts now, with a segment that has something new.
+  pub honest : e'.timer.is_timing ≡ true → ((e.timer.is_timing ≡ true) × SameTiming e.timer e'.timer)
+      ⊎ ((e'.timer.timed_at ≡ now) × (e'.timer.timed_end ≡ e'.connection.next) × (s : Segment) × (result ≡ some s)
+        × ((s.control.syn ≡ true) ⊎ ((0 < s.count + one s.fin) × (s.offset ≡ flight_of e.connection))))
+  pub starts : (s : Segment) → result ≡ some s → 0 < s.count + one s.fin → s.offset ≡ flight_of e.connection → 0 < e.connection.send_window
+    → e'.timer.is_timing ≡ true
+  -- Karn's algorithm, RFC 6298, 3: "RTT samples MUST NOT be made using segments that were retransmitted". Once anything is
+  -- sent again, the time of what came later would also show how long the gap was open, so it ends too.
+  pub again : (s : Segment) → result ≡ some s → 0 < s.count + one s.fin → s.offset < flight_of e.connection → e'.timer.is_timing ≡ false
+  -- Nothing else ends it but a timer.
+  pub goes_on : now < e.timer.at → ((s : Segment) → result ≡ some s → 0 < s.count + one s.fin → s.offset < flight_of e.connection → ⊥)
+    → e.timer.is_timing ≡ true → e'.timer.is_timing ≡ true
+
+-- The window and what it depends on stay, but for CUBIC's time when cwnd is used again.
+abbrev pub StandsStill : Congestion → Congestion → Type 0
+StandsStill old new = (new.window ≡ old.window) × (new.threshold ≡ old.threshold) × (new.counted ≡ old.counted)
+    × ((old.is_used ≡ true) ⊎ (new.is_used ≡ false) → new.cubic ≡ old.cubic)
+
+-- What `next` does to cwnd. It never grows here.
+pub record Paces (now : ℕ) (e e' : Endpoint) : Type 0 where
+  pub narrow : e'.congestion.window ≤ e.congestion.window
+  -- Without a timeout, it shrinks only after an idle time (RFC 5681, 4.1), and to no less than the initial window.
+  pub still : now < e.timer.at → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false)
+    → StandsStill e.congestion e'.congestion
+  pub idle : now < e.timer.at → (min (initial_window e.congestion.mss) e.congestion.window ≤ e'.congestion.window)
+      × (e'.congestion.threshold ≡ e.congestion.threshold)
+  pub times_out : Awaits e Flight → e.connection.syn_acked ≡ true → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (x : Congestion) × TimesOutCongestion e.congestion (flight_of e.connection) x × StandsStill x e'.congestion
+  -- RFC 9438, 5.8: whether cwnd is used is looked at only here, and `IsDone` says when at the latest.
+  pub used : (e'.congestion.is_used ≡ e.congestion.is_used) ⊎ (e'.congestion.is_used ≡ is_filled e'.congestion (flight_of e'.connection))
+  -- CUBIC's time stands still in between.
+  pub since : e'.congestion.unused_at ≡ cond (e.congestion.is_used && cond e'.congestion.is_used false true) now e.congestion.unused_at
+  pub resumes : now < e.timer.at → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false)
+    → e.congestion.is_used ≡ false → e'.congestion.is_used ≡ true → Resumes e.congestion.cubic e'.congestion.cubic now e.congestion.unused_at
+
 -- How far from SND.UNA on anything may be sent: the least of SND.WND and cwnd.
 abbrev pub reach : Endpoint → ℕ
 reach e = limit e.congestion (flight_of e.connection) e.connection.send_window
@@ -598,6 +667,8 @@ pub record IsDone (c : Config) (now incoming : ℕ) (e : Endpoint) : Type 0 wher
   -- Every deadline is still to come. So the caller can wait for the next one, and won't find it again.
   pub waits : e.connection.state ≢ Closed → (now < e.timer.at) × (now < e.timer.give_up_at) × (now < e.timer.ack_at)
   pub sent : e.connection.state ≢ Closed → e.connection.syn_acked ≡ true → is_repeating e.congestion ≡ false → HasSent c e
+  -- The next ACK lets cwnd grow only if it is used by now.
+  pub used : e.connection.state ≢ Closed → e.connection.syn_acked ≡ true → e.congestion.is_used ≡ is_filled e.congestion (flight_of e.connection)
   pub repeated : e.connection.state ≢ Closed → e.connection.syn_acked ≡ true → is_repeating e.congestion ≡ true → HasRepeated e
   pub news : is_news c incoming e.edge e.connection ≡ false
   -- What waits with nothing in flight has a timer that will send it.
@@ -701,6 +772,10 @@ may_write LastAck = false
 may_write TimeWait = false
 may_write Closed = false
 
+-- What the user does changes nothing of when we send.
+abbrev pub SamePace : Endpoint → Endpoint → Type 0
+SamePace e e' = (e'.timer ≡ e.timer) × (e'.trip ≡ e.trip) × (e'.congestion ≡ e.congestion)
+
 -- The stream goes on with the text's first `count` bytes.
 pub record Writes (e e' : Endpoint) (ring ring' text : List ℕ) (count : ℕ) : Type 0 where
   pub all : count ≡ cond (may_write e.connection.state) (min (length text) (length ring - e.send.len)) 0
@@ -711,6 +786,7 @@ pub record Writes (e e' : Endpoint) (ring ring' text : List ℕ) (count : ℕ) :
   pub ours : (stream : ℕ → ℕ) (t : Tcb) → Speaks stream e ring t
     → ((i : ℕ) → i < count → get_or text i 0 ≡ stream (text_at t + e.send.len + i)) → Speaks stream e' ring' t
   pub theirs : e'.receive ≡ e.receive
+  pub pace : SamePace e e'
 
 -- The user has read `count` bytes, and the window may grow.
 pub record Reads (incoming : ℕ) (e e' : Endpoint) (count : ℕ) : Type 0 where
@@ -719,12 +795,14 @@ pub record Reads (incoming : ℕ) (e e' : Endpoint) (count : ℕ) : Type 0 where
       × ((stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ) → length ring ≡ incoming
         → Follows stream read e ring t → Follows stream (read + count) e' ring t')
   pub ours : e'.send ≡ e.send
+  pub pace : SamePace e e'
 
 -- CLOSE or ABORT, which don't touch the buffers.
 pub record Ends (e e' : Endpoint) (Does : Tcb → Tcb → Type 0) : Type 0 where
   pub sound : (c : Config) (incoming outgoing : ℕ) (t : Tcb) → Sound c incoming outgoing e t
     → (t' : Tcb) × Sound c incoming outgoing e' t' × Does t t'
   pub buffers : (e'.send ≡ e.send) × (e'.receive ≡ e.receive)
+  pub pace : SamePace e e'
 
 -- ---- New connections
 
@@ -738,6 +816,7 @@ pub record Begins (c : Config) (incoming : ℕ) (e : Endpoint) (t : Tcb) : Type 
   -- `next` has the SYN.
   pub first : e.answer ≡ types.endpoint-Answer.Syn
   pub empty : e.send.len ≡ 0
+  pub untimed : (e.trip ≡ 0) × (e.timer.is_timing ≡ false)
   -- Our stream starts behind the SYN, and the peer's behind its own.
   pub ours : (stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (ring : List ℕ) → Follows stream t.rcv e ring t

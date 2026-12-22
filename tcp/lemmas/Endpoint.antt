@@ -7,9 +7,9 @@ from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Lemmas.Congestion use small-board
 from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.tcp.specs.Lemmas.Receive use still-holds
-from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, is_repeating, largest_flight
+from Rattle.tcp.specs.Congestion use SameUse, SameWindow, Sound as IsSoundCongestion, initial_window, is_repeating, largest_flight
 from Rattle.tcp.specs.Endpoint use
-    Agrees, HasBlocks, has_to_tell, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
+    Agrees, flight_of, HasBlocks, has_to_tell, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, HoldsSame, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
@@ -18,7 +18,7 @@ from Rattle.tcp.specs.State use Arrives, Near, Becomes, Fills, Frees, Is, Listen
     sent-other, not_acceptable, exact_reset, inexact_reset, exact_malformed, inexact_malformed,
     unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds, segment
 from Rattle.tcp.specs.State use Segment as Arrival
-from Rattle.tcp.specs.Timer use Needs, answered, never
+from Rattle.tcp.specs.Timer use Needs, SameTiming, answered, is_stale, never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 use Rattle.tcp.types as types
 from Rattle.tcp.types use
@@ -111,6 +111,33 @@ pub record Spends (now : ℕ) (old new : Endpoint) (result : Option (ℕ × ℕ 
   pub at : (new.timer.at ≡ old.timer.at) ⊎ ((now < new.timer.at) × (new.timer.at ≡ now + new.timer.timeout))
   pub timer : (new.timer.wait ≡ old.timer.wait) × (new.timer.timeout ≡ old.timer.timeout) × (new.timer.give_up_at ≡ old.timer.give_up_at)
 
+-- What `fresh` and `lost` do to cwnd and to the time that is taken, for `Paces` and `Times`.
+pub record Paced (now : ℕ) (old new : Endpoint) : Type 0 where
+  pub same : SameUse old.congestion new.congestion × (new.trip ≡ old.trip)
+  pub narrow : new.congestion.window ≤ old.congestion.window
+  pub still : (flight_of old.connection ≢ 0) ⊎ (is_stale old.timer now ≡ false) → SameWindow old.congestion new.congestion
+  pub idle : (min (initial_window old.congestion.mss) old.congestion.window ≤ new.congestion.window)
+      × (new.congestion.threshold ≡ old.congestion.threshold)
+
+pub record Timed (now : ℕ) (old new : Endpoint) (result : Option (ℕ × ℕ × Bool)) : Type 0 where
+  pub honest : new.timer.is_timing ≡ true → ((old.timer.is_timing ≡ true) × SameTiming old.timer new.timer)
+      ⊎ ((new.timer.timed_at ≡ now) × (new.timer.timed_end ≡ new.connection.next)
+        × (count : ℕ) × (fin : Bool) × (result ≡ some (flight_of old.connection, count, fin)) × (0 < count + one fin))
+  pub starts : (offset count : ℕ) (fin : Bool) → result ≡ some (offset, count, fin) → offset ≡ flight_of old.connection
+    → new.timer.is_timing ≡ true
+  pub again : (offset count : ℕ) (fin : Bool) → result ≡ some (offset, count, fin) → offset < flight_of old.connection
+    → new.timer.is_timing ≡ false
+  pub none : result ≡ none → SameTiming old.timer new.timer
+  pub some : (offset count : ℕ) (fin : Bool) → result ≡ some (offset, count, fin)
+    → (offset ≤ flight_of old.connection) × (0 < count + one fin)
+
+-- The SYN's time is taken for RTO.
+pub record TimesSyn (now : ℕ) (old new : Endpoint) (result : Option Segment) : Type 0 where
+  pub honest : new.timer.is_timing ≡ true → ((old.timer.is_timing ≡ true) × SameTiming old.timer new.timer)
+      ⊎ ((new.timer.timed_at ≡ now) × (new.timer.timed_end ≡ new.connection.next) × (s : Segment) × (result ≡ some s))
+  pub goes_on : old.timer.is_timing ≡ true → new.timer.is_timing ≡ true
+  pub empty : (s : Segment) → result ≡ some s → (s.count ≡ 0) × (s.fin ≡ false) × (s.control.syn ≡ true)
+
 -- A SYN changes little else.
 pub record Asks (old new : Endpoint) (result : Option Segment) : Type 0 where
   pub same : (new.connection ≡ old.connection) × (new.congestion ≡ old.congestion) × (new.resend ≡ old.resend)
@@ -156,7 +183,7 @@ pub record Takes (old new : Endpoint) (ring ring' : List ℕ) (part : Part) (tex
   pub puts : Puts old.receive new.receive ring ring' part text more
   pub fills : Becomes old.connection new.connection (Fills (more - cond (eqb part.at 0) part.keep 0))
   pub same : (new.send ≡ old.send) × (new.congestion ≡ old.congestion) × (new.timer ≡ old.timer)
-      × (new.stamps ≡ old.stamps) × (new.repeat ≡ old.repeat)
+      × (new.stamps ≡ old.stamps) × (new.repeat ≡ old.repeat) × (new.trip ≡ old.trip)
 
 -- What `progress` may take for granted.
 pub record MayCount (c : Config) (outgoing : ℕ) (x : Endpoint) (count acked : ℕ) (was_opening : Bool) : Type 0 where
@@ -197,7 +224,7 @@ pub record TimesOut (c : Config) (old new : Endpoint) : Type 0 where
 abbrev pub with_timer : Endpoint → Timer → Endpoint
 with_timer e m = record {
   connection = e.connection; send = e.send; receive = e.receive; congestion = e.congestion; timer = m; edge = e.edge;
-  answer = e.answer; resend = e.resend; stamps = e.stamps; repeat = e.repeat;
+  answer = e.answer; resend = e.resend; trip = e.trip; stamps = e.stamps; repeat = e.repeat;
 }
 
 pub answered-sound : (s : Settings) (m : Timer) → IsSoundTimer s m → IsSoundTimer s (answered m)
@@ -384,7 +411,7 @@ no-news c incoming edge edge' units d small number fits moves =
 abbrev pub with_received : Endpoint → Connection → Receive → Endpoint
 with_received e c r = record {
   connection = c; send = e.send; receive = r; congestion = e.congestion; timer = e.timer; edge = e.edge; answer = e.answer;
-  resend = e.resend; stamps = e.stamps; repeat = e.repeat;
+  resend = e.resend; trip = e.trip; stamps = e.stamps; repeat = e.repeat;
 }
 
 within-more : (small large : ℕ) (runs : List Run) → Within small runs → small ≤ large → Within large runs
@@ -421,6 +448,7 @@ pub consumed : (incoming : ℕ) (e : Endpoint) (d : Connection) (r : Receive) (c
     → Consumes incoming e.receive r count → count ≤ e.receive.len → Becomes e.connection d (Frees count)
     → Reads incoming e (with_received e d r) count
 consumed incoming e d r count took few becomes = record {
+  pace = (refl, refl, refl);
   sound = λ c outgoing t s.
     let after = becomes t s.is in
     (after.0, consumed-sound c incoming outgoing e d r count t after.0 s took few after.1 after.2, after.2,
@@ -464,12 +492,13 @@ heard window iss terms c at g (accepts options t no_flags is_syn good is does) =
 abbrev pub with_stamps : Endpoint → Stamps → Endpoint
 with_stamps e stamps = record {
   connection = e.connection; send = e.send; receive = e.receive; congestion = e.congestion; timer = e.timer; edge = e.edge;
-  answer = e.answer; resend = e.resend; stamps = stamps; repeat = e.repeat;
+  answer = e.answer; resend = e.resend; trip = e.trip; stamps = stamps; repeat = e.repeat;
 }
 
 pub stamped : (c : Config) (incoming : ℕ) (e : Endpoint) (stamps : Stamps) (t : Tcb) → Begins c incoming e t
     → (stamps.is_on ≡ true → t.terms.timestamps ≡ true) → Begins c incoming (with_stamps e stamps) t
 stamped c incoming e stamps t begins may = record {
+  untimed = begins.untimed;
   sound = λ outgoing size.
     let s = begins.sound outgoing size in
     record {
@@ -491,7 +520,7 @@ stamped c incoming e stamps t begins may = record {
 abbrev pub with_sent : Endpoint → Connection → Send → Congestion → Timer → Endpoint
 with_sent e d s g t = record {
   connection = d; send = s; receive = e.receive; congestion = g; timer = t; edge = e.edge; answer = e.answer;
-  resend = e.resend; stamps = e.stamps; repeat = e.repeat;
+  resend = e.resend; trip = e.trip; stamps = e.stamps; repeat = e.repeat;
 }
 
 -- `n` bytes and maybe the FIN may be sent, and are few enough.
@@ -559,19 +588,19 @@ picks-new c incoming outgoing e d s g m offset n fin t was ready at becomes move
   })
 
 -- What stays if only the timers and congestion control change, and which timestamps we know.
-abbrev pub with_events : Endpoint → Congestion → Timer → (edge : ℕ) → Answer → (resend : Bool) → Stamps → Endpoint
-with_events e g m edge answer resend stamps = record {
+abbrev pub with_events : Endpoint → Congestion → Timer → (trip edge : ℕ) → Answer → (resend : Bool) → Stamps → Endpoint
+with_events e g m trip edge answer resend stamps = record {
   connection = e.connection; send = e.send; receive = e.receive; congestion = g; timer = m; edge = edge; answer = answer;
-  resend = resend; stamps = stamps; repeat = e.repeat;
+  resend = resend; trip = trip; stamps = stamps; repeat = e.repeat;
 }
 
-pub still : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (g : Congestion) (m : Timer) (edge : ℕ) (answer : Answer)
+pub still : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (g : Congestion) (m : Timer) (trip edge : ℕ) (answer : Answer)
       (resend : Bool) (stamps : Stamps) (t : Tcb)
     → Sound c incoming outgoing e t
     → IsSoundCongestion g → SameLimits e.congestion g → IsBehind g (t.nxt - t.una) → (t.una ≡ t.iss → g.phase ≡ Open)
     → IsSoundTimer c.timers m → (stamps.is_on ≡ true → e.stamps.is_on ≡ true)
-    → Sound c incoming outgoing (with_events e g m edge answer resend stamps) t
-still c incoming outgoing e g m edge answer resend stamps t was sound mss behind opening timer on = record {
+    → Sound c incoming outgoing (with_events e g m trip edge answer resend stamps) t
+still c incoming outgoing e g m trip edge answer resend stamps t was sound mss behind opening timer on = record {
   is = was.is; send = was.send; sent = was.sent; last = was.last; receive = was.receive; early = was.early;
   room = was.room; wide = was.wide; waiting = was.waiting; congestion = sound; mss = grind only (was.mss, mss); sack = mss.1 ∙ was.sack;
   recover = behind; opening = opening; timer = timer; stamps = λ is. was.stamps (on is);
@@ -803,9 +832,9 @@ nothing-lost c incoming outgoing e b m t u alike is = record {
 }
 
 pub without-answer : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb) → Sound c incoming outgoing e t
-    → Sound c incoming outgoing (with_events e e.congestion e.timer e.edge Nothing e.resend e.stamps) t
+    → Sound c incoming outgoing (with_events e e.congestion e.timer e.trip e.edge Nothing e.resend e.stamps) t
 without-answer c incoming outgoing e t was =
-  still c incoming outgoing e e.congestion e.timer e.edge Nothing e.resend e.stamps t was was.congestion (refl, refl) was.recover was.opening
+  still c incoming outgoing e e.congestion e.timer e.trip e.edge Nothing e.resend e.stamps t was was.congestion (refl, refl) was.recover was.opening
     was.timer (λ on. on)
 
 -- What `next` has once there is no text to send. The connection may have ended.

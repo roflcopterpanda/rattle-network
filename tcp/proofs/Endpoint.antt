@@ -14,6 +14,9 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-rests-goal,
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-less-goal,
     endpoint-impl-Endpoint-unusual-returns-in_err-offset-clause-rests-goal,
+    endpoint-impl-Endpoint-unusual-returns-clause-slows-goal,
+    endpoint-impl-Endpoint-unusual-returns-clause-times-goal,
+    endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-times-goal,
     endpoint-impl-Endpoint-unusual-returns-clause-minds-goal,
     endpoint-impl-Endpoint-accept-returns-clause-learns-goal, endpoint-impl-Endpoint-accept-returns-goal, endpoint-impl-Endpoint-accept-start-endpoint-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-connect-returns-goal, endpoint-impl-Endpoint-connect-start-requires-clause-tcb-goal,
@@ -65,12 +68,22 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-hears-selective-requires-clause-unnamed-1-goal,
     endpoint-impl-Endpoint-arrives_unread-returns-then-not-is_right-clause-refuses-goal,
     endpoint-impl-Endpoint-arrives_unread-returns-clause-arrives-goal,
-    endpoint-window-returns-goal, endpoint-impl-Endpoint-offer-returns-clause-news-goal
+    endpoint-window-returns-goal, endpoint-impl-Endpoint-offer-returns-clause-news-goal,
+    endpoint-impl-Endpoint-next-returns-clause-paces-goal,
+    endpoint-impl-Endpoint-next-returns-clause-times-goal,
+    endpoint-impl-Endpoint-next-returns-then-has_news-clause-paces-goal,
+    endpoint-impl-Endpoint-next-returns-then-has_news-clause-times-goal,
+    endpoint-impl-Endpoint-next-returns-then-matches-clause-paces-goal,
+    endpoint-impl-Endpoint-next-returns-then-matches-clause-times-goal,
+    endpoint-impl-Endpoint-next-settled-requires-clause-sound-goal
 from Rattle.tcp.specs.State use is_time_wait
+from Rattle.tcp.specs.Timer use SameTiming
+from Rattle.tcp.specs.Congestion use Notes
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
 from Rattle.tcp.specs.Lemmas.Congestion use acks-behind, all-lost, empty-sound, resends-keeps, still-none
 from Rattle.tcp.contracts use endpoint-Endpoint-Value
-from Rattle.tcp.specs.Endpoint use IsAcked, IsBehind, flight_of, has_to_tell, Answers, Arrived, GrowsWell, HasBlocks, HasStamps, Hastens, Sound, Urges, is_outdated, remembered
+from Rattle.tcp.specs.Lemmas.Pace use Prepared, Slows, slows-as, paced-from, timed-from, measured, prepared-usual, times-none, times-syn, untimed, untimed-sound, flies, noted-paces, passed-noted, prepared-slows, slows-paces, times-text, times-then, with_congestion
+from Rattle.tcp.specs.Endpoint use Awaits, Measures, Paces, Times, unrepeated, IsAcked, IsBehind, flight_of, has_to_tell, Answers, Arrived, GrowsWell, HasBlocks, HasStamps, Hastens, Sound, Urges, is_outdated, remembered
 from Rattle.tcp.specs.Lemmas.Endpoint use
     no-news, restarted, with_timer, answered-sound, Case, Counts, Forgotten, keeps-it, keeps-it-off, remembers-it, IsHeeded, Keeps, Learnt, Prepares, Settles, counts-connection, counts-same, arrives, counts-limits, counts-sound, counts-then, counts-timer, SameLimits, TellsSame, tells-both, tells-earlier, drops-old, goes_on, heard_again,
     keeps-both, silent, may-count, may-take, some-injective, neither, opens_maybe, replied, prepares, progressed, settles,
@@ -272,7 +285,7 @@ endpoint-impl-Endpoint-lost-returns-then-window-ne0-clause-picks known = λ inco
     ] in
   let timer = known.resent_early.ensures.value.sound c.timers was.timer in
   rw known.end-self (t, picks-old c incoming outgoing e _ 0 n known.after-if-fin_sent.fin t was
-    (still c incoming outgoing e g known.borrow-resent_early.new e.edge e.answer false e.stamps t was
+    (still c incoming outgoing e g known.borrow-resent_early.new e.trip e.edge e.answer false e.stamps t was
       goes.0 goes.1 goes.2 (λ at. goes.3 ∙ was.opening at) timer (λ on. on))
     (refl, refl, refl) acked (grind only (opened-is, was.is.state)) some (grind only (counts)) (grind only (ends, flies)) flies (grind only (counts, ends)) (grind only (counts, goes.1)))
 
@@ -301,8 +314,8 @@ endpoint-impl-Endpoint-lost-returns-clause-picks known = λ incoming outgoing t 
   let window : at + known.room-room.result ≤ t.wnd =
     grind only (room.peer, known.place-place.ensures.value, some, counts, ends, was.is.wnd) in
   rw known.end-self (t, picks-old c incoming outgoing e _ at n known.after-if-fin_sent-2.fin t was
-    (still c incoming outgoing e g e.timer e.edge e.answer known.if-resend.self-resend e.stamps t was
-      keeps.0 keeps.1 keeps.2 (λ at. keeps.3 ∙ was.opening at) was.timer (λ on. on))
+    (still c incoming outgoing e g (untimed e.timer) e.trip e.edge e.answer known.if-resend.self-resend e.stamps t was
+      keeps.0 keeps.1 keeps.2 (λ at. keeps.3 ∙ was.opening at) (untimed-sound c.timers e.timer was.timer) (λ on. on))
     (refl, refl, refl) acked (grind only (opened-is, was.is.state)) some (grind only (counts, here, known.left.is)) (grind only (ends, flies, here, known.left.is))
     flies (grind only (counts, ends, window)) (grind only (counts, resends.same)))
 
@@ -328,7 +341,7 @@ endpoint-impl-Endpoint-unusual-returns-in-KeepAlive-clause-next known = λ incom
   let rests = known.settle.ensures.rests t was.is in
   let at : (t.una ≡ t.nxt) × (is_following t.state ≡ true) =
     grind only (rests, idle, is.is.valid.suits, is.is.valid.sent, known.is_closed.ensures.value, known.if-is_closed.is, was.is.state) in
-  let kept = still c incoming outgoing m m.congestion known.borrow-kept_alive.new m.edge m.answer m.resend m.stamps t is
+  let kept = still c incoming outgoing m m.congestion known.borrow-kept_alive.new m.trip m.edge m.answer m.resend m.stamps t is
       is.congestion (refl, refl) is.recover is.opening (known.kept_alive.ensures.value.sound idle) (λ on. on) in
   (t, says-ack c incoming outgoing known.wrapping_sub-sequence.result e _ known.args.self.new known.segment.result t t
     (keeps.1.1, keeps.4) kept (same refl)
@@ -347,7 +360,7 @@ endpoint-impl-Endpoint-unusual-segment-in-Probe-requires-clause-tcb known =
   let t = known.requires.sound.2.0 in
   let was = known.requires.sound.2.1 in
   let is = kept-sound c incoming outgoing e m t was keeps known.settle.ensures.timer in
-  let probed = still c incoming outgoing m m.congestion known.borrow-probed.new m.edge m.answer m.resend m.stamps t is
+  let probed = still c incoming outgoing m m.congestion known.borrow-probed.new m.trip m.edge m.answer m.resend m.stamps t is
       is.congestion (refl, refl) is.recover is.opening known.probed.ensures.value.sound (λ on. on) in
   let picks = known.probe-count.ensures.picks c incoming outgoing t probed in
   (picks.0, picks.1.sound.is)
@@ -359,7 +372,7 @@ endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-next known = λ incoming 
   let m = known.borrow-settle.new in
   let keeps = known.settle.ensures.same in
   let is = kept-sound c incoming outgoing e m t was keeps known.settle.ensures.timer in
-  let probed = still c incoming outgoing m m.congestion known.borrow-probed.new m.edge m.answer m.resend m.stamps t is
+  let probed = still c incoming outgoing m m.congestion known.borrow-probed.new m.trip m.edge m.answer m.resend m.stamps t is
       is.congestion (refl, refl) is.recover is.opening known.probed.ensures.value.sound (λ on. on) in
   let picks = known.probe-count.ensures.picks c incoming outgoing t probed in
   (picks.0, says-text c incoming outgoing known.borrow-probe.new.connection.unacked 0 known.probe-count.result.0 known.probe-count.result.1
@@ -546,8 +559,9 @@ endpoint-impl-Endpoint-next-returns-then-matches-clause-next known = λ outgoing
   let m' = with_timer m known.borrow-ack_sent.new in
   let sound : IsSoundTimer c.timers known.borrow-ack_sent.new =
     rw known.ack_sent.ensures.value (answered-sound c.timers m.timer known.settle.ensures.timer) in
-  let settled = passed-settle c incoming outgoing e b m' t u passed.1 keeps sound in
-  rw known.end-self (u, nexts-none c incoming outgoing e m' t u settled (λ _.
+  let settled = passed-noted c incoming outgoing e m' known.borrow-settled.new known.args.now known.flight.result t u
+    (passed-settle c incoming outgoing e b m' t u passed.1 keeps sound) known.settled.ensures.value in
+  rw known.end-self (u, nexts-none c incoming outgoing e (with_congestion m' known.borrow-settled.new) t u settled (λ _.
     grind only (known.settle.ensures.rests u passed.1.sound.is, known.ack_sent.ensures.value)))
 
 pub endpoint-impl-Endpoint-next-returns-clause-next {𝓁} : endpoint-impl-Endpoint-next-returns-clause-next-goal {𝓁}
@@ -567,8 +581,10 @@ endpoint-impl-Endpoint-next-returns-clause-next known = λ outgoing t was.
   let u = passed.0 in
   let m = known.borrow-settle.new in
   let keeps = known.settle.ensures.same in
-  let settled = passed-settle c incoming outgoing e b m t u passed.1 keeps known.settle.ensures.timer in
-  rw known.end-self (u, nexts-none c incoming outgoing e m t u settled (λ _. known.settle.ensures.rests u passed.1.sound.is))
+  let m' = with_congestion m known.borrow-settled.new in
+  let settled = passed-noted c incoming outgoing e m known.borrow-settled.new known.args.now known.flight.result t u
+    (passed-settle c incoming outgoing e b m t u passed.1 keeps known.settle.ensures.timer) known.settled.ensures.value in
+  rw known.end-self (u, nexts-none c incoming outgoing e m' t u settled (λ _. known.settle.ensures.rests u passed.1.sound.is))
 
 pub endpoint-impl-Endpoint-next-has_news-requires-clause-tcb {𝓁} : endpoint-impl-Endpoint-next-has_news-requires-clause-tcb-goal {𝓁}
 endpoint-impl-Endpoint-next-has_news-requires-clause-tcb known = 
@@ -590,7 +606,9 @@ endpoint-impl-Endpoint-next-has_news-requires-clause-tcb known =
   let u = passed.0 in
   let m = known.borrow-settle.new in
   let keeps = known.settle.ensures.same in
-  let settled = passed-settle c incoming outgoing e b m t u passed.1 keeps known.settle.ensures.timer in
+  let m' = with_congestion m known.borrow-settled.new in
+  let settled = passed-noted c incoming outgoing e m known.borrow-settled.new known.args.now known.flight.result t u
+    (passed-settle c incoming outgoing e b m t u passed.1 keeps known.settle.ensures.timer) known.settled.ensures.value in
   (u, settled.sound.is)
 
 pub endpoint-impl-Endpoint-next-segment-then-has_news-requires-clause-tcb {𝓁} : endpoint-impl-Endpoint-next-segment-then-has_news-requires-clause-tcb-goal {𝓁}
@@ -613,7 +631,9 @@ endpoint-impl-Endpoint-next-segment-then-has_news-requires-clause-tcb known =
   let u = passed.0 in
   let m = known.borrow-settle.new in
   let keeps = known.settle.ensures.same in
-  let settled = passed-settle c incoming outgoing e b m t u passed.1 keeps known.settle.ensures.timer in
+  let m' = with_congestion m known.borrow-settled.new in
+  let settled = passed-noted c incoming outgoing e m known.borrow-settled.new known.args.now known.flight.result t u
+    (passed-settle c incoming outgoing e b m t u passed.1 keeps known.settle.ensures.timer) known.settled.ensures.value in
   (u, settled.sound.is)
 
 pub endpoint-impl-Endpoint-next-returns-then-has_news-clause-next {𝓁} : endpoint-impl-Endpoint-next-returns-then-has_news-clause-next-goal {𝓁}
@@ -633,12 +653,14 @@ endpoint-impl-Endpoint-next-returns-then-has_news-clause-next known = λ outgoin
   let u = passed.0 in
   let m = known.borrow-settle.new in
   let keeps = known.settle.ensures.same in
-  let settled = passed-settle c incoming outgoing e b m t u passed.1 keeps known.settle.ensures.timer in
+  let m' = with_congestion m known.borrow-settled.new in
+  let settled = passed-noted c incoming outgoing e m known.borrow-settled.new known.args.now known.flight.result t u
+    (passed-settle c incoming outgoing e b m t u passed.1 keeps known.settle.ensures.timer) known.settled.ensures.value in
   let after : is_following u.state ≡ true =
     grind only (known.matches!match-state.branch, known.if-matches.is, settled.sound.is.state, known.is_closed.ensures.value,
       known.if-is_closed.is, passed.1.sound.is.state) in
   (u, nexts c incoming outgoing e known.args.self.new known.segment-then-has_news.result t u
-    (says-ack c incoming outgoing known.inside-sequence.result e m known.args.self.new known.segment-then-has_news.result t u
+    (says-ack c incoming outgoing known.inside-sequence.result e m' known.args.self.new known.segment-then-has_news.result t u
       settled.sides settled.sound settled.does settled.ours after (inl (known.inside-sequence.ensures.value u settled.sound.is)) known.segment-then-has_news.ensures.cuts))
 
 -- ---- What arrives
@@ -917,6 +939,39 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
       | inl way ↦ rw way.self-is (way.take-readable.ensures.value.same.4 ∙ known.heeds-out.ensures.repeat)
       | inr way ↦ rw way.self-is known.heeds-out.ensures.repeat
     ] in
+  let trip_y : y.trip ≡ z.trip = elim known.after-if-is_on-2.branch [
+      | inl way ↦ rw way.self-is way.remember.ensures.trip
+      | inr way ↦ rw way.self-is refl
+    ] in
+  let trip_z : z.trip ≡ z0.trip = elim known.after-if-is_sack-2.branch [
+      | inl way ↦ rw way.self-is way.selective.ensures.trip
+      | inr way ↦ rw way.self-is refl
+    ] in
+  let tripped : w'.trip ≡ z0.trip = known.answers.ensures.paces.0 ∙ trip_y ∙ trip_z in
+  let trip_x : x.trip ≡ b.trip = elim known.if-keep-ne0.branch [
+      | inl way ↦ rw way.self-is (way.take-readable.ensures.value.same.5 ∙ known.heeds-out.ensures.trip)
+      | inr way ↦ rw way.self-is known.heeds-out.ensures.trip
+    ] in
+  let timer_z : z.timer ≡ z0.timer = elim known.after-if-is_sack-2.branch [
+      | inl way ↦ rw way.self-is way.selective.ensures.repeats.same.2
+      | inr way ↦ rw way.self-is refl
+    ] in
+  let measures : Measures now b w' h = measured now count b x z0 w' h (trip_x, same_x.1 ∙ known.heeds-out.ensures.same.0)
+    (λ none_. elim known.if-count-ne0.branch [
+      | inl way ↦ absurd (way.if-count-ne0.is none_)
+      | inr way ↦ rw way.self-is (elim way.after-if-len-eq0.branch [
+          | inl other ↦ rw other.self-is (other.repeated.ensures.trip, other.repeated.ensures.repeats.same.2)
+          | inr other ↦ rw other.self-is (refl, refl)
+        ])
+    ])
+    (λ some_. elim known.if-count-ne0.branch [
+      | inl way ↦ rw way.self-is
+          (rw known.was_opening.is at way.progress.ensures.trip, way.progress.ensures.timing.0, way.progress.ensures.timing.1, way.progress.ensures.timing.2)
+      | inr way ↦ absurd (some_ way.if-count-ne0.is)
+    ])
+    (tripped, rw (remembers.1 ∙ timer_z) at known.answers.ensures.paces.1)
+    (λ none_. omega (known.wrapping_sub-count.ensures.low_bits, none_, ap (λ d. d.unacked) conn, passes.0, known.ranges.self-connection-unacked, known.ranges-returned-self.self-connection-unacked)
+    , λ some_ same_. some_ (omega (known.wrapping_sub-count.ensures.low_bits, known.wrapping_sub-count.range, ap (λ d. d.unacked) conn, same_))) in
   let hastens : b.connection.state ≢ SynSent → Hastens now b w' h (length text) out = λ old. record {
     third = λ is off phase twice. 
       let none_new : count ≡ 0 = omega (known.wrapping_sub-count.ensures.low_bits, known.wrapping_sub-count.range, ap (λ d. d.unacked) conn, is.same.0) in
@@ -949,9 +1004,9 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
     selective = λ acked n low fits.
       let same_n : n ≡ count = omega (known.wrapping_sub-count.ensures.low_bits, known.wrapping_sub-count.range, ap (λ d. d.unacked) conn, low, fits) in
       let sack : z0.congestion.is_sack ≡ b.congestion.is_sack = limits0.0.1 ∙ ap (λ g. g.is_sack) (congestion old) in
-      let first : IsAcked now n (flight_of w'.connection) b.congestion z0.congestion z0.resend = record {
+      let first : IsAcked now (w'.trip / 8) n (flight_of w'.connection) b.congestion z0.congestion z0.resend = record {
         some = λ some_. elim known.if-count-ne0.branch [
-          | inl way ↦ rw (way.self-is, same_n, conn, sym (congestion old)) (way.progress.ensures.acknowledges (grind only (known.was_opening.is, acked)))
+          | inl way ↦ rw (tripped, way.self-is, same_n, conn, sym (congestion old)) (way.progress.ensures.acknowledges (grind only (known.was_opening.is, acked)))
           | inr way ↦ absurd (omega (way.if-count-ne0.is, same_n, some_))
         ];
         none = λ none_ on. elim known.if-count-ne0.branch [
@@ -959,6 +1014,13 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
           | inr way ↦ rw way.self-is (elim way.after-if-len-eq0.branch [
               | inl other ↦ rw other.self-is (ap (λ e. e.congestion) (other.repeated.ensures.plain (ap (λ g. g.is_sack) (congestion old) ∙ on)) ∙ congestion old)
               | inr other ↦ rw other.self-is (congestion old)
+            ])
+        ];
+        repeated = λ none_ _. elim known.if-count-ne0.branch [
+          | inl way ↦ absurd (way.if-count-ne0.is (sym same_n ∙ none_))
+          | inr way ↦ rw way.self-is (elim way.after-if-len-eq0.branch [
+              | inl other ↦ rw (other.self-is, conn, sym (congestion old)) other.repeated.ensures.heard
+              | inr other ↦ rw other.self-is (inl (congestion old))
             ])
         ];
       } in
@@ -1009,6 +1071,7 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
       grind only (remembers.1, at_z, kept);
     stamps = λ old. known.answers.ensures.same.1 ∙ stamps
       ∙ ap (λ s. remembered s now h (length text) out.reply) (same_x.0 ∙ (known.heeds-out.ensures.same.1 old).0);
+    measures = measures;
     hastens = hastens;
     repeats = λ opened_ on heard_ open_ some_ other.
       let old = lives opened_ in
@@ -1204,7 +1267,8 @@ endpoint-impl-Endpoint-next-returns-then-has_news-clause-urges known =
     stamps = λ s' is _ _. subst (HasStamps known.args.now e.stamps known.args.self.new.stamps) (some-injective is)
       (rw same.1 at known.segment-then-has_news.ensures.stamps);
     blocks = λ s' is _ _. subst (HasBlocks known.args.config.now e known.args.self.new) (some-injective is)
-      (tells-earlier known.args.config.now e m known.args.self.new s (tells-both e b m told settle.told) known.segment-then-has_news.ensures.tells);
+      (tells-earlier known.args.config.now e (with_congestion m known.borrow-settled.new) known.args.self.new s
+        (tells-both e b (with_congestion m known.borrow-settled.new) told (settle.told.0, settle.told.1, known.settled.ensures.value.same.0.3 ∙ settle.told.2, settle.told.3, settle.told.4)) known.segment-then-has_news.ensures.tells);
     grows = λ s' is _ _. subst (λ s. GrowsWell known.args.config.now known.args.incoming e.edge known.args.self.new.connection s.window) (some-injective is)
       (rw same.2 at known.segment-then-has_news.ensures.grows);
   }
@@ -1323,8 +1387,89 @@ endpoint-impl-Endpoint-next-returns-then-has_news-clause-less known =
         let lives' = rw way.self-is at lives in
         rw way.self-is (grind only (rests.due lives', rests.spend lives', rests.same lives', lives', rests.acks, way.unusual.ensures.urges.idle way.in-None-unusual.is))
     ] in
-  λ s is. grind only (rested, settle.same, settle.due, settle.notes, settle.waits, cuts.same, cuts.timer,
+  let noted = known.settled.ensures.value.same in
+  let left : unrepeated known.borrow-settled.new ≡ unrepeated m.congestion = grind_qf only (noted.2) in
+  λ s is. grind only (rested, left, settle.same, settle.due, settle.notes, settle.waits, cuts.same, cuts.timer,
     known.segment-then-has_news.ensures.notes, known.segment-then-has_news.ensures.news, known.after-if-ack_at-now-2.branch)
+
+pub endpoint-impl-Endpoint-unusual-returns-clause-slows {𝓁} : endpoint-impl-Endpoint-unusual-returns-clause-slows-goal {𝓁}
+endpoint-impl-Endpoint-unusual-returns-clause-slows known =
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let m = known.borrow-settle.new in
+  let d = known.match-due.self in
+  let settle = known.settle.ensures in
+  let due = known.due.ensures.value in
+  let is : Prepared now e d = record {
+      same = elim known.match-due.branch [
+        | inl way ↦ rw way.self-is (settle.same.0, settle.paces.0)
+        | inr (inl way) ↦ rw way.self-is (settle.same.0, settle.paces.0)
+        | inr (inr way) ↦ rw way.self-is (way.timed_out.ensures.times.same.0 ∙ settle.same.0, way.timed_out.ensures.untimed.1 ∙ settle.paces.0)
+      ];
+      either = elim known.match-due.branch [
+        | inl way ↦ rw way.self-is (inl (settle.same.2, settle.paces.1, grind only (settle.waits),
+            λ awaits late lives. grind only (awaits.waits, late, lives, settle.waits, settle.wait, due, way.in-NotYet.is)))
+        | inr (inl way) ↦ rw way.self-is (inl (settle.same.2, grind only (settle.paces, way.start.ensures.value), grind only (settle.waits, way.start.ensures.value),
+            λ awaits late lives. grind only (awaits.waits, late, lives, settle.waits, settle.wait, due, way.in-Override.is)))
+        | inr (inr way) ↦ rw way.self-is (inr (grind only (settle.waits, settle.wait, due, way.in-Resend.is, known.requires.config.timers, known.requires.sound.2.1.timer.timeout), way.timed_out.ensures.untimed.0,
+            rw (settle.same.2, settle.same.0) at (way.timed_out.ensures.collapses
+              (grind only (way.self-is, way.timed_out.ensures.times.same.0, known.if-not-syn_acked.is)))))
+      ];
+    } in
+  let t = known.requires.sound.2.0 in
+  let slows = prepared-slows now e d known.borrow-lost.new t known.requires.sound.2.1.is known.requires.sound.2.1.congestion is (paced-from now d known.borrow-lost.new _ known.lost-offset.ensures.paced) in
+  slows-as now e known.borrow-lost.new known.args.self.new known.segment-2.ensures.cuts.same.2 slows
+
+pub endpoint-impl-Endpoint-unusual-returns-clause-times {𝓁} : endpoint-impl-Endpoint-unusual-returns-clause-times-goal {𝓁}
+endpoint-impl-Endpoint-unusual-returns-clause-times known =
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let m = known.borrow-settle.new in
+  let d = known.match-due.self in
+  let settle = known.settle.ensures in
+  let due = known.due.ensures.value in
+  let is : Prepared now e d = record {
+      same = elim known.match-due.branch [
+        | inl way ↦ rw way.self-is (settle.same.0, settle.paces.0)
+        | inr (inl way) ↦ rw way.self-is (settle.same.0, settle.paces.0)
+        | inr (inr way) ↦ rw way.self-is (way.timed_out.ensures.times.same.0 ∙ settle.same.0, way.timed_out.ensures.untimed.1 ∙ settle.paces.0)
+      ];
+      either = elim known.match-due.branch [
+        | inl way ↦ rw way.self-is (inl (settle.same.2, settle.paces.1, grind only (settle.waits),
+            λ awaits late lives. grind only (awaits.waits, late, lives, settle.waits, settle.wait, due, way.in-NotYet.is)))
+        | inr (inl way) ↦ rw way.self-is (inl (settle.same.2, grind only (settle.paces, way.start.ensures.value), grind only (settle.waits, way.start.ensures.value),
+            λ awaits late lives. grind only (awaits.waits, late, lives, settle.waits, settle.wait, due, way.in-Override.is)))
+        | inr (inr way) ↦ rw way.self-is (inr (grind only (settle.waits, settle.wait, due, way.in-Resend.is, known.requires.config.timers, known.requires.sound.2.1.timer.timeout), way.timed_out.ensures.untimed.0,
+            rw (settle.same.2, settle.same.0) at (way.timed_out.ensures.collapses
+              (grind only (way.self-is, way.timed_out.ensures.times.same.0, known.if-not-syn_acked.is)))))
+      ];
+    } in
+  let what = known.in_ok-offset.field-0 in
+  let after = known.segment-2.ensures in
+  times-text now e d known.borrow-lost.new known.args.self.new what.0 what.1 what.2 known.segment-2.result is
+    (timed-from now d known.borrow-lost.new _ _ (rw known.in_ok-offset.is at known.lost-offset.ensures.timed)) after.paces.1
+    (after.paces.0 ∙ known.lost-offset.ensures.paced.same.1 ∙ is.same.1) after.cuts.same.0 after.cuts.text
+
+pub endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-times {𝓁} : endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-times-goal {𝓁}
+endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-times known =
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let m = known.borrow-settle.new in
+  let d = known.match-due.self in
+  let settle = known.settle.ensures in
+  let due = known.due.ensures.value in
+  let times = known.syn.ensures.times.1 in
+  let trip : d.trip ≡ e.trip = elim known.match-due.branch [
+      | inl way ↦ rw way.self-is settle.paces.0
+      | inr (inl way) ↦ rw way.self-is settle.paces.0
+      | inr (inr way) ↦ rw way.self-is (way.timed_out.ensures.untimed.1 ∙ settle.paces.0)
+    ] in
+  let either : SameTiming e.timer d.timer ⊎ ((d.timer.is_timing ≡ false) × (e.timer.at ≤ now)) = elim known.match-due.branch [
+      | inl way ↦ rw way.self-is (inl settle.paces.1)
+      | inr (inl way) ↦ rw way.self-is (inl (grind only (settle.paces, way.start.ensures.value)))
+      | inr (inr way) ↦ rw way.self-is (inr (way.timed_out.ensures.untimed.0, grind only (settle.waits, settle.wait, due, way.in-Resend.is, known.requires.config.timers, known.requires.sound.2.1.timer.timeout)))
+    ] in
+  times-syn now e d known.args.self.new known.syn.result (known.syn.ensures.times.0 ∙ trip) either times
 
 -- ---- With selective acknowledgments
 
@@ -1364,8 +1509,8 @@ endpoint-impl-Endpoint-progress-returns-clause-partial known = λ closed_ off ph
 
 pub endpoint-impl-Endpoint-progress-returns-clause-acknowledges {𝓁} : endpoint-impl-Endpoint-progress-returns-clause-acknowledges-goal {𝓁}
 endpoint-impl-Endpoint-progress-returns-clause-acknowledges known = λ closed_. elim known.if-not-was_opening.branch [
-    | inl way ↦ rw (known.end-self, way.self-resend-is, way.self-congestion-is)
-        (known.borrow-acknowledged.new.estimate.smoothed / 8, rw way.flight.ensures.numbers at way.acknowledged-resend.ensures.value)
+    | inl way ↦ rw (known.end-self, way.self-resend-is, way.self-congestion-is, way.self-trip-is)
+        (rw way.flight.ensures.numbers at way.acknowledged-resend.ensures.value)
     | inr way ↦ absurd (grind only (closed_, way.if-not-was_opening.is))
   ]
 
@@ -1483,6 +1628,7 @@ endpoint-impl-Endpoint-unusual-returns-clause-less known = λ s is.
 pub endpoint-impl-Endpoint-next-returns-clause-done {𝓁} : endpoint-impl-Endpoint-next-returns-clause-done-goal {𝓁}
 endpoint-impl-Endpoint-next-returns-clause-done known = λ is. record {
     refusal = grind; waits = grind; sent = grind; repeated = grind; news = grind; awaits = grind;
+    used = λ _ _. grind only (known.settled.ensures.value.is_used, known.settled.ensures.value.same, known.flight.ensures.numbers, known.end-self);
   }
 
 pub endpoint-impl-Endpoint-hears-selective-requires-clause-unnamed-1 {𝓁} : endpoint-impl-Endpoint-hears-selective-requires-clause-unnamed-1-goal {𝓁}
@@ -1527,3 +1673,115 @@ endpoint-impl-Endpoint-hears-selective-requires-clause-unnamed-1 known =
     ] in
   counts-sound c incoming outgoing b x z0 ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable count now settled
     known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range counts0
+
+-- ---- How `next` changes cwnd and takes the time of a segment
+
+pub endpoint-impl-Endpoint-next-settled-requires-clause-sound {𝓁} : endpoint-impl-Endpoint-next-settled-requires-clause-sound-goal {𝓁}
+endpoint-impl-Endpoint-next-settled-requires-clause-sound known =
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let incoming = known.args.incoming in
+  let outgoing = known.requires.sound.0 in
+  let t = known.requires.sound.1.0 in
+  let was = known.requires.sound.1.1 in
+  rw known.settle.ensures.same.2 (elim known.if-is_usual.branch [
+    | inl way ↦ rw way.self-is (way.fresh.ensures.picks incoming outgoing t was).1.sound.congestion
+    | inr way ↦ rw way.self-is (way.unusual.ensures.next incoming outgoing t was).1.sound.congestion
+  ])
+
+pub endpoint-impl-Endpoint-next-returns-then-matches-clause-paces {𝓁} : endpoint-impl-Endpoint-next-returns-then-matches-clause-paces-goal {𝓁}
+endpoint-impl-Endpoint-next-returns-then-matches-clause-paces known =
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let t = known.requires.sound.1.0 in
+  let was = known.requires.sound.1.1 in
+  let b = known.if-is_usual.self in
+  let m = known.borrow-settle.new in
+  let settle = known.settle.ensures in
+  let slows : Slows now e b = elim known.if-is_usual.branch [
+      | inl way ↦ rw way.self-is (prepared-slows now e e way.borrow-fresh.new t was.is was.congestion
+          (prepared-usual now e (known.is_usual.ensures.calm way.if-is_usual.is).2) way.fresh.ensures.paced)
+      | inr way ↦ rw way.self-is way.unusual.ensures.slows
+    ] in
+  let notes : Notes b.congestion now (flight_of b.connection) known.borrow-settled.new =
+    rw (settle.same.2, known.flight.ensures.numbers, settle.same.0) at known.settled.ensures.value in
+  rw known.end-self (noted-paces now e b _ slows notes (settle.same.0))
+
+pub endpoint-impl-Endpoint-next-returns-clause-paces {𝓁} : endpoint-impl-Endpoint-next-returns-clause-paces-goal {𝓁}
+endpoint-impl-Endpoint-next-returns-clause-paces known =
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let t = known.requires.sound.1.0 in
+  let was = known.requires.sound.1.1 in
+  let b = known.if-is_usual.self in
+  let m = known.borrow-settle.new in
+  let settle = known.settle.ensures in
+  let slows : Slows now e b = elim known.if-is_usual.branch [
+      | inl way ↦ rw way.self-is (prepared-slows now e e way.borrow-fresh.new t was.is was.congestion
+          (prepared-usual now e (known.is_usual.ensures.calm way.if-is_usual.is).2) way.fresh.ensures.paced)
+      | inr way ↦ rw way.self-is way.unusual.ensures.slows
+    ] in
+  let notes : Notes b.congestion now (flight_of b.connection) known.borrow-settled.new =
+    rw (settle.same.2, known.flight.ensures.numbers, settle.same.0) at known.settled.ensures.value in
+  rw known.end-self (noted-paces now e b _ slows notes (settle.same.0))
+
+pub endpoint-impl-Endpoint-next-returns-then-has_news-clause-paces {𝓁} : endpoint-impl-Endpoint-next-returns-then-has_news-clause-paces-goal {𝓁}
+endpoint-impl-Endpoint-next-returns-then-has_news-clause-paces known =
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let t = known.requires.sound.1.0 in
+  let was = known.requires.sound.1.1 in
+  let b = known.if-is_usual.self in
+  let m = known.borrow-settle.new in
+  let settle = known.settle.ensures in
+  let slows : Slows now e b = elim known.if-is_usual.branch [
+      | inl way ↦ rw way.self-is (prepared-slows now e e way.borrow-fresh.new t was.is was.congestion
+          (prepared-usual now e (known.is_usual.ensures.calm way.if-is_usual.is).2) way.fresh.ensures.paced)
+      | inr way ↦ rw way.self-is way.unusual.ensures.slows
+    ] in
+  let notes : Notes b.congestion now (flight_of b.connection) known.borrow-settled.new =
+    rw (settle.same.2, known.flight.ensures.numbers, settle.same.0) at known.settled.ensures.value in
+  noted-paces now e b known.args.self.new slows (rw (sym known.segment-then-has_news.ensures.cuts.same.2) at notes) (known.segment-then-has_news.ensures.cuts.same.0 ∙ settle.same.0)
+
+pub endpoint-impl-Endpoint-next-returns-then-has_news-clause-times {𝓁} : endpoint-impl-Endpoint-next-returns-then-has_news-clause-times-goal {𝓁}
+endpoint-impl-Endpoint-next-returns-then-has_news-clause-times known =
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let b = known.if-is_usual.self in
+  let settle = known.settle.ensures in
+  let times : Times now e b none = elim known.if-is_usual.branch [
+      | inl way ↦ rw way.self-is (times-none now e way.borrow-fresh.new (way.fresh.ensures.timed.none way.in-None.is) way.fresh.ensures.paced.same.1)
+      | inr way ↦ rw way.self-is (rw way.in-None-unusual.is at way.unusual.ensures.times)
+    ] in
+  let after = known.segment-then-has_news.ensures in
+  times-then now e b known.args.self.new _ times
+    (after.paces.1.0 ∙ settle.paces.1.0, after.paces.1.1 ∙ settle.paces.1.1, after.paces.1.2 ∙ settle.paces.1.2)
+    (after.paces.0 ∙ settle.paces.0) (after.cuts.same.0 ∙ settle.same.0)
+    (λ s sends. rw (sym (ap (λ s. s.count) (some-injective sends)), sym (ap (λ s. s.fin) (some-injective sends))) (rw (after.cuts.text.1, after.cuts.text.2) refl))
+
+pub endpoint-impl-Endpoint-next-returns-then-matches-clause-times {𝓁} : endpoint-impl-Endpoint-next-returns-then-matches-clause-times-goal {𝓁}
+endpoint-impl-Endpoint-next-returns-then-matches-clause-times known =
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let b = known.if-is_usual.self in
+  let settle = known.settle.ensures in
+  let times : Times now e b none = elim known.if-is_usual.branch [
+      | inl way ↦ rw way.self-is (times-none now e way.borrow-fresh.new (way.fresh.ensures.timed.none way.in-None.is) way.fresh.ensures.paced.same.1)
+      | inr way ↦ rw way.self-is (rw way.in-None-unusual.is at way.unusual.ensures.times)
+    ] in
+  rw known.end-self (times-then now e b _ none times (grind only (settle.paces, known.ack_sent.ensures.value)) settle.paces.0 settle.same.0 (λ s sends. absurd (grind_qf only (sends))))
+
+pub endpoint-impl-Endpoint-next-returns-clause-times {𝓁} : endpoint-impl-Endpoint-next-returns-clause-times-goal {𝓁}
+endpoint-impl-Endpoint-next-returns-clause-times known =
+  let e = known.args.self.old in
+  let now = known.args.now in
+  let b = known.if-is_usual.self in
+  let settle = known.settle.ensures in
+  let times : Times now e b none = elim known.if-is_usual.branch [
+      | inl way ↦ rw way.self-is (times-none now e way.borrow-fresh.new (way.fresh.ensures.timed.none way.in-None.is) way.fresh.ensures.paced.same.1)
+      | inr way ↦ rw way.self-is (rw way.in-None-unusual.is at way.unusual.ensures.times)
+    ] in
+  rw known.end-self (times-then now e b _ none times settle.paces.1 settle.paces.0 settle.same.0 (λ s sends. absurd (grind_qf only (sends))))
