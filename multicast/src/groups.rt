@@ -24,6 +24,7 @@ ghost { from native.List use take };
 ghost { use Rattle.multicast.specs.Groups as spec };
 ghost { use Rattle.multicast.specs.Interface as interface_spec };
 ghost { use Rattle.multicast.specs.Querier as querier_spec };
+ghost { use Rattle.multicast.specs.Round as round_spec };
 ghost { use Rattle.multicast.specs.Sockets as sockets_spec };
 ghost { use Rattle.multicast.specs.Station as station_spec };
 ghost { use Rattle.udp.specs.Queue as queue_spec };
@@ -332,6 +333,7 @@ impl Groups {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         if self.had_report && !self.outgoing.is_empty() {
             self.had_report = false;
@@ -367,6 +369,7 @@ impl Groups {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.TransmitsReport self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         self.stir(false, now, random);
         self.stir(true, now, random);
@@ -387,6 +390,7 @@ impl Groups {
         requires room { self.old.mtu ≡ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.ReportsIn 3 only self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         if let Some(len) = self.report(only, now, random, out) {
             return Some(len);
@@ -430,6 +434,7 @@ impl Groups {
         requires room { self.old.mtu ≡ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Reports only self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         let Next { is_v6: six, slot } = self.cursor(only);
         let querier = if six { self.six } else { self.four };
@@ -455,6 +460,7 @@ impl Groups {
         requires room { self.old.mtu ≡ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.ReportsOld only self.old self.new oldest now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         let Next { is_v6: six, slot } = self.cursor(only);
         let Some((i, is_leave)) = self.interface.old_next(six, only, oldest, now, random, slot) else {

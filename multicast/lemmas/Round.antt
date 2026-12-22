@@ -5,11 +5,11 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use is_nil
 from Rattle.multicast.specs.Address use is_v6
 from Rattle.multicast.specs.Group use IsIdle, SameSetup, never
 from Rattle.multicast.specs.Group use Sound as Group-is-sound
-from Rattle.multicast.specs.Interface use IsFine, Others, Sound, at, no_group, width
+from Rattle.multicast.specs.Interface use IsFine, Others, Sound, at, at_list, no_group, width
 from Rattle.multicast.specs.Lemmas.Interface use Changed, Unmoved, kept-by, now-at, others
-from Rattle.multicast.specs.Report use Asked, IsChangeDue, IsDue, Record, SameMembers, Says, Settles, encode
+from Rattle.multicast.specs.Report use Asked, Drawn, IsChangeDue, IsDue, Record, SameMembers, Says, Settles, encode
 from Rattle.multicast.specs.Round use
-    AskedAll, AskedBy, IsTheirs, OldAt, OldNone, OldOne, Outside, Packed, Packs, PacksAt, Passed, StopsAt, Tells_old, WritesAt, encode_all, need
+    AllDrawn, AskedAll, AskedBy, IsTheirs, OldAt, OldNone, OldOne, Outside, Packed, Packs, PacksAt, Passed, StopsAt, Tells_old, WritesAt, encode_all, mix, need
 from Rattle.multicast.specs.Round.Packs use leave_out, start_with, take_in
 from Rattle.multicast.types use group-Group as Group, interface-Interface as Interface
 from Rattle.multicast.types.round-Step use Nothing
@@ -301,3 +301,35 @@ old-none n old new six only oldest now from all o = record
   ; outside = λ j way. elim way [
       | inl lt ↦ o.outside j (inl lt)
       | inr past ↦ get_or-eq_default new.groups no_group (omega (o.count, past)) ∙ sym (get_or-eq_default old.groups no_group past) ] }
+
+-- ---- The random times
+
+pub drawn-same : (old new : Interface) (now random : ℕ) → ((i : ℕ) → at new i ≡ at old i) → AllDrawn old new now random
+drawn-same old new now random same = λ i. inl (ap (λ g. g.change_at) (same i))
+
+pub drawn-groups : (old new : Interface) (now random : ℕ) → new.groups ≡ old.groups → AllDrawn old new now random
+drawn-groups old new now random same = drawn-same old new now random (λ i. ap (λ l. at_list l i) same)
+
+drawn-two : (a b c : Group) (now random : ℕ) → Drawn a b now random → Drawn b c now random → Drawn a c now random
+drawn-two a b c now random x (inr y) = inr y
+drawn-two a b c now random (inl x) (inl y) = inl (y ∙ x)
+drawn-two a b c now random (inr (inl x)) (inl y) = inr (inl (y ∙ x))
+drawn-two a b c now random (inr (inr x)) (inl y) = inr (inr (y ∙ x))
+
+pub drawn-then : (old mid new : Interface) (now random : ℕ) → AllDrawn old mid now random → AllDrawn mid new now random → AllDrawn old new now random
+drawn-then old mid new now random a b = λ i. drawn-two (at old i) (at mid i) (at new i) now (mix random i) (a i) (b i)
+
+pub drawn-one : (old new : Interface) (now random i : ℕ) → Others old new i → Drawn (at old i) (at new i) now (mix random i) → AllDrawn old new now random
+drawn-one old new now random i others d = λ j. elim (same_or_not j i) [
+    | inl is ↦ rw is d
+    | inr ne ↦ inl (ap (λ g. g.change_at) (others.same j ne)) ]
+
+pub drawn-asked : (n : ℕ) (old new : Interface) (six : Bool) (now spread random : ℕ) → length old.groups ≤ n → AskedAll n old new six now spread → AllDrawn old new now random
+drawn-asked n old new six now spread random all a = λ i. inl (elim (inside_or_not i n) [
+    | inr past ↦ ap (λ g. g.change_at) (a.behind i past)
+    | inl lt ↦ elim (same-bool (is_v6 (at old i).address) six) [
+        | inl is ↦ (a.theirs i lt is).asked.reports.change.2
+        | inr ne ↦ ap (λ g. g.change_at) (a.others i ne) ] ])
+  where
+    same-bool : (a b : Bool) → (a ≡ b) ⊎ (a ≢ b)
+    same-bool a b = grind

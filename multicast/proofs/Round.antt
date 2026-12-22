@@ -5,6 +5,9 @@ mod Round ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.multicast.crate.needs use
+    round-impl-Interface-old_next-returns-in-Leave-clause-drawn-goal,
+    round-impl-Interface-old_next-returns-in-Report-clause-drawn-goal,
+    round-impl-Interface-pack-returns-in-Full-clause-drawn-goal,
     round-impl-Interface-is_theirs-returns-goal,
     round-impl-Interface-ask-ask-requires-goal,
     round-impl-Interface-ask-returns-clause-done-goal,
@@ -41,7 +44,7 @@ from Rattle.multicast.specs.Group use Sound as Group-is-sound
 from Rattle.multicast.specs.Interface use Sound, at
 from Rattle.multicast.specs.Lemmas.Interface use Changed, at-is, now-at, others
 from Rattle.multicast.specs.Lemmas.Round use
-    Packing, asked-more, asked-other, asked-sound, next-change, next-wake, old-more, old-none, old-one, pack-done, pack-more, pack-same, pack-start, settled-sound
+    Packing, asked-more, asked-other, asked-sound, drawn-one, drawn-same, drawn-then, next-change, next-wake, old-more, old-none, old-one, pack-done, pack-more, pack-same, pack-start, settled-sound
 from Rattle.multicast.specs.Report use Asked, Drawn, IsChangeDue, IsDue, Settles
 from Rattle.multicast.specs.Round use AskedAll, Due, IsTheirs, OldAt, PacksAt, Tells_old
 from RattleGenerated.Prelude use inl, inr, ◌≢◌
@@ -193,11 +196,11 @@ round-impl-Interface-ask-returns-clause-done known =
 pub round-impl-Interface-pack-loop-i-init {𝓁} : round-impl-Interface-pack-loop-i-init-goal {𝓁}
 round-impl-Interface-pack-loop-i-init known =
   (omega, pack-start known.args.self.old known.args.six known.args.only known.args.now known.args.start known.args.from known.args.out.old known.requires.sound
-    (omega known.requires.room.0))
+    (omega known.requires.room.0), λ i. inl refl)
 
 pub round-impl-Interface-pack-loop-i-preserved {𝓁} : round-impl-Interface-pack-loop-i-preserved-goal {𝓁}
 round-impl-Interface-pack-loop-i-preserved known =
-  let (from, p) = known.loop-i.invariant in
+  let (from, p, drawn) = known.loop-i.invariant in
   let old = known.args.self.old in
   let mid = known.loop-i.self in
   let new = known.borrow-pack_at-2.new in
@@ -216,12 +219,16 @@ round-impl-Interface-pack-loop-i-preserved known =
         rw (way.end-is, way.count-is, way.count.is)
           (pack-more i old mid new known.args.six known.args.only known.args.now a b c known.args.start known.args.from known.loop-i.count known.loop-i.end way.in-Told.field-0
             from p known.loop-i.out-keeps_length known.borrow-pack_at.length known.pack_at.ensures.sound done)
-  ])
+  ], drawn-then old mid new known.args.now known.args.random drawn (elim known.match-pack_at.branch [
+    | inl way ↦ (let done = subst (PacksAt mid new i known.args.six known.args.only known.args.now b c known.loop-i.end) way.in-Nothing.is known.pack_at.ensures.done in
+        drawn-same mid new known.args.now known.args.random (λ k. ap (λ n. at n k) done.0))
+    | inr way ↦ (let done = subst (PacksAt mid new i known.args.six known.args.only known.args.now b c known.loop-i.end) way.in-Told.is known.pack_at.ensures.done in
+        drawn-one mid new known.args.now known.args.random i done.others (subst (Drawn (at mid i) (at new i) known.args.now) known.mix.ensures.value known.pack_at.ensures.drawn)) ]))
 
 -- There is no room for the next one.
 pub round-impl-Interface-pack-returns-in-Full-clause-done {𝓁} : round-impl-Interface-pack-returns-in-Full-clause-done-goal {𝓁}
 round-impl-Interface-pack-returns-in-Full-clause-done known =
-  let (_, p) = known.loop-i.invariant in
+  let (_, p, _) = known.loop-i.invariant in
   let old = known.args.self.old in
   let mid = known.loop-i.self in
   let new = known.borrow-pack_at-2.new in
@@ -237,7 +244,7 @@ round-impl-Interface-pack-returns-in-Full-clause-done known =
 
 pub round-impl-Interface-pack-returns-clause-done {𝓁} : round-impl-Interface-pack-returns-clause-done-goal {𝓁}
 round-impl-Interface-pack-returns-clause-done known =
-  let (_, p) = known.loop-i.invariant in
+  let (_, p, _) = known.loop-i.invariant in
   let old = known.args.self.old in
   let all : length old.groups ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value, p.groups) in
   rw (known.end-self, known.end-out)
@@ -330,11 +337,11 @@ round-impl-Interface-is_theirs-returns known =
   ])
 
 pub round-impl-Interface-old_next-loop-i-init {𝓁} : round-impl-Interface-old_next-loop-i-init-goal {𝓁}
-round-impl-Interface-old_next-loop-i-init known = (omega, known.requires.sound, record { count = refl; before = λ j low lt. absurd (omega (low, lt)); outside = λ j _. refl })
+round-impl-Interface-old_next-loop-i-init known = (omega, known.requires.sound, record { count = refl; before = λ j low lt. absurd (omega (low, lt)); outside = λ j _. refl }, λ i. inl refl)
 
 pub round-impl-Interface-old_next-loop-i-preserved {𝓁} : round-impl-Interface-old_next-loop-i-preserved-goal {𝓁}
 round-impl-Interface-old_next-loop-i-preserved known =
-  let (from, _, o) = known.loop-i.invariant in
+  let (from, _, o, drawn) = known.loop-i.invariant in
   let mid = known.loop-i.self in
   let new = known.borrow-old_at.new in
   let i = known.loop-i.i in
@@ -345,11 +352,13 @@ round-impl-Interface-old_next-loop-i-preserved known =
   rw known.i.is (omega from, known.old_at.ensures.sound, old-more i known.args.self.old mid new six only oldest now known.args.from from o known.old_at.ensures.others
     (elim known.in_default.is [
       | inl is ↦ inl (subst (OldAt (at mid i) (at new i) six only oldest now) is.is known.old_at.ensures.done)
-      | inr is ↦ inr (subst (OldAt (at mid i) (at new i) six only oldest now) is.is known.old_at.ensures.done) ]))
+      | inr is ↦ inr (subst (OldAt (at mid i) (at new i) six only oldest now) is.is known.old_at.ensures.done) ])
+    , drawn-then known.args.self.old mid new now known.args.random drawn
+        (drawn-one mid new now known.args.random i known.old_at.ensures.others (subst (Drawn (at mid i) (at new i) now) known.mix.ensures.value known.old_at.ensures.drawn)))
 
 pub round-impl-Interface-old_next-returns-in-Leave-clause-done {𝓁} : round-impl-Interface-old_next-returns-in-Leave-clause-done-goal {𝓁}
 round-impl-Interface-old_next-returns-in-Leave-clause-done known =
-  let (from, _, o) = known.loop-i.invariant in
+  let (from, _, o, _) = known.loop-i.invariant in
   let mid = known.loop-i.self in
   let new = known.borrow-old_at.new in
   let i = known.loop-i.i in
@@ -359,7 +368,7 @@ round-impl-Interface-old_next-returns-in-Leave-clause-done known =
 
 pub round-impl-Interface-old_next-returns-in-Report-clause-done {𝓁} : round-impl-Interface-old_next-returns-in-Report-clause-done-goal {𝓁}
 round-impl-Interface-old_next-returns-in-Report-clause-done known =
-  let (from, _, o) = known.loop-i.invariant in
+  let (from, _, o, _) = known.loop-i.invariant in
   let mid = known.loop-i.self in
   let new = known.borrow-old_at.new in
   let i = known.loop-i.i in
@@ -369,6 +378,31 @@ round-impl-Interface-old_next-returns-in-Report-clause-done known =
 
 pub round-impl-Interface-old_next-returns-clause-done {𝓁} : round-impl-Interface-old_next-returns-clause-done-goal {𝓁}
 round-impl-Interface-old_next-returns-clause-done known =
-  let (_, _, o) = known.loop-i.invariant in
+  let (_, _, o, _) = known.loop-i.invariant in
   let all : length known.args.self.old.groups ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value, o.count) in
   rw known.end-self (old-none known.loop-i.i known.args.self.old known.loop-i.self known.args.six known.args.only known.args.oldest known.args.now known.args.from all o)
+
+pub round-impl-Interface-old_next-returns-in-Leave-clause-drawn {𝓁} : round-impl-Interface-old_next-returns-in-Leave-clause-drawn-goal {𝓁}
+round-impl-Interface-old_next-returns-in-Leave-clause-drawn known =
+  let (_, _, _, drawn) = known.loop-i.invariant in
+  let mid = known.loop-i.self in
+  let new = known.borrow-old_at.new in
+  let i = known.loop-i.i in
+  rw known.end-self (drawn-then known.args.self.old mid new known.args.now known.args.random drawn
+    (drawn-one mid new known.args.now known.args.random i known.old_at.ensures.others (subst (Drawn (at mid i) (at new i) known.args.now) known.mix.ensures.value known.old_at.ensures.drawn)))
+
+pub round-impl-Interface-old_next-returns-in-Report-clause-drawn {𝓁} : round-impl-Interface-old_next-returns-in-Report-clause-drawn-goal {𝓁}
+round-impl-Interface-old_next-returns-in-Report-clause-drawn known =
+  let (_, _, _, drawn) = known.loop-i.invariant in
+  let mid = known.loop-i.self in
+  let new = known.borrow-old_at.new in
+  let i = known.loop-i.i in
+  rw known.end-self (drawn-then known.args.self.old mid new known.args.now known.args.random drawn
+    (drawn-one mid new known.args.now known.args.random i known.old_at.ensures.others (subst (Drawn (at mid i) (at new i) known.args.now) known.mix.ensures.value known.old_at.ensures.drawn)))
+
+pub round-impl-Interface-pack-returns-in-Full-clause-drawn {𝓁} : round-impl-Interface-pack-returns-in-Full-clause-drawn-goal {𝓁}
+round-impl-Interface-pack-returns-in-Full-clause-drawn known =
+  let (_, _, drawn) = known.loop-i.invariant in
+  let done = subst (PacksAt known.loop-i.self known.borrow-pack_at-2.new known.loop-i.i known.args.six known.args.only known.args.now known.loop-i.out known.borrow-pack_at.new known.loop-i.end)
+      known.in-Full.is known.pack_at.ensures.done in
+  rw (known.end-self, done.0) drawn

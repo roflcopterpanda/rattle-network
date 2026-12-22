@@ -5,6 +5,8 @@ mod Groups ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌%◌
 from Rattle.multicast.crate.needs use
+    groups-impl-Groups-transmit_report-returns-clause-drawn-goal,
+    groups-impl-Groups-transmit_report-returns-in-Some-clause-drawn-goal,
     groups-impl-Groups-report-returns-clause-done-goal,
     groups-impl-Groups-report_old-returns-clause-done-goal,
     groups-impl-Groups-transmit_report-returns-in-Some-clause-done-goal,
@@ -47,10 +49,11 @@ from Rattle.multicast.specs.Groups.ReportsAll use a_change, no_change
 from Rattle.multicast.specs.Groups.Sent use nothing_due, nothing_told, report
 from Rattle.multicast.specs.Interface use Finds, Is, at
 from Rattle.multicast.specs.Lemmas.Groups use
-    behind-front, body-between, counted-sound, due-now, first-rest, fit-more, front-small, head-small, all-out, any-out, set-cursor, mtu-same, not-due, nothing-behind, one-sound, outgoing-same, outgoing-sound,
+    behind-front, body-between, counted-sound, due-now, first-rest, fit-more, front-small, head-small, all-out, any-out, drawn-stirs, set-cursor, mtu-same, not-due, nothing-behind, one-sound, outgoing-same, outgoing-sound,
     packed-inside, self-sockets, set-one, set-same-socket, socket-is
 from Rattle.multicast.specs.Lemmas.Interface use at-is, one-slot
 from Rattle.multicast.specs.Lemmas.Owed use own-kept
+from Rattle.multicast.specs.Lemmas.Round use drawn-then
 from Rattle.multicast.specs.Look use Looks, source
 from Rattle.multicast.specs.Message use front, packet
 from Rattle.multicast.specs.Querier use Hears, is_old
@@ -698,3 +701,32 @@ groups-impl-Groups-tune-returns-clause-done known =
   let is : new ≡ with_sockets old (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (with_sockets old) all in
   (known.if-hop_limit-eq0.is, self-sockets old new (set old.sockets i known.borrow-it.new) is
   , record { is = ap (λ g. g.sockets) is ∙ ap (set old.sockets i) (rw here known.end-it) })
+
+pub groups-impl-Groups-transmit_report-returns-in-Some-clause-drawn {𝓁} : groups-impl-Groups-transmit_report-returns-in-Some-clause-drawn-goal {𝓁}
+groups-impl-Groups-transmit_report-returns-in-Some-clause-drawn known =
+  let old = known.args.self.old in
+  let one = known.borrow-stir.new in
+  let two = known.borrow-stir-2.new in
+  let new = known.args.self.new in
+  let now = known.args.now in
+  drawn-then old.interface two.interface new.interface now known.args.random
+    (drawn-then old.interface one.interface two.interface now known.args.random (drawn-stirs old one false now known.args.random known.stir.ensures.done)
+      (drawn-stirs one two true now known.args.random known.stir-2.ensures.done))
+    (rw known.end-self known.reports.ensures.drawn)
+
+pub groups-impl-Groups-transmit_report-returns-clause-drawn {𝓁} : groups-impl-Groups-transmit_report-returns-clause-drawn-goal {𝓁}
+groups-impl-Groups-transmit_report-returns-clause-drawn known =
+  let old = known.args.self.old in
+  let one = known.borrow-stir.new in
+  let two = known.borrow-stir-2.new in
+  let from = known.if-now-change_wake.self in
+  let new = known.args.self.new in
+  let now = known.args.now in
+  drawn-then old.interface two.interface new.interface now known.args.random
+    (drawn-then old.interface one.interface two.interface now known.args.random (drawn-stirs old one false now known.args.random known.stir.ensures.done)
+      (drawn-stirs one two true now known.args.random known.stir-2.ensures.done))
+    (drawn-then two.interface from.interface new.interface now known.args.random
+      (elim known.if-now-change_wake.branch [
+        | inl way ↦ rw way.self-is way.reports.ensures.drawn
+        | inr way ↦ rw way.self-is (λ i. inl refl) ])
+      known.reports-2.ensures.drawn)
