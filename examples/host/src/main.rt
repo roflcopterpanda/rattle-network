@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: MIT
+
+//! A host on a TAP device, with some servers, or as a client. README.md says how to run it.
+//!
+//! The first arguments are the descriptor of the open device (`tools/tap.py` adds it), our addresses, each with the
+//! length of its prefix, and a gateway for each version, or `-`. Then comes what to do.
+
+#![targets("x86_64-linux")]
+
+use link::host::Heard;
+use link::setup::{Sizes as LinkSizes, station};
+use link::station::{Got, Station};
+use net::key::Seed;
+use net::routes::Routes;
+use net::setup::{Sizes, interface};
+use std::hint::black_box;
+use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use tap::{Tap, random};
+use tcp::endpoint::Config;
+use tcp::state::State;
+use tcp::timer::Settings;
+use wire::pseudo::Address;
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Station as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+
+const MTU: usize = 1500;
+const CONNECTIONS: usize = 64;
+const BUFFER: usize = 1 << 20;
+const PIECE: usize = 65536;
+const ECHO: u16 = 7;
+const DISCARD: u16 = 9;
+const SOURCE: u16 = 19;
+const HTTP: u16 = 80;
+const USAGE: &str = "usage: host DEVICE ADDRESS/PREFIX[,…] GATEWAY4|- GATEWAY6|- (serve | get ADDRESS PORT PATH |
+    send ADDRESS PORT BYTES | ping ADDRESS BYTES COUNT | udp ADDRESS PORT TEXT)";
+
+/// What the application does with a connection.
+#[derive(Drop)]
+struct Task {
+    /// The bytes that wait to be written, from `at` on.
+    pending: Vec<u8>,
+    at: usize,
+    /// The request so far, for HTTP.
+    head: Vec<u8>,
+    /// Whether the request has been answered.
+    is_answered: bool,
+    /// How much of a body is still to be made, and how much has been.
+    left: u64,
+    made: u64,
+    /// How much has come.
+    got: u64,
+    is_closed: bool,
+}
+
+impl Task {
+    fn new() -> Task {
+        Task { pending: Vec::new(), at: 0, head: Vec::new(), is_answered: false, left: 0, made: 0, got: 0, is_closed: false }
+    }
+}
+
+// ---- The station, whatever index is given
+
+fn write(it: &mut Station, i: usize, text: &[u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.host.ip.streams.connections.get(i) && connection.is_used { it.host.ip.streams.write(i, text) } else { 0 }
+}
+
+fn read(it: &mut Station, i: usize, out: &mut [u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.host.ip.streams.connections.get(i) && connection.is_used { it.host.ip.streams.read(i, out) } else { 0 }
+}
+
+fn close(it: &mut Station, i: usize)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.host.ip.streams.connections.get(i) && connection.is_used {
+        it.host.ip.streams.close(i);
+    }
+}
+
+fn release(it: &mut Station, i: usize) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.host.ip.streams.connections.get(i) && connection.is_used { it.host.ip.streams.release(i) } else { false }
+}
+
+/// The state and our port, if the connection is used.
+fn look(it: &Station, i: usize) -> Option<(State, u16)> {
+    match it.host.ip.streams.connections.get(i) {
+        Some(connection) if connection.is_used => Some((connection.end.connection.state, connection.port)),
+        _ => None,
+    }
+}
+
+/// Whether the peer sends nothing more.
+fn has_ended(state: &State) -> bool {
+    match state {
+        State::CloseWait | State::Closing | State::LastAck | State::TimeWait | State::Closed => true,
+        _ => false,
+    }
+}
+
+// ---- Servers
+
+/// The numbers from 0 to 250 over and over, which bodies and what `SOURCE` sends are made of.
+fn pattern() -> Vec<u8> {
+    let mut all = Vec::with_capacity(PIECE);
+    let mut next: u8 = 0;
+    for _ in 0..PIECE {
+        all.push(next);
+        next = if next >= 250 { 0 } else { next + 1 };
+    }
+    all
+}
+
+/// Writes what waits, and then what is left of the body. It says whether all of it was taken.
+fn flush(it: &mut Station, i: usize, task: &mut Task, pattern: &[u8]) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(rest) = task.pending.get(task.at..) {
+        task.at = task.at.saturating_add(write(it, i, rest));
+    }
+    if task.at < task.pending.len() {
+        return false;
+    }
+    let from = (task.made % 251) as usize;
+    if task.left != 0 && from < pattern.len() {
+        let count = task.left.min((pattern.len() - from) as u64) as usize;
+        if let Some(piece) = pattern.get(from..from.saturating_add(count)) {
+            let count = write(it, i, piece) as u64;
+            task.made = task.made.wrapping_add(count);
+            task.left = task.left.saturating_sub(count);
+            return count != 0 && task.left == 0;
+        }
+    }
+    task.left == 0
+}
+
+/// `GET /N` gets N bytes, and any other path a greeting.
+#[unconfined]
+fn answer(task: &mut Task) {
+    let text = String::from_utf8_lossy(&task.head).into_owned();
+    let path = text.split(' ').nth(1).unwrap_or("/");
+    task.is_answered = true;
+    task.pending.clear();
+    task.at = 0;
+    let head = if !text.starts_with("GET ") {
+        String::from("HTTP/1.0 400 Bad Request\r\nConnection: close\r\n\r\n")
+    } else if let Ok(count) = path.trim_start_matches('/').parse::<u64>() {
+        task.left = count;
+        format!("HTTP/1.0 200 OK\r\nContent-Length: {count}\r\nConnection: close\r\n\r\n")
+    } else {
+        String::from("HTTP/1.0 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nHello\n")
+    };
+    task.pending.extend_from_slice(head.as_bytes());
+}
+
+#[unconfined]
+fn serve(it: &mut Station, i: usize, task: &mut Task, buffer: &mut [u8], pattern: &[u8])
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let Some((state, port)) = look(it, i) else {
+        return;
+    };
+    if release(it, i) {
+        *task = Task::new();
+        return;
+    }
+    if let State::Closed = state {
+        return;
+    }
+    for _ in 0..16 {
+        if port == SOURCE && !task.is_closed {
+            task.left = u64::MAX;
+        }
+        let before = task.made;
+        if !flush(it, i, task, pattern) {
+            if task.made == before {
+                return;
+            }
+            continue;
+        }
+        let count = read(it, i, buffer);
+        task.got = task.got.wrapping_add(count as u64);
+        if count == 0 {
+            if (task.is_answered || has_ended(&state)) && !task.is_closed {
+                task.is_closed = true;
+                close(it, i);
+            }
+            return;
+        }
+        let Some(text) = buffer.get(..count) else {
+            return;
+        };
+        if port == ECHO {
+            task.pending.clear();
+            task.at = 0;
+            task.pending.extend_from_slice(text);
+        } else if port == HTTP && !task.is_answered && task.head.len() < 8192 {
+            task.head.extend_from_slice(text);
+            if task.head.windows(4).any(|end| end == b"\r\n\r\n") {
+                answer(task);
+            }
+        }
+    }
+}
+
+/// Sends a datagram for `ECHO` back, if there is one.
+fn echo(it: &mut Station) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if it.host.ip.datagrams.sockets.is_empty() {
+        return false;
+    }
+    let Some((path, text)) = it.host.ip.datagrams.receive(0) else {
+        return false;
+    };
+    let (to, port, text) = (link::host::source(&path.addresses), path.source_port, text.to_vec());
+    black_box(it.host.ip.send(0, &to, port, &text).is_ok());
+    true
+}
+
+fn listen(it: &mut Station, i: usize, port: u16) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    i < it.host.ip.streams.listeners.len() && it.host.ip.streams.listen(i, None, port).is_ok()
+}
+
+/// Lets a socket have what comes to a port.
+fn bind(it: &mut Station, i: usize, port: u16) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    i < it.host.ip.datagrams.sockets.len() && it.host.ip.datagrams.bind(i, None, port).is_ok()
+}
+
+fn take(it: &mut Station, i: usize) -> Option<Vec<u8>>
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if i >= it.host.ip.datagrams.sockets.len() {
+        return None;
+    }
+    match it.host.ip.datagrams.receive(i) {
+        Some((_, text)) => Some(text.to_vec()),
+        None => None,
+    }
+}
+
+// ---- Setup
+
+fn config(mss: u16) -> Config
+    requires { (13 ≤ mss) × (mss ≤ 65495) }
+    ensures { endpoint_spec.IsConfig result × (result.mss ≡ mss) }
+{
+    let timers = Settings { min_timeout: 200_000, ack_delay: 40_000, time_wait: 1_000_000, user_timeout: Some(60_000_000), keep_alive: None };
+    Config { timers, mss, usual_mss: 536, timestamps: true, is_congestion_on: true, nagle: true }
+}
+
+#[unconfined]
+fn address(text: &str) -> Option<Address> {
+    if let Ok(it) = text.parse::<Ipv4Addr>() {
+        return Some(Address::V4(u32::from_be_bytes(it.octets())));
+    }
+    match text.parse::<Ipv6Addr>() {
+        Ok(it) => Some(Address::V6(it.octets())),
+        Err(_) => None,
+    }
+}
+
+#[unconfined]
+fn seed() -> Seed {
+    Seed { words: [random(), random(), random(), random(), random(), random()], last: ((random() as u128) << 64) | random() as u128 }
+}
+
+/// Our addresses and gateways, or nothing if one of them can't be read.
+#[unconfined]
+fn routes(own: &str, gateways: [&str; 2]) -> Option<Routes>
+    ensures { (r : _) → result ≡ Some r → routes_spec.Sound r }
+{
+    let mut routes = Routes::new(4, 4);
+    for text in own.split(',') {
+        let (ip, len) = text.split_once('/')?;
+        let ip = address(ip)?;
+        let len = len.parse::<u8>().ok()?;
+        let most = match ip { Address::V4(_) => 32, Address::V6(_) => 128 };
+        if len > most || !routes.add_own(&ip, len) {
+            return None;
+        }
+    }
+    for text in gateways {
+        if text != "-" {
+            let gateway = address(text)?;
+            let all = match gateway { Address::V4(_) => Address::V4(0), Address::V6(_) => Address::V6([0; 16]) };
+            if !routes.add_route(&all, 0, &gateway) {
+                return None;
+            }
+        }
+    }
+    Some(routes)
+}
+
+fn start(routes: Routes, mac: [u8; 6], seeds: [Seed; 3]) -> Station
+    requires { routes_spec.Sound routes }
+    ensures { spec.Sound result }
+{
+    let sizes = Sizes {
+        sockets: 2, datagrams: 256, datagram_bytes: 1 << 20, connections: CONNECTIONS, stream_bytes: BUFFER, listeners: 4,
+    };
+    let ip = interface(MTU, routes, config(1460), config(1440), seeds, &sizes);
+    station(ip, mac, &LinkSizes { neighbors: 64, waiting: 16, messages: 64, message_bytes: 1 << 17 })
+}
+
+/// Frames in, the application, and frames out, until `is_done`.
+#[unconfined]
+fn turn(tap: &mut Tap, it: &mut Station) -> Option<Got>
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if !tap.send(it) {
+        tap.wait(it);
+    }
+    let mut last = None;
+    for _ in 0..64 {
+        let got = tap.receive(it);
+        match got {
+            None => return last,
+            Some(Got::Host(Heard::Pong(_))) | Some(Got::Host(Heard::Report(_))) => {
+                last = got;
+                return last;
+            }
+            Some(_) => {}
+        }
+    }
+    last
+}
+
+#[unconfined]
+fn run_servers(tap: &mut Tap, it: &mut Station)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    black_box(bind(it, 0, ECHO));
+    for (i, port) in [ECHO, DISCARD, SOURCE, HTTP].into_iter().enumerate() {
+        black_box(listen(it, i, port));
+    }
+    let mut tasks = Vec::new();
+    for _ in 0..CONNECTIONS {
+        tasks.push(Task::new());
+    }
+    let mut buffer: Vec<u8> = vec![0; PIECE];
+    let pattern = pattern();
+    while !tap.is_over {
+        turn(tap, it);
+        for _ in 0..64 {
+            if !echo(it) {
+                break;
+            }
+        }
+        for (i, task) in tasks.iter_mut().enumerate() {
+            serve(it, i, task, &mut buffer, &pattern);
+        }
+    }
+}
+
+// ---- Clients
+
+/// Connects, sends `request` and then `count` bytes, and writes what comes to the standard output. It gives how much
+/// came, or nothing if the connection failed.
+#[unconfined]
+fn fetch(tap: &mut Tap, it: &mut Station, to: &Address, port: u16, request: &str, count: u64) -> Option<u64>
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let addresses = it.host.ip.routes.addresses_to(to)?;
+    let own = it.host.ip.streams.free_port(&addresses, port, random())?;
+    let i = it.host.ip.connect(tap.now(), to, own, port, random()).ok()?;
+    let mut task = Task::new();
+    task.pending.extend_from_slice(request.as_bytes());
+    task.left = count;
+    let mut buffer: Vec<u8> = vec![0; PIECE];
+    let pattern = pattern();
+    let mut out = std::io::stdout();
+    let mut was_open = false;
+    while !tap.is_over {
+        turn(tap, it);
+        let Some((state, _)) = look(it, i) else {
+            return None;
+        };
+        was_open = was_open || match state { State::SynSent | State::SynReceived | State::Closed => false, _ => true };
+        loop {
+            let len = read(it, i, &mut buffer);
+            if len == 0 {
+                break;
+            }
+            task.got = task.got.wrapping_add(len as u64);
+            if let Some(text) = buffer.get(..len) && out.write_all(text).is_err() {
+                return None;
+            }
+        }
+        while was_open {
+            let before = task.made;
+            if flush(it, i, &mut task, &pattern) || task.made == before {
+                break;
+            }
+        }
+        if was_open && task.left == 0 && task.at >= task.pending.len() && !task.is_closed && (count != 0 || has_ended(&state)) {
+            task.is_closed = true;
+            close(it, i);
+        }
+        match state {
+            State::TimeWait | State::Closed => {
+                black_box(out.flush().is_ok());
+                return if was_open { Some(task.got) } else { None };
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Sends `count` echo requests, and checks each answer.
+#[unconfined]
+fn ping(tap: &mut Tap, it: &mut Station, to: &Address, len: usize, count: u16) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let mut data: Vec<u8> = Vec::new();
+    for i in 0..len {
+        data.push((i % 251) as u8);
+    }
+    let ident = (random() % 65536) as u16;
+    let mut answers: u32 = 0;
+    for sequence in 0..count {
+        let start = tap.now();
+        if !it.host.ping(to, ident, sequence, &data) {
+            println!("can't be sent");
+            return false;
+        }
+        while tap.now().saturating_sub(start) < 2_000_000 {
+            match turn(tap, it) {
+                Some(Got::Host(Heard::Pong(pong))) if pong.ident == ident && pong.sequence == sequence => {
+                    let is_same = match tap.frame().get(14..) {
+                        Some(packet) => packet.get(pong.start..pong.end) == Some(data.as_slice()),
+                        None => false,
+                    };
+                    println!("{sequence}: {} in {} us", if is_same { "right" } else { "wrong" }, tap.now().saturating_sub(start));
+                    answers = answers.saturating_add(is_same as u32);
+                    break;
+                }
+                Some(Got::Host(Heard::Report(report))) => {
+                    println!("{sequence}: error {} {}", report.header.kind, report.header.code);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    println!("{answers} of {count} answered");
+    answers == count as u32
+}
+
+/// Sends a datagram, and shows what comes back.
+#[unconfined]
+fn ask(tap: &mut Tap, it: &mut Station, to: &Address, port: u16, text: &str) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let Some(own) = it.host.ip.datagrams.free_port(&None, random()) else {
+        return false;
+    };
+    if !bind(it, 1, own) || 1 >= it.host.ip.datagrams.sockets.len() || it.host.ip.send(1, to, port, text.as_bytes()).is_err() {
+        return false;
+    }
+    let start = tap.now();
+    while tap.now().saturating_sub(start) < 3_000_000 {
+        if let Some(Got::Host(Heard::Report(report))) = turn(tap, it) {
+            println!("error {} {}", report.header.kind, report.header.code);
+            return false;
+        }
+        if let Some(text) = take(it, 1) {
+            println!("{}", String::from_utf8_lossy(&text));
+            return true;
+        }
+    }
+    println!("no answer");
+    false
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |i: usize| args.get(i).map_or("", |it| it.as_str());
+    let number = |i: usize| arg(i).parse::<u64>().unwrap_or(0);
+    let (Ok(device), Some(routes)) = (arg(1).parse::<u32>(), routes(arg(2), [arg(3), arg(4)])) else {
+        println!("{USAGE}");
+        std::process::exit(2);
+    };
+    let id = random().to_le_bytes();
+    // A locally administered address (IEEE 802).
+    let mac = [2, id[1], id[2], id[3], id[4], id[5]];
+    let mut it = start(routes, mac, [seed(), seed(), seed()]);
+    let mut tap = Tap::new(device, MTU);
+    if arg(5) == "serve" {
+        run_servers(&mut tap, &mut it);
+        return;
+    }
+    let Some(to) = address(arg(6)) else {
+        println!("{USAGE}");
+        std::process::exit(2);
+    };
+    let port = (number(7) % 65536) as u16;
+    let is_right = match arg(5) {
+        "get" => {
+            let request = format!("GET {} HTTP/1.0\r\nHost: {}\r\n\r\n", arg(8), arg(6));
+            fetch(&mut tap, &mut it, &to, port, &request, 0).is_some()
+        }
+        "send" => {
+            let begin = tap.now();
+            let result = fetch(&mut tap, &mut it, &to, port, "", number(8));
+            eprintln!("{} us", tap.now().saturating_sub(begin));
+            result.is_some()
+        }
+        "ping" => ping(&mut tap, &mut it, &to, (number(7) % 65536) as usize, (number(8) % 65536) as u16),
+        "udp" => ask(&mut tap, &mut it, &to, port, arg(8)),
+        _ => {
+            println!("{USAGE}");
+            false
+        }
+    };
+    std::process::exit(if is_right { 0 } else { 1 });
+}

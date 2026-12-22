@@ -7,6 +7,7 @@ use ::net::connection::Connection;
 use ::net::datagrams::Datagrams;
 use ::net::interface::Interface;
 use ::net::key::Seed;
+use ::net::routes::Routes;
 use ::net::ready::Ready;
 use ::net::streams::{Listener, Streams};
 use ::net::table::{Slot, Table};
@@ -81,11 +82,9 @@ fn interface(is_v6: bool, side: usize, mtu: usize, size: usize, sockets: usize, 
     let datagrams = Datagrams::new(mtu, all, table(sockets), ready(sockets));
     let listeners = vec![Listener { local: None, port: 0 }; 1];
     let streams = Streams::new(mtu, config4, config6, room, listeners, table(connections), table(1), ready(connections));
-    let (own4, own6) = match own(is_v6, side) {
-        Address::V4(own) => (Some(own), None),
-        Address::V6(own) => (None, Some(own)),
-    };
-    Interface::new(mtu, own4, own6, datagrams, streams)
+    let mut routes = Routes::new(1, 0);
+    routes.add_own(&own(is_v6, side), if is_v6 { 64 } else { 24 });
+    Interface::new(mtu, routes, datagrams, streams)
 }
 
 /// Host 0 has `connections` connections to port 80 of host 1, and its socket `i` for UDP is bound to port `1000 + i`.
@@ -157,7 +156,7 @@ pub unsafe extern "C" fn rattle_stack_read(world: *mut World, side: usize, i: us
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_stack_send(world: *mut World, side: usize, i: usize, text: *const u8, len: usize) -> bool {
     let it = unsafe { &mut (*world).sides[side] };
-    let to = own(it.own6.is_some(), 1 - side);
+    let to = own(it.routes.six.own[0].is_some(), 1 - side);
     it.send(i, &to, ((1000 + i) % 65536) as u16, unsafe { from_raw_parts(text, len) }).is_ok()
 }
 

@@ -1,0 +1,69 @@
+-- SPDX-License-Identifier: MIT
+
+-- An Ethernet header or an ARP packet that is written and read back is the same.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from Rattle.wire.specs.Pseudo use bytes32
+from Rattle.wire.types use arp-Packet as Packet, ethernet-Header as Header
+from native.Bool use leb
+from native.List use drop, length, length-append, take
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use Rattle.wire.specs.Arp as arp
+use Rattle.wire.specs.Ethernet as ethernet
+
+joined : (n : ℕ) → n / 256 * 256 + n % 256 ≡ n
+joined n = omega
+
+joined_wide : (n : ℕ) → (n / 16777216 * 256 + n / 65536 % 256) * 65536 + (n / 256 % 256 * 256 + n % 256) ≡ n
+joined_wide n = omega
+
+-- A list of six is six bytes, so that the tests and the fields compute.
+six : (P : List ℕ → Type 0) → ((a b c d e f : ℕ) → P [ a, b, c, d, e, f ]) → (l : List ℕ) → length l ≡ 6 → P l
+six P k (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) _ = k a b c d e f
+six P k [] h = absurd (omega h)
+six P k (_ ∷ []) h = absurd (omega h)
+six P k (_ ∷ _ ∷ []) h = absurd (omega h)
+six P k (_ ∷ _ ∷ _ ∷ []) h = absurd (omega h)
+six P k (_ ∷ _ ∷ _ ∷ _ ∷ []) h = absurd (omega h)
+six P k (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) h = absurd (omega h)
+six P k (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) h = absurd (omega h)
+
+pub ethernet-back : (h : Header) (payload : List ℕ) → length h.destination ≡ 6 → length h.source ≡ 6
+    → ethernet.decode (ethernet.encode h ++ payload) ≡ some h
+ethernet-back h payload d s =
+    six (λ to. ethernet.decode (ethernet.encode (record h { destination = to }) ++ payload) ≡ some (record h { destination = to }))
+      (λ a b c d e f. six (λ from. ethernet.decode (ethernet.encode (record h { destination = [ a, b, c, d, e, f ]; source = from }) ++ payload)
+            ≡ some (record h { destination = [ a, b, c, d, e, f ]; source = from }))
+          (λ a' b' c' d' e' f'.
+            let frame : List ℕ = ethernet.encode (record { destination = [ a, b, c, d, e, f ]; source = [ a', b', c', d', e', f' ]
+                                                         ; ether_type = h.ether_type }) ++ payload in
+            let long : leb 14 (length frame) ≡ true = grind in
+            ap (λ ok. cond ok (some (ethernet.fields frame)) none) long
+            ∙ (λ i. some (record {
+              destination = [ a, b, c, d, e, f ]; source = [ a', b', c', d', e', f' ]; ether_type = joined h.ether_type i })))
+          h.source s)
+      h.destination d
+
+pub arp-back : (p : Packet) (padding : List ℕ) → length p.source_mac ≡ 6 → length p.target_mac ≡ 6
+    → arp.decode (arp.encode p ++ padding) ≡ some p
+arp-back p padding s t =
+    six (λ from. arp.decode (arp.encode (record p { source_mac = from }) ++ padding) ≡ some (record p { source_mac = from }))
+      (λ a b c d e f. six (λ to. arp.decode (arp.encode (record p { source_mac = [ a, b, c, d, e, f ]; target_mac = to }) ++ padding)
+            ≡ some (record p { source_mac = [ a, b, c, d, e, f ]; target_mac = to }))
+          (λ a' b' c' d' e' f'.
+            let bytes : List ℕ = arp.encode (record p { source_mac = [ a, b, c, d, e, f ]; target_mac = [ a', b', c', d', e', f' ] }) ++ padding in
+            let long : leb 28 (length bytes) ≡ true = grind in
+            ap (λ ok. cond ok (some (arp.fields bytes)) none) (let it : arp.is_valid bytes ≡ true = rw long refl in it)
+            ∙ (λ i. some (record {
+              operation = joined p.operation i;
+              source_mac = [ a, b, c, d, e, f ];
+              source = joined_wide p.source i;
+              target_mac = [ a', b', c', d', e', f' ];
+              target = joined_wide p.target i;
+            })))
+          p.target_mac t)
+      p.source_mac s

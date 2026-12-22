@@ -7,6 +7,7 @@ use crate::datagrams::Datagrams;
 use crate::interface::Interface;
 use crate::key::Seed;
 use crate::ready::Ready;
+use crate::routes::Routes;
 use crate::streams::{Listener, Streams};
 use crate::table::{Slot, Table};
 use tcp::endpoint::{Config, Endpoint};
@@ -17,6 +18,7 @@ ghost { from native.List use length };
 ghost { use Rattle.net.specs.Interface as spec };
 ghost { use Rattle.net.specs.Lemmas.Setup as setup_spec };
 ghost { use Rattle.net.specs.Ready as ready_spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
 ghost { use Rattle.net.specs.Streams as streams_spec };
 ghost { use Rattle.net.specs.Table as table_spec };
 ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
@@ -34,7 +36,8 @@ pub struct Sizes {
     pub listeners: usize,
 }
 
-fn repeat<T: Copy>(value: T, count: usize) -> Vec<T>
+/// A list of `count` values.
+pub fn repeat<T: Copy>(value: T, count: usize) -> Vec<T>
     ensures { setup_spec.AreAll value result × (length result ≡ count) }
 {
     let mut all = Vec::with_capacity(count);
@@ -92,12 +95,14 @@ fn connections(config: &Config, sizes: &Sizes) -> Vec<Connection>
 
 /// The seeds should be hard to guess, so that nobody can choose packets that the tables are slow for.
 pub fn interface(
-    mtu: usize, own4: Option<u32>, own6: Option<[u8; 16]>, config4: Config, config6: Config, seeds: [Seed; 3], sizes: &Sizes,
+    mtu: usize, routes: Routes, config4: Config, config6: Config, seeds: [Seed; 3], sizes: &Sizes,
 ) -> Interface
     requires mtu { mtu ≤ 65535 }
     requires configs { streams_spec.FitsIn mtu 20 config4 × streams_spec.FitsIn mtu 40 config6 }
     requires sizes { setup_spec.Fit sizes.now }
+    requires routes { routes_spec.Sound routes }
     ensures sound { spec.Sound result }
+    ensures routes { result.routes ≡ routes }
     ensures sizes { setup_spec.HasRoom sizes.now result }
 {
     let [first, second, third] = seeds;
@@ -109,5 +114,5 @@ pub fn interface(
         mtu, config4, config6, connections, listeners, table(second, sizes.connections), table(third, sizes.listeners),
         ready(sizes.connections),
     );
-    Interface::new(mtu, own4, own6, datagrams, streams)
+    Interface::new(mtu, routes, datagrams, streams)
 }

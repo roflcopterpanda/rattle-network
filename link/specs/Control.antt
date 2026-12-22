@@ -1,0 +1,74 @@
+-- SPDX-License-Identifier: MIT
+
+-- The ICMP messages that wait to be sent. The formats are those of wire's specs.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.link.types use control-Control as Control
+from Rattle.net.specs.Packet use head, head_len
+from Rattle.udp.specs.Queue use Datagram, datagram, waiting
+from Rattle.udp.specs.Queue use Sound as Queue-is-sound
+from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.types use icmp-Header as Header, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use ⊤, ◌⊎◌
+from native.List use length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.wire.specs.Icmp as icmp
+
+abbrev pub packet_len : Datagram → ℕ
+packet_len x = head_len x.path.addresses + length x.payload
+
+abbrev pub AllFit : (mtu : ℕ) → List Datagram → Type 0
+AllFit mtu [] = ⊤
+AllFit mtu (x ∷ rest) = (packet_len x ≤ mtu) × AllFit mtu rest
+
+pub record Sound (c : Control) : Type 0 where
+  pub mtu : c.mtu ≤ 65535
+  pub fit : AllFit c.mtu (waiting c.queue)
+  pub queue : Queue-is-sound c.queue
+  pub errors : c.errors ≤ 100
+
+-- RFC 792 and RFC 4443.
+abbrev pub protocol : Addresses → ℕ
+protocol (V4 _ _) = 1
+protocol (V6 _ _) = 58
+
+abbrev pub path_of : Addresses → Path
+path_of a = record { addresses = a; source_port = 0; destination_port = 0 }
+
+-- A message with its checksum.
+abbrev pub message : Addresses → Header → (body : List ℕ) → List ℕ
+message a h body = icmp.encode a h body ++ body
+
+pub record Pushes (old new : Control) (a : Addresses) (h : Header) (body : List ℕ) (result : Bool) : Type 0 where
+  pub taken : result ≡ true → waiting new.queue ≡ waiting old.queue ++ [ datagram (path_of a) (message a h body) ]
+  pub left : result ≡ false → new.queue ≡ old.queue
+  pub mtu : new.mtu ≡ old.mtu
+  pub budget : (new.errors ≡ old.errors) × (new.since ≡ old.since)
+
+-- At most 100 errors for each value of `since`, which only moves on after a second, or if the clock goes back.
+pub record Allows (old new : Control) (now : ℕ) (result : Bool) : Type 0 where
+  pub mtu : new.mtu ≡ old.mtu
+  pub queue : new.queue ≡ old.queue
+  pub same_second : new.since ≡ old.since
+      → (result ≡ true → new.errors + 1 ≡ old.errors ⊎ ((now ≡ old.since) × (new.errors ≡ 99)))
+  pub next_second : (new.since ≡ old.since) ⊎ ((new.since ≡ now) × ((now < old.since) ⊎ (old.since + 1000000 ≤ now)))
+  pub refused : result ≡ false → (old.errors ≡ 0) × (new ≡ old)
+
+-- A whole packet with this message.
+abbrev pub packet : Addresses → (message : List ℕ) → List ℕ
+packet a message = head a (protocol a) 64 (length message) ++ message
+
+pub record Sends (old new : Control) (out : List ℕ) (len : ℕ) (x : Datagram) : Type 0 where
+  pub setup : new.mtu ≡ old.mtu
+  pub first : waiting old.queue ≡ x ∷ waiting new.queue
+  pub written : take len out ≡ packet x.path.addresses x.payload
+  pub len_is : (len ≡ packet_len x) × (len ≤ old.mtu)
+
+-- Whatever was queued goes out.
+abbrev pub Transmits : (old new : Control) (out : List ℕ) → Option ℕ → Type 0
+Transmits old new out none = (new ≡ old) × (waiting old.queue ≡ [])
+Transmits old new out (some len) = (x : Datagram) × Sends old new out len x

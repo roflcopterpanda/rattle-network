@@ -1,0 +1,196 @@
+-- SPDX-License-Identifier: MIT
+
+-- Our addresses, and who gets a packet next (RFC 1122, 3.3.1). An address is a number here, of 32 or 128 bits.
+--
+-- The source address is chosen as a part of RFC 6724, 5 says, and for IPv4 as RFC 1122, 3.3.4.3 does: one of the same
+-- scope as the destination first (rule 2, for the two scopes link-local and all others), and among these one whose net
+-- the next hop is in (rules 5.5 and 8, though we compare whole prefixes only). There are no deprecated addresses,
+-- labels or temporary addresses yet, so the other rules have nothing to say.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.net.types use
+    routes-Choice as Choice, routes-Family as Family, routes-Net as Net, routes-Own as Own, routes-Route as Route,
+    routes-Routes as Routes, routes-Way as Way
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Nets
+
+abbrev pub contains : Net → ℕ → Bool
+contains n address = leb n.first address && leb address n.last
+
+-- All the addresses that agree in the first `len` of their `bits` bits.
+pub record IsNet (bits : ℕ) (n : Net) : Type 0 where
+  pub len : n.len ≤ bits
+  pub begins : n.first % 2 ^ (bits - n.len) ≡ 0
+  pub ends : n.last + 1 ≡ n.first + 2 ^ (bits - n.len)
+
+pub record IsOwn (bits : ℕ) (o : Own) : Type 0 where
+  pub net : IsNet bits o.net
+  pub inside : contains o.net o.address ≡ true
+  pub fits : o.address < 2 ^ bits
+
+pub record IsRoute (bits : ℕ) (r : Route) : Type 0 where
+  pub net : IsNet bits r.net
+  pub fits : r.gateway < 2 ^ bits
+
+pub record IsFamily (bits : ℕ) (f : Family) : Type 0 where
+  pub own : (i : ℕ) (o : Own) → get_elem? f.own i ≡ some (some o) → IsOwn bits o
+  pub routes : (i : ℕ) (r : Route) → get_elem? f.routes i ≡ some (some r) → IsRoute bits r
+
+pub record Sound (r : Routes) : Type 0 where
+  pub four : IsFamily 32 r.four
+  pub six : IsFamily 128 r.six
+
+-- New tables, with as many slots as were asked for.
+pub record IsEmpty (r : Routes) (own routes : ℕ) : Type 0 where
+  pub own4 : (length r.four.own ≡ own) × ((i : ℕ) → i < own → get_elem? r.four.own i ≡ some none)
+  pub routes4 : (length r.four.routes ≡ routes) × ((i : ℕ) → i < routes → get_elem? r.four.routes i ≡ some none)
+  pub own6 : (length r.six.own ≡ own) × ((i : ℕ) → i < own → get_elem? r.six.own i ≡ some none)
+  pub routes6 : (length r.six.routes ≡ routes) × ((i : ℕ) → i < routes → get_elem? r.six.routes i ≡ some none)
+
+-- ---- What is ours
+
+abbrev pub has : List (Option Own) → ℕ → Bool
+has [] address = false
+has (none ∷ rest) address = has rest address
+has (some own ∷ rest) address = eqb own.address address || has rest address
+
+abbrev pub is_ours : Routes → Address → Bool
+is_ours r (V4 address) = has r.four.own address
+is_ours r (V6 address) = has r.six.own (of_big_endian address)
+
+-- The directed broadcast address of a net (RFC 1122, 3.2.1.3). RFC 3021: nets of 31 bits have none.
+abbrev pub is_net_broadcast : List (Option Own) → ℕ → Bool
+is_net_broadcast [] address = false
+is_net_broadcast (none ∷ rest) address = is_net_broadcast rest address
+is_net_broadcast (some own ∷ rest) address =
+    (eqb own.net.last address && leb own.net.len 30) || is_net_broadcast rest address
+
+abbrev pub is_broadcast : Routes → Address → Bool
+is_broadcast r (V4 address) = eqb address 4294967295 || is_net_broadcast r.four.own address
+is_broadcast r (V6 address) = false
+
+-- ---- The next hop
+
+-- Of two ways, the one with the longer prefix. Of two as long, the first.
+abbrev pub longer : (len hop : ℕ) → Option Way → Option Way
+longer len hop none = some (record { len = len; hop = hop })
+longer len hop (some way) = cond (ltb way.len len) (some (record { len = len; hop = hop })) (some way)
+
+-- What is in a net of ours gets the packet itself.
+abbrev pub directly : List (Option Own) → (to : ℕ) → Option Way → Option Way
+directly [] to best = best
+directly (none ∷ rest) to best = directly rest to best
+directly (some own ∷ rest) to best =
+    directly rest to (cond (contains own.net to) (longer own.net.len to best) best)
+
+abbrev pub by_route : List (Option Route) → (to : ℕ) → Option Way → Option Way
+by_route [] to best = best
+by_route (none ∷ rest) to best = by_route rest to best
+by_route (some route ∷ rest) to best =
+    by_route rest to (cond (contains route.net to) (longer route.net.len route.gateway best) best)
+
+abbrev pub hop_of : Option Way → Option ℕ
+hop_of none = none
+hop_of (some way) = some way.hop
+
+abbrev pub way : Family → (to : ℕ) → Option Way
+way f to = by_route f.routes to (directly f.own to none)
+
+-- `Lemmas.Routes` shows that no other way to `to` has a longer prefix, and that there is one if this is `some`.
+abbrev pub hop : Family → (to : ℕ) → Option ℕ
+hop f to = hop_of (way f to)
+
+-- ---- The source address
+
+-- fe80::/10, which no number of 32 bits is in.
+abbrev pub is_local : ℕ → Bool
+is_local address = eqb (address / 332306998946228968225951765070086144) 1018
+
+abbrev pub same : Bool → Bool → Bool
+same false false = true
+same true true = true
+same _ _ = false
+
+abbrev pub rank : Own → (near to : ℕ) → ℕ
+rank own near to =
+    cond (same (is_local own.address) (is_local to)) 256 0 + cond (contains own.net near) (1 + own.net.len) 0
+
+abbrev pub better : (rank address : ℕ) → Option Choice → Option Choice
+better rank address none = some (record { rank = rank; address = address })
+better rank address (some best) = cond (ltb best.rank rank) (some (record { rank = rank; address = address })) (some best)
+
+abbrev pub choose : List (Option Own) → (near to : ℕ) → Option Choice → Option Choice
+choose [] near to best = best
+choose (none ∷ rest) near to best = choose rest near to best
+choose (some own ∷ rest) near to best = choose rest near to (better (rank own near to) own.address best)
+
+abbrev pub address_of : Option Choice → Option ℕ
+address_of none = none
+address_of (some choice) = some choice.address
+
+abbrev pub or : Option ℕ → ℕ → ℕ
+or none other = other
+or (some n) _ = n
+
+abbrev pub source : Family → (to : ℕ) → Option ℕ
+source f to = address_of (choose f.own (or (hop f to) to) to none)
+
+abbrev pub both4 : Option ℕ → (peer : ℕ) → Option Addresses
+both4 none peer = none
+both4 (some own) peer = some (Both4 (own % 4294967296) peer)
+
+abbrev pub both6 : Option ℕ → (peer : List ℕ) → Option Addresses
+both6 none peer = none
+both6 (some own) peer = some (Both6 (big_endian 16 own) peer)
+
+-- From our address to the peer's, unless one of the two is missing.
+abbrev pub addresses_to : Routes → Address → Option Addresses
+addresses_to r (V4 peer) = cond (eqb peer 0) none (both4 (source r.four peer) peer)
+addresses_to r (V6 peer) = cond (eqb (of_big_endian peer) 0) none (both6 (source r.six (of_big_endian peer)) peer)
+
+-- ---- Changing a table
+
+abbrev pub Adds : {A : Type 0} → (old new : List (Option A)) → A → Bool → Type 0
+Adds old new value true = (i : ℕ) × (get_elem? old i ≡ some none) × (new ≡ set old i (some value))
+Adds old new value false = (new ≡ old) × ((i : ℕ) → i < length old → ¬ (get_elem? old i ≡ some none))
+
+abbrev pub bits_of : Address → ℕ
+bits_of (V4 _) = 32
+bits_of (V6 _) = 128
+
+pub record IsOwnOf (bits address len : ℕ) (o : Own) : Type 0 where
+  pub own : IsOwn bits o
+  pub address_is : o.address ≡ address
+  pub len_is : o.net.len ≡ len
+
+abbrev pub AddsOwn : (r r' : Routes) → Address → (len : ℕ) → Bool → Type 0
+AddsOwn r r' (V4 address) len result = (o : Own) × IsOwnOf 32 address len o × Adds r.four.own r'.four.own o result
+    × (r' ≡ record r { four = record r.four { own = r'.four.own } })
+AddsOwn r r' (V6 address) len result = (o : Own) × IsOwnOf 128 (of_big_endian address) len o × Adds r.six.own r'.six.own o result
+    × (r' ≡ record r { six = record r.six { own = r'.six.own } })
+
+-- `address` is in the route's net, whose prefix has `len` bits.
+pub record IsRouteOf (bits address len gateway : ℕ) (r : Route) : Type 0 where
+  pub route : IsRoute bits r
+  pub holds : contains r.net address ≡ true
+  pub len_is : r.net.len ≡ len
+  pub gateway_is : r.gateway ≡ gateway
+
+abbrev pub AddsRoute : (r r' : Routes) → (net : Address) → (len : ℕ) → (gateway : Address) → Bool → Type 0
+AddsRoute r r' (V4 net) len (V4 gateway) result =
+    (new : Route) × IsRouteOf 32 net len gateway new × Adds r.four.routes r'.four.routes new result
+    × (r' ≡ record r { four = record r.four { routes = r'.four.routes } })
+AddsRoute r r' (V6 net) len (V6 gateway) result =
+    (new : Route) × IsRouteOf 128 (of_big_endian net) len (of_big_endian gateway) new
+    × Adds r.six.routes r'.six.routes new result × (r' ≡ record r { six = record r.six { routes = r'.six.routes } })
+AddsRoute r r' _ len _ result = (result ≡ false) × (r' ≡ r)

@@ -1,0 +1,35 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Frames ⦃this_target : ThisTarget⦄ where
+
+from Rattle.link.crate.needs use frames-neighbor-returns-goal
+from Rattle.link.specs.Control use message
+from Rattle.net.specs.Packet use head
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
+from Rattle.wire.types use icmp-Header
+from Rattle.wire.types.pseudo-Addresses use V6
+from native.List use length, length-append
+from std.List use ◌++◌
+from Rattle.wire.specs.Checksum use ones_sum
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+use Rattle.wire.specs.Ethernet as ethernet
+use Rattle.wire.specs.Ndp as ndp
+
+pub frames-neighbor-returns {𝓁} : frames-neighbor-returns-goal {𝓁}
+frames-neighbor-returns known =
+  let w = known.args.words.now in
+  let a = V6 w.source w.destination in
+  let h : icmp-Header = record { kind = w.kind; code = 0; first = w.flags; second = 0 } in
+  let body = w.target ++ ndp.mac_option w.option w.from in
+  let body_is = known.emit_neighbor-body.ensures.value in
+  let len : length body ≡ 24 = omega (length-append w.target (ndp.mac_option w.option w.from), known.ranges.words-target-length, known.ranges.words-from-length) in
+  let bytes = Bytes-each body (rw (sym body_is) known.emit_neighbor-body.range-items) in
+  let written = known.emit-2.ensures.value body bytes len (sym (known.sum.ensures.value ∙ ap ones_sum body_is)) in
+  let last : known.borrow-split_at_mut-3.new ≡ message a h body =
+      known.split_at_mut-message.ensures.writes_back ∙ ap₂ (λ x y. x ++ y) (known.end-message ∙ known.copy_from_slice-2.ensures.value ∙ written)
+        (known.end-text ∙ known.copy_from_slice-3.ensures.value ∙ body_is) in
+  let ip : known.borrow-split_at_mut-2.new ≡ head a 58 255 32 ++ message a h body =
+      known.split_at_mut-ip.ensures.writes_back ∙ ap₂ (λ x y. x ++ y) (known.end-ip ∙ known.close.ensures.value) (known.end-rest ∙ last) in
+  known.split_at_mut-head.ensures.writes_back
+    ∙ ap₂ (λ x y. x ++ y) (known.end-head ∙ known.copy_from_slice.ensures.value ∙ known.emit.ensures.value) (known.end-rest-2 ∙ ip)

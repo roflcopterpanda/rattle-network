@@ -5,6 +5,8 @@
 //! `../rattle/src/stack.rt`. Both do the same work: IP headers and addresses, finding the socket, and serving sockets in turn. All checksums are computed and checked. The clock is virtual, so no time is spent
 //! waiting or reading it, and a time here is the work of both hosts.
 
+#[cfg(feature = "frames")]
+mod frames;
 mod tests;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -29,6 +31,23 @@ impl Wire {
     fn new(mtu: usize, slots: usize) -> Self {
         Wire { packets: vec![vec![0; mtu]; slots], lens: vec![0; slots], first: 0, count: 0 }
     }
+}
+
+/// With the feature the hosts are on Ethernet, whose header comes on top of the MTU. Else they pass IP packets, and
+/// smoltcp has no code for anything else.
+#[cfg(feature = "ethernet")]
+const MEDIUM: Medium = Medium::Ethernet;
+#[cfg(not(feature = "ethernet"))]
+const MEDIUM: Medium = Medium::Ip;
+const HEADER: usize = if cfg!(feature = "ethernet") { 14 } else { 0 };
+
+#[cfg(feature = "ethernet")]
+fn hardware(side: usize) -> HardwareAddress {
+    HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress([2, 0, 0, 0, 0, side as u8 + 1]))
+}
+#[cfg(not(feature = "ethernet"))]
+fn hardware(_: usize) -> HardwareAddress {
+    HardwareAddress::Ip
 }
 
 struct Port<'a> {
@@ -71,8 +90,8 @@ impl Device for Port<'_> {
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
+        caps.medium = MEDIUM;
+        caps.max_transmission_unit = self.mtu + HEADER;
         caps
     }
 }
@@ -88,10 +107,10 @@ struct Pair {
 
 impl Pair {
     fn new(v6: bool, mtu: usize, count: usize, mut socket: impl FnMut(&mut SocketSet<'static>) -> SocketHandle) -> Self {
-        let mut wires = [Wire::new(mtu, 256), Wire::new(mtu, 256)];
+        let mut wires = [Wire::new(mtu + HEADER, 256), Wire::new(mtu + HEADER, 256)];
         let hosts = [0, 1].map(|side| {
             let [a, b] = &mut wires;
-            let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut Port { from: a, to: b, mtu }, Instant::ZERO);
+            let mut iface = Interface::new(Config::new(hardware(side)), &mut Port { from: a, to: b, mtu }, Instant::ZERO);
             iface.update_ip_addrs(|all| all.push(IpCidr::new(address(v6, side), if v6 { 64 } else { 24 })).unwrap());
             let mut sockets = SocketSet::new(vec![]);
             let handles = (0..count).map(|_| socket(&mut sockets)).collect();
@@ -136,6 +155,15 @@ impl Pair {
             sockets.add(udp::Socket::new(rx, tx))
         });
         (0..2 * count).for_each(|i| pair.udp(i % 2, i / 2).bind(1000 + i as u16 / 2).unwrap());
+        // On Ethernet each asks for the other's address before anything is timed.
+        for side in if HEADER == 0 { 0..0 } else { 0..2 } {
+            pair.send(side, 0, &[0; 18]);
+            for _ in 0..3 {
+                pair.poll(side);
+                pair.poll(1 - side);
+            }
+            pair.take(1 - side, 0, &mut [0; 18]);
+        }
         pair
     }
 }
@@ -441,6 +469,10 @@ fn compare(name: String, case: Case, calls: Option<Calls>) {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("test") {
         return tests::run();
+    }
+    #[cfg(feature = "frames")]
+    if std::env::args().nth(1).as_deref() == Some("frames") {
+        return frames::run();
     }
     let calls = Calls::load();
     let ours = if calls.is_some() || std::env::var("RATTLE_WHOLE").is_ok() { "ours" } else { "" };

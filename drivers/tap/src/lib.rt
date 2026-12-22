@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT
+
+//! Joins a `Station` to a TAP device: it reads and writes frames, tells the time, and sleeps until the next deadline.
+//!
+//! Rattle's `os::linux` has no `ioctl` that attaches to a TAP device. So whoever starts the program does that, and hands
+//! over the open device (`tools/tap.py`). It should not block. Any other descriptor that passes whole frames will do.
+//!
+//! What Linux does is outside of the proof: that `read` and `write` pass whole frames, and that the clock is right. What
+//! is proved is that the station keeps its invariant, whatever comes, and that each call to it is allowed.
+
+#![targets("x86_64-linux")]
+
+use link::station::{Got, Station};
+use std::os::linux;
+use std::time::Instant;
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Station as spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+/// How many frames go in one direction before the other direction and the application have their turn.
+const BATCH: usize = 64;
+/// It sleeps no longer than this, in microseconds.
+const LONGEST: u64 = 1_000_000;
+const POOL: usize = 4096;
+
+#[derive(Drop)]
+pub struct Tap {
+    device: u32,
+    buffer: Vec<u8>,
+    start: Instant,
+    /// How many frames the device didn't take, for example since its queue was full. They are lost, as on any link.
+    pub refused: usize,
+    /// The device is gone, so nothing more will come.
+    pub is_over: bool,
+    /// Random bytes, and how many of them are used up. A system call for each frame would cost too much.
+    pool: Vec<u8>,
+    used: usize,
+}
+
+impl Tap {
+    /// `device` is the open descriptor, and `mtu` the longest IP packet.
+    #[unconfined]
+    pub fn new(device: u32, mtu: usize) -> Tap {
+        Tap { device, buffer: vec![0; mtu.saturating_add(14).max(1514)], start: Instant::now(), refused: 0, is_over: false, pool: vec![0; POOL], used: POOL }
+    }
+
+    /// Microseconds since `new`.
+    #[unconfined]
+    pub fn now(&self) -> u64
+        ensures { result < timer_spec.latest }
+    {
+        (self.start.elapsed().as_micros() % (1 << 62)) as u64
+    }
+
+    /// The next frame that has come, given to the station. The pieces of a `Pong` or `Report` are in `Tap::frame`.
+    #[unconfined]
+    pub fn receive(&mut self, station: &mut Station) -> Option<Got>
+        requires { spec.Sound station.old }
+        ensures { spec.Sound station.new }
+    {
+        let now = self.now();
+        let len = linux::read(self.device, &mut self.buffer);
+        if len <= 0 {
+            // Only EAGAIN and EINTR say that something may still come.
+            self.is_over = len != -11 && len != -4;
+            return None;
+        }
+        let Some(frame) = self.buffer.get(..len as usize) else {
+            return None;
+        };
+        let mut random: [u8; 8] = [0; 8];
+        if self.used >= POOL && !self.pool.is_empty() {
+            linux::getrandom(&mut self.pool, 0);
+            self.used = 0;
+        }
+        if let Some(next) = self.pool.get(self.used..self.used.saturating_add(8)) {
+            random.copy_from_slice(next);
+        }
+        self.used = self.used.saturating_add(8);
+        Some(station.receive(now, u64::from_le_bytes(random), frame))
+    }
+
+    /// The bytes of the last frame that came, until something is sent.
+    pub fn frame(&self) -> &[u8] {
+        &self.buffer
+    }
+
+    /// Sends what the station has to send, up to a batch. It says whether there may be more.
+    #[unconfined]
+    pub fn send(&mut self, station: &mut Station) -> bool
+        requires { spec.Sound station.old }
+        ensures { spec.Sound station.new }
+    {
+        let now = self.now();
+        for _ in 0..BATCH {
+            if self.buffer.len() < 14 || self.buffer.len() - 14 < station.host.ip.mtu {
+                return false;
+            }
+            let Some(len) = station.transmit(now, &mut self.buffer) else {
+                return false;
+            };
+            if let Some(frame) = self.buffer.get(..len) && linux::write(self.device, frame) < 0 {
+                self.refused = self.refused.saturating_add(1);
+            }
+        }
+        true
+    }
+
+    /// Sleeps until a frame comes, or the station has something to do.
+    #[unconfined]
+    pub fn wait(&self, station: &Station)
+        requires { spec.Sound station.now }
+    {
+        let now = self.now();
+        let until = station.deadline();
+        if until <= now {
+            return;
+        }
+        let micros = (until - now).min(LONGEST);
+        let device = self.device.to_le_bytes();
+        // One `struct pollfd`, which waits for POLLIN, and a `struct timespec`.
+        let mut entry = [device[0], device[1], device[2], device[3], 1, 0, 0, 0];
+        let seconds = (micros / 1_000_000).to_le_bytes();
+        let nanos = (micros % 1_000_000 * 1000).to_le_bytes();
+        let mut time: [u8; 16] = [0; 16];
+        time[..8].copy_from_slice(&seconds);
+        time[8..].copy_from_slice(&nanos);
+        linux::ppoll(&mut entry, 1, Some(&mut time), 0);
+    }
+}
+
+/// Bits that nobody can guess, for the first sequence number and the port of a connection.
+#[unconfined]
+pub fn random() -> u64 {
+    let mut bytes: [u8; 8] = [0; 8];
+    linux::getrandom(&mut bytes, 0);
+    u64::from_le_bytes(bytes)
+}

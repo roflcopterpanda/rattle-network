@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT
+
+//! The Ethernet II header.
+
+ghost { use Rattle.wire.specs.Ethernet as spec };
+
+pub const IPV4: u16 = 2048;
+pub const ARP: u16 = 2054;
+pub const IPV6: u16 = 34525;
+
+/// A header's fields.
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub destination: [u8; 6],
+    pub source: [u8; 6],
+    pub ether_type: u16,
+}
+
+/// Reads the header at the start of `frame`. The payload is `frame[14..]`, and may have padding at its end.
+#[inline(always)]
+pub fn parse(frame: &[u8]) -> Option<Header>
+    ensures { result ≡ spec.decode frame.now }
+{
+    let (destination, rest) = frame.split_first_chunk::<6>()?;
+    let (source, rest) = rest.split_first_chunk::<6>()?;
+    let (kind, _) = rest.split_first_chunk::<2>()?;
+    Some(Header { destination: *destination, source: *source, ether_type: u16::from_be_bytes([kind[0], kind[1]]) })
+}
+
+#[inline(always)]
+pub fn emit(header: &Header) -> [u8; 14]
+    ensures { result ≡ spec.encode header.now }
+{
+    let [d0, d1, d2, d3, d4, d5] = header.destination;
+    let [s0, s1, s2, s3, s4, s5] = header.source;
+    let [t0, t1] = header.ether_type.to_be_bytes();
+    [d0, d1, d2, d3, d4, d5, s0, s1, s2, s3, s4, s5, t0, t1]
+}

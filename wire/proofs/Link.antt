@@ -1,0 +1,69 @@
+-- SPDX-License-Identifier: MIT
+
+-- The goals of icmp.rt and ndp.rt.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Link ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.wire.crate.needs use icmp-emit-returns-goal, icmp-message_sum-returns-goal, ndp-read_options-options-preserved-goal
+from Rattle.wire.crate.proofs.Transport use known_range
+from Rattle.wire.specs.Checksum use ones_sum
+from Rattle.wire.specs.Icmp use after_checksum, front, header_checksum
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-each, norm
+from Rattle.wire.specs.Lemmas.Icmp use Fits, emit-total, message-total
+from Rattle.wire.specs.Lemmas.Ndp use reads, reads-option
+from Rattle.wire.specs.Ndp use one
+from native.List use drop, length, take
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub icmp-message_sum-returns {𝓁} : icmp-message_sum-returns-goal {𝓁}
+icmp-message_sum-returns known =
+    let a = known.args.addresses.now in
+    let message = known.args.message.now in
+    known.fold.ensures.value
+    ∙ (λ i. norm (known.front_total.result + known.sum.ensures.value i))
+    ∙ message-total a known.len.result known.front_total.result message
+        (known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6)
+        (omega (known.requires, known.len.ensures.value)) (Bytes-each message known.ranges.message-items)
+        known.front_total.ensures.value.1
+    ∙ ap (λ n. ones_sum (front a n ++ message)) known.len.ensures.value
+
+pub icmp-emit-returns {𝓁} : icmp-emit-returns-goal {𝓁}
+icmp-emit-returns known body bytes size sum =
+    let a = known.args.addresses.now in
+    let h = known.args.header.now in
+    let fits : Fits h = record {
+      kind = known.ranges.header-kind;
+      code = known.ranges.header-code;
+      first = known.ranges.header-first;
+      second = known.ranges.header-second;
+    } in
+    let all : known.fold.result ≡ ones_sum (front a (8 + length body) ++ h.kind ∷ h.code ∷ 0 ∷ 0 ∷ (after_checksum h ++ body)) =
+      known.fold.ensures.value
+      ∙ ap norm (known.total.is ∙ (λ i. known.front_total.result + (h.kind * 256 + h.code) + h.first + h.second + sym sum i))
+      ∙ emit-total a h body (8 + known.args.body_len) known.front_total.result
+          (known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6) fits bytes
+          (omega known.requires) known.front_total.ensures.value.1
+      ∙ ap (λ n. ones_sum (front a (8 + n) ++ h.kind ∷ h.code ∷ 0 ∷ 0 ∷ (after_checksum h ++ body))) (sym size) in
+    let is : 65535 - known.fold.result ≡ header_checksum a h body = ap (λ n. 65535 - n) all in
+    grind_qf
+
+pub ndp-read_options-options-preserved {𝓁} : ndp-read_options-options-preserved-goal {𝓁}
+ndp-read_options-options-preserved known =
+    let o = known.options.options in
+    let gets = rw known.in-Some.is at known.split_first.ensures.value in
+    let more = rw known.in_ok-words.is at known.split_first-words.ensures.value in
+    let kind = known.in-Some.field-0.0.now in
+    let words = known.in_ok-words.field-0.0.now in
+    let payload = known.in_ok-words.field-0.1.now in
+    let p = known.in_ok-options.field-0 in
+    let read : one kind (take (words * 8 - 2) payload) o ≡ some p =
+      ap (λ b. one kind b o) (sym known.split_at-body.ensures.front) ∙ sym known.read_one-options.ensures.value
+      ∙ known.in_ok-options.is in
+    sym (ap (λ l. reads l o) (gets.1 ∙ ap (λ l. kind ∷ l) more.1)
+      ∙ reads-option kind words payload o p (omega (known.if-words-eq0.is)) (omega (known.if-len-words.is, known.len.ensures.value)) read
+      ∙ ap (λ l. reads l p) (sym known.split_at-body.ensures.rest))
+    ∙ known.options.invariant

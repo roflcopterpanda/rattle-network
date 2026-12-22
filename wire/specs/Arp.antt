@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: MIT
+
+-- ARP, as RFC 826 defines it, for the only pair that we know: Ethernet (hardware space 1, addresses of 6 bytes) and
+-- IPv4 (protocol space 0x0800, addresses of 4 bytes). A packet of any other pair is refused.
+--
+-- An Ethernet frame may be padded, so bytes after the packet are ignored. The caller decides about the operation.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
+from Rattle.wire.specs.Pseudo use bytes32
+from Rattle.wire.types use arp-Packet as Packet
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub is_valid : List ℕ → Bool
+is_valid bytes =
+    leb 28 (length bytes)
+    && eqb (u16_at bytes 0) 1 && eqb (u16_at bytes 2) 2048
+    && eqb (u16_at bytes 4) (6 * 256 + 4)
+
+abbrev pub fields : List ℕ → Packet
+fields bytes = record {
+  operation = u16_at bytes 6;
+  source_mac = take 6 (drop 8 bytes);
+  source = u32_at bytes 14;
+  target_mac = take 6 (drop 18 bytes);
+  target = u32_at bytes 24;
+}
+
+abbrev pub decode : List ℕ → Option Packet
+decode bytes = cond (is_valid bytes) (some (fields bytes)) none
+
+abbrev pub encode : Packet → List ℕ
+encode p =
+    [ 0, 1, 8, 0, 6, 4, p.operation / 256, p.operation % 256 ]
+    ++ (p.source_mac ++ (bytes32 p.source ++ (p.target_mac ++ bytes32 p.target)))

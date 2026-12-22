@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT
+
+//! The start of a packet of ours that an ICMP error has in its body.
+
+use wire::pseudo::Addresses;
+
+ghost { use Rattle.link.specs.Quote as spec };
+
+#[derive(Clone, Copy)]
+pub struct Quote {
+    /// Ours and the peer's, if it is right that we sent it.
+    pub addresses: Addresses,
+    pub protocol: u8,
+    /// The first 8 bytes of its payload. For TCP and UDP that starts with our port and the peer's.
+    pub front: [u8; 8],
+}
+
+impl Quote {
+    pub fn ports(&self) -> (u16, u16)
+        ensures { result ≡ spec.ports self.now }
+    {
+        let [a, b, c, d, _, _, _, _] = self.front;
+        (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]))
+    }
+}
+
+pub fn read4(bytes: &[u8]) -> Option<Quote>
+    ensures { result ≡ spec.decode4 bytes.now }
+{
+    let (head, _) = bytes.split_first_chunk::<20>()?;
+    let len = (head[0] % 16) as usize * 4;
+    if !is_right(head) || bytes.len() < len {
+        return None;
+    }
+    let (front, _) = bytes[len..].split_first_chunk::<8>()?;
+    Some(Quote { addresses: addresses(head), protocol: head[9], front: *front })
+}
+
+/// A later fragment has no ports.
+fn is_right(head: &[u8; 20]) -> bool
+    ensures { result ≡ spec.is_right4 head.now }
+{
+    head[0] / 16 == 4 && 5 <= head[0] % 16 && u16::from_be_bytes([head[6], head[7]]) % 8192 == 0
+}
+
+fn addresses(head: &[u8; 20]) -> Addresses
+    ensures { result ≡ spec.addresses4 head.now }
+{
+    let source = u32::from_be_bytes([head[12], head[13], head[14], head[15]]);
+    let destination = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+    Addresses::V4(source, destination)
+}
+
+pub fn read6(bytes: &[u8]) -> Option<Quote>
+    ensures { result ≡ spec.decode6 bytes.now }
+{
+    let (fixed, rest) = bytes.split_first_chunk::<8>()?;
+    let (source, rest) = rest.split_first_chunk::<16>()?;
+    let (destination, rest) = rest.split_first_chunk::<16>()?;
+    let (front, _) = rest.split_first_chunk::<8>()?;
+    if fixed[0] / 16 != 6 {
+        return None;
+    }
+    Some(Quote { addresses: Addresses::V6(*source, *destination), protocol: fixed[6], front: *front })
+}

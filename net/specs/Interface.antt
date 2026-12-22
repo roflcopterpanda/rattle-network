@@ -10,6 +10,8 @@ from Rattle.net.specs.Datagrams use Arrived as Datagram-arrived
 from Rattle.net.specs.Datagrams use Sound as Datagrams-are-sound
 from Rattle.net.specs.Datagrams use Transmits as Datagrams-transmit
 from Rattle.net.specs.Packet use opened, payload
+from Rattle.net.specs.Routes use has, is_broadcast
+from Rattle.net.specs.Routes use Sound as Routes-are-sound
 from Rattle.net.specs.Streams use Connected, IsDeadline, iss_of
 from Rattle.net.specs.Streams use Arrived as Segment-arrived
 from Rattle.net.specs.Streams use Sound as Streams-are-sound
@@ -36,25 +38,34 @@ pub record Sound (n : Interface) : Type 0 where
   -- So every endpoint has TCP's own invariant.
   pub streams : Streams-are-sound n.streams
   pub mtu : (n.datagrams.mtu ≡ n.mtu) × (n.streams.mtu ≡ n.mtu)
+  pub routes : Routes-are-sound n.routes
 
 pub record SameSetup (n n' : Interface) : Type 0 where
   pub mtu : n'.mtu ≡ n.mtu
-  pub own : (n'.own4 ≡ n.own4) × (n'.own6 ≡ n.own6)
+  pub routes : n'.routes ≡ n.routes
 
 -- ---- Coming in
 
 abbrev pub IsOurs : Interface → Addresses → Type 0
-IsOurs n (Both4 _ destination) = n.own4 ≡ some destination
-IsOurs n (Both6 _ destination) = n.own6 ≡ some destination
+IsOurs n (Both4 _ destination) = has n.routes.four.own destination ≡ true
+IsOurs n (Both6 _ destination) = has n.routes.six.own (of_big_endian destination) ≡ true
+
+abbrev pub IsBroadcast : Interface → Addresses → Type 0
+IsBroadcast n (Both4 _ destination) = is_broadcast n.routes (V4 destination) ≡ true
+IsBroadcast n (Both6 _ _) = ⊥
+
+-- Only UDP takes a broadcast (RFC 1122, 4.2.3.10).
+abbrev pub IsWanted : Interface → Opened → Type 0
+IsWanted n o = IsOurs n o.addresses ⊎ ((o.protocol ≡ 17) × IsBroadcast n o.addresses)
 
 -- It is a right packet, and for us.
 pub record IsFor (n : Interface) (bytes : List ℕ) (o : Opened) : Type 0 where
   pub opens : opened bytes ≡ some o
-  pub ours : IsOurs n o.addresses
+  pub ours : IsWanted n o
 
 abbrev pub Receives : (n n' : Interface) → (now random : ℕ) → (bytes : List ℕ) → Received → Type 0
 Receives n n' now random bytes Broken = (opened bytes ≡ none) × (n' ≡ n)
-Receives n n' now random bytes Foreign = (o : Opened) × (opened bytes ≡ some o) × ¬ IsOurs n o.addresses × (n' ≡ n)
+Receives n n' now random bytes Foreign = (o : Opened) × (opened bytes ≡ some o) × ¬ IsWanted n o × (n' ≡ n)
 Receives n n' now random bytes Other =
     (o : Opened) × IsFor n bytes o × (o.protocol ≢ 6) × (o.protocol ≢ 17) × (n' ≡ n)
 Receives n n' now random bytes (Udp what) =
@@ -91,20 +102,7 @@ Transmits now n n' out (some len) =
 abbrev pub IsNextTime : Interface → ℕ → Type 0
 IsNextTime n at = (at ≡ 0) ⊎ (NothingUnsent n × IsDeadline n.streams at)
 
--- ---- For the application
-
-abbrev pub to4 : Option ℕ → (peer : ℕ) → Option Addresses
-to4 none peer = none
-to4 (some own) peer = cond (eqb peer 0) none (some (Both4 own peer))
-
-abbrev pub to6 : Option (List ℕ) → (peer : List ℕ) → Option Addresses
-to6 none peer = none
-to6 (some own) peer = cond (eqb (of_big_endian peer) 0) none (some (Both6 own peer))
-
--- From our address to the peer's, unless one of the two is missing.
-abbrev pub addresses_to : Interface → Address → Option Addresses
-addresses_to n (V4 peer) = to4 n.own4 peer
-addresses_to n (V6 peer) = to6 n.own6 peer
+-- ---- For the application. The addresses are those that `Routes.addresses_to` gives for a peer
 
 pub record SameButDatagrams (n n' : Interface) : Type 0 where
   pub setup : SameSetup n n'

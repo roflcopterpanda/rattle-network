@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: MIT
+
+//! One end of a link that carries IP packets, with ICMP and ICMPv6.
+//!
+//! It answers echo requests, tells who sends a datagram to a port of ours that nobody has, sends the application's own
+//! echo requests, and gives it the answers and the errors that come. An error changes nothing at a connection
+//! (RFC 5927): the application decides.
+
+use crate::control::Control;
+use crate::quote::{self, Quote};
+use net::connection::swapped;
+use net::datagrams::Arrival;
+use net::interface::{Interface, Received};
+use net::packet;
+use wire::icmp::{self, Header};
+use wire::pseudo::{Address, Addresses};
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Host as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+/// How much of a datagram an error quotes, so that the whole packet has at most 576 bytes (RFC 1812, 4.3.2.3) or 1280
+/// (RFC 4443, 3.1).
+const QUOTED4: usize = 548;
+const QUOTED6: usize = 1232;
+
+#[derive(Drop)]
+pub struct Host {
+    pub ip: Interface,
+    pub control: Control,
+    pub is_control_next: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Heard {
+    /// What `Interface::receive` said. If it is `Udp(Unowned)`, an error may have been queued.
+    Ip(Received),
+    /// An echo request, and whether there was room for the answer.
+    Echo(bool),
+    /// An answer to an echo request. Its data are the packet's bytes from `start` to `end`.
+    Pong(Pong),
+    /// An error about a packet that has an address of ours as its source.
+    Report(Report),
+    /// ICMP that we don't use, or that is wrong.
+    Ignored,
+}
+
+#[derive(Clone, Copy)]
+pub struct Pong {
+    /// The peer's address and ours.
+    pub addresses: Addresses,
+    pub ident: u16,
+    pub sequence: u16,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Report {
+    /// The kind and code say what is wrong. For "fragmentation needed" `second` is the MTU, and for ICMPv6's "packet too
+    /// big" `first` and `second` are.
+    pub header: Header,
+    pub quote: Quote,
+}
+
+/// Whether one host can have sent from this address, as far as it says so itself: not nobody, a loopback address, or a
+/// group.
+#[inline(always)]
+pub fn is_single(address: &Address) -> bool
+    ensures { result ≡ spec.is_single address.now }
+{
+    match address {
+        Address::V4(it) => {
+            let net = *it / 16777216;
+            net != 0 && net != 127 && net < 224
+        }
+        Address::V6(it) => it[0] != 255 && u128::from_be_bytes(*it) > 1,
+    }
+}
+
+#[inline(always)]
+pub fn source(addresses: &Addresses) -> Address
+    ensures { result ≡ spec.source addresses.now }
+{
+    match addresses {
+        Addresses::V4(source, _) => Address::V4(*source),
+        Addresses::V6(source, _) => Address::V6(*source),
+    }
+}
+
+/// The header of "port unreachable", and the most bytes that it quotes.
+fn unreachable(addresses: &Addresses) -> (Header, usize)
+    ensures { result ≡ spec.unreachable addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => (Header { kind: icmp::UNREACHABLE, code: 3, first: 0, second: 0 }, QUOTED4),
+        Addresses::V6(_, _) => (Header { kind: icmp::UNREACHABLE6, code: 4, first: 0, second: 0 }, QUOTED6),
+    }
+}
+
+/// What an ICMP message is for us.
+enum Kind {
+    Echo,
+    Pong,
+    Error,
+    Else,
+}
+
+fn kind(addresses: &Addresses, header: &Header) -> Kind
+    ensures { result ≡ spec.kind addresses.now header.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => match header.kind {
+            icmp::ECHO => Kind::Echo,
+            icmp::ECHO_REPLY => Kind::Pong,
+            icmp::UNREACHABLE | icmp::TIME_EXCEEDED => Kind::Error,
+            _ => Kind::Else,
+        },
+        Addresses::V6(_, _) => match header.kind {
+            icmp::ECHO6 => Kind::Echo,
+            icmp::ECHO_REPLY6 => Kind::Pong,
+            icmp::UNREACHABLE6 | icmp::TOO_BIG6 | icmp::TIME_EXCEEDED6 => Kind::Error,
+            _ => Kind::Else,
+        },
+    }
+}
+
+fn answer(addresses: &Addresses, request: &Header) -> Header
+    ensures { result ≡ spec.answer addresses.now request.now }
+{
+    let kind = match addresses {
+        Addresses::V4(_, _) => icmp::ECHO_REPLY,
+        Addresses::V6(_, _) => icmp::ECHO_REPLY6,
+    };
+    Header { kind, code: 0, first: request.first, second: request.second }
+}
+
+fn read_quote(addresses: &Addresses, body: &[u8]) -> Option<Quote>
+    ensures { result ≡ spec.quote_in addresses.now body.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => quote::read4(body),
+        Addresses::V6(_, _) => quote::read6(body),
+    }
+}
+
+impl Host {
+    pub fn new(ip: Interface, control: Control) -> Host
+        requires { spec.AreSound ip control }
+        ensures { spec.Sound result × (result.ip ≡ ip) × (result.control ≡ control) }
+    {
+        Host { ip, control, is_control_next: false }
+    }
+
+    /// Whether errors and answers may go to who sent a packet. A broadcast address or a group can't have sent it, and
+    /// an answer would go to many (RFC 1122, 3.2.1.3 and 3.2.2).
+    fn may_answer(&self, addresses: &Addresses) -> bool
+        ensures { result ≡ spec.may_answer self.now.ip.routes addresses.now }
+    {
+        let from = source(addresses);
+        is_single(&from) && !self.ip.routes.is_broadcast(&from) && !self.ip.routes.is_ours(&from)
+    }
+
+    /// A packet has come. `random` should be hard to guess, since it may start a connection.
+    #[inline(always)]
+    pub fn receive(&mut self, now: u64, random: u64, bytes: &[u8]) -> Heard
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Receives self.old self.new now random bytes.now result }
+    {
+        let what = self.ip.receive(now, random, bytes);
+        match what {
+            Received::Other => self.message(bytes),
+            Received::Udp(Arrival::Unowned) => {
+                self.refuse(now, bytes);
+                Heard::Ip(what)
+            }
+            _ => Heard::Ip(what),
+        }
+    }
+
+    /// A packet for us has neither UDP nor TCP.
+    #[inline(never)]
+    fn message(&mut self, bytes: &[u8]) -> Heard
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Hears self.old self.new bytes.now result }
+    {
+        let Some(it) = packet::open(bytes) else {
+            return Heard::Ignored;
+        };
+        let addresses = it.addresses;
+        if it.protocol != crate::control::protocol(&addresses) || !self.may_answer(&addresses) {
+            return Heard::Ignored;
+        }
+        let message = &bytes[it.start..it.end];
+        let Some(header) = icmp::parse(&addresses, message) else {
+            return Heard::Ignored;
+        };
+        let body = &message[8..];
+        match kind(&addresses, &header) {
+            Kind::Echo => Heard::Echo(self.control.push(&swapped(&addresses), &answer(&addresses, &header), body)),
+            Kind::Pong => Heard::Pong(Pong {
+                addresses, ident: header.first, sequence: header.second, start: it.start + 8, end: it.end,
+            }),
+            Kind::Error => {
+                let Some(quote) = read_quote(&addresses, body) else {
+                    return Heard::Ignored;
+                };
+                if !self.ip.routes.is_ours(&source(&quote.addresses)) {
+                    return Heard::Ignored;
+                }
+                Heard::Report(Report { header, quote })
+            }
+            Kind::Else => Heard::Ignored,
+        }
+    }
+
+    /// Nobody waits for a datagram. "If the datagram can not be delivered, a Destination Unreachable with code 3 should
+    /// be sent" (RFC 1122, 3.2.2.1), but only to one host, for what was sent to us alone, and not too often.
+    #[inline(never)]
+    fn refuse(&mut self, now: u64, bytes: &[u8])
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Refuses self.old self.new now bytes.now }
+    {
+        let Some(it) = packet::open(bytes) else {
+            return;
+        };
+        if !self.ip.is_ours(&it.addresses) || !self.may_answer(&it.addresses) || !self.control.may_fail(now) {
+            return;
+        }
+        let (header, most) = unreachable(&it.addresses);
+        let len = if it.end < most { it.end } else { most };
+        self.control.push(&swapped(&it.addresses), &header, &bytes[..len]);
+    }
+
+    /// Writes the next packet at the start of `out`, and gives its length. ICMP and the sockets take turns.
+    #[inline(always)]
+    pub fn transmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires room { self.old.ip.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Transmits now self.old self.new out.new result }
+        ensures fits { (len : ℕ) → result ≡ Some len → len ≤ self.old.ip.mtu }
+        ensures setup { (self.new.ip.mtu ≡ self.old.ip.mtu) × (self.new.ip.routes ≡ self.old.ip.routes) }
+    {
+        if self.is_control_next && !self.control.queue.is_empty() {
+            self.is_control_next = false;
+            return self.control.transmit(out);
+        }
+        if let Some(len) = self.ip.transmit(now, out) {
+            self.is_control_next = true;
+            return Some(len);
+        }
+        self.control.transmit(out)
+    }
+
+    /// When `transmit` may next have something, if nothing else happens before.
+    pub fn deadline(&self) -> u64
+        requires { spec.Sound self.now }
+        ensures { spec.IsNextTime self.now result }
+    {
+        if self.control.queue.is_empty() { self.ip.deadline() } else { 0 }
+    }
+
+    /// Sends an echo request. The answer comes as a `Pong` with the same two numbers. It gives false if we have no
+    /// address for this, the packet would be too long, or too much waits to be sent.
+    pub fn ping(&mut self, to: &Address, ident: u16, sequence: u16, data: &[u8]) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Pings self.old self.new (routes_spec.addresses_to self.old.ip.routes to.now) ident sequence data.now result }
+    {
+        let Some(addresses) = self.ip.routes.addresses_to(to) else {
+            return false;
+        };
+        let kind = match addresses {
+            Addresses::V4(_, _) => icmp::ECHO,
+            Addresses::V6(_, _) => icmp::ECHO6,
+        };
+        self.control.push(&addresses, &Header { kind, code: 0, first: ident, second: sequence }, data)
+    }
+}

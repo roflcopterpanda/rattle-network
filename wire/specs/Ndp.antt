@@ -1,0 +1,101 @@
+-- SPDX-License-Identifier: MIT
+
+-- The bodies of IPv6 neighbor discovery's messages, as RFC 4861 defines them in 4: what is behind the 8 bytes of
+-- `Icmp`. A router solicitation has only options there.
+--
+-- What a receiver does with options:
+-- * They are malformed if a length is 0 or goes past the message (4.6), or if a kind that we know has a length that
+--   isn't its own, where a link-layer address is one of Ethernet (RFC 2464, 6). RFC 4861 wants the message dropped.
+-- * One of an unknown kind is skipped by its length. The redirected header (4) counts as unknown.
+-- * Of two options of one kind, the later one counts, also of prefixes.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
+from Rattle.wire.specs.Pseudo use bytes32
+from Rattle.wire.types use
+    ndp-Neighbor as Neighbor, ndp-Options as Options, ndp-Prefix as Prefix, ndp-Router as Router
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub nothing : Options
+nothing = record { source_mac = none; target_mac = none; mtu = none; prefix = none }
+
+-- A prefix option's 30 bytes behind its kind and length (4.6.2).
+abbrev pub prefix_at : List ℕ → Prefix
+prefix_at body = record {
+  len = u8_at body 0;
+  is_on_link = eqb (u8_at body 1 / 128 % 2) 1;
+  is_autonomous = eqb (u8_at body 1 / 64 % 2) 1;
+  valid = u32_at body 2;
+  preferred = u32_at body 6;
+  address = drop 14 body;
+}
+
+-- One option's body, which is without its kind and length, on top of the options before it.
+abbrev pub one : (kind : ℕ) (body : List ℕ) → Options → Option Options
+one kind body o =
+    cond (eqb kind 1) (cond (eqb (length body) 6) (some (record o { source_mac = some body })) none)
+    (cond (eqb kind 2) (cond (eqb (length body) 6) (some (record o { target_mac = some body })) none)
+    (cond (eqb kind 3) (cond (eqb (length body) 30) (some (record o { prefix = some (prefix_at body) })) none)
+    (cond (eqb kind 5) (cond (eqb (length body) 6) (some (record o { mtu = some (u32_at body 2) })) none)
+    (some o))))
+
+abbrev pub after_one : (next : List ℕ → Options → Option Options) (bytes : List ℕ) → Option Options → Option Options
+after_one _ _ none = none
+after_one next bytes (some o) = next bytes o
+
+-- `words` is the option's length in units of 8 bytes, and counts the kind and itself. `next` reads what follows it.
+abbrev pub after_kind : (next : List ℕ → Options → Option Options) (kind : ℕ) (bytes : List ℕ) → Options → Option Options
+after_kind _ _ [] _ = none
+after_kind next kind (words ∷ rest) o =
+    cond (leb 1 words && leb (words * 8 - 2) (length rest))
+      (after_one next (drop (words * 8 - 2) rest) (one kind (take (words * 8 - 2) rest) o))
+      none
+
+-- Every option takes at least one byte, so the number of bytes is enough steps.
+abbrev pub read_options : (steps : ℕ) (bytes : List ℕ) → Options → Option Options
+read_options _ [] o = some o
+read_options zero (_ ∷ _) o = some o
+read_options (suc steps) (kind ∷ rest) o = after_kind (read_options steps) kind rest o
+
+abbrev pub decode_options : List ℕ → Option Options
+decode_options bytes = read_options (length bytes) bytes nothing
+
+-- ---- The messages (4.2 to 4.4)
+
+abbrev pub neighbor : (target : List ℕ) → Option Options → Option Neighbor
+neighbor target none = none
+neighbor target (some o) = some record { target = target; options = o }
+
+abbrev pub decode_neighbor : List ℕ → Option Neighbor
+decode_neighbor body = cond (leb 16 (length body)) (neighbor (take 16 body) (decode_options (drop 16 body))) none
+
+abbrev pub router : (reachable retransmit : ℕ) → Option Options → Option Router
+router reachable retransmit none = none
+router reachable retransmit (some o) = some record { reachable = reachable; retransmit = retransmit; options = o }
+
+abbrev pub decode_router : List ℕ → Option Router
+decode_router body =
+    cond (leb 8 (length body)) (router (u32_at body 0) (u32_at body 4) (decode_options (drop 8 body))) none
+
+-- ---- Writing
+
+abbrev pub mac_option : (kind : ℕ) (mac : List ℕ) → List ℕ
+mac_option kind mac = kind ∷ 1 ∷ mac
+
+abbrev pub mtu_option : ℕ → List ℕ
+mtu_option mtu = [ 5, 1, 0, 0 ] ++ bytes32 mtu
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+abbrev pub prefix_option : Prefix → List ℕ
+prefix_option p =
+    [ 3, 4, p.len, bit p.is_on_link * 128 + bit p.is_autonomous * 64 ]
+    ++ (bytes32 p.valid ++ (bytes32 p.preferred ++ ([ 0, 0, 0, 0 ] ++ p.address)))
+
+abbrev pub router_front : (reachable retransmit : ℕ) → List ℕ
+router_front reachable retransmit = bytes32 reachable ++ bytes32 retransmit

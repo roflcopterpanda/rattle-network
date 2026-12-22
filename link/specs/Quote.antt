@@ -1,0 +1,50 @@
+-- SPDX-License-Identifier: MIT
+
+-- "The internet header plus the first 64 bits of the original datagram's data" (RFC 792) that an error quotes, or more
+-- of it (RFC 4443). The header's checksum isn't looked at, since routers may have changed the header.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.link.types use quote-Quote as Quote
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+
+abbrev pub ports : Quote → ℕ × ℕ
+ports q = (u16_at q.front 0, u16_at q.front 2)
+
+abbrev pub len4 : (head : List ℕ) → ℕ
+len4 head = u8_at head 0 % 16 * 4
+
+-- A later fragment has no ports.
+abbrev pub is_right4 : (head : List ℕ) → Bool
+is_right4 head = eqb (u8_at head 0 / 16) 4 && leb 5 (u8_at head 0 % 16) && eqb (u16_at head 6 % 8192) 0
+
+abbrev pub addresses4 : (head : List ℕ) → Addresses
+addresses4 head = V4 (u32_at head 12) (u32_at head 16)
+
+abbrev pub fields4 : (head bytes : List ℕ) → Quote
+fields4 head bytes = record {
+  addresses = addresses4 head;
+  protocol = u8_at head 9;
+  front = take 8 (drop (len4 head) bytes);
+}
+
+abbrev pub decode4 : List ℕ → Option Quote
+decode4 bytes =
+    let head = take 20 bytes in
+    cond (leb 20 (length bytes) && is_right4 head && leb (len4 head + 8) (length bytes)) (some (fields4 head bytes)) none
+
+abbrev pub fields6 : List ℕ → Quote
+fields6 bytes = record {
+  addresses = V6 (take 16 (drop 8 bytes)) (take 16 (drop 24 bytes));
+  protocol = u8_at bytes 6;
+  front = take 8 (drop 40 bytes);
+}
+
+abbrev pub decode6 : List ℕ → Option Quote
+decode6 bytes = cond (leb 48 (length bytes) && eqb (u8_at bytes 0 / 16) 6) (some (fields6 bytes)) none

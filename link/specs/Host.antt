@@ -1,0 +1,179 @@
+-- SPDX-License-Identifier: MIT
+
+-- ICMP and ICMPv6 for a host (RFC 792, RFC 1122, 3.2.2, RFC 4443). What comes for UDP and TCP, and what they send, is as
+-- `net`'s `Interface` says.
+--
+-- In short:
+-- * An echo is answered with the request's own bytes, identifier and sequence number (`Echo` in `Hears`).
+-- * The only error that is ever sent is "port unreachable" (`Refuses`). It is about a UDP datagram, so never about an
+--   ICMP message, nor a fragment, which `opened` doesn't take. Its destination was an address of ours, so no broadcast
+--   and no group, and `may_answer` holds for its source. `Control.Allows` limits how many there are.
+-- * An error that comes changes nothing (`Report` in `Hears`).
+
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.link.specs.Control use Allows, Pushes, protocol
+from Rattle.link.specs.Control use Sound as Control-is-sound
+from Rattle.link.specs.Control use Transmits as Control-transmits
+from Rattle.link.specs.Quote use decode4, decode6
+from Rattle.link.types use
+    control-Control as Control, host-Heard as Heard, host-Host as Host, host-Kind as Kind, quote-Quote as Quote
+from Rattle.link.types.host-Heard use Echo, Ignored, Ip, Pong, Report
+from Rattle.link.types.host-Kind use Echo as Is_echo, Else, Error, Pong as Is_pong
+from Rattle.net.specs.Connection use swapped
+from Rattle.net.specs.Interface use IsNextTime as Interface-next-time
+from Rattle.net.specs.Interface use IsOurs
+from Rattle.net.specs.Interface use Receives as Interface-receives
+from Rattle.net.specs.Interface use Sound as Interface-is-sound
+from Rattle.net.specs.Interface use Transmits as Interface-transmits
+from Rattle.net.specs.Packet use opened, payload
+from Rattle.net.specs.Routes use is_broadcast, is_ours
+from Rattle.net.types use
+    interface-Interface as Interface, packet-Opened as Opened, routes-Routes as Routes
+from Rattle.net.types.datagrams-Arrival use Unowned
+from Rattle.net.types.interface-Received use Other, Udp
+from Rattle.udp.specs.Queue use waiting
+from Rattle.wire.types use icmp-Header as Header, pseudo-Address as Address, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use ◌⊎◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.wire.specs.Icmp as icmp
+
+pub record AreSound (ip : Interface) (control : Control) : Type 0 where
+  pub ip_sound : Interface-is-sound ip
+  pub control_sound : Control-is-sound control
+  pub mtu : control.mtu ≡ ip.mtu
+
+abbrev pub Sound : Host → Type 0
+Sound h = AreSound h.ip h.control
+
+-- ---- Whom we answer
+
+-- No error goes out for "a datagram whose source address does not define a single host -- e.g., a zero address, a
+-- loopback address, a broadcast address, a multicast address, or a Class E address" (RFC 1122, 3.2.2), nor for one
+-- "whose source address does not uniquely identify a single node -- e.g., the IPv6 Unspecified Address, an IPv6 multicast
+-- address" (RFC 4443, 2.4). `net`'s table of routes says which addresses are broadcast on our nets. An address of our
+-- own is nobody else's either.
+abbrev pub is_single : Address → Bool
+is_single (V4 a) = not (eqb (a / 16777216) 0) && not (eqb (a / 16777216) 127) && ltb (a / 16777216) 224
+is_single (V6 a) = not (eqb (get_or a 0 0) 255) && ltb 1 (of_big_endian a)
+
+abbrev pub source : Addresses → Address
+source (Both4 a _) = V4 a
+source (Both6 a _) = V6 a
+
+abbrev pub may_answer : Routes → Addresses → Bool
+may_answer r a = is_single (source a) && not (is_broadcast r (source a)) && not (is_ours r (source a))
+
+-- ---- The messages
+
+abbrev pub kind4 : ℕ → Kind
+kind4 k = cond (eqb k 8) Is_echo (cond (eqb k 0) Is_pong (cond (eqb k 3) Error (cond (eqb k 11) Error Else)))
+
+abbrev pub kind6 : ℕ → Kind
+kind6 k = cond (eqb k 128) Is_echo (cond (eqb k 129) Is_pong
+    (cond (eqb k 1) Error (cond (eqb k 2) Error (cond (eqb k 3) Error Else))))
+
+abbrev pub kind : Addresses → Header → Kind
+kind (Both4 _ _) h = kind4 h.kind
+kind (Both6 _ _) h = kind6 h.kind
+
+abbrev pub echo_with : (kind ident sequence : ℕ) → Header
+echo_with kind ident sequence = record { kind = kind; code = 0; first = ident; second = sequence }
+
+abbrev pub request : Addresses → (ident sequence : ℕ) → Header
+request (Both4 _ _) = echo_with 8
+request (Both6 _ _) = echo_with 128
+
+abbrev pub answer : Addresses → Header → Header
+answer (Both4 _ _) h = echo_with 0 h.first h.second
+answer (Both6 _ _) h = echo_with 129 h.first h.second
+
+-- "Port unreachable", and the most bytes that it quotes.
+abbrev pub unreachable : Addresses → Header × ℕ
+unreachable (Both4 _ _) = (record { kind = 3; code = 3; first = 0; second = 0 }, 548)
+unreachable (Both6 _ _) = (record { kind = 1; code = 4; first = 0; second = 0 }, 1232)
+
+abbrev pub quote_in : Addresses → List ℕ → Option Quote
+quote_in (Both4 _ _) = decode4
+quote_in (Both6 _ _) = decode6
+
+-- ---- Coming in
+
+-- A packet has a right ICMP message from somebody whom we may answer.
+pub record HasMessage (h : Host) (bytes : List ℕ) (o : Opened) (m : Header) : Type 0 where
+  pub opens : opened bytes ≡ some o
+  pub kind_is : o.protocol ≡ protocol o.addresses
+  pub from : may_answer h.ip.routes o.addresses ≡ true
+  pub message : icmp.decode o.addresses (payload bytes o) ≡ some m
+
+-- What a message for us does, which a packet has that is neither UDP's nor TCP's.
+abbrev pub Hears : (h h' : Host) → (bytes : List ℕ) → Heard → Type 0
+Hears h h' bytes (Ip _) = ⊥
+Hears h h' bytes Ignored = h' ≡ h
+Hears h h' bytes (Echo is_room) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_echo) × (h'.ip ≡ h.ip)
+    × Pushes h.control h'.control (swapped o.addresses) (answer o.addresses m) (drop 8 (payload bytes o)) is_room
+Hears h h' bytes (Pong p) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_pong) × (h' ≡ h)
+    × (p ≡ record { addresses = o.addresses; ident = m.first; sequence = m.second; start = o.start + 8; end = o.end })
+Hears h h' bytes (Report r) = (o : Opened) × HasMessage h bytes o r.header × (kind o.addresses r.header ≡ Error) × (h' ≡ h)
+    × (quote_in o.addresses (drop 8 (payload bytes o)) ≡ some r.quote) × (is_ours h.ip.routes (source r.quote.addresses) ≡ true)
+
+-- An error about a datagram.
+pub record Complains (h h' : Host) (now : ℕ) (bytes : List ℕ) (o : Opened) (between : Control) (is_room : Bool) : Type 0 where
+  pub opens : opened bytes ≡ some o
+  -- The datagram was sent to us alone, by one host.
+  pub ours : IsOurs h.ip o.addresses
+  pub from : may_answer h.ip.routes o.addresses ≡ true
+  -- It is counted.
+  pub allowed : Allows h.control between now true
+  pub quotes : Pushes between h'.control (swapped o.addresses) ((unreachable o.addresses).0)
+      (take (min o.end ((unreachable o.addresses).1)) bytes) is_room
+
+abbrev pub Refuses : (h h' : Host) → (now : ℕ) → (bytes : List ℕ) → Type 0
+Refuses h h' now bytes = (h'.ip ≡ h.ip)
+    × ((waiting h'.control.queue ≡ waiting h.control.queue)
+      ⊎ ((o : Opened) × (between : Control) × (is_room : Bool) × Complains h h' now bytes o between is_room))
+
+-- `between` is the host after the interface has seen the packet.
+abbrev pub Receives : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Heard → Type 0
+Receives h h' now random bytes (Ip what) = (between : Host) × (between.control ≡ h.control)
+    × Interface-receives h.ip between.ip now random bytes what
+    × ((h' ≡ between) ⊎ ((what ≡ Udp Unowned) × Refuses between h' now bytes))
+Receives h h' now random bytes heard = Interface-receives h.ip h.ip now random bytes Other × Hears h h' bytes heard
+
+-- ---- Going out
+
+-- ICMP sends only if it is its turn, or the sockets have nothing. After that it is their turn.
+pub record ControlSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub sends : Control-transmits h.control h'.control out (some len)
+  pub turn : ((h.is_control_next ≡ true) × (h'.ip ≡ h.ip) × (h'.is_control_next ≡ false))
+      ⊎ ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
+
+pub record IpSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub sends : Interface-transmits now h.ip h'.ip out (some len)
+  pub control : h'.control ≡ h.control
+  pub turn : (h.is_control_next ≡ false) ⊎ (waiting h.control.queue ≡ [])
+  pub next : h'.is_control_next ≡ true
+
+-- Nothing is sent only if nobody has anything.
+abbrev pub Transmits : (now : ℕ) (h h' : Host) (out : List ℕ) → Option ℕ → Type 0
+Transmits now h h' out none = ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
+    × (h'.control ≡ h.control) × (waiting h.control.queue ≡ [])
+Transmits now h h' out (some len) = ControlSends now h h' out len ⊎ IpSends now h h' out len
+
+-- If nothing else happens, there is nothing to send before then.
+abbrev pub IsNextTime : Host → ℕ → Type 0
+IsNextTime h at = (at ≡ 0) ⊎ ((waiting h.control.queue ≡ []) × Interface-next-time h.ip at)
+
+-- ---- For the application
+
+abbrev pub Pings : (h h' : Host) → Option Addresses → (ident sequence : ℕ) → (text : List ℕ) → Bool → Type 0
+Pings h h' none ident sequence text result = (h' ≡ h) × (result ≡ false)
+Pings h h' (some a) ident sequence text result = (h'.ip ≡ h.ip)
+    × Pushes h.control h'.control a (request a ident sequence) text result

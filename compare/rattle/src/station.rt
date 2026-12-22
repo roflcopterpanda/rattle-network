@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT
+
+//! A `Station`, and the wire formats around it, for the tests in `compare/stack/src/frames.rs`. What `host.rt` offers
+//! works on its `Interface`, which `rattle_station_ip` gives.
+
+use crate::host::{address, config, seed};
+use ::link::host::Heard;
+use ::link::setup::{Sizes as LinkSizes, station};
+use ::link::station::{Got, Station};
+use ::net::interface::Interface;
+use ::net::routes::Routes;
+use ::net::setup::{Sizes, interface};
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use wire::pseudo::Addresses;
+
+/// The sizes are those of `rattle_host_open`, and then the neighbors, the packets that can wait, and ICMP's messages.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_open(mac: *const [u8; 6], mtu: usize, sizes: *const [usize; 9]) -> *mut Station {
+    let [sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners, neighbors, waiting, messages] = unsafe { *sizes };
+    let sizes = Sizes { sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners };
+    let ip = interface(mtu, Routes::new(4, 4), config(mtu - 40), config(mtu - 60), [seed(5), seed(6), seed(7)], &sizes);
+    let sizes = LinkSizes { neighbors, waiting, messages, message_bytes: 65536 };
+    Box::leak(Box::new(station(ip, unsafe { *mac }, &sizes)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_close(it: *mut Station) {
+    drop(unsafe { Box::from_raw(it) });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_ip(it: *mut Station) -> *mut Interface {
+    unsafe { &raw mut (*it).host.ip }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_own(it: *mut Station, own: *const u8, len: usize, bits: u8) -> bool {
+    unsafe { (*it).host.ip.routes.add_own(&address(own, len), bits) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_route(it: *mut Station, net: *const u8, len: usize, bits: u8, gateway: *const u8) -> bool {
+    unsafe { (*it).host.ip.routes.add_route(&address(net, len), bits, &address(gateway, len)) }
+}
+
+/// 0 for ARP and neighbor discovery, 1 if it isn't for us, 2 for ICMP that is ignored, 3 for an echo request, 4 for an
+/// answer, 5 for an error, and 6 for the rest. `more` gets an answer's numbers and place, or an error's kind and code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_receive(
+    it: *mut Station, now: u64, random: u64, start: *const u8, len: usize, more: *mut [usize; 4],
+) -> usize {
+    match unsafe { (*it).receive(now, random, from_raw_parts(start, len)) } {
+        Got::Link => 0,
+        Got::Foreign => 1,
+        Got::Host(Heard::Ignored) => 2,
+        Got::Host(Heard::Echo(_)) => 3,
+        Got::Host(Heard::Pong(pong)) => {
+            unsafe { *more = [pong.ident as usize, pong.sequence as usize, pong.start, pong.end] };
+            4
+        }
+        Got::Host(Heard::Report(report)) => {
+            unsafe { *more = [report.header.kind as usize, report.header.code as usize, 0, 0] };
+            5
+        }
+        Got::Host(Heard::Ip(_)) => 6,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_transmit(it: *mut Station, now: u64, out: *mut u8, len: usize) -> usize {
+    match unsafe { (*it).transmit(now, from_raw_parts_mut(out, len)) } {
+        Some(len) => len,
+        None => usize::MAX,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_deadline(it: *const Station) -> u64 {
+    unsafe { (*it).deadline() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_station_ping(
+    it: *mut Station, to: *const u8, to_len: usize, ident: u16, sequence: u16, start: *const u8, len: usize,
+) -> bool {
+    unsafe { (*it).host.ping(&address(to, to_len), ident, sequence, from_raw_parts(start, len)) }
+}
+
+/// Reads an ARP packet, and writes the 28 bytes that `emit` gives for what it read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_arp(start: *const u8, len: usize, out: *mut [u8; 28]) -> bool {
+    match wire::arp::parse(unsafe { from_raw_parts(start, len) }) {
+        Some(packet) => {
+            unsafe { *out = wire::arp::emit(&packet) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// The kind, the code, and both halves of the next word. `addresses` are the source and the destination.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_icmp(addresses: *const u8, address_len: usize, start: *const u8, len: usize, out: *mut [u16; 4]) -> bool {
+    use wire::pseudo::Address;
+    let both = unsafe { (address(addresses, address_len), address(addresses.add(address_len), address_len)) };
+    let both = match both {
+        (Address::V4(from), Address::V4(to)) => Addresses::V4(from, to),
+        (Address::V6(from), Address::V6(to)) => Addresses::V6(from, to),
+        _ => return false,
+    };
+    match wire::icmp::parse(&both, unsafe { from_raw_parts(start, len) }) {
+        Some(it) => {
+            unsafe { *out = [it.kind as u16, it.code as u16, it.first, it.second] };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Reads the body of a neighbor solicitation or advertisement: the target, and whether there is a source option and a
+/// target option, with what they say.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_neighbor(start: *const u8, len: usize, out: *mut [u8; 30]) -> bool {
+    let Some(it) = wire::ndp::read_neighbor(unsafe { from_raw_parts(start, len) }) else {
+        return false;
+    };
+    let mut all = [0; 30];
+    all[..16].copy_from_slice(&it.target);
+    if let Some(mac) = it.options.source_mac {
+        all[16] = 1;
+        all[17..23].copy_from_slice(&mac);
+    }
+    if let Some(mac) = it.options.target_mac {
+        all[23] = 1;
+        all[24..].copy_from_slice(&mac);
+    }
+    unsafe { *out = all };
+    true
+}

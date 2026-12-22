@@ -1,0 +1,417 @@
+-- SPDX-License-Identifier: MIT
+
+-- A station on an Ethernet: P8 (RFC 894, RFC 2464), with ARP (RFC 826) and neighbor discovery (RFC 4861).
+--
+-- In short:
+-- * An IP packet in a frame reaches the host only if the frame was sent to us alone, or it is a broadcast in both
+--   layers (`Receives`).
+-- * What we know of neighbors changes only by an answer that we asked for, or by a question to us (`Resolves`,
+--   `Discovers`), as `Neighbors.Learns` and `Neighbors.Meets` say.
+-- * An IP packet goes out only to the address that is known now for its next hop, or to all if it is a broadcast
+--   (`Carries`). If none is known, it waits or is lost, and others go on (`Holds`).
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.link.specs.Frames use arp_frame, group, group_mac, neighbor_frame
+from Rattle.link.specs.Host use Receives as Host-receives
+from Rattle.link.specs.Host use IsNextTime as Host-next-time
+from Rattle.link.specs.Host use Sound as Host-is-sound
+from Rattle.link.specs.Host use Transmits as Host-transmits
+from Rattle.link.specs.Waiting use Keeps, Releases
+from Rattle.link.specs.Neighbors use Knows, Learns, Meets, Requests, Wants, is_station
+from Rattle.link.specs.Neighbors use Sound as Neighbors-are-sound
+from Rattle.link.types use
+    host-Host as HostOf, neighbors-Hop as Hop, neighbors-Neighbors as Neighbors, station-Discovery as Discovery, station-Got as Got,
+    station-Part as Part, station-Sent as Sent, station-Station as Station, station-Way as Way, waiting-Released as Released
+from Rattle.link.types.station-Got use Foreign, Host, Link
+from Rattle.link.types.station-Part use Arp as To_arp, Discovery as To_discovery, Host as To_host, Nobody as To_nobody
+from Rattle.link.types.station-Sent use Again, Frame, Nothing
+from Rattle.link.types.station-Way use Everyone, Nowhere, Via
+from Rattle.net.specs.Packet use opened, payload
+from Rattle.net.specs.Routes use has, hop, is_broadcast, is_net_broadcast, is_ours, source
+from Rattle.net.types use packet-Opened as Opened, routes-Family as Family, routes-Routes as Routes
+from Rattle.udp.specs.Queue use Datagram, datagram, waiting
+from Rattle.udp.specs.Queue use Sound as Queue-is-sound
+from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
+from Rattle.wire.specs.Ipv4 use u8_at, u32_at
+from Rattle.wire.types use
+    arp-Packet as Packet, ethernet-Header as Header, icmp-Header, ndp-Neighbor as Neighbor, pseudo-Address, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Address use V4
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use ⊤, ◌≢◌, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.wire.specs.Arp as arp
+use Rattle.wire.specs.Ethernet as ethernet
+use Rattle.wire.specs.Icmp as icmp
+use Rattle.wire.specs.Ndp as ndp
+
+pub record AreSound (host : HostOf) (neighbors : Neighbors) (answers : Queue) : Type 0 where
+  pub host_sound : Host-is-sound host
+  pub neighbors_sound : Neighbors-are-sound neighbors
+  pub answers_sound : Queue-is-sound answers
+
+abbrev pub Sound : Station → Type 0
+Sound s = AreSound s.host s.neighbors s.answers
+
+-- ---- Frames that come
+
+abbrev pub all_stations : List ℕ
+all_stations = [ 255, 255, 255, 255, 255, 255 ]
+
+-- 33:33:ff and three bytes more.
+abbrev pub is_group : List ℕ → Bool
+is_group mac = eqb (get_or mac 0 0) 51 && eqb (get_or mac 1 0) 51 && eqb (get_or mac 2 0) 255
+
+-- The start of a packet of this version, whose source is no group.
+abbrev pub begins4 : List ℕ → Bool
+begins4 bytes = leb 20 (length bytes) && eqb (u8_at bytes 0 / 16) 4 && ltb (u8_at bytes 12) 224
+
+abbrev pub begins6 : List ℕ → Bool
+begins6 bytes = leb 40 (length bytes) && eqb (u8_at bytes 0 / 16) 6 && not (eqb (u8_at bytes 8) 255)
+
+abbrev pub is_discovery : List ℕ → Bool
+is_discovery bytes = ltb 40 (length bytes) && eqb (u8_at bytes 6) 58 && (eqb (u8_at bytes 40) 135 || eqb (u8_at bytes 40) 136)
+
+abbrev pub destination4 : List ℕ → ℕ
+destination4 packet = u32_at packet 16
+
+abbrev pub destination6 : List ℕ → List ℕ
+destination6 packet = take 16 (drop 24 packet)
+
+-- A packet that the host gets.
+abbrev pub IsForHost : Station → Header → (bytes : List ℕ) → Type 0
+IsForHost s h bytes =
+    ((h.ether_type ≡ 2048) × (begins4 bytes ≡ true)
+      × ((h.destination ≡ s.mac)
+        ⊎ ((h.destination ≡ all_stations) × (is_broadcast s.host.ip.routes (V4 (destination4 bytes)) ≡ true))))
+    ⊎ ((h.ether_type ≡ 34525) × (begins6 bytes ≡ true) × (is_discovery bytes ≡ false) × (h.destination ≡ s.mac))
+
+-- ---- Changes
+
+pub record SameButHost (s s' : Station) : Type 0 where
+  pub mac : s'.mac ≡ s.mac
+  pub neighbors : s'.neighbors ≡ s.neighbors
+  pub waiting_is : s'.waiting ≡ s.waiting
+  pub answers : s'.answers ≡ s.answers
+  pub had : s'.had_answer ≡ s.had_answer
+  pub released : s'.is_released ≡ s.is_released
+  pub lost : s'.lost ≡ s.lost
+
+pub record SameButWaiting (s s' : Station) : Type 0 where
+  pub host : s'.host ≡ s.host
+  pub mac : s'.mac ≡ s.mac
+  pub neighbors : s'.neighbors ≡ s.neighbors
+  pub answers : s'.answers ≡ s.answers
+  pub had : s'.had_answer ≡ s.had_answer
+  pub lost : s'.lost ≡ s.lost
+
+-- What ARP and neighbor discovery leave as it was.
+pub record SameButLink (s s' : Station) : Type 0 where
+  pub host : s'.host ≡ s.host
+  pub mac : s'.mac ≡ s.mac
+  pub waiting_is : s'.waiting ≡ s.waiting
+  pub lost : s'.lost ≡ s.lost
+
+abbrev pub nobody : Path
+nobody = record { addresses = Both4 0 0; source_port = 0; destination_port = 0 }
+
+-- One more frame waits, unless there is no room.
+abbrev pub Queues : (q q' : Queue) → (frame : List ℕ) → Type 0
+Queues q q' frame = (waiting q' ≡ waiting q ++ [ datagram nobody frame ]) ⊎ (q' ≡ q)
+
+pub record Answers (s s' : Station) (frame : List ℕ) : Type 0 where
+  pub same : SameButLink s s'
+  pub neighbors : s'.neighbors ≡ s.neighbors
+  pub released : s'.is_released ≡ s.is_released
+  pub queues : Queues s.answers s'.answers frame
+
+-- Whoever is learnt or met, the packets that wait for him are looked for.
+abbrev pub IsTold : (s s' : Station) → Bool → Type 0
+IsTold s s' is_new = s'.is_released ≡ (s.is_released || is_new)
+
+-- ---- ARP
+
+-- Another's address, which we reach without a gateway.
+abbrev pub same_as : Option ℕ → ℕ → Bool
+same_as none a = false
+same_as (some b) a = eqb b a
+
+abbrev pub is_near : Family → ℕ → Bool
+is_near f a = not (has f.own a) && not (is_net_broadcast f.own a) && same_as (hop f a) a
+
+abbrev pub hop4 : ℕ → Hop
+hop4 a = record { is_v6 = false; address = a }
+
+abbrev pub hop6 : List ℕ → Hop
+hop6 a = record { is_v6 = true; address = of_big_endian a }
+
+-- Our answer to a request, to who asked.
+abbrev pub reply : (mac : List ℕ) → Packet → List ℕ
+reply mac p = arp_frame p.source_mac (record {
+  operation = 2; source_mac = mac; source = p.target; target_mac = p.source_mac; target = p.source })
+
+abbrev pub MayMeet : (s s' : Station) → (now : ℕ) → (is_near_us : Bool) → Hop → (mac : List ℕ) → Type 0
+MayMeet s s' now true hop mac = (is_new : Bool) × Meets s.neighbors s'.neighbors now hop mac is_new × IsTold s s' is_new
+MayMeet s s' now false hop mac = (s'.neighbors ≡ s.neighbors) × (s'.is_released ≡ s.is_released)
+
+-- "?Am I the target protocol address? Yes: ... ?Is the opcode ares_op$REQUEST? ... Swap hardware and protocol fields,
+-- putting the local hardware and protocol addresses in the sender fields. ... Send the packet to the (new) target
+-- hardware address on the same hardware on which the request was received." (RFC 826)
+-- We answer a neighbor, and him who looks whether the address is free, and so has none (RFC 5227, 2.1.1: "The 'sender IP
+-- address' field MUST be set to all zeroes"). Nobody else has a reason to ask, and his address may be a broadcast's.
+abbrev pub heeds4 : Station → Packet → Bool
+heeds4 s p = has s.host.ip.routes.four.own p.target && (eqb p.operation 2
+    || (eqb p.operation 1 && is_station p.source_mac && (eqb p.source 0 || is_near s.host.ip.routes.four p.source)))
+
+abbrev pub IsNoPacket : Station → Option Packet → Type 0
+IsNoPacket s none = ⊤
+IsNoPacket s (some p) = heeds4 s p ≡ false
+
+-- A packet of ARP for an address of ours: an answer may be learnt, and a question is answered. All others change nothing.
+abbrev pub Resolves : (s s' : Station) → (now : ℕ) → (bytes : List ℕ) → Type 0
+Resolves s s' now bytes = (IsNoPacket s (arp.decode bytes) × (s' ≡ s))
+    ⊎ ((p : Packet) × (arp.decode bytes ≡ some p) × (has s.host.ip.routes.four.own p.target ≡ true) × SameButLink s s'
+      × (((p.operation ≡ 2) × (s'.answers ≡ s.answers)
+          × (is_new : Bool) × Learns s.neighbors s'.neighbors now (hop4 p.source) p.source_mac true is_new × IsTold s s' is_new)
+        ⊎ ((p.operation ≡ 1) × (heeds4 s p ≡ true)
+          × MayMeet s s' now (is_near s.host.ip.routes.four p.source) (hop4 p.source) p.source_mac
+          × Queues s.answers s'.answers (reply s.mac p))))
+
+-- ---- Neighbor discovery
+
+-- RFC 4861, 7.1.1 and 7.1.2: the hop limit is 255, so nobody far away sent it, the checksum is right, the code is 0, the
+-- options are right, and the target is no group.
+abbrev pub with_neighbor : (source : List ℕ) → icmp-Header → Option Neighbor → Option Discovery
+with_neighbor source h none = none
+with_neighbor source h (some n) =
+    cond (eqb (get_or n.target 0 0) 255) none (some record { source = source; header = h; neighbor = n })
+
+abbrev pub with_header : (source message : List ℕ) → Option icmp-Header → Option Discovery
+with_header source message none = none
+with_header source message (some h) = cond (eqb h.code 0) (with_neighbor source h (ndp.decode_neighbor (drop 8 message))) none
+
+abbrev pub with_source : Addresses → (message : List ℕ) → Option Discovery
+with_source (Both4 _ _) message = none
+with_source (Both6 a b) message = with_header a message (icmp.decode (Both6 a b) message)
+
+abbrev pub in_packet : (bytes : List ℕ) → Option Opened → Option Discovery
+in_packet bytes none = none
+in_packet bytes (some o) =
+    cond (eqb o.protocol 58 && eqb (u8_at bytes 7) 255) (with_source o.addresses (payload bytes o)) none
+
+abbrev pub open_discovery : List ℕ → Option Discovery
+open_discovery bytes = in_packet bytes (opened bytes)
+
+-- The two bits of an advertisement: it answers a question, and it may replace what is known.
+abbrev pub is_solicited : icmp-Header → Bool
+is_solicited h = eqb (h.first / 16384 % 2) 1
+
+abbrev pub is_override : icmp-Header → Bool
+is_override h = eqb (h.first / 8192 % 2) 1
+
+-- Our advertisement of `target`.
+abbrev pub advertisement : (mac to destination : List ℕ) → (flags : ℕ) → (target : List ℕ) → List ℕ
+advertisement mac to destination flags target = neighbor_frame record {
+  to = to; from = mac; source = target; destination = destination; kind = 136; flags = flags; target = target; option = 2 }
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some none = false
+is_some (some _) = true
+
+-- Who asks says where he is, or else his frame does.
+abbrev pub sender : (from : List ℕ) → Option (List ℕ) → List ℕ
+sender from none = from
+sender from (some mac) = mac
+
+-- What we heed: an answer that says that it is one ("Solicited flag. When set, the S-bit indicates that the advertisement
+-- was sent in response to a Neighbor Solicitation", RFC 4861, 4.4), and a question for an address of ours by somebody who
+-- can be answered. "If the IP source address is the unspecified address, there is no source link-layer address option in
+-- the message" (7.1.1). An address of our own is nobody else's.
+abbrev pub can_answer : (from : List ℕ) → Discovery → Bool
+can_answer from d = cond (eqb (of_big_endian d.source) 0) (not (is_some d.neighbor.options.source_mac))
+    (is_station (sender from d.neighbor.options.source_mac))
+
+abbrev pub asks_us : Family → (from : List ℕ) → Discovery → Bool
+asks_us f from d = has f.own (of_big_endian d.neighbor.target) && not (has f.own (of_big_endian d.source)) && can_answer from d
+
+abbrev pub heeds6 : Station → (from : List ℕ) → Discovery → Bool
+heeds6 s from d = cond (eqb d.header.kind 136)
+    (is_solicited d.header && is_some d.neighbor.options.target_mac)
+    (asks_us s.host.ip.routes.six from d)
+
+abbrev pub IsNoWord : Station → (from : List ℕ) → Option Discovery → Type 0
+IsNoWord s from none = ⊤
+IsNoWord s from (some d) = heeds6 s from d ≡ false
+
+-- An answer goes to who asked, or to all nodes if he has no address yet.
+abbrev pub Advertises : (s s' : Station) → (now : ℕ) → (from : List ℕ) → Discovery → Type 0
+Advertises s s' now from d =
+    ((of_big_endian d.source ≡ 0)
+        × Answers s s' (advertisement s.mac [ 51, 51, 0, 0, 0, 1 ] [ 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 ] 8192 d.neighbor.target))
+    ⊎ (let to = sender from d.neighbor.options.source_mac in
+        (is_station to ≡ true) × SameButLink s s'
+        × MayMeet s s' now (is_some d.neighbor.options.source_mac && is_near s.host.ip.routes.six (of_big_endian d.source)) (hop6 d.source) to
+        × Queues s.answers s'.answers (advertisement s.mac to d.source 24576 d.neighbor.target))
+
+abbrev pub Discovers : (s s' : Station) → (now : ℕ) → (from bytes : List ℕ) → Type 0
+Discovers s s' now from bytes = (IsNoWord s from (open_discovery bytes) × (s' ≡ s))
+    ⊎ ((d : Discovery) × (open_discovery bytes ≡ some d)
+      × (((d.header.kind ≡ 136) × (is_solicited d.header ≡ true) × SameButLink s s' × (s'.answers ≡ s.answers)
+          × (mac : List ℕ) × (d.neighbor.options.target_mac ≡ some mac)
+          × (is_new : Bool) × Learns s.neighbors s'.neighbors now (hop6 d.neighbor.target) mac (is_override d.header) is_new
+          × IsTold s s' is_new)
+        ⊎ ((asks_us s.host.ip.routes.six from d ≡ true) × ((d.header.kind ≡ 136) → ⊥) × Advertises s s' now from d)))
+
+-- ---- All that comes
+
+abbrev pub IsPart : Station → Header → (bytes : List ℕ) → Part → Type 0
+IsPart s h bytes To_host = IsForHost s h bytes
+IsPart s h bytes To_arp = (h.ether_type ≡ 2054) × ((h.destination ≡ s.mac) ⊎ (h.destination ≡ all_stations))
+IsPart s h bytes To_discovery = (h.ether_type ≡ 34525) × ((h.destination ≡ s.mac) ⊎ (is_group h.destination ≡ true))
+IsPart s h bytes To_nobody = ¬ IsForHost s h bytes × ((h.ether_type ≡ 2054) → (h.destination ≢ s.mac) × (h.destination ≢ all_stations))
+
+abbrev pub Receives : (s s' : Station) → (now random : ℕ) → (frame : List ℕ) → Got → Type 0
+Receives s s' now random frame Foreign = s' ≡ s
+Receives s s' now random frame (Host heard) = (h : Header) × (ethernet.decode frame ≡ some h) × IsForHost s h (drop 14 frame)
+    × SameButHost s s' × Host-receives s.host s'.host now random (drop 14 frame) heard
+Receives s s' now random frame Link = (h : Header) × (ethernet.decode frame ≡ some h)
+    × ((IsPart s h (drop 14 frame) To_arp × Resolves s s' now (drop 14 frame))
+      ⊎ (IsPart s h (drop 14 frame) To_discovery × Discovers s s' now h.source (drop 14 frame)))
+
+-- ---- The way of a packet that goes out
+
+abbrev pub via : (is_v6 : Bool) → Option ℕ → Way
+via is_v6 none = Nowhere
+via is_v6 (some address) = Via (record { is_v6 = is_v6; address = address })
+
+-- By its destination: to all, to a next hop, or nowhere, as all groups.
+abbrev pub way : Routes → (packet : List ℕ) → Way
+way r packet =
+    cond (leb 20 (length packet) && eqb (u8_at packet 0 / 16) 4)
+      (cond (is_broadcast r (V4 (destination4 packet))) Everyone
+        (cond (leb 3758096384 (destination4 packet)) Nowhere (via false (hop r.four (destination4 packet)))))
+      (cond (leb 40 (length packet))
+        (cond (eqb (get_or (destination6 packet) 0 0) 255) Nowhere (via true (hop r.six (of_big_endian (destination6 packet)))))
+        Nowhere)
+
+abbrev pub ether_type : (packet : List ℕ) → ℕ
+ether_type packet = cond (eqb (u8_at packet 0 / 16) 6) 34525 2048
+
+pub record PutsHeader (out out' to from : List ℕ) : Type 0 where
+  pub header : take 14 out' ≡ ethernet.encode record { destination = to; source = from; ether_type = ether_type (drop 14 out') }
+  pub rest : drop 14 out' ≡ drop 14 out
+  pub len_is : length out' ≡ length out
+
+-- ---- What goes out
+
+-- The frame's header has `mac` as its destination, and we are its source. The packet is after it.
+abbrev pub IsTo : (s : Station) → (out mac : List ℕ) → Type 0
+IsTo s out mac = take 14 out ≡ ethernet.encode record { destination = mac; source = s.mac; ether_type = ether_type (drop 14 out) }
+
+-- A broadcast goes to all, and any other packet only to the address that is known now for its next hop.
+abbrev pub Carries : (now : ℕ) (s : Station) (out packet : List ℕ) → Type 0
+Carries now s out packet =
+    ((way s.host.ip.routes packet ≡ Everyone) × IsTo s out all_stations)
+    ⊎ ((next : Hop) × (mac : List ℕ) × (way s.host.ip.routes packet ≡ Via next) × Knows s.neighbors now next (some mac) × IsTo s out mac)
+
+pub record SameButHostAndNeighbors (s s' : Station) : Type 0 where
+  pub mac : s'.mac ≡ s.mac
+  pub answers : s'.answers ≡ s.answers
+  pub released : s'.is_released ≡ s.is_released
+  -- After this an answer may go out again.
+  pub had : s'.had_answer ≡ false
+
+-- A packet that can't go now: nobody is known for its next hop, who is then asked for, or it has none.
+abbrev pub Holds : (now : ℕ) (s s' : Station) (packet : List ℕ) → Type 0
+Holds now s s' packet =
+    ((next : Hop) × (is_kept : Bool) × (way s.host.ip.routes packet ≡ Via next) × Knows s.neighbors now next none
+      × Wants s.neighbors s'.neighbors now next × Keeps s.waiting s'.waiting now next packet is_kept × (s'.lost ≡ s.lost))
+    ⊎ ((way s.host.ip.routes packet ≡ Nowhere) × (s'.neighbors ≡ s.neighbors) × (s'.waiting ≡ s.waiting))
+
+-- The host has nothing.
+pub record IsQuiet (now : ℕ) (s s' : Station) : Type 0 where
+  pub same : SameButHostAndNeighbors s s'
+  pub others : (s'.neighbors ≡ s.neighbors) × (s'.waiting ≡ s.waiting) × (s'.lost ≡ s.lost)
+  pub host : (out' : List ℕ) × Host-transmits now s.host s'.host out' none
+
+abbrev pub Sends : (now : ℕ) (s s' : Station) (out : List ℕ) → Sent → Type 0
+Sends now s s' out Nothing = IsQuiet now s s' × (waiting s.answers ≡ [])
+Sends now s s' out Again = (IsQuiet now s s' × (0 < s.answers.count))
+    ⊎ (SameButHostAndNeighbors s s' × (out' : List ℕ) × (len : ℕ)
+      × Host-transmits now s.host s'.host out' (some len) × Holds now s s' (take len out'))
+Sends now s s' out (Frame n) = SameButHostAndNeighbors s s' × (len : ℕ) × (n ≡ 14 + len)
+    × Host-transmits now s.host s'.host (drop 14 out) (some len) × Carries now s out (take len (drop 14 out))
+    × (s'.waiting ≡ s.waiting) × (s'.lost ≡ s.lost)
+
+-- Only a frame that is longer than `out` is lost.
+abbrev pub Puts : (out frame : List ℕ) → Sent → Type 0
+Puts out frame Nothing = ⊥
+Puts out frame Again = length out < length frame
+Puts out frame (Frame n) = (n ≡ length frame) × (take n out ≡ frame)
+
+-- The first answer that waits goes out. The next one has to wait until the host was asked for a packet (`had_answer`),
+-- so many questions can't keep UDP and TCP from sending.
+abbrev pub SendsAnswer : (s s' : Station) (out : List ℕ) → Sent → Type 0
+SendsAnswer s s' out result = SameButLink s s' × (s'.neighbors ≡ s.neighbors) × (s'.is_released ≡ s.is_released)
+    × (s'.had_answer ≡ true) × (x : Datagram) × (waiting s.answers ≡ x ∷ waiting s'.answers) × Puts out x.payload result
+
+-- Our question who has an address, to all stations, or to the address's own group.
+abbrev pub question4 : (mac : List ℕ) (address : ℕ) → Option ℕ → Option (List ℕ)
+question4 mac address none = none
+question4 mac address (some own) = some (arp_frame all_stations (record {
+  operation = 1; source_mac = mac; source = own % 4294967296; target_mac = [ 0, 0, 0, 0, 0, 0 ]; target = address % 4294967296 }))
+
+abbrev pub question6 : (mac address : List ℕ) → Option ℕ → Option (List ℕ)
+question6 mac address none = none
+question6 mac address (some own) = some (neighbor_frame (record {
+  to = group_mac address; from = mac; source = big_endian 16 own; destination = group address; kind = 135; flags = 0;
+  target = address; option = 1 }))
+
+abbrev pub question : Station → Hop → Option (List ℕ)
+question s next = cond next.is_v6
+    (question6 s.mac (big_endian 16 next.address) (source s.host.ip.routes.six next.address))
+    (question4 s.mac next.address (source s.host.ip.routes.four next.address))
+
+abbrev pub Questions : (s : Station) → Hop → (out : List ℕ) → Sent → Type 0
+Questions s next out result = ((question s next ≡ none) × (result ≡ Again))
+    ⊎ ((frame : List ℕ) × (question s next ≡ some frame) × Puts out frame result)
+
+abbrev pub Asks : (now : ℕ) (s s' : Station) (out : List ℕ) → Sent → Type 0
+Asks now s s' out result = SameButLink s s' × (s'.answers ≡ s.answers) × (s'.is_released ≡ s.is_released)
+    × (s'.had_answer ≡ s.had_answer)
+    × ((Requests s.neighbors s'.neighbors now none × (result ≡ Again))
+      ⊎ ((next : Hop) × Requests s.neighbors s'.neighbors now (some next) × Questions s next out result))
+
+-- A packet that has waited goes to the address that is known now for its own next hop (`Waiting.Releases`).
+abbrev pub ReleasesOne : (now : ℕ) (s s' : Station) (out : List ℕ) → Sent → Type 0
+ReleasesOne now s s' out Nothing = ⊥
+ReleasesOne now s s' out Again = (s'.is_released ≡ false) × SameButWaiting s s'
+    × Releases s.waiting s'.waiting now s.neighbors (drop 14 out) none
+ReleasesOne now s s' out (Frame n) = (r : Released) × (n ≡ 14 + r.len) × (s'.is_released ≡ s.is_released) × SameButWaiting s s'
+    × Releases s.waiting s'.waiting now s.neighbors (drop 14 out) (some r) × IsTo s out r.mac
+
+-- One of the four. There are questions only when the time of one has come, and the host sends only if there are none.
+abbrev pub Steps : (now : ℕ) (s s' : Station) (out : List ℕ) → Sent → Type 0
+Steps now s s' out result = ((s.had_answer ≡ false) × SendsAnswer s s' out result)
+    ⊎ ((s.neighbors.wake ≤ now) × Asks now s s' out result)
+    ⊎ ((s.is_released ≡ true) × ReleasesOne now s s' out result)
+    ⊎ ((now < s.neighbors.wake) × (s.is_released ≡ false) × Sends now s s' out result)
+
+-- Steps that send no frame.
+pub data Quiet (now : ℕ) : (s s' : Station) → Type 0 where
+  stay : (s : Station) → Quiet now s s
+  more : (s between s' : Station) (out : List ℕ) → Quiet now s between → Steps now between s' out Again → Quiet now s s'
+
+abbrev pub Transmits : (now : ℕ) (s s' : Station) (out : List ℕ) → Option ℕ → Type 0
+Transmits now s s' out none = Quiet now s s' ⊎ ((between : Station) × Quiet now s between × Steps now between s' out Nothing)
+Transmits now s s' out (some len) = (between : Station) × Quiet now s between × Steps now between s' out (Frame len)
+
+-- If nothing else happens, there is nothing to send before then.
+abbrev pub IsNextTime : Station → ℕ → Type 0
+IsNextTime s at = (at ≡ 0)
+    ⊎ ((s.is_released ≡ false) × (waiting s.answers ≡ []) × (t : ℕ) × Host-next-time s.host t × (at ≡ min t s.neighbors.wake))

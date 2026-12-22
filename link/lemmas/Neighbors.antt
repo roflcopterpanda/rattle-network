@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the loops over the neighbors and the waiting packets have seen.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Neighbors use IsVictim, Knows, rank
+from Rattle.link.specs.Neighbors use Sound as Neighbors-are-sound
+from Rattle.link.specs.Waiting use MayGo, Others
+from Rattle.link.types use
+    neighbors-Hop as Hop, neighbors-Neighbor as Neighbor, neighbors-Neighbors as Neighbors, waiting-Slot as Slot, waiting-Waiting as Waiting
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Unknown : Neighbors → (now : ℕ) → Hop → (seen : ℕ) → Type 0
+Unknown n now hop seen = (j : ℕ) (x : Neighbor) → j < seen → get_elem? n.all j ≡ some x → x.is_used ≡ true → x.hop ≡ hop → x.until ≤ now
+
+abbrev pub Absent : Neighbors → Hop → (seen : ℕ) → Type 0
+Absent n hop seen = (j : ℕ) (x : Neighbor) → j < seen → get_elem? n.all j ≡ some x → x.is_used ≡ true → ¬ (x.hop ≡ hop)
+
+pub record Asking (n : Neighbors) (now seen : ℕ) (found : Option ℕ) (wake : ℕ) : Type 0 where
+  pub nobody : found ≡ none → (j : ℕ) (x : Neighbor) → j < seen → get_elem? n.all j ≡ some x → x.is_used ≡ true → 0 < x.tries → now < x.ask_at
+  pub somebody : (k : ℕ) → found ≡ some k
+      → (k < length n.all) × (x : Neighbor) × (get_elem? n.all k ≡ some x) × (x.is_used ≡ true) × (0 < x.tries) × (x.ask_at ≤ now)
+  pub others : (j : ℕ) (x : Neighbor) → j < seen → get_elem? n.all j ≡ some x → x.is_used ≡ true → 0 < x.tries
+      → (found ≡ some j) ⊎ (wake ≤ x.ask_at)
+  pub later : found ≡ none → now < 18446744073709551615 → now < wake
+
+-- The slot that goes first of those that were seen.
+abbrev pub Least : Neighbors → (now seen : ℕ) → Option ℕ → (least : ℕ) → Type 0
+Least n now seen none least = seen ≡ 0
+Least n now seen (some i) least = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x) × (least ≡ rank now x)
+    × ((j : ℕ) (y : Neighbor) → j < seen → get_elem? n.all j ≡ some y → least ≤ rank now y)
+
+-- A slot whose packet may go now.
+pub record IsReady (w : Waiting) (now : ℕ) (n : Neighbors) (room k : ℕ) (mac : List ℕ) : Type 0 where
+  pub inside : k < length w.slots
+  pub slot : (s : Slot) × (get_elem? w.slots k ≡ some s) × (0 < s.len) × (now < s.until) × (s.len ≤ length s.bytes) × (s.len ≤ room)
+      × Knows n now s.hop (some mac)
+
+-- Of those that were seen, the one that was found is the oldest that may go.
+pub record First (w : Waiting) (now : ℕ) (n : Neighbors) (room seen : ℕ) (found : Option (ℕ × List ℕ)) (least : ℕ) : Type 0 where
+  pub nobody : found ≡ none → (j : ℕ) (y : Slot) → j < seen → MayGo w now room j y → Knows n now y.hop none
+  pub somebody : (k : ℕ) (mac : List ℕ) → found ≡ some (k, mac) → (s : Slot) → get_elem? w.slots k ≡ some s → s.until ≡ least
+  pub others : (j : ℕ) (y : Slot) → j < seen → MayGo w now room j y → Knows n now y.hop none ⊎ (least ≤ y.until)
+
+-- ---- One entry changes
+
+pub asked-sound : (n new : Neighbors) (i : ℕ) (x : Neighbor) (wake : ℕ) → new.all ≡ set n.all i x
+    → ((j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → y.is_used ≡ true → 0 < y.tries → j ≢ i → wake ≤ y.ask_at)
+    → new.wake ≤ wake → (x.is_used ≡ true → 0 < x.tries → new.wake ≤ x.ask_at) → Neighbors-are-sound new
+asked-sound n new i x wake is others le right = record {
+  wake = λ j y at used tries. by_cases j y used tries (at_set n.all i j x (sym (ap (λ l. get_elem? l j) is) ∙ at)) }
+  where
+    by_cases : (j : ℕ) (y : Neighbor) → y.is_used ≡ true → 0 < y.tries
+        → ((j ≡ i) × (y ≡ x)) ⊎ ((j ≢ i) × (get_elem? n.all j ≡ some y)) → new.wake ≤ y.ask_at
+    by_cases j y used tries (inl (_, it)) = rw it (right (rw (sym it) used) (rw (sym it) tries))
+    by_cases j y used tries (inr (ne, was)) = let low = others j y was used tries ne in omega (low, le)
+
+pub set-sound : (n new : Neighbors) (i : ℕ) (x : Neighbor) → Neighbors-are-sound n → new.all ≡ set n.all i x
+    → new.wake ≤ n.wake → (x.is_used ≡ true → 0 < x.tries → new.wake ≤ x.ask_at) → Neighbors-are-sound new
+set-sound n new i x sound is le right = asked-sound n new i x n.wake is (λ j y was used tries _. sound.wake j y was used tries) le right
+
+pub others-set : (old new : Waiting) (i : ℕ) (s : Slot) → i < length old.slots → new.slots ≡ set old.slots i s → Others old new i
+others-set old new i s lt is = record {
+  inside = lt;
+  count = ap length is ∙ length-set old.slots i s;
+  same = λ j ne. ap (λ l. get_elem? l j) is ∙ at_set_other old.slots i j s ne;
+}
+
+pub least-victim : (n : Neighbors) (now seen : ℕ) (best : Option ℕ) (least : ℕ) → Least n now seen best least → length n.all ≤ seen
+    → IsVictim n now best
+least-victim n now seen none least h past = omega (h, past)
+least-victim n now seen (some i) least (inside, x, at, is, each) past =
+    (inside, x, at, λ j y there. subst (λ r. r ≤ rank now y) is (each j y (let lt = at_bound n.all j there in omega (lt, past)) there))

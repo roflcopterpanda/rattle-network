@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT
+
+//! The bodies of neighbor discovery's messages (RFC 4861), behind the header that `icmp` reads.
+
+ghost { use Rattle.wire.specs.Ipv4 as reading };
+ghost { use Rattle.wire.specs.Ndp as spec };
+
+/// The kinds of the options that hold an Ethernet address.
+pub const SOURCE: u8 = 1;
+pub const TARGET: u8 = 2;
+
+#[derive(Clone, Copy)]
+pub struct Prefix {
+    pub len: u8,
+    pub is_on_link: bool,
+    pub is_autonomous: bool,
+    /// Both in seconds.
+    pub valid: u32,
+    pub preferred: u32,
+    pub address: [u8; 16],
+}
+
+#[derive(Clone, Copy)]
+pub struct Options {
+    /// The sender's own link-layer address.
+    pub source_mac: Option<[u8; 6]>,
+    /// That of the target.
+    pub target_mac: Option<[u8; 6]>,
+    pub mtu: Option<u32>,
+    pub prefix: Option<Prefix>,
+}
+
+/// The body of a neighbor solicitation or advertisement.
+#[derive(Clone, Copy)]
+pub struct Neighbor {
+    pub target: [u8; 16],
+    pub options: Options,
+}
+
+/// The body of a router advertisement. Its hop limit, flags and lifetime are in the header.
+#[derive(Clone, Copy)]
+pub struct Router {
+    /// Both in milliseconds.
+    pub reachable: u32,
+    pub retransmit: u32,
+    pub options: Options,
+}
+
+pub const NO_OPTIONS: Options = Options { source_mac: None, target_mac: None, mtu: None, prefix: None };
+
+/// Adds one option to those before it. `body` is without the kind and the length.
+fn read_one(kind: u8, body: &[u8], before: Options) -> Option<Options>
+    ensures { result ≡ spec.one kind body.now before }
+{
+    let mut options = before;
+    match kind {
+        1 => {
+            let mac: &[u8; 6] = body.as_array()?;
+            options.source_mac = Some(*mac);
+        }
+        2 => {
+            let mac: &[u8; 6] = body.as_array()?;
+            options.target_mac = Some(*mac);
+        }
+        3 => {
+            let (fixed, rest) = body.split_first_chunk::<14>()?;
+            let address: &[u8; 16] = rest.as_array()?;
+            options.prefix = Some(Prefix {
+                len: fixed[0],
+                is_on_link: fixed[1] / 128 % 2 == 1,
+                is_autonomous: fixed[1] / 64 % 2 == 1,
+                valid: u32::from_be_bytes([fixed[2], fixed[3], fixed[4], fixed[5]]),
+                preferred: u32::from_be_bytes([fixed[6], fixed[7], fixed[8], fixed[9]]),
+                address: *address,
+            });
+        }
+        5 => {
+            if body.len() != 6 {
+                return None;
+            }
+            options.mtu = Some(u32::from_be_bytes([body[2], body[3], body[4], body[5]]));
+        }
+        _ => {}
+    }
+    Some(options)
+}
+
+/// Reads the options that go to the end of a message. `None` if they are malformed.
+pub fn read_options(bytes: &[u8]) -> Option<Options>
+    ensures { result ≡ spec.decode_options bytes.now }
+{
+    let mut rest = bytes;
+    let mut options = NO_OPTIONS;
+    'options: while let Some((&kind, after)) = rest.split_first() {
+        let (&words, after) = after.split_first()?;
+        if words == 0 || after.len() < words as usize * 8 - 2 {
+            return None;
+        }
+        let (body, next) = after.split_at(words as usize * 8 - 2);
+        options = read_one(kind, body, options)?;
+        rest = next;
+    }
+    Some(options)
+}
+
+pub fn read_neighbor(body: &[u8]) -> Option<Neighbor>
+    ensures { result ≡ spec.decode_neighbor body.now }
+{
+    let (target, rest) = body.split_first_chunk::<16>()?;
+    let options = read_options(rest)?;
+    Some(Neighbor { target: *target, options })
+}
+
+pub fn read_router(body: &[u8]) -> Option<Router>
+    ensures { result ≡ spec.decode_router body.now }
+{
+    let (fixed, rest) = body.split_first_chunk::<8>()?;
+    let options = read_options(rest)?;
+    Some(Router {
+        reachable: u32::from_be_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]),
+        retransmit: u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
+        options,
+    })
+}
+
+// ---- Writing: a body is its fixed part, and then any of the options
+
+/// `kind` is `SOURCE` or `TARGET`.
+#[inline]
+pub fn mac_option(kind: u8, mac: &[u8; 6]) -> [u8; 8]
+    ensures { result ≡ spec.mac_option kind mac.now }
+{
+    let [m0, m1, m2, m3, m4, m5] = *mac;
+    [kind, 1, m0, m1, m2, m3, m4, m5]
+}
+
+pub fn mtu_option(mtu: u32) -> [u8; 8]
+    ensures { result ≡ spec.mtu_option mtu }
+{
+    let [m0, m1, m2, m3] = mtu.to_be_bytes();
+    [5, 1, 0, 0, m0, m1, m2, m3]
+}
+
+pub fn prefix_option(prefix: &Prefix) -> [u8; 32]
+    ensures { result ≡ spec.prefix_option prefix.now }
+{
+    let flags = prefix.is_on_link as u8 * 128 + prefix.is_autonomous as u8 * 64;
+    let [v0, v1, v2, v3] = prefix.valid.to_be_bytes();
+    let [p0, p1, p2, p3] = prefix.preferred.to_be_bytes();
+    let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15] = prefix.address;
+    [
+        3, 4, prefix.len, flags, v0, v1, v2, v3, p0, p1, p2, p3, 0, 0, 0, 0,
+        a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
+    ]
+}
+
+/// The body of a neighbor solicitation or advertisement with one option, whose kind is `SOURCE` or `TARGET`.
+pub fn emit_neighbor(target: &[u8; 16], kind: u8, mac: &[u8; 6]) -> [u8; 24]
+    ensures { result ≡ target.now ++ spec.mac_option kind mac.now }
+{
+    let [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15] = *target;
+    let [m0, m1, m2, m3, m4, m5] = *mac;
+    [
+        t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, kind, 1, m0, m1, m2, m3, m4, m5,
+    ]
+}
+
+/// The fixed part of a router advertisement's body.
+pub fn emit_router(reachable: u32, retransmit: u32) -> [u8; 8]
+    ensures { result ≡ spec.router_front reachable retransmit }
+{
+    let [a0, a1, a2, a3] = reachable.to_be_bytes();
+    let [b0, b1, b2, b3] = retransmit.to_be_bytes();
+    [a0, a1, a2, a3, b0, b1, b2, b3]
+}

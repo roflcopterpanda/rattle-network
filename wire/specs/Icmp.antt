@@ -1,0 +1,62 @@
+-- SPDX-License-Identifier: MIT
+
+-- The first 8 bytes of ICMP's messages (RFC 792) and ICMPv6's (RFC 4443, 2.1): a kind, a code, a checksum and four
+-- bytes that each kind uses in its own way. The body follows.
+--
+-- ICMP's checksum covers the message, and ICMPv6's (2.3) also the pseudo-header of RFC 8200, 8.1, with 58 as the
+-- protocol. The caller decides about kinds and codes, and none is refused here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌
+from Rattle.wire.specs.Checksum use Bytes, checksum, ones_sum
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at
+from Rattle.wire.specs.Pseudo use pseudo_header
+from Rattle.wire.types use V4, V6, icmp-Header as Header, pseudo-Addresses as Addresses
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What the checksum covers before the message.
+abbrev pub front : Addresses → (len : ℕ) → List ℕ
+front (V4 source destination) len = []
+front (V6 source destination) len = pseudo_header (V6 source destination) 58 len
+
+abbrev pub message_sum : Addresses → List ℕ → ℕ
+message_sum addresses message = ones_sum (front addresses (length message) ++ message)
+
+-- No IP payload is longer than 65535 bytes.
+abbrev pub is_valid : Addresses → List ℕ → Bool
+is_valid addresses message =
+    leb 8 (length message) && leb (length message) 65535 && eqb (message_sum addresses message) 65535
+
+abbrev pub fields : List ℕ → Header
+fields message = record {
+  kind = u8_at message 0;
+  code = u8_at message 1;
+  first = u16_at message 4;
+  second = u16_at message 6;
+}
+
+abbrev pub decode : Addresses → List ℕ → Option Header
+decode addresses message = cond (is_valid addresses message) (some (fields message)) none
+
+abbrev pub after_checksum : Header → List ℕ
+after_checksum h = [ h.first / 256, h.first % 256, h.second / 256, h.second % 256 ]
+
+abbrev pub header_checksum : Addresses → Header → (body : List ℕ) → ℕ
+header_checksum addresses h body =
+    checksum (front addresses (8 + length body) ++ h.kind ∷ h.code ∷ 0 ∷ 0 ∷ (after_checksum h ++ body))
+
+-- The header for this body, which follows it.
+abbrev pub encode : Addresses → Header → (body : List ℕ) → List ℕ
+encode addresses h body =
+    let c = header_checksum addresses h body in
+    h.kind ∷ h.code ∷ c / 256 ∷ c % 256 ∷ after_checksum h
+
+-- What `emit` gives, which sees only the body's length and sum: the header for any body that has them.
+abbrev pub Writes : Addresses → Header → (body_len body_sum : ℕ) → (result : List ℕ) → Type 0
+Writes addresses h body_len body_sum result =
+    (body : List ℕ) → Bytes body → length body ≡ body_len → ones_sum body ≡ body_sum
+    → result ≡ encode addresses h body

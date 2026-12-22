@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+
+//! Packets whose next hop has no Ethernet address yet. Nothing else waits for them.
+
+use crate::neighbors::{Hop, NOBODY, Neighbors, later};
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Waiting as spec };
+
+/// How long a packet waits, which is as long as we ask for an address.
+pub const PATIENCE: u64 = 4_000_000;
+
+#[derive(Drop)]
+pub struct Slot {
+    pub hop: Hop,
+    /// The packet's, or 0 if the slot is free.
+    pub len: usize,
+    pub until: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct Waiting {
+    pub slots: Vec<Slot>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Released {
+    pub mac: [u8; 6],
+    pub len: usize,
+}
+
+impl Slot {
+    /// A free slot for packets of up to this many bytes.
+    pub fn new(mtu: usize) -> Slot {
+        Slot { hop: NOBODY.hop, len: 0, until: 0, bytes: vec![0; mtu] }
+    }
+}
+
+impl Waiting {
+    pub fn new(slots: Vec<Slot>) -> Waiting
+        ensures { result.slots ≡ slots }
+    {
+        Waiting { slots }
+    }
+
+    /// Where a new packet goes: a free slot, or else the oldest one of the same hop, or else the oldest of all. So the
+    /// latest packet for a hop is kept (RFC 1122, 2.3.2.2), and one hop can't take the slots of others.
+    fn place(&self, now: u64, hop: &Hop) -> Option<usize>
+        ensures some { (i : ℕ) → result ≡ Some i → i < length self.now.slots }
+        ensures none { result ≡ None → length self.now.slots ≡ 0 }
+    {
+        let mut oldest: Option<usize> = None;
+        let mut least = 18446744073709551615;
+        let mut own: Option<usize> = None;
+        let mut own_least = 18446744073709551615;
+        let mut i = 0;
+        while i < self.slots.len() {
+            let it = &self.slots[i];
+            if it.len == 0 || it.until <= now {
+                return Some(i);
+            }
+            if oldest.is_none() || it.until < least {
+                least = it.until;
+                oldest = Some(i);
+            }
+            if (own.is_none() || it.until < own_least) && it.hop.is(hop) {
+                own_least = it.until;
+                own = Some(i);
+            }
+            i += 1;
+        }
+        if own.is_some() { own } else { oldest }
+    }
+
+    /// Keeps a packet. It gives false if it is too long for a slot, or there are none.
+    pub fn keep(&mut self, now: u64, hop: &Hop, packet: &[u8]) -> bool
+        ensures done { spec.Keeps self.old self.new now hop.now packet.now result }
+    {
+        let Some(i) = self.place(now, hop) else {
+            return false;
+        };
+        if packet.len() > self.slots[i].bytes.len() {
+            return false;
+        }
+        let it = &mut self.slots[i];
+        it.bytes[..packet.len()].copy_from_slice(packet);
+        it.hop = *hop;
+        it.len = packet.len();
+        it.until = later(now, PATIENCE);
+        true
+    }
+
+    /// Writes the oldest packet whose hop is known now at the start of `out`, and frees its slot.
+    pub fn release(&mut self, now: u64, neighbors: &Neighbors, out: &mut [u8]) -> Option<Released>
+        ensures done { spec.Releases self.old self.new now neighbors.now out.new result }
+    {
+        let mut found: Option<(usize, [u8; 6])> = None;
+        let mut least = 18446744073709551615;
+        let mut i = 0;
+        while i < self.slots.len() {
+            let it = &self.slots[i];
+            if it.len != 0 && now < it.until {
+                if (found.is_none() || it.until < least) && it.len <= it.bytes.len() && it.len <= out.len() {
+                    if let Some(mac) = neighbors.lookup(now, &it.hop) {
+                        least = it.until;
+                        found = Some((i, mac));
+                    }
+                }
+            }
+            i += 1;
+        }
+        let Some((i, mac)) = found else {
+            return None;
+        };
+        let it = &mut self.slots[i];
+        let len = it.len;
+        out[..len].copy_from_slice(&it.bytes[..len]);
+        it.len = 0;
+        Some(Released { mac, len })
+    }
+}

@@ -1,0 +1,52 @@
+-- SPDX-License-Identifier: MIT
+
+-- Packets that wait for the Ethernet address of their next hop.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.link.specs.Neighbors use Knows, later
+from Rattle.link.types use
+    neighbors-Hop as Hop, neighbors-Neighbors as Neighbors, waiting-Released as Released, waiting-Slot as Slot,
+    waiting-Waiting as Waiting
+from RattleGenerated.Prelude use ◌⊎◌
+from native.List use get_elem?, length, take
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- All slots but one are as they were, and none is added or taken away.
+pub record Others (old new : Waiting) (i : ℕ) : Type 0 where
+  pub inside : i < length old.slots
+  pub count : length new.slots ≡ length old.slots
+  pub same : (j : ℕ) → ¬ (j ≡ i) → get_elem? new.slots j ≡ get_elem? old.slots j
+
+-- The packet that a slot has.
+pub record Holds (s : Slot) (hop : Hop) (packet : List ℕ) : Type 0 where
+  pub hop_is : s.hop ≡ hop
+  pub len_is : (s.len ≡ length packet) × (s.len ≤ length s.bytes)
+  pub text : take s.len s.bytes ≡ packet
+
+abbrev pub Keeps : (old new : Waiting) (now : ℕ) → Hop → (packet : List ℕ) → Bool → Type 0
+Keeps old new now hop packet false = (new ≡ old)
+    × ((length old.slots ≡ 0) ⊎ ((i : ℕ) × (s : Slot) × (get_elem? old.slots i ≡ some s) × (length s.bytes < length packet)))
+Keeps old new now hop packet true = (i : ℕ) × Others old new i
+    × (s : Slot) × (get_elem? new.slots i ≡ some s) × Holds s hop packet × (s.until ≡ later now 4000000)
+
+-- A packet that has waited for less than 4 seconds, and that `out` has room for.
+pub record MayGo (w : Waiting) (now room j : ℕ) (s : Slot) : Type 0 where
+  pub at : get_elem? w.slots j ≡ some s
+  pub is_some : 0 < s.len
+  pub is_young : now < s.until
+  pub is_whole : s.len ≤ length s.bytes
+  pub fits : s.len ≤ room
+
+-- A packet goes to the address that its own hop has now, whole, and is gone from here. The oldest goes first. If
+-- none goes, no hop of those that wait is known.
+abbrev pub Releases : (old new : Waiting) (now : ℕ) → Neighbors → (out : List ℕ) → Option Released → Type 0
+Releases old new now neighbors out none = (new ≡ old)
+    × ((j : ℕ) (y : Slot) → MayGo old now (length out) j y → Knows neighbors now y.hop none)
+Releases old new now neighbors out (some r) = (i : ℕ) × Others old new i
+    × (s : Slot) × (get_elem? old.slots i ≡ some s) × (0 < s.len) × (now < s.until) × (r.len ≡ s.len)
+    × Knows neighbors now s.hop (some r.mac) × (take r.len out ≡ take s.len s.bytes) × (r.len ≤ length out)
+    × (s' : Slot) × (get_elem? new.slots i ≡ some s') × (s'.len ≡ 0)
+    × ((j : ℕ) (y : Slot) → MayGo old now (length out) j y → Knows neighbors now y.hop none ⊎ (s.until ≤ y.until))

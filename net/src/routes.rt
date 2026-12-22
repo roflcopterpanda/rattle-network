@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: MIT
+
+//! Our addresses, and the way to all others: which address a packet leaves from, and who gets it next.
+//!
+//! IPv4 and IPv6 have tables of their own that work alike, and an address is a number there. The tables are vectors of
+//! slots, whose number never changes.
+
+use crate::setup::repeat;
+use wire::pseudo::{Address, Addresses};
+
+ghost { use Rattle.net.specs.Routes as spec };
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
+
+/// The addresses from `first` to `last`, whose first `len` bits are the same.
+#[derive(Clone, Copy)]
+pub struct Net {
+    pub first: u128,
+    pub last: u128,
+    pub len: u8,
+}
+
+/// An address of ours, and the net that we reach without a router by having it.
+#[derive(Clone, Copy)]
+pub struct Own {
+    pub address: u128,
+    pub net: Net,
+}
+
+/// A net that is behind a router. The gateway has to be in a net of ours.
+#[derive(Clone, Copy)]
+pub struct Route {
+    pub net: Net,
+    pub gateway: u128,
+}
+
+/// The tables of IPv4 or of IPv6.
+#[derive(Drop)]
+pub struct Family {
+    pub own: Vec<Option<Own>>,
+    pub routes: Vec<Option<Route>>,
+}
+
+#[derive(Drop)]
+pub struct Routes {
+    pub four: Family,
+    pub six: Family,
+}
+
+/// Who gets a packet next, and how much of its address that was decided by.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub len: u8,
+    pub hop: u128,
+}
+
+#[derive(Clone, Copy)]
+pub struct Choice {
+    pub rank: u16,
+    pub address: u128,
+}
+
+impl Net {
+    /// The net of `address` that `len` bits decide, of the 32 or 128 of an address.
+    fn new(address: u128, bits: u8, len: u8) -> Net
+        requires bits { (0 < bits) × (bits ≤ 128) }
+        requires len { len ≤ bits }
+        requires fits { address < 2 ^ bits }
+        ensures net { spec.IsNet bits result }
+        ensures holds { spec.contains result address ≡ true }
+        ensures len { result.len ≡ len }
+    {
+        let host = bits - len;
+        if host == 128 {
+            return Net { first: 0, last: 340282366920938463463374607431768211455, len };
+        }
+        let size: u128 = 1 << host as u32;
+        let first = address - address % size;
+        Net { first, last: first + (size - 1), len }
+    }
+
+    pub fn four(address: u32, len: u8) -> Net
+        requires { len ≤ 32 }
+        ensures net { spec.IsNet 32 result }
+        ensures holds { spec.contains result address ≡ true }
+        ensures len { result.len ≡ len }
+    {
+        Net::new(address as u128, 32, len)
+    }
+
+    pub fn six(address: &[u8; 16], len: u8) -> Net
+        requires { len ≤ 128 }
+        ensures net { spec.IsNet 128 result }
+        ensures holds { spec.contains result (of_big_endian address.now) ≡ true }
+        ensures len { result.len ≡ len }
+    {
+        Net::new(u128::from_be_bytes(*address), 128, len)
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, address: u128) -> bool
+        ensures { result ≡ spec.contains self.now address }
+    {
+        self.first <= address && address <= self.last
+    }
+}
+
+impl Own {
+    pub fn four(address: u32, len: u8) -> Own
+        requires { len ≤ 32 }
+        ensures { spec.IsOwnOf 32 address len result }
+    {
+        Own { address: address as u128, net: Net::four(address, len) }
+    }
+
+    pub fn six(address: &[u8; 16], len: u8) -> Own
+        requires { len ≤ 128 }
+        ensures { spec.IsOwnOf 128 (of_big_endian address.now) len result }
+    {
+        Own { address: u128::from_be_bytes(*address), net: Net::six(address, len) }
+    }
+}
+
+impl Route {
+    /// `Route::four(0, 0, gateway)` is the default route.
+    pub fn four(net: u32, len: u8, gateway: u32) -> Route
+        requires { len ≤ 32 }
+        ensures { spec.IsRouteOf 32 net len gateway result }
+    {
+        Route { net: Net::four(net, len), gateway: gateway as u128 }
+    }
+
+    pub fn six(net: &[u8; 16], len: u8, gateway: &[u8; 16]) -> Route
+        requires { len ≤ 128 }
+        ensures { spec.IsRouteOf 128 (of_big_endian net.now) len (of_big_endian gateway.now) result }
+    {
+        Route { net: Net::six(net, len), gateway: u128::from_be_bytes(*gateway) }
+    }
+}
+
+/// Puts `value` in the first free slot. It gives false if there is none.
+pub fn add<T: Copy>(slots: &mut Vec<Option<T>>, value: T) -> bool
+    ensures { spec.Adds slots.old slots.new value result }
+{
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].is_none() {
+            slots[i] = Some(value);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// fe80::/10. No IPv4 address is so large.
+#[inline(always)]
+fn is_local(address: u128) -> bool
+    ensures { result ≡ spec.is_local address }
+{
+    address / 332306998946228968225951765070086144 == 1018
+}
+
+#[inline(always)]
+fn longer(len: u8, hop: u128, best: Option<Way>) -> Option<Way>
+    ensures { result ≡ spec.longer len hop best }
+{
+    match best {
+        Some(way) => if way.len < len { Some(Way { len, hop }) } else { best },
+        None => Some(Way { len, hop }),
+    }
+}
+
+impl Family {
+    #[inline(always)]
+    pub fn has(&self, address: u128) -> bool
+        ensures { result ≡ spec.has self.now.own address }
+    {
+        for slot in self.own.iter() {
+            if let Some(own) = slot && own.address == address {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Who gets a packet for `to`: itself if it is in a net of ours, or a gateway. The longest prefix decides.
+    #[inline(always)]
+    pub fn hop(&self, to: u128) -> Option<u128>
+        ensures { result ≡ spec.hop self.now to }
+    {
+        let mut best: Option<Way> = None;
+        for slot in self.own.iter() {
+            if let Some(own) = slot && own.net.contains(to) {
+                best = longer(own.net.len, to, best);
+            }
+        }
+        for slot in self.routes.iter() {
+            if let Some(route) = slot && route.net.contains(to) {
+                best = longer(route.net.len, route.gateway, best);
+            }
+        }
+        match best {
+            Some(way) => Some(way.hop),
+            None => None,
+        }
+    }
+
+    /// Which of our addresses a packet for `to` leaves from.
+    #[inline(always)]
+    pub fn source(&self, to: u128) -> Option<u128>
+        ensures { result ≡ spec.source self.now to }
+    {
+        let near = self.hop(to).unwrap_or(to);
+        let mut best: Option<Choice> = None;
+        for slot in self.own.iter() {
+            if let Some(own) = slot {
+                let scope = if is_local(own.address) == is_local(to) { 256 } else { 0 };
+                let rank = scope + if own.net.contains(near) { 1 + own.net.len as u16 } else { 0 };
+                let is_better = match best {
+                    Some(choice) => choice.rank < rank,
+                    None => true,
+                };
+                if is_better {
+                    best = Some(Choice { rank, address: own.address });
+                }
+            }
+        }
+        match best {
+            Some(choice) => Some(choice.address),
+            None => None,
+        }
+    }
+
+    /// Whether all in one of our nets get it. A net of one or two addresses has no such address (RFC 3021).
+    pub fn is_net_broadcast(&self, to: u128) -> bool
+        ensures { result ≡ spec.is_net_broadcast self.now.own to }
+    {
+        for slot in self.own.iter() {
+            if let Some(own) = slot && own.net.last == to && own.net.len <= 30 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Routes {
+    /// Tables with no address and no route. The numbers are those of slots, for each version.
+    pub fn new(own: usize, routes: usize) -> Routes
+        ensures sound { spec.Sound result }
+        ensures empty { spec.IsEmpty result own routes }
+    {
+        Routes {
+            four: Family { own: repeat(None, own), routes: repeat(None, routes) },
+            six: Family { own: repeat(None, own), routes: repeat(None, routes) },
+        }
+    }
+
+    /// Gives us an address, and the net of its first `len` bits. It gives false if there is no free slot.
+    pub fn add_own(&mut self, address: &Address, len: u8) -> bool
+        requires sound { spec.Sound self.old }
+        requires len { len ≤ spec.bits_of address.now }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.AddsOwn self.old self.new address.now len result }
+    {
+        match address {
+            Address::V4(address) => add(&mut self.four.own, Own::four(*address, len)),
+            Address::V6(address) => add(&mut self.six.own, Own::six(address, len)),
+        }
+    }
+
+    /// Adds a router for the net of an address' first `len` bits. With 0 bits it is the default one.
+    pub fn add_route(&mut self, net: &Address, len: u8, gateway: &Address) -> bool
+        requires sound { spec.Sound self.old }
+        requires len { len ≤ spec.bits_of net.now }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.AddsRoute self.old self.new net.now len gateway.now result }
+    {
+        match (net, gateway) {
+            (Address::V4(net), Address::V4(gateway)) => add(&mut self.four.routes, Route::four(*net, len, *gateway)),
+            (Address::V6(net), Address::V6(gateway)) => add(&mut self.six.routes, Route::six(net, len, gateway)),
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_ours(&self, to: &Address) -> bool
+        ensures { result ≡ spec.is_ours self.now to.now }
+    {
+        match to {
+            Address::V4(to) => self.four.has(*to as u128),
+            Address::V6(to) => self.six.has(u128::from_be_bytes(*to)),
+        }
+    }
+
+    /// Whether it is an IPv4 broadcast address, of all or of a net of ours.
+    pub fn is_broadcast(&self, to: &Address) -> bool
+        ensures { result ≡ spec.is_broadcast self.now to.now }
+    {
+        match to {
+            Address::V4(to) => *to == 4294967295 || self.four.is_net_broadcast(*to as u128),
+            Address::V6(_) => false,
+        }
+    }
+
+    /// The addresses of a packet for `to`. There are none if we have no address of its version.
+    #[inline(always)]
+    pub fn addresses_to(&self, to: &Address) -> Option<Addresses>
+        ensures { result ≡ spec.addresses_to self.now to.now }
+    {
+        match to {
+            Address::V4(peer) => {
+                if *peer == 0 {
+                    return None;
+                }
+                Some(Addresses::V4((self.four.source(*peer as u128)? % 4294967296) as u32, *peer))
+            }
+            Address::V6(peer) => {
+                let to = u128::from_be_bytes(*peer);
+                if to == 0 {
+                    return None;
+                }
+                Some(Addresses::V6(self.six.source(to)?.to_be_bytes(), *peer))
+            }
+        }
+    }
+}
