@@ -7,6 +7,7 @@ use crate::interface::Interface;
 use net::key::is_unicast;
 use net::owners::destination;
 use net::packet::{self, Opened, UDP};
+use net::routes::Routes;
 use udp::queue::Path;
 use wire::alert::{self, HOP_BY_HOP, IGMP};
 use wire::membership::{self, Query};
@@ -15,6 +16,8 @@ use wire::pseudo::{Address, Addresses};
 ghost { from native.List use length };
 ghost { use Rattle.multicast.specs.Interface as interface_spec };
 ghost { use Rattle.multicast.specs.Look as spec };
+ghost { use Rattle.net.specs.Key as key_spec };
+ghost { use Rattle.net.specs.Packet as packet_spec };
 ghost { from Rattle.wire.specs.Ipv4 use u8_at };
 
 /// A datagram for a group that we are in.
@@ -62,16 +65,36 @@ pub fn source(addresses: &Addresses) -> Address
     }
 }
 
-/// Whether a question went to where it belongs: about a group to the group, and about all to all systems.
-fn is_there(group: &Option<Address>, to: &Address) -> bool
-    ensures { result ≡ spec.is_there group.now to.now }
+/// Whether it is the address of all systems on the link.
+fn is_all(to: &Address) -> bool
+    ensures { result ≡ spec.is_all to.now }
 {
-    match group {
-        Some(group) => number(group) == number(to),
-        None => match to {
-            Address::V4(to) => *to == 3758096385,
-            Address::V6(to) => u128::from_be_bytes(*to) == 338963523518870617245727861364146307073,
-        },
+    match to {
+        Address::V4(to) => *to == 3758096385,
+        Address::V6(to) => u128::from_be_bytes(*to) == 338963523518870617245727861364146307073,
+    }
+}
+
+/// Where a question went to.
+#[derive(Clone, Copy)]
+struct Place {
+    to: Address,
+    /// It is an address of ours.
+    is_to_us: bool,
+    /// We are in that group.
+    is_joined: bool,
+}
+
+/// Whether we have to hear a question. Only IPv4's about all groups may not go to a group that we happen to be in.
+fn is_there(at: &Place, group: &Option<Address>) -> bool
+    ensures { result ≡ spec.is_there at.now.is_to_us at.now.is_joined group.now at.now.to }
+{
+    if at.is_to_us || is_all(&at.to) {
+        return true;
+    }
+    match (group, &at.to) {
+        (None, Address::V4(_)) => false,
+        _ => at.is_joined,
     }
 }
 
@@ -86,23 +109,23 @@ fn byte(bytes: &[u8], i: usize) -> u8
     0
 }
 
-fn asked4(options: &[u8], to: &Address, q: Option<Query>) -> Option<Asked>
-    ensures { result ≡ spec.asks4 options.now to.now q }
+fn asked4(options: &[u8], at: &Place, q: Option<Query>) -> Option<Asked>
+    ensures { result ≡ spec.asks4 at.now.is_to_us at.now.is_joined options.now at.now.to q }
 {
     let q = q?;
     let group = if q.version == 1 { None } else { q.group };
     let is_right = q.version == 1 || alert::is_in4(options);
-    if !is_right || !is_there(&group, to) {
+    if !is_right || !is_there(at, &group) {
         return None;
     }
     Some(Asked { is_v6: false, version: q.version, wait: q.wait, group })
 }
 
-fn asked6(to: &Address, q: Option<Query>) -> Option<Asked>
-    ensures { result ≡ spec.asks6 to.now q }
+fn asked6(at: &Place, q: Option<Query>) -> Option<Asked>
+    ensures { result ≡ spec.asks6 at.now.is_to_us at.now.is_joined at.now.to q }
 {
     let q = q?;
-    if !is_there(&q.group, to) {
+    if !is_there(at, &q.group) {
         return None;
     }
     Some(Asked { is_v6: true, version: q.version, wait: q.wait, group: q.group })
@@ -110,44 +133,59 @@ fn asked6(to: &Address, q: Option<Query>) -> Option<Asked>
 
 /// Reads a question, if it is one that we may answer.
 #[inline(never)]
-fn asked(packet: &[u8], it: &Opened) -> Option<Asked>
+fn asked(packet: &[u8], it: &Opened, at: &Place) -> Option<Asked>
+    requires opens { packet_spec.opened packet.now ≡ Some it.now }
     requires inside { (it.now.start ≤ it.now.end) × (it.now.end ≤ length packet.now) }
-    ensures { result ≡ spec.asked packet.now it.now }
+    requires to { at.now.to ≡ key_spec.destination it.now.addresses }
+    ensures { result ≡ spec.asked at.now.is_to_us at.now.is_joined packet.now it.now }
 {
     let payload = &packet[it.start..it.end];
-    let to = destination(&it.addresses);
     match &it.addresses {
         Addresses::V4(_, _) => {
-            if it.protocol != IGMP || byte(packet, 8) != 1 || it.start < 20 {
+            if it.protocol != IGMP || byte(packet, 8) != 1 {
                 return None;
             }
-            asked4(&packet[20..it.start], &to, membership::parse(&it.addresses, payload))
+            asked4(&packet[20..it.start], at, membership::parse(&it.addresses, payload))
         }
         Addresses::V6(source, _) => {
             if it.protocol != HOP_BY_HOP || byte(packet, 7) != 1 || byte(source, 0) != 254 || byte(source, 1) / 64 != 2 {
                 return None;
             }
-            let at = alert::message6(payload)?;
-            asked6(&to, membership::parse(&it.addresses, &payload[at..]))
+            let start = alert::message6(payload)?;
+            asked6(at, membership::parse(&it.addresses, &payload[start..]))
         }
     }
 }
 
 impl Interface {
-    /// Says what a packet is, and reads no more of it than it has to.
-    #[inline(always)]
-    pub fn look(&self, packet: &[u8]) -> Seen
+    #[inline(never)]
+    fn unusual(&self, routes: &Routes, packet: &[u8], it: &Opened) -> Seen
         requires { interface_spec.Sound self.now }
-        ensures { spec.Looks self.now packet.now result }
+        requires opens { packet_spec.opened packet.now ≡ Some it.now }
+        requires inside { (it.now.start ≤ it.now.end) × (it.now.end ≤ length packet.now) }
+        requires protocol { it.now.protocol ≢ 17 }
+        ensures { spec.Looks self.now routes.now packet.now result }
+    {
+        let to = destination(&it.addresses);
+        let is_to_us = routes.is_ours(&to);
+        let is_joined = self.find(&to).is_some();
+        match asked(packet, it, &Place { to, is_to_us, is_joined }) {
+            Some(asked) => Seen::Asked(asked),
+            None => Seen::Other,
+        }
+    }
+
+    /// Says what a packet is, and reads no more of it than it has to. `routes` has the addresses that are ours.
+    #[inline(always)]
+    pub fn look(&self, routes: &Routes, packet: &[u8]) -> Seen
+        requires { interface_spec.Sound self.now }
+        ensures { spec.Looks self.now routes.now packet.now result }
     {
         let Some(it) = packet::open(packet) else {
             return Seen::Other;
         };
         if it.protocol != UDP {
-            return match asked(packet, &it) {
-                Some(asked) => Seen::Asked(asked),
-                None => Seen::Other,
-            };
+            return self.unusual(routes, packet, &it);
         }
         let Some(slot) = self.find(&destination(&it.addresses)) else {
             return Seen::Unjoined;

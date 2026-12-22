@@ -7,8 +7,8 @@ use crate::report::delay;
 
 ghost { use Rattle.multicast.specs.Querier as spec };
 
-/// For how long we believe that an old router is still there, without 10 times the longest time to its answer: twice the
-/// 125 seconds between its queries.
+/// For how long we believe that an old router is still there, without the time that it gives for the answer: twice the 125
+/// seconds between its queries.
 pub const PRESENT: u64 = 250_000_000;
 
 #[derive(Clone, Copy)]
@@ -46,14 +46,15 @@ impl Querier {
         now < self.old_until || now < self.oldest_until
     }
 
-    /// Somebody asks about all groups, and wants the answers within `most` microseconds.
-    pub fn hears(&mut self, now: u64, version: u8, most: u64, random: u64)
-        requires time { (now < 2 ^ 63) × (100000 ≤ most) × (most < 2 ^ 43) }
+    /// Somebody asks about all groups, and wants the answers within `most` microseconds. If it is an old router, we
+    /// believe for `stay` that it is there.
+    pub fn hears(&mut self, now: u64, version: u8, most: u64, stay: u64, random: u64)
+        requires time { (now < 2 ^ 63) × (100000 ≤ most) × (most < 2 ^ 43) × (stay < 2 ^ 48) }
         requires { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
-        ensures { spec.Hears self.old self.new now version most }
+        ensures { spec.Hears self.old self.new now version most stay }
     {
-        let until = now + PRESENT + 10 * most;
+        let until = now + stay;
         if version == 1 {
             self.oldest_until = until;
         } else if version == 2 {

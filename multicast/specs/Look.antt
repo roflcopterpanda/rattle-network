@@ -10,15 +10,16 @@ from Rattle.multicast.types use interface-Interface as Interface, look-Asked as 
 from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data as Datagram, Other, Unjoined
 from Rattle.net.specs.Key use IsUnicast, destination
 from Rattle.net.specs.Packet use opened, payload
-from Rattle.net.types use packet-Opened as Opened
+from Rattle.net.specs.Routes use is_ours
+from Rattle.net.types use packet-Opened as Opened, routes-Routes as Routes
 from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.specs.Alert use is_in4, message6
 from Rattle.wire.specs.Ipv4 use u8_at
 from Rattle.wire.types use membership-Query as Query, pseudo-Address as Address, pseudo-Addresses as Addresses, udp-Header
 from Rattle.wire.types.pseudo-Address use V4, V6
 from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
-from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
-from native.Bool use eqb, leb
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌, ◌↔◌
+from native.Bool use eqb
 from native.List use drop, length, take
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List
@@ -33,45 +34,94 @@ source (Both6 s _) = V6 s
 
 -- ---- Questions
 
--- "General Queries are sent with an IP destination address of 224.0.0.1, the all-systems multicast address. Group Specific
--- and Group-and-Source Specific Queries are sent with an IP destination address equal to the multicast address of
--- interest" (RFC 9776, 4.1.12). It also says that "a system MUST accept and process any Query whose IP Destination Address
--- field contains any of the addresses (unicast or multicast) assigned to the interface". We don't do that: routers ask
--- all, and only a forged question has a reason to come to one host alone.
-abbrev pub is_there : Option Address → Address → Bool
-is_there (some group) to = eqb (number group) (number to)
-is_there none (V4 to) = eqb to 3758096385
-is_there none (V6 to) = eqb (of_big_endian to) 338963523518870617245727861364146307073
+-- "A system MUST accept and process any Query whose IP Destination Address field contains any of the addresses (unicast or
+-- multicast) assigned to the interface on which the Query arrives" (RFC 9776, 4.1.12, and RFC 9777, 5.1.15, for a node).
+-- So it may be sent to an address of ours, to all systems, or to a group that we are in, whatever it asks about. The one
+-- exception is of RFC 9776, 9.1: "Hosts SHOULD ignore v1, v2, or v3 General Queries sent to a multicast address other than
+-- 224.0.0.1". RFC 9777 has none.
+abbrev pub is_all : Address → Bool
+is_all (V4 to) = eqb to 3758096385
+is_all (V6 to) = eqb (of_big_endian to) 338963523518870617245727861364146307073
+
+abbrev pub in_group : (is_joined : Bool) → Option Address → Address → Bool
+in_group is_joined none (V4 to) = false
+in_group is_joined none (V6 to) = is_joined
+in_group is_joined (some group) to = is_joined
+
+abbrev pub is_there : (is_to_us is_joined : Bool) → Option Address → Address → Bool
+is_there is_to_us is_joined group to = is_to_us || is_all to || in_group is_joined group to
 
 -- An IGMPv1 query's group address is "ignored when received" (RFC 1112, appendix I).
 abbrev pub group_of : Query → Option Address
 group_of q = cond (eqb q.version 1) none q.group
 
-abbrev pub asks4 : (options : List ℕ) (to : Address) → Option Query → Option Asked
-asks4 options to none = none
-asks4 options to (some q) =
-    cond ((eqb q.version 1 || is_in4 options) && is_there (group_of q) to)
-      (some record { is_v6 = false; version = q.version; wait = q.wait; group = group_of q }) none
+abbrev pub is_marked : (options : List ℕ) → Query → Bool
+is_marked options q = eqb q.version 1 || is_in4 options
 
-abbrev pub asks6 : (to : Address) → Option Query → Option Asked
-asks6 to none = none
-asks6 to (some q) = cond (is_there q.group to) (some record { is_v6 = true; version = q.version; wait = q.wait; group = q.group }) none
+abbrev pub asks4 : (is_to_us is_joined : Bool) (options : List ℕ) (to : Address) → Option Query → Option Asked
+asks4 is_to_us is_joined options to none = none
+asks4 is_to_us is_joined options to (some q) =
+    cond (is_marked options q) (cond (is_there is_to_us is_joined (group_of q) to)
+      (some record { is_v6 = false; version = q.version; wait = q.wait; group = group_of q }) none) none
 
-abbrev pub behind : Addresses → List ℕ → Option ℕ → Option Asked
-behind a text none = none
-behind a text (some start) = asks6 (destination a) (membership.decode a (drop start text))
+abbrev pub asks6 : (is_to_us is_joined : Bool) (to : Address) → Option Query → Option Asked
+asks6 is_to_us is_joined to none = none
+asks6 is_to_us is_joined to (some q) =
+    cond (is_there is_to_us is_joined q.group to) (some record { is_v6 = true; version = q.version; wait = q.wait; group = q.group }) none
 
--- Every IGMP message has a TTL of 1, so that no router passes it on, and the Router Alert option, but for those of version
--- 1. An MLD message has both too, and "if a node (router or host) receives a Query Message with the IPv6 Source Address
--- set to the unspecified address (::), or any other address that is not a valid IPv6 link-local address, it MUST silently
--- discard the message" (RFC 9777, 5.1.14). Link-local is fe80::/10. So nobody from outside of the link can ask.
-abbrev pub asked : List ℕ → Opened → Option Asked
-asked packet record { addresses = Both4 s d; protocol = protocol; start = start; end = end } =
-    cond (eqb protocol 2 && eqb (u8_at packet 8) 1 && leb 20 start)
-      (asks4 (drop 20 (take start packet)) (V4 d) (membership.decode (Both4 s d) (drop start (take end packet)))) none
-asked packet record { addresses = Both6 s d; protocol = protocol; start = start; end = end } =
-    cond (eqb protocol 0 && eqb (u8_at packet 7) 1 && eqb (u8_at s 0) 254 && eqb (u8_at s 1 / 64) 2)
-      (behind (Both6 s d) (drop start (take end packet)) (message6 (drop start (take end packet)))) none
+abbrev pub behind : (is_to_us is_joined : Bool) → Addresses → List ℕ → Option ℕ → Option Asked
+behind is_to_us is_joined a text none = none
+behind is_to_us is_joined a text (some start) = asks6 is_to_us is_joined (destination a) (membership.decode a (drop start text))
+
+-- Link-local is fe80::/10.
+abbrev pub is_local : List ℕ → Bool
+is_local a = eqb (u8_at a 0) 254 && eqb (u8_at a 1 / 64) 2
+
+abbrev pub options : List ℕ → Opened → List ℕ
+options packet o = drop 20 (take o.start packet)
+
+abbrev pub asked : (is_to_us is_joined : Bool) → List ℕ → Opened → Option Asked
+asked is_to_us is_joined packet record { addresses = Both4 s d; protocol = protocol; start = start; end = end } =
+    cond (eqb protocol 2) (cond (eqb (u8_at packet 8) 1)
+      (asks4 is_to_us is_joined (drop 20 (take start packet)) (V4 d) (membership.decode (Both4 s d) (drop start (take end packet)))) none) none
+asked is_to_us is_joined packet record { addresses = Both6 s d; protocol = protocol; start = start; end = end } =
+    cond (eqb protocol 0) (cond (eqb (u8_at packet 7) 1) (cond (is_local s)
+      (behind is_to_us is_joined (Both6 s d) (drop start (take end packet)) (message6 (drop start (take end packet)))) none) none) none
+
+-- Whether we are in the group that a packet went to.
+pub record Joined (n : Interface) (to : Address) (is_joined : Bool) : Type 0 where
+  pub is : is_joined ≡ true ↔ (i : ℕ) × Is n i to
+
+-- Why a packet that isn't UDP's is no question for us. There is no other reason, so any other question is heard.
+pub data IsIgnored (n : Interface) (r : Routes) (packet : List ℕ) (o : Opened) : Type 0 where
+  -- IGMP is protocol 2, and an MLD message is behind hop-by-hop options.
+  is_no_igmp : (s d : ℕ) → o.addresses ≡ Both4 s d → o.protocol ≢ 2 → IsIgnored n r packet o
+  is_no_mld : (s d : List ℕ) → o.addresses ≡ Both6 s d → o.protocol ≢ 0 → IsIgnored n r packet o
+  -- It may have come from outside of the link. "Every IGMP message described in this document is sent with an IP
+  -- Time-to-Live of 1" (RFC 9776, 4). For MLD, "the node checks if the source address of the message is a valid link-local
+  -- address, if the Hop Limit is set to 1, and if the Router Alert option is present in the Hop-by-Hop Options header of
+  -- the IPv6 packet. If any of these checks fail, the packet is dropped" (RFC 9777, 6.2).
+  is_far4 : (s d : ℕ) → o.addresses ≡ Both4 s d → u8_at packet 8 ≢ 1 → IsIgnored n r packet o
+  is_far6 : (s d : List ℕ) → o.addresses ≡ Both6 s d → u8_at packet 7 ≢ 1 → IsIgnored n r packet o
+  is_strangers : (s d : List ℕ) → o.addresses ≡ Both6 s d → is_local s ≡ false → IsIgnored n r packet o
+  -- The options are none that we can read, or have no Router Alert, or no ICMPv6 follows.
+  is_unmarked6 : (s d : List ℕ) → o.addresses ≡ Both6 s d → message6 (payload packet o) ≡ none → IsIgnored n r packet o
+  -- "Hosts SHOULD ignore v2 or v3 Queries without the Router Alert option" (RFC 9776, 9.1).
+  is_unmarked4 : (s d : ℕ) (q : Query) → o.addresses ≡ Both4 s d → membership.decode o.addresses (payload packet o) ≡ some q
+    → q.version ≢ 1 → is_in4 (options packet o) ≡ false → IsIgnored n r packet o
+  -- Its checksum is wrong, it is another message, such as others' reports, or it has a length that no query has:
+  -- "the checksum MUST be verified before processing a packet" (RFC 9776, 4.1.2), "Unrecognized message types MUST be
+  -- silently ignored" (4), and "Query Messages that do not match any of the above conditions (e.g., a Query of length 10
+  -- octets) MUST be silently ignored" (7.1). RFC 9777 says the same in 5.1.2, 5 and 8.1.
+  is_no_query4 : (s d : ℕ) → o.addresses ≡ Both4 s d → membership.decode o.addresses (payload packet o) ≡ none → IsIgnored n r packet o
+  is_no_query6 : (s d : List ℕ) (start : ℕ) → o.addresses ≡ Both6 s d → message6 (payload packet o) ≡ some start
+    → membership.decode o.addresses (drop start (payload packet o)) ≡ none → IsIgnored n r packet o
+  -- It went to nobody here.
+  is_elsewhere : is_ours r (destination o.addresses) ≡ false → is_all (destination o.addresses) ≡ false
+    → ((i : ℕ) → ¬ Is n i (destination o.addresses)) → IsIgnored n r packet o
+  -- "Hosts SHOULD ignore v1, v2, or v3 General Queries sent to a multicast address other than 224.0.0.1" (RFC 9776, 9.1).
+  is_general : (s d : ℕ) (q : Query) → o.addresses ≡ Both4 s d → membership.decode o.addresses (payload packet o) ≡ some q
+    → group_of q ≡ none → is_ours r (V4 d) ≡ false → is_all (V4 d) ≡ false → IsIgnored n r packet o
 
 -- ---- Datagrams
 
@@ -101,21 +151,23 @@ pub record IsBroken (n : Interface) (packet : List ℕ) : Type 0 where
   pub is : IsUdp packet opened_as
   pub wrong : udp.decode opened_as.addresses (payload packet opened_as) ≡ none
 
-pub record IsQuestion (packet : List ℕ) (q : Asked) : Type 0 where
+pub record IsQuestion (n : Interface) (r : Routes) (packet : List ℕ) (q : Asked) : Type 0 where
   pub opened_as : Opened
+  pub is_joined : Bool
+  pub joined : Joined n (destination opened_as.addresses) is_joined
   pub opens : opened packet ≡ some opened_as
   pub protocol : opened_as.protocol ≢ 17
-  pub is : asked packet opened_as ≡ some q
+  pub is : asked (is_ours r (destination opened_as.addresses)) is_joined packet opened_as ≡ some q
 
 -- Why a packet is none of these.
-pub data IsOther (packet : List ℕ) : Type 0 where
-  is_no_packet : opened packet ≡ none → IsOther packet
-  is_strange : (o : Opened) → opened packet ≡ some o → o.protocol ≢ 17 → asked packet o ≡ none → IsOther packet
-  has_no_source : (o : Opened) → IsUdp packet o → ¬ IsUnicast (source o.addresses) → IsOther packet
+pub data IsOther (n : Interface) (r : Routes) (packet : List ℕ) : Type 0 where
+  is_no_packet : opened packet ≡ none → IsOther n r packet
+  is_strange : (o : Opened) → opened packet ≡ some o → o.protocol ≢ 17 → IsIgnored n r packet o → IsOther n r packet
+  has_no_source : (o : Opened) → IsUdp packet o → ¬ IsUnicast (source o.addresses) → IsOther n r packet
 
-abbrev pub Looks : Interface → List ℕ → Seen → Type 0
-Looks n packet (Datagram d) = IsData n packet d
-Looks n packet (Question q) = IsQuestion packet q
-Looks n packet Unjoined = IsUnjoined n packet
-Looks n packet Broken = IsBroken n packet
-Looks n packet Other = IsOther packet
+abbrev pub Looks : Interface → Routes → List ℕ → Seen → Type 0
+Looks n r packet (Datagram d) = IsData n packet d
+Looks n r packet (Question q) = IsQuestion n r packet q
+Looks n r packet Unjoined = IsUnjoined n packet
+Looks n r packet Broken = IsBroken n packet
+Looks n r packet Other = IsOther n r packet

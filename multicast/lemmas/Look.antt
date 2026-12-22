@@ -1,1 +1,107 @@
 -- SPDX-License-Identifier: MIT
+
+-- What isn't a question for us has one of the reasons that the spec allows.
+
+from Prim.Native.Nat use ℕ
+from Rattle.multicast.specs.Interface use Finds, Is
+from Rattle.multicast.specs.Look use IsIgnored, Joined, asked, asks4, asks6, group_of, in_group, is_all, is_local, is_marked, is_there
+from Rattle.multicast.specs.Look.IsIgnored use
+    is_elsewhere, is_far4, is_far6, is_general, is_no_igmp, is_no_mld, is_no_query4, is_no_query6, is_strangers, is_unmarked4, is_unmarked6
+from Rattle.multicast.types use interface-Interface as Interface
+from Rattle.net.specs.Key use destination
+from Rattle.net.specs.Packet use payload
+from Rattle.net.specs.Routes use is_ours
+from Rattle.net.types use packet-Opened as Opened, routes-Routes as Routes
+from Rattle.wire.specs.Alert use is_in4, message6
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use membership-Query as Query, pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.Bool use eqb
+from native.List use drop, take
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.wire.specs.Membership as membership
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+maybe : (o : Option Query) → ((q : Query) × (o ≡ some q)) ⊎ (o ≡ none)
+maybe (some q) = inl (q, refl)
+maybe none = inr refl
+
+maybe-at : (o : Option ℕ) → ((i : ℕ) × (o ≡ some i)) ⊎ (o ≡ none)
+maybe-at (some i) = inl (i, refl)
+maybe-at none = inr refl
+
+nowhere : (us all : Bool) (group : Bool) → (us || all || group) ≡ false → (us ≡ false) × (all ≡ false) × (group ≡ false)
+nowhere false false false is = (refl, refl, refl)
+nowhere true all group is = absurd (grind only (is))
+nowhere false true group is = absurd (grind only (is))
+nowhere false false true is = absurd (grind only (is))
+
+pub joined-as : (n : Interface) (to : Address) (found : Option ℕ) (b : Bool) → Finds n to found → b ≡ elim found [ none ↦ false | some i ↦ true ] → Joined n to b
+joined-as n to none b finds is = record { is = (λ yes_is. absurd (grind only (is, yes_is)), λ (i, here). absurd (finds i here)) }
+joined-as n to (some i) b finds is = record { is = (λ yes_is. (i, finds), λ here. is) }
+
+-- It went to nobody here, or it is IPv4's about all.
+place : (n : Interface) (r : Routes) (packet : List ℕ) (o : Opened) (joined : Bool) (group : Option Address)
+    → Joined n (destination o.addresses) joined → is_there (is_ours r (destination o.addresses)) joined group (destination o.addresses) ≡ false
+    → ((d : ℕ) → destination o.addresses ≡ V4 d → group ≡ none → IsIgnored n r packet o) → IsIgnored n r packet o
+place n r packet o joined group j is general =
+  let x = nowhere (is_ours r (destination o.addresses)) (is_all (destination o.addresses)) (in_group joined group (destination o.addresses)) is in
+  by group (destination o.addresses) refl refl x.0 x.1 x.2
+  where
+    gone : joined ≡ false → is_ours r (destination o.addresses) ≡ false → is_all (destination o.addresses) ≡ false → IsIgnored n r packet o
+    gone off us all = is_elsewhere us all (λ i here. absurd (grind only (off, j.is.1 (i, here))))
+    by : (g : Option Address) (to : Address) → group ≡ g → destination o.addresses ≡ to → is_ours r (destination o.addresses) ≡ false
+        → is_all (destination o.addresses) ≡ false → in_group joined g to ≡ false → IsIgnored n r packet o
+    by none (V4 d) g to us all off = general d to g
+    by none (V6 d) g to us all off = gone off us all
+    by (some a) to g t us all off = gone off us all
+
+pub ignored : (n : Interface) (r : Routes) (packet : List ℕ) (o : Opened) (joined : Bool) → Joined n (destination o.addresses) joined
+    → asked (is_ours r (destination o.addresses)) joined packet o ≡ none → IsIgnored n r packet o
+ignored n r packet o joined j is = by o.addresses refl
+  where
+    us : Bool
+    us = is_ours r (destination o.addresses)
+    by : (a : _) → o.addresses ≡ a → IsIgnored n r packet o
+    by (Both4 s d) a =
+      let to : destination o.addresses ≡ V4 d = ap destination a in
+      elim (either (eqb o.protocol 2)) [
+        | inr off ↦ is_no_igmp s d a (grind only (off))
+        | inl igmp ↦ elim (either (eqb (u8_at packet 8) 1)) [
+            | inr off ↦ is_far4 s d a (grind only (off))
+            | inl near ↦ elim (maybe (membership.decode o.addresses (payload packet o))) [
+                | inr off ↦ is_no_query4 s d a off
+                | inl (q, query) ↦
+                    let asks : asks4 us joined (drop 20 (take o.start packet)) (V4 d) (some q) ≡ none = grind (is, a, igmp, near, query) in
+                    elim (either (is_marked (drop 20 (take o.start packet)) q)) [
+                      | inr off ↦ is_unmarked4 s d q a query (grind (off)) (grind (off))
+                      | inl marked ↦
+                          let away : is_there us joined (group_of q) (V4 d) ≡ false = grind (asks, marked) in
+                          let x = nowhere us (is_all (V4 d)) (in_group joined (group_of q) (V4 d)) away in
+                          place n r packet o joined (group_of q) j (subst (λ t. is_there us joined (group_of q) t ≡ false) (sym to) away)
+                            (λ d' same all. is_general s d q a query all (ap (is_ours r) (sym to) ∙ x.0) x.1) ] ] ] ]
+    by (Both6 s d) a =
+      let to : destination o.addresses ≡ V6 d = ap destination a in
+      elim (either (eqb o.protocol 0)) [
+        | inr off ↦ is_no_mld s d a (grind only (off))
+        | inl mld ↦ elim (either (eqb (u8_at packet 7) 1)) [
+            | inr off ↦ is_far6 s d a (grind only (off))
+            | inl near ↦ elim (either (is_local s)) [
+                | inr off ↦ is_strangers s d a off
+                | inl local ↦ elim (maybe-at (message6 (payload packet o))) [
+                    | inr off ↦ is_unmarked6 s d a off
+                    | inl (start, starts) ↦ elim (maybe (membership.decode o.addresses (drop start (payload packet o)))) [
+                        | inr off ↦ is_no_query6 s d start a starts off
+                        | inl (q, query) ↦
+                            let asks : asks6 us joined (V6 d) (some q) ≡ none = grind (is, a, mld, near, local, starts, query) in
+                            let away : is_there us joined q.group (V6 d) ≡ false = grind (asks) in
+                            place n r packet o joined q.group j (subst (λ t. is_there us joined q.group t ≡ false) (sym to) away)
+                              (λ d' same all. absurd (grind only (to, same))) ] ] ] ] ]

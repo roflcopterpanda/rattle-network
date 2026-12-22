@@ -7,7 +7,7 @@ from Rattle.multicast.specs.Group use never
 from Rattle.multicast.types use querier-Querier as Querier
 from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from native.Bool use ltb
-from std.Bool use Bool, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -30,18 +30,22 @@ pub record IsNew (q : Querier) : Type 0 where
 -- "IGMPv1-Querier-Present Timer is set to [Older Version Querier Present Interval] seconds whenever an IGMPv1 Membership
 -- Query is received. IGMPv2-Querier-Present Timer is set to [Older Version Querier Present Interval] seconds whenever an
 -- IGMPv2 General Query is received" (RFC 9776, 7.2.1). It "SHOULD be [Robustness Variable] times [Query Interval] plus
--- (10 times the Max Response Time in the last received Query Message)" (8.12), with the defaults of 2 and 125 seconds. RFC
--- 9777, 9.12, has one response interval in it and not ten. We take the longer time for both.
-pub record Modes (old new : Querier) (now version most : ℕ) : Type 0 where
-  pub oldest : version ≡ 1 → new.oldest_until ≡ now + 250000000 + 10 * most
-  pub older : version ≡ 2 → new.old_until ≡ now + 250000000 + 10 * most
+-- (10 times the Max Response Time in the last received Query Message)" (8.12), with the defaults of 2 and 125 seconds. For
+-- MLD it "MUST be ([Robustness Variable] times [Query Interval] in the last Query received) plus ([Query Response
+-- Interval])" (RFC 9777, 9.12), so once the time to the answer. An MLDv1 query doesn't say its interval.
+abbrev pub stay : (six : Bool) (wait : ℕ) → ℕ
+stay six wait = 250000000 + cond six 1 10 * (wait * 1000)
+
+pub record Modes (old new : Querier) (now version stay : ℕ) : Type 0 where
+  pub oldest : version ≡ 1 → new.oldest_until ≡ now + stay
+  pub older : version ≡ 2 → new.old_until ≡ now + stay
   pub others : (version ≢ 1 → new.oldest_until ≡ old.oldest_until) × (version ≢ 2 → new.old_until ≡ old.old_until)
 
 -- "When a Query with the Router Alert option arrives on an interface, provided the system has state to report, a delay for a
 -- response is randomly selected in the range (0, [Max Response Time])" (RFC 9776, 5.2). An answer that is planned already
 -- goes first if it is sooner.
-pub record Hears (old new : Querier) (now version most : ℕ) : Type 0 where
-  pub modes : Modes old new now version most
+pub record Hears (old new : Querier) (now version most stay : ℕ) : Type 0 where
+  pub modes : Modes old new now version stay
   pub from : new.general_from ≡ old.general_from
   pub in_time : (new.general_at ≤ new.general_until) × (new.general_until ≤ now + most)
   pub no_later : (new.general_at ≤ old.general_at) × (new.general_until ≤ old.general_until)

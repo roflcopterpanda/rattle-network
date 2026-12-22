@@ -7,11 +7,12 @@ use crate::group::{JoinError, PAUSE};
 use crate::interface::Interface;
 use crate::look::{Asked, Seen};
 use crate::message::{finish, front};
-use crate::querier::Querier;
+use crate::querier::{Querier, PRESENT};
 use crate::report::delay;
 use crate::sockets::{deliver, Socket};
 use net::packet::{header_len, put_udp};
 use net::owners::destination;
+use net::routes::Routes;
 use udp::queue::{Path, Queue};
 use wire::icmp::Header;
 use wire::membership::{DONE6, LEAVE4, OLDEST_REPORT4, OLD_REPORT4, OLD_REPORT6, REPORT4, REPORT6};
@@ -64,6 +65,7 @@ impl Groups {
         requires sockets { sockets_spec.AllSound sockets × (length sockets ≤ 1073741824) }
         requires mtu { (1280 ≤ mtu) × (mtu ≤ 65535) }
         requires outgoing { queue_spec.Sound outgoing × (outgoing.count ≡ 0) }
+        requires own { spec.MaySpeak own6 }
         ensures sound { spec.Sound result }
         ensures same { (result.interface ≡ interface) × (result.sockets ≡ sockets) }
     {
@@ -72,15 +74,15 @@ impl Groups {
 
     // ---- What comes
 
-    /// A packet has come to a group. `time` is what each socket gets with a datagram, such as the driver's clock.
+    /// A packet has come to a group, or a question to one of our addresses, which are in `routes`. `time` is what each socket gets with a datagram, such as the driver's clock.
     #[inline(always)]
-    pub fn receive(&mut self, now: u64, time: u64, random: u64, packet: &[u8]) -> Seen
+    pub fn receive(&mut self, now: u64, time: u64, random: u64, routes: &Routes, packet: &[u8]) -> Seen
         requires sound { spec.Sound self.old }
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Receives self.old self.new now time packet.now result }
+        ensures done { spec.Receives self.old self.new now time routes.now packet.now result }
     {
-        let seen = self.interface.look(packet);
+        let seen = self.interface.look(routes, packet);
         match &seen {
             Seen::Data(it) => {
                 deliver(&mut self.sockets, &self.interface.groups[it.slot], it.source, &it.path, time, &packet[it.start..it.end]);
@@ -103,9 +105,9 @@ impl Groups {
         match &it.group {
             None => {
                 if it.is_v6 {
-                    self.six.hears(now, it.version, most, random);
+                    self.six.hears(now, it.version, most, PRESENT + wait, random);
                 } else {
-                    self.four.hears(now, it.version, most, random);
+                    self.four.hears(now, it.version, most, PRESENT + 10 * wait, random);
                 }
             }
             Some(group) => {

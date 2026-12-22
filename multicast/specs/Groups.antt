@@ -11,12 +11,13 @@
 --   (`lemmas/Owed.antt`).
 
 from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.multicast.specs.Address use is_group, number
 from Rattle.multicast.specs.Interface use Clears, Is, Others, at
 from Rattle.multicast.specs.Interface use Sound as Interface-is-sound
-from Rattle.multicast.specs.Look use Looks, source
+from Rattle.multicast.specs.Look use Looks, is_local, source
 from Rattle.multicast.specs.Message use front, packet
-from Rattle.multicast.specs.Querier use Fired, Hears, is_old, is_oldest
+from Rattle.multicast.specs.Querier use Fired, Hears, is_old, is_oldest, stay
 from Rattle.multicast.specs.Querier use Sound as Querier-is-sound
 from Rattle.multicast.specs.Report use Asked as Group-asked
 from Rattle.multicast.specs.Report use Record
@@ -31,6 +32,7 @@ from Rattle.multicast.types.groups-SendError use Full, NoGroup, NoPort, TooLong
 from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other, Unjoined
 from Rattle.net.specs.Key use destination
 from Rattle.net.specs.Packet use head_len, udp_packet
+from Rattle.net.types use routes-Routes as Routes
 from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
@@ -108,6 +110,11 @@ abbrev pub AllFit : (mtu : ℕ) → List Datagram → Type 0
 AllFit mtu [] = ⊤
 AllFit mtu (x ∷ rest) = Fits mtu x × AllFit mtu rest
 
+-- "An MLDv2 Report MUST be sent with a valid IPv6 link-local source address, or the unspecified address (::), if the
+-- sending interface has not acquired a valid link-local address yet" (RFC 9777, 5.2.14).
+abbrev pub MaySpeak : (own6 : List ℕ) → Type 0
+MaySpeak own6 = (is_local own6 ≡ true) ⊎ (of_big_endian own6 ≡ 0)
+
 pub record Sound (g : Groups) : Type 0 where
   pub interface : Interface-is-sound g.interface
   pub sockets : AllSound g.sockets
@@ -116,6 +123,7 @@ pub record Sound (g : Groups) : Type 0 where
   pub outgoing : Queue-is-sound g.outgoing
   pub fit : AllFit g.mtu (waiting g.outgoing)
   pub queriers : Querier-is-sound g.four × Querier-is-sound g.six
+  pub own : MaySpeak g.own6
 
 -- ---- What comes
 
@@ -135,7 +143,7 @@ pub record AsksOne (old new : Groups) (now : ℕ) (group : Address) (wait : ℕ)
 
 abbrev pub AsksAbout : (old new : Groups) (now : ℕ) → Asked → Option Address → Type 0
 AsksAbout old new now q none =
-    (new ≡ with_querier old q.is_v6 (querier new q.is_v6)) × Hears (querier old q.is_v6) (querier new q.is_v6) now q.version (most q.wait)
+    (new ≡ with_querier old q.is_v6 (querier new q.is_v6)) × Hears (querier old q.is_v6) (querier new q.is_v6) now q.version (most q.wait) (stay q.is_v6 q.wait)
 AsksAbout old new now q (some group) =
     AsksOne old new now group q.wait ⊎ ((new ≡ old) × ((i : ℕ) → ¬ Is old.interface i group))
 
@@ -151,8 +159,8 @@ Does old new now time packet Unjoined = new ≡ old
 Does old new now time packet Broken = new ≡ old
 Does old new now time packet Other = new ≡ old
 
-pub record Receives (old new : Groups) (now time : ℕ) (packet : List ℕ) (seen : Seen) : Type 0 where
-  pub looks : Looks old.interface packet seen
+pub record Receives (old new : Groups) (now time : ℕ) (r : Routes) (packet : List ℕ) (seen : Seen) : Type 0 where
+  pub looks : Looks old.interface r packet seen
   pub does : Does old new now time packet seen
 
 -- ---- For the application
