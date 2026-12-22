@@ -8,7 +8,8 @@ Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP an
 the other wrote. `udp` and `net` have proved UDP sockets and an interface over raw IPv4 and IPv6 packets, which finds
 the socket or connection that each packet is for, and routes. `link` has proved Ethernet, ARP, IPv6 neighbor discovery
 and ICMP echo and errors. `fragments` has proved splitting and joining of what is too long for a link. `drivers/tap`
-connects that to Linux. DHCP, DNS and IPv6 autoconfiguration are missing. See [PLAN.md](PLAN.md) for what is proved and what isn't.
+connects that to Linux. Multicast and SACK are being added. DHCP, DNS
+and IPv6 autoconfiguration are left to the host's own kernel. See [PLAN.md](PLAN.md) for what is proved and what isn't.
 
 **Not ready for production, or for networks that you don't trust.** "Proved" means that the code does what our
 specifications say, and these can be incomplete: a review in December 2026 found 16 bugs that the first proofs of TCP and

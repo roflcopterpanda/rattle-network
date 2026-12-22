@@ -33,7 +33,7 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
 | Rattle only targets x86-64 Linux user processes. | The stack runs as a Linux user process on a TAP device or raw packet socket. That is fine for a network library. |
 | `#![total]` code is proved to terminate and never panic, but it cannot do IO. | The design is **sans-IO**: a total, pure core, plus a thin IO driver that is not total. |
 | Proofs are about MIR. The backend theorem carries them to the executable **only without foreign code**. | The verified core and its drivers stay pure Rattle. The C export layer is a separate, unverified binary. |
-| `os::linux` already wraps `socket`, `bind`, `sendto`, `recvfrom`, `ioctl`, `epoll_*` and `poll`. It **lacks `mmap` and `io_uring`.** Its `ioctl` knows only a few fixed requests, and not the one that attaches to a TAP device. | TAP works today, with a descriptor that another program has opened (`tools/tap.py`). So should `AF_PACKET`. Kernel-bypass fast paths (AF_XDP, `PACKET_MMAP`) need `mmap`, which means either a foreign-function axiom or adding the wrapper to Rattle's generated syscall table. |
+| `os::linux` already wraps `socket`, `bind`, `sendto`, `recvfrom`, `ioctl`, `epoll_*` and `poll`. It **lacks `mmap` and `io_uring`.** Its `ioctl` knows only a few fixed requests, and not the one that attaches to a TAP device. | TAP works today, with a descriptor that another program has opened (`tools/tap.py`). So should `AF_PACKET`. Kernel-bypass fast paths (AF_XDP, `PACKET_MMAP`) need memory that the kernel shares, which Rattle's model of Linux leaves out: it has no `AF_XDP` sockets, no packet rings, and no `mmap` of anything but regular files (U1 and U3 of its `CLAIM.md`). So a wrapper alone wouldn't help, and such a driver needs foreign code with axioms. |
 | `Simd<T, N>` lanes need no proofs, and `asm fn` is verified against its contract. | SIMD by hand is there if we need it. The checksum didn't: at O3 its plain loop is as fast as our SIMD version was. |
 | The `zlib` example proves an optimised implementation equal to a ~500-line reference twin. | We use the same pattern: **a reference spec, then a fast implementation proved equal to it**. |
 | There is no package manager, the build uses Bazel, and Anthropic publishes no compiler binary. | Anyone can bootstrap it from upstream's source. For convenience, our fork's CI does so (4 h on a standard GitHub runner) and publishes the result. We need nothing else from the fork. |
@@ -98,7 +98,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
-| **M8** | DHCPv4, DNS, SLAAC, ICMP and raw sockets, multicast | Each works against its usual Linux counterpart |
+| **M8** | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast |
 
 ### Features, against smoltcp 0.14.0
 
@@ -108,12 +108,13 @@ Each milestone ends with green proofs **and** green interop tests.
 | CUBIC | M6 |
 | Ethernet, ARP with a cache, neighbor discovery, echo replies, "port unreachable", an echo client | Proved |
 | ICMP errors for an unknown protocol or option | Not yet. RFC 1122 (3.2.2.1) and RFC 8200 (4) want them |
-| Duplicate address detection, unsolicited neighbor advertisements, router discovery | M8, with SLAAC |
+| Duplicate address detection, unsolicited neighbor advertisements, router discovery | Not planned: the host's own kernel configures the network |
 | IP fragments, for IPv4 | Proved. For IPv6 too, which smoltcp has only for 6LoWPAN |
 | Path MTU discovery | Neither has it (section 10) |
 | Routes and a default gateway, several addresses | Proved |
-| DHCPv4, DNS, IPv6 autoconfiguration (SLAAC) | M8: needed for a host that configures itself |
-| ICMP and raw sockets, multicast (IGMP, MLD), mDNS, IPv6 extension headers | M8 |
+| DHCPv4, DNS, IPv6 autoconfiguration (SLAAC), mDNS | Not planned: the host's own kernel does these, and the application gives us the addresses and routes |
+| Multicast (IGMP, MLD) | M8 |
+| ICMP and raw sockets | Not planned. `Host` pings and reports ICMP errors |
 | IEEE 802.15.4, 6LoWPAN, RPL (low-power radio), IPsec headers | Not planned |
 | Bare-metal and other processors than x86-64 | Impossible with Rattle today |
 
@@ -145,7 +146,7 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 | Solved: bootstrapping the compiler | The fork's CI built it in 4 h, and its last two stages matched byte for byte. A weekly job that follows upstream and rebuilds is written, and starts once `ci` is the fork's default branch. Rerun the proofs before moving to a new compiler. |
 | Rattle is unmaintained, with known holes in the front end and AnTT | Pin one commit and keep the stack's specs small and reviewable. Keep a "known Rattle issues" list. Interop tests guard against miscompilation. |
 | Proof effort for TCP is large | Prove P1–P4 first (cheap, high value). Develop TCP in the Rust dialect, which gets automatic safety proofs, and then tighten it to full contracts module by module. |
-| `mmap` is missing, which blocks AF_XDP | Phase 1 uses TAP and AF_PACKET. Phase 2 either adds `mmap` to Rattle's generated syscall wrappers (upstream, or in a patched copy), or uses one documented foreign axiom. |
+| Rattle's model leaves out memory shared with the kernel, so no program with AF_XDP can have the theorem about its machine code | Phase 1 uses TAP and AF_PACKET. In phase 2, a small foreign part sets up the socket and the rings, and its contracts are printed as axioms. The verdict is then about MIR, and we trust that part, Linux and the card. The stack's own proofs stay as they are, and we prove our side of the rings: that no buffer is used while the kernel has it. |
 | A spec bug means we prove the wrong thing | Specs are written straight from the RFCs, kept short, reviewed line by line, and tested against real traffic (§5.2). |
 | Licensing | rattle-network is MIT. Rattle (a build dependency, and its std is linked in) is Apache-2.0, which is compatible. smoltcp (0BSD) and packetdrill are used only as test tools. `compare/` copies one private smoltcp function in order to time it. |
 
