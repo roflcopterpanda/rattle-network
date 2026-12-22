@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: MIT
+
+-- One TCP connection in its room, and the packets that carry its segments. What a connection does is TCP's contract, which
+-- holds here for the ring sizes and the configuration that the connection has.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.net.specs.Packet use head, head_len
+from Rattle.net.types use connection-Connection as Connection
+from Rattle.tcp.specs.Endpoint use Arrived, HeaderOf, IsSize, IsSound, Nexts, Urges, header_len
+from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
+from Rattle.tcp.specs.Send use Carries
+from Rattle.tcp.specs.State use Near, Tcb
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Notices as Notices, endpoint-Segment as Segment
+from Rattle.wire.specs.Tcp use Encodes, encode
+from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub swapped : Addresses → Addresses
+swapped (V4 a b) = V4 b a
+swapped (V6 a b) = V6 b a
+
+abbrev pub family : (config4 config6 : Config) → Addresses → Config
+family config4 config6 (V4 _ _) = config4
+family config4 config6 (V6 _ _) = config6
+
+pub record Sound (config : Config) (c : Connection) : Type 0 where
+  pub sizes : IsSize (length c.incoming) × IsSize (length c.outgoing)
+  pub known : c.is_known ≡ true → c.is_used ≡ true
+  pub end : c.is_used ≡ true → IsSound config (length c.incoming) (length c.outgoing) c.end
+
+pub record IsFree (c : Connection) : Type 0 where
+  pub sizes : IsSize (length c.incoming) × IsSize (length c.outgoing)
+  pub unused : (c.is_used ≡ false) × (c.is_known ≡ false)
+
+-- Whose it is, and that it still is somebody's.
+pub record SameOwner (old new : Connection) : Type 0 where
+  pub used : new.is_used ≡ old.is_used
+  pub addresses : new.addresses ≡ old.addresses
+  pub ports : (new.port ≡ old.port) × (new.remote_port ≡ old.remote_port)
+  pub sizes : (length new.incoming ≡ length old.incoming) × (length new.outgoing ≡ length old.outgoing)
+
+-- A segment has come, by the contract of TCP's `arrives`.
+pub record Hears (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (old new : Connection) : Type 0 where
+  pub owner : SameOwner old new
+  pub known : new.is_known ≡ old.is_known
+  pub outgoing : new.outgoing ≡ old.outgoing
+  pub step : (n : Notices) × ((t : Tcb) → Endpoint-is-sound config (length old.incoming) (length old.outgoing) old.end t
+    → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
+    → (t' : Tcb) × Arrived config now (length old.incoming) (length old.outgoing) old.end new.end old.incoming new.incoming
+        h text n t seq ack t')
+
+-- It was asked for a segment, by the contract of TCP's `next`.
+pub record Goes (config : Config) (now : ℕ) (old new : Connection) (result : Option Segment) : Type 0 where
+  pub owner : SameOwner old new
+  pub known : new.is_known ≡ old.is_known
+  pub rings : (new.incoming ≡ old.incoming) × (new.outgoing ≡ old.outgoing)
+  pub step : (outgoing : ℕ) (t : Tcb) → Endpoint-is-sound config (length old.incoming) outgoing old.end t
+    → (t' : Tcb) × Nexts config (length old.incoming) outgoing old.end new.end result t t'
+  pub urges : Urges config now (length old.incoming) old.end new.end result
+
+-- ---- Packets
+
+abbrev pub packet_len : Addresses → Segment → ℕ
+packet_len a s = head_len a + (header_len s + s.count)
+
+abbrev pub tcp_packet : Addresses → Header → (text : List ℕ) → List ℕ
+tcp_packet a h text = head a 6 64 (h.header_len + length text) ++ (encode a h text ++ text)
+
+-- The packet has the segment's header, with the connection's addresses and ports, and the text from its place.
+pub record Packs (c : Connection) (s : Segment) (packet : List ℕ) : Type 0 where
+  pub header : Header
+  pub text : List ℕ
+  pub says : HeaderOf s c.port c.remote_port header
+  pub encodes : Encodes header s.count
+  pub carries : Carries c.end.send c.outgoing s.offset s.count text
+  pub packet_is : packet ≡ tcp_packet c.addresses header text
+
+pub record PacksEmpty (a : Addresses) (port remote_port : ℕ) (s : Segment) (packet : List ℕ) : Type 0 where
+  pub header : Header
+  pub says : HeaderOf s port remote_port header
+  pub encodes : Encodes header 0
+  pub packet_is : packet ≡ tcp_packet a header []
