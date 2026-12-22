@@ -360,7 +360,27 @@ def feed(wire, version, seconds=9, **options):
 
 for one, name in ((3, "IGMPv3"), (2, "IGMPv2")):
     check(f"switch: {name}, every second report lost")(lambda wire, one=one: feed(wire, one))
-    check(f"switch: {name}, asks our address alone")(lambda wire, one=one: feed(wire, one, alone=True))
+check("switch: IGMPv3, asks our address alone")(lambda wire: feed(wire, 3, alone=True))
+
+
+@check("hostile: an old question to our address alone is answered, but changes no mode")
+def alone(wire):
+    # IGMPv1's and IGMPv2's general questions go to 224.0.0.1 (RFC 1112, appendix I, and RFC 2236, 9), and only there we
+    # know that no router has forwarded it.
+    ours, ssm = wire.ours, "232.1.1.1"
+    ours.do("bind 0 5000")
+    ours.do(f"join 0 {ssm} {LINUX}")
+    time.sleep(1.5)
+    for version, seconds in ((2, 0.8), (1, 10.5)):
+        since = time.monotonic()
+        ours.hear(query(version, 5, to=OURS))
+        time.sleep(seconds)
+        said = ours.said(since)
+        need(said == [("IS_IN", ssm, (LINUX,))], f"IGMPv{version}: {said}")
+    since = time.monotonic()
+    ours.do(f"leave 0 {ssm} {LINUX}")
+    time.sleep(1.5)
+    need(all(it[0] == "BLOCK" or it[0] == "TO_IN" for it in ours.said(since)) and ours.said(since), f"{ours.said(since)}")
 
 
 @check("switch: IGMPv1, every second report lost")

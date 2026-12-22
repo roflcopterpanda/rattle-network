@@ -735,7 +735,8 @@ It is made for who receives market data: many groups, one or a few sockets, smal
 - **An old question to one of our own addresses changes no mode.** RFC 9776 (4.1.12) says that "a system MUST accept and process any Query whose
   IP Destination Address field contains any of the addresses (unicast or multicast) assigned to the interface". We answer it, but as
   IGMPv3 or MLDv2, and that is less than the RFC wants. A TTL of 1 doesn't show that a packet is from the link: who is n routers away sends it with n + 1.
-  So otherwise anybody on the internet could keep us from naming sources for minutes, with 28 bytes.
+  So otherwise anybody on the internet could keep us from naming sources for minutes, with 28 bytes. The price: a switch that knows only IGMPv2 and asks
+  each station at its own address can't read our answers, and cuts us off. RFC 2236 (9) has such questions go to 224.0.0.1, so it would break that RFC.
 - **A question whose source can't be a host is ignored,** which no RFC says. Sources outside our nets are accepted, since such queriers exist, and
   to ignore one would cut us off.
 - **The pause before a change is told again is at least 100 ms.** The RFC wants a time "chosen at random from the range (0, [Unsolicited Report Interval])", but
@@ -768,7 +769,7 @@ It is made for who receives market data: many groups, one or a few sockets, smal
 
 **Tests.** `sudo tools/multicast.py` runs all with Linux, in a network namespace of its own:
 
-- **A switch that drops what isn't reported.** This is what cuts off feeds in practice. It asks with IGMPv3, v2 or v1 at 224.0.0.1 or at our address alone, forgets
+- **A switch that drops what isn't reported.** This is what cuts off feeds in practice. It asks with IGMPv3, v2 or v1 at 224.0.0.1, or with IGMPv3 at our address alone, forgets
   a group that isn't reported for two intervals and an answer's time, and loses as many of our messages as a robustness of 2 can bear: every second
   about a group. Over nine intervals not one datagram in six groups was missing. With all reports lost it cut off all of them, so it does look.
 - Linux and our side answer the same questions with the same records. Both sides' datagrams arrive.
