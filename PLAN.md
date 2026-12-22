@@ -260,7 +260,8 @@ The proof says that the most specific owner is found, and that nobody is only if
 products with secret words from the caller, so a peer can't aim at one slot. That isn't proved, nor is the time that a
 search takes: tables from `setup.rt` are at most half full, and the last result is kept, which most packets hit. Proved
 is that a removal leaves no trace, so a table is as fast after a million connections as after the first ones: a search ends
-at the first empty slot, and `remove` moves back what would be cut off.
+at the first empty slot, and `remove` moves back what would be cut off. Shortcuts that change only the speed aren't
+promised either: `is_usual` in `endpoint.rt` may send any call the long way, and `copying.rt` reads ahead for the cache.
 
 **Turns.** Whoever may have something to send is in a line (`ready.rt`), once. `transmit` asks the first and puts it at
 the end again if it sent. UDP and TCP have a line each and take turns. Proved: everybody in a line is asked after at
@@ -322,17 +323,17 @@ rounds, 22 December 2026, on a shared machine whose rounds differ by up to 2x:
 
 | IPv4, medium IP | smoltcp | ours |
 |---|---|---|
-| TCP, MTU 1500, 64 KiB buffers | 44.8 / 43.1 Gbit/s | 56.2 / 40.0 Gbit/s |
-| TCP, MTU 1500, 1 MiB | 33.3 / 26.6 | 41.1 / 38.1 |
-| TCP, MTU 9000, 1 MiB | 27.9 / 25.2 | 30.3 / 24.8 |
-| TCP, MTU 65535, 1 MiB | 29.7 / 27.4 | 31.1 / 29.3 |
-| TCP round trip, 64 bytes | 320 / 325 ns | 181 / 184 ns |
-| UDP round trip, 18 bytes | 200 / 212 ns | 106 / 108 ns |
-| UDP one way, 18 bytes | 10.9 / 10.7 M/s | 23.1 / 22.4 M/s |
-| UDP one way, 1024 bytes | 5.9 / 5.9 M/s | 8.6 / 8.5 M/s |
-| 256 connections: TCP, MTU 1500, 16 KiB | 13.7 / 11.7 Gbit/s | 29.1 / 25.2 Gbit/s |
-| 256 connections: TCP round trip, 64 bytes | 13.6 / 13.9 µs | 0.24 / 0.30 µs |
-| 256 sockets: UDP one way, 18 bytes | 1.1 / 1.1 M/s | 21.3 / 19.5 M/s |
+| TCP, MTU 1500, 64 KiB buffers | 44.5 / 44.1 Gbit/s | 52.7 / 40.1 Gbit/s |
+| TCP, MTU 1500, 1 MiB | 27.9 / 23.1 | 37.0 / 26.1 |
+| TCP, MTU 9000, 1 MiB | 25.9 / 24.0 | 29.2 / 23.6 |
+| TCP, MTU 65535, 1 MiB | 25.1 / 22.1 | 22.9 / 21.8 |
+| TCP round trip, 64 bytes | 328 / 329 ns | 199 / 205 ns |
+| UDP round trip, 18 bytes | 198 / 205 ns | 112 / 193 ns |
+| UDP one way, 18 bytes | 11.0 / 10.8 M/s | 22.4 / 20.6 M/s |
+| UDP one way, 1024 bytes | 5.9 / 5.9 M/s | 8.5 / 8.3 M/s |
+| 256 connections: TCP, MTU 1500, 16 KiB | 11.7 / 10.6 Gbit/s | 30.4 / 20.9 Gbit/s |
+| 256 connections: TCP round trip, 64 bytes | 14.2 / 19.0 µs | 0.27 / 0.33 µs |
+| 256 sockets: UDP one way, 18 bytes | 1.1 / 1.1 M/s | 20.6 / 18.6 M/s |
 
 The medians of bulk TCP move most: in an earlier run the first row was 34.5 / 22.7 against 53.5 / 40.1, and MTU 65535
 was 24.8 / 21.0 against 23.5 / 20.0.
