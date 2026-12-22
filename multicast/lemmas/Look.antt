@@ -151,6 +151,21 @@ not-udp us joined packet o q is udp = by o.addresses refl
     by (Both4 s d) a = absurd (grind (is, a, udp))
     by (Both6 s d) a = absurd (grind (is, a, udp))
 
+pub to-all : (us joined : Bool) (packet : List ℕ) (o : Opened) (q : Asked) → asked us joined packet o ≡ some q → q.is_to_all ≡ is_all (destination o.addresses)
+to-all us joined packet o q is = by o.addresses refl
+  where
+    by : (a : _) → o.addresses ≡ a → q.is_to_all ≡ is_all (destination o.addresses)
+    by (Both4 s d) a =
+      elim (maybe (membership.decode (Both4 s d) (payload packet o))) [
+        | inl (x, reads) ↦ grind (is, a, reads)
+        | inr off ↦ absurd (grind (is, a, off)) ]
+    by (Both6 s d) a =
+      elim (maybe-at (message6 (payload packet o))) [
+        | inl (start, starts) ↦ elim (maybe (membership.decode (Both6 s d) (drop start (payload packet o)))) [
+            | inl (x, reads) ↦ grind (is, a, starts, reads)
+            | inr off ↦ absurd (grind (is, a, starts, off)) ]
+        | inr off ↦ absurd (grind (is, a, off)) ]
+
 pub same-joined : (n : Interface) (to : Address) (a b : Bool) → Joined n to a → Joined n to b → a ≡ b
 same-joined n to true true x y = refl
 same-joined n to false false x y = refl

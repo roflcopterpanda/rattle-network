@@ -10,30 +10,38 @@
 -- * `never-old`: as long as it holds, we talk as IGMPv3 and MLDv2, at any time.
 -- * `tells-new`: so each packet that `transmit` sends is a datagram, or a report of IGMPv3 or MLDv2.
 --
+-- * `strangers`: with old modes too, only a packet to all systems on the link, which no router passes on, changes until when
+--   we talk as an old host.
+--
 -- That an old question is answered in time even so is in `Owed.antt`, which holds with old modes and without.
 
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from Rattle.multicast.specs.Groups use
     AsksAbout, Does, IsReport, Reports, ReportsFrom, SameButInterface, Sound, Stirs,
-    Transmits, TransmitsDatagram, TransmitsReport, querier, with_querier, without_old_modes
+    Transmits, TransmitsDatagram, TransmitsReport, believed, most, querier, with_querier, without_old_modes
 from Rattle.multicast.specs.Groups use Receives as Groups-receives
 from Rattle.multicast.specs.Groups.Sent use by_turn, nothing_due, nothing_told, report as report-sent
-from Rattle.multicast.specs.Querier use is_old
+from Rattle.multicast.specs.Querier use Hears, is_old, stay
+from Rattle.multicast.specs.Lemmas.Look use to-all
+from Rattle.multicast.specs.Look use Looks, is_all
 from Rattle.multicast.specs.Station use FromGroup, FromGroups, FromOthers, Joins, Leaves, is_left, is_ours, with_link
+from Rattle.net.specs.Key use destination
+from Rattle.net.specs.Packet use opened
+use Rattle.net.specs.Routes as routes_spec
 from Rattle.multicast.specs.Station use Receives as Station-receives, Transmits as Station-transmits
 from Rattle.multicast.specs.Station.Transmits use first_groups, first_link, then_groups, then_link
 from Rattle.multicast.types use
     groups-Groups as Groups, look-Asked as Asked, look-Seen as Seen, querier-Querier as Querier, station-Got as Got, station-Station as Station
 from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other, Unjoined
 from Rattle.multicast.types.station-Got use Group, Link, Part
-from Rattle.net.types use routes-Routes as Routes
+from Rattle.net.types use packet-Opened as Opened, routes-Routes as Routes
 from Rattle.wire.types use pseudo-Address as Address
 from RattleGenerated.Prelude use inl, inr, ⊤, ◌≢◌, ◌⊎◌
 from native.List use drop, length, take
 from std.Bool use Bool, false, true
 from std.List use List
 from std.Option use Option, none, some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
 -- ---- What it means
 
@@ -106,6 +114,54 @@ receives old new now time routes packet seen r n = by seen r.does
     by Unjoined is = all-same old new is n
     by Broken is = all-same old new is n
     by Other is = all-same old new is n
+
+-- ---- Who can change it
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+pub strangers : (old new : Groups) (now time : ℕ) (r : Routes) (packet : List ℕ) (seen : Seen) (o : Opened) → Groups-receives old new now time r packet seen
+    → opened packet ≡ some o → is_all (destination o.addresses) ≡ false → (six : Bool)
+    → ((querier new six).old_until ≡ (querier old six).old_until) × ((querier new six).oldest_until ≡ (querier old six).oldest_until)
+strangers old new now time routes packet seen o r opens far six = by seen r.looks r.does
+  where
+    Kept : Type 0
+    Kept = ((querier new six).old_until ≡ (querier old six).old_until) × ((querier new six).oldest_until ≡ (querier old six).oldest_until)
+    kept : new.four ≡ old.four → new.six ≡ old.six → Kept
+    kept four other = by_version six
+      where
+        by_version : (v : Bool) → ((querier new v).old_until ≡ (querier old v).old_until) × ((querier new v).oldest_until ≡ (querier old v).oldest_until)
+        by_version false = (ap (λ q. q.old_until) four, ap (λ q. q.oldest_until) four)
+        by_version true = (ap (λ q. q.old_until) other, ap (λ q. q.oldest_until) other)
+    asked : (q : Asked) (group : Option Address) → q.is_to_all ≡ false → AsksAbout old new now q group → Kept
+    asked q none off (is, hears) = by_version q.is_v6 six (ap (λ g. g.four) is) (ap (λ g. g.six) is) (times (querier old q.is_v6) (querier new q.is_v6) hears)
+      where
+        times : (a b : Querier) → Hears a b now (believed q) (most q.wait) (stay q.is_v6 q.wait) → (b.old_until ≡ a.old_until) × (b.oldest_until ≡ a.oldest_until)
+        times a b h = elim (either a.has_old_modes) [
+            | inl on ↦ (let f = (h.modes.follows on).others in
+                let new_one : believed q ≡ 3 = grind only (off) in
+                (f.1 (λ is. absurd (grind only (new_one, is))), f.0 (λ is. absurd (grind only (new_one, is)))))
+            | inr none_old ↦ h.modes.ignores none_old ]
+        by_version : (v w : Bool) → new.four ≡ (with_querier old v (querier new v)).four → new.six ≡ (with_querier old v (querier new v)).six
+            → ((querier new v).old_until ≡ (querier old v).old_until) × ((querier new v).oldest_until ≡ (querier old v).oldest_until)
+            → ((querier new w).old_until ≡ (querier old w).old_until) × ((querier new w).oldest_until ≡ (querier old w).oldest_until)
+        by_version false false a b t = t
+        by_version true true a b t = t
+        by_version false true a b t = (ap (λ q. q.old_until) b, ap (λ q. q.oldest_until) b)
+        by_version true false a b t = (ap (λ q. q.old_until) a, ap (λ q. q.oldest_until) a)
+    asked q (some group) off (inl a) = kept (ap (λ g. g.four) a.rest) (ap (λ g. g.six) a.rest)
+    asked q (some group) off (inr (is, _)) = kept (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+    by : (seen : Seen) → Looks old.interface routes packet seen → Does old new now time packet seen → Kept
+    by (Data d) looks (is, _) = kept (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+    by (Question q) looks a =
+      let same : looks.opened_as ≡ o = grind only (looks.opens, opens) in
+      let all_is : q.is_to_all ≡ is_all (destination o.addresses) = subst (λ o. q.is_to_all ≡ is_all (destination o.addresses)) same
+          (to-all (routes_spec.is_ours routes (destination looks.opened_as.addresses)) looks.is_joined packet looks.opened_as q looks.is) in
+      asked q q.group (all_is ∙ far) a
+    by Unjoined looks is = kept (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+    by Broken looks is = kept (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+    by Other looks is = kept (ap (λ g. g.four) is) (ap (λ g. g.six) is)
 
 stirs : (a b : Groups) (six : Bool) (now : ℕ) → Stirs a b six now → TalksNew a → TalksNew b
 stirs a b six now (inl (is, _)) n = all-same a b is n
