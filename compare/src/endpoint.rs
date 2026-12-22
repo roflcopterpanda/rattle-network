@@ -1134,3 +1134,192 @@ pub fn test() {
     println!("connections: smoltcp's scenarios pass");
     test_network();
 }
+
+// ---- Bugs that a review found. Each of these fails until its bug is fixed.
+
+/// How many segments there are to send at once, up to 1000.
+fn count_next(p: &mut Play) -> usize {
+    (0..1000).take_while(|_| p.end.next(p.now).is_some()).count()
+}
+
+/// `next` has to come to an end, since the caller calls it until it gives `None`.
+fn finding_endless_ack_small_ring() {
+    let mut p = Play::open_with(PLAIN, 1, 64, syn());
+    p.put(seg("PA", R, L, 256, b"x"));
+    let sent = count_next(&mut p);
+    assert!(sent < 10, "{sent} ACKs for one byte in a ring of one byte");
+}
+
+/// The unit of the window, 2^11, is more than the MSS here.
+fn finding_endless_ack_large_ring() {
+    let mut p = Play::new(PLAIN, 1 << 26, 64, false);
+    p.put(Seg { scale: Some(0), ..syn() });
+    p.get();
+    p.put(seg("A", R, L, 256, b""));
+    assert_eq!(count_next(&mut p), 1);
+    let text = vec![7; 32768];
+    let mut at = R;
+    for _ in 0..1025 {
+        p.put(seg("PA", at, L, 256, &text));
+        at = at.wrapping_add(32768);
+        assert!(count_next(&mut p) < 10);
+    }
+    assert_eq!(p.end.read(1500).len(), 1500);
+    let sent = count_next(&mut p);
+    assert!(sent < 10, "{sent} equal ACKs after the application read 1500 bytes");
+}
+
+/// RFC 9293, 3.10.7.4: "If the RCV.WND is zero, no segments will be acceptable, but special allowance should be made to
+/// accept valid ACKs". Our probe moves SND.NXT, so that all later ACKs of the prober are behind the window.
+fn finding_zero_windows_block_the_other_direction() {
+    let calls = Calls::load();
+    let mut a = End::connect(calls, PLAIN, 64, 64, false, PAIR, LOCAL, 0);
+    let mut b = End::listen(calls, PLAIN, 64, 256, false, [PAIR[1], PAIR[0]], REMOTE);
+    let mut now = 0;
+    let mut pass = |a: &mut End, b: &mut End, until: u64| {
+        while now < until {
+            loop {
+                let mut quiet = true;
+                while let Some(s) = a.next(now) {
+                    b.arrives(now, &s);
+                    quiet = false;
+                }
+                while let Some(s) = b.next(now) {
+                    a.arrives(now, &s);
+                    quiet = false;
+                }
+                if quiet {
+                    break;
+                }
+            }
+            now = a.deadline().min(b.deadline()).min(until);
+        }
+    };
+    pass(&mut a, &mut b, 1000 * MS);
+    assert_eq!((a.state(), b.state()), (Established, Established));
+    // The application at A doesn't read until all that it writes is gone.
+    assert_eq!(b.write(&[1; 200]), 200);
+    pass(&mut a, &mut b, 10_000 * MS);
+    let mut arrived = 0;
+    let mut written = 0;
+    for second in 11..600u64 {
+        written += a.write(&vec![2; 300 - written]);
+        arrived += b.read(1000).len();
+        pass(&mut a, &mut b, second * 1000 * MS);
+    }
+    assert_eq!((written, arrived), (300, 300), "the peer reads and acknowledges all, and none of its ACKs count");
+}
+
+/// RFC 9293, 3.4: "A TCP receiver MUST process the RST and URG fields of all incoming segments, even when the receive
+/// window is zero (MUST-66)", and a RST may have text (SHLD-2).
+fn finding_reset_with_text_at_zero_window() {
+    let mut p = Play::open_with(PLAIN, 6, 64, syn());
+    p.put(seg("PA", R, L, 256, b"abcdef"));
+    p.alarm();
+    p.expect("A", L, R.wrapping_add(6), b"");
+    p.put(seg("RA", R.wrapping_add(6), L, 0, b"why"));
+    assert_eq!(p.end.state(), Closed);
+}
+
+/// The timers say that they hear of acceptable segments. Anyone can send others.
+fn finding_junk_keeps_a_dead_connection() {
+    let mut settings = PLAIN;
+    (settings[3], settings[4]) = (4000 * MS, 2000 * MS);
+    let mut p = Play::open_with(settings, 64, 64, syn());
+    for _ in 0..100 {
+        p.wait(1000);
+        p.put(seg("A", R.wrapping_add(1 << 30), L, 256, b""));
+        count_next(&mut p);
+    }
+    assert_eq!(p.end.state(), Closed, "the peer has been silent for 100 s, with a user timeout of 4 s and keep-alive of 2 s");
+}
+
+/// RFC 7323, 5.3: R2 rejects a segment outside of the window before R3 records its timestamp.
+fn finding_old_segment_poisons_timestamps() {
+    let mut settings = PLAIN;
+    settings[7] = 1;
+    let timed = |s: Seg, value| Seg { times: Some((value, 0)), ..s };
+    let mut p = Play::open_with(settings, 64, 64, timed(syn(), 500));
+    p.put(timed(seg("PA", R, L, 256, b"abcdef"), 501));
+    p.alarm();
+    p.get();
+    assert_eq!(p.end.read(9), b"abcdef");
+    // Old text, and thus not acceptable, from anyone whose guess of a number is at most its length away.
+    p.put(timed(seg("A", R.wrapping_sub(994), 12345, 256, &[0; 1000]), 500 + (1 << 30)));
+    count_next(&mut p);
+    p.wait(2000);
+    p.put(timed(seg("PA", R.wrapping_add(6), L, 256, b"ghi"), 502));
+    assert_eq!(p.end.read(9), b"ghi", "PAWS drops what the peer sends from now on");
+}
+
+/// RFC 9293, 3.10.7.4 restarts the timeout for "a retransmission of the remote FIN", which has a certain number.
+fn finding_any_fin_prolongs_time_wait() {
+    let mut p = Play::open();
+    p.end.close();
+    p.expect("FA", L, R, b"");
+    p.put(seg("FA", R, L + 1, 256, b""));
+    p.expect("A", L + 1, R.wrapping_add(1), b"");
+    assert_eq!(p.end.state(), TimeWait);
+    let before = p.end.deadline();
+    p.wait(5000);
+    p.put(seg("FA", R.wrapping_add(1 << 30), 12345, 256, b""));
+    count_next(&mut p);
+    assert_eq!(p.end.deadline(), before);
+}
+
+/// RFC 9293, 3.10.7.4: in SYN-RECEIVED, an ACK that isn't SND.UNA < SEG.ACK =< SND.NXT gets a RST. A `close` before that
+/// must not make a guess of our initial number good enough.
+fn finding_close_lets_a_blind_peer_in() {
+    let mut p = Play::new(PLAIN, 64, 64, false);
+    p.put(Seg { window: 65535, ..syn() });
+    p.expect("SA", LOCAL, R, b"");
+    p.end.close();
+    p.put(seg("PA", R, LOCAL.wrapping_sub(40_000), 65535, b"evil"));
+    assert_eq!(p.end.read(9), b"", "an ACK of what we never sent, 40000 before our SYN");
+}
+
+/// RFC 9293, 3.8.6.2.1, MUST-38: with D > U and U less than half of the largest window, text waits for the override
+/// timeout.
+fn finding_silly_window_sender() {
+    let mut p = Play::open();
+    p.end.write(&[7; 60]);
+    p.expect("PA", L, R, &[7; 60]);
+    p.put(seg("A", R, L + 60, 1, b""));
+    p.end.write(b"0123456789");
+    let tiny = p.maybe();
+    assert_eq!(tiny.map(|s| s.text.len()), None, "one byte of ten goes out at once, for a window of one of 256");
+}
+
+/// RFC 9293, MUST-12 and MUST-20: the application hears of the end of a connection.
+fn finding_silent_timeouts() {
+    let mut settings = PLAIN;
+    settings[3] = 4000 * MS;
+    let mut p = Play::open_with(settings, 64, 64, syn());
+    p.end.write(b"abc");
+    while p.end.state() != Closed {
+        count_next(&mut p);
+        if p.end.state() != Closed {
+            p.alarm();
+        }
+    }
+    p.put(seg("A", R, L, 256, b""));
+    assert_eq!(p.end.notices[3], 1, "no notice says that the connection is closed");
+}
+
+/// Runs all of them, and then fails if any did.
+pub fn findings() {
+    let all: [(&str, fn()); 10] = [
+        ("an endless ACK with a ring of one byte", finding_endless_ack_small_ring),
+        ("an endless ACK with a ring of 64 MiB", finding_endless_ack_large_ring),
+        ("a zero window stops the other direction", finding_zero_windows_block_the_other_direction),
+        ("a RST with text at a zero window", finding_reset_with_text_at_zero_window),
+        ("junk keeps a dead connection", finding_junk_keeps_a_dead_connection),
+        ("an old segment poisons TS.Recent", finding_old_segment_poisons_timestamps),
+        ("any FIN prolongs TIME-WAIT", finding_any_fin_prolongs_time_wait),
+        ("close in SYN-RECEIVED lets a blind peer in", finding_close_lets_a_blind_peer_in),
+        ("a sender's silly window", finding_silly_window_sender),
+        ("a timeout without a notice", finding_silent_timeouts),
+    ];
+    let failed: Vec<&str> = all.iter().filter(|(_, run)| std::panic::catch_unwind(run).is_err()).map(|(name, _)| *name).collect();
+    assert!(failed.is_empty(), "{} of {} findings: {failed:#?}", failed.len(), all.len());
+}

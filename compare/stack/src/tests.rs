@@ -999,4 +999,179 @@ pub fn run() {
         let [packets, bytes, datagrams, arrived] = totals;
         println!("bad network, {name}: 60 runs, {packets} packets, {bytes} bytes in streams, {arrived} arrivals of {datagrams} datagrams");
     }
+    findings(calls);
+}
+
+// ---- Bugs that a review found. Each of these fails until its bug is fixed.
+
+const SYN: u8 = 2;
+const RST: u8 = 4;
+const ACK: u8 = 16;
+
+fn drain(host: &mut Host, now: u64) -> Vec<Vec<u8>> {
+    (0..1000).map_while(|_| host.transmit(now)).collect()
+}
+
+/// A host with a listener at port 80.
+fn listening(calls: Calls, connections: usize) -> Host {
+    let host = Host::new(calls, &address(false, 1), 1500, [1, 4, 4096, connections, 4096, 1]);
+    assert_eq!(unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) }, 0);
+    host
+}
+
+/// Lets `ms` milliseconds pass, and sends what there is at each deadline.
+fn pass(host: &mut Host, now: &mut u64, ms: u64) {
+    let end = *now + ms * 1000;
+    while *now < end {
+        drain(host, *now);
+        *now = unsafe { (host.calls.deadline)(host.it) }.clamp(*now + 1, end);
+    }
+}
+
+/// RFC 1122, 3.2.1.3: "A host MUST silently discard an incoming datagram containing an IP source address that is invalid",
+/// and RFC 9293, MUST-63.
+fn finding_invalid_sources(calls: Calls) {
+    let own = address(false, 1);
+    let mut wrong = vec![];
+    for source in [[255, 255, 255, 255], [224, 0, 0, 1], [0, 0, 0, 0], [10, 0, 0, 1], [127, 0, 0, 1]] {
+        for (port, flags, what) in [(80, SYN, "SYN"), (81, SYN, "SYN to a closed port"), (81, ACK, "ACK")] {
+            let mut host = listening(calls, 4);
+            host.receive(1, 77, &segment(&source, 1000, &own, port, [5, 6], flags, b""));
+            let sent = drain(&mut host, 1).len();
+            if sent != 0 || host.state(0) != 99 {
+                wrong.push(format!("a {what} from {source:?}: {sent} replies, connection {}", host.state(0)));
+            }
+        }
+        let mut host = listening(calls, 4);
+        host.bind(0, &[], 53);
+        if host.receive(1, 77, &datagram(&source, 1000, &own, 53, b"hi")) & TAKEN != 0 {
+            wrong.push(format!("a datagram from {source:?} is taken"));
+        }
+    }
+    let own = address(true, 1);
+    let source = [&[0xff, 2][..], &[0; 13], &[1]].concat();
+    let mut host = Host::new(calls, &own, 1500, [1, 4, 4096, 4, 4096, 1]);
+    host.receive(1, 77, &segment(&source, 1000, &own, 81, [5, 6], SYN, b""));
+    if !drain(&mut host, 1).is_empty() {
+        wrong.push("a RST to ff02::1".into());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// RFC 9293, MUST-46: "reject as an error a local OPEN call for an invalid remote IP address (e.g., a broadcast or
+/// multicast address)".
+fn finding_open_to_multicast(calls: Calls) {
+    for to in [[255, 255, 255, 255], [224, 0, 0, 1]] {
+        let host = listening(calls, 4);
+        let got = unsafe { (calls.connect)(host.it, 1, to.as_ptr(), 4, 50_000, 80, 7) };
+        assert_eq!(got, NONE, "a connection to {to:?}");
+    }
+}
+
+/// Four SYNs, whose senders never answer, take the four places for good.
+fn finding_syn_flood(calls: Calls) {
+    let own = address(false, 1);
+    let mut host = listening(calls, 4);
+    let mut now = 1;
+    for i in 0..4 {
+        assert_ne!(host.receive(now, 77, &segment(&[10, 9, 9, i], 1000, &own, 80, [5, 0], SYN, b"")) & BEGAN, 0);
+    }
+    pass(&mut host, &mut now, 24 * 3600 * 1000);
+    let got = host.receive(now, 77, &segment(&[10, 0, 0, 2], 1000, &own, 80, [5, 0], SYN, b""));
+    assert_ne!(got & BEGAN, 0, "a day later, the states are {:?}", [0, 1, 2, 3].map(|i| host.state(i)));
+}
+
+/// The application has closed and released, and the peer acknowledges the FIN and is gone.
+fn finding_fin_wait_2_forever(calls: Calls) {
+    let (own, peer) = (address(false, 1), address(false, 2));
+    let mut host = listening(calls, 1);
+    let mut now = 1;
+    host.receive(now, 77, &segment(&peer, 1000, &own, 80, [5, 0], SYN, b""));
+    drain(&mut host, now);
+    host.receive(now, 77, &segment(&peer, 1000, &own, 80, [6, 78], ACK, b""));
+    assert_eq!(host.state(0), 2);
+    unsafe { (calls.end)(host.it, 0, 0) };
+    drain(&mut host, now);
+    host.receive(now, 77, &segment(&peer, 1000, &own, 80, [6, 79], ACK, b""));
+    assert_eq!(host.state(0), 4);
+    pass(&mut host, &mut now, 24 * 3600 * 1000);
+    assert_ne!(host.state(0), 4, "FIN-WAIT-2 for a day");
+}
+
+/// A driver that sends one packet for each that comes, as one with a full ring does.
+fn finding_refusals_starve_connections(calls: Calls) {
+    let (own, peer) = (address(false, 1), address(false, 2));
+    let mut host = listening(calls, 1);
+    host.receive(1, 77, &segment(&peer, 1000, &own, 80, [5, 0], SYN, b""));
+    drain(&mut host, 1);
+    host.receive(1, 77, &segment(&peer, 1000, &own, 80, [6, 78], ACK, b""));
+    unsafe { (calls.write)(host.it, 0, b"hello".as_ptr(), 5) };
+    for now in 2..10_000 {
+        host.receive(now, 77, &segment(&[10, 9, 9, 9], 1000, &own, 81, [5, 0], SYN, b""));
+        if host.transmit(now).is_some_and(|p| p.ends_with(b"hello")) {
+            return;
+        }
+    }
+    panic!("9998 packets went out, and all were refusals");
+}
+
+/// The plan says that a search takes a bounded number of steps on average, since tables are at most half full. Slots that
+/// are `Gone` aren't counted there, and connections that come and go leave more and more of them.
+fn finding_slow_table(calls: Calls) {
+    let own = address(false, 1);
+    let count = 512;
+    let mut host = Host::new(calls, &own, 1500, [1, 4, 4096, count, 64, 1]);
+    assert_eq!(unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) }, 0);
+    let from = |n: usize| {
+        let mut random = Random(n as u64);
+        ([10, 1, random.next() as u8, random.next() as u8], 1 + random.below(65535) as u16)
+    };
+    // A packet that belongs to no connection, whose reply is taken too.
+    let time = |host: &mut Host| {
+        (0..20).map(|_| {
+            let start = std::time::Instant::now();
+            for n in 0..200usize {
+                host.receive(1, 77, &segment(&[10, 7, 7, n as u8], 9, &own, 81, [5, 0], RST, b""));
+            }
+            start.elapsed().as_nanos() as f64 / 200.0
+        }).fold(f64::MAX, f64::min)
+    };
+    let mut open: VecDeque<(usize, usize)> = VecDeque::new();
+    let add = |host: &mut Host, open: &mut VecDeque<(usize, usize)>, n: usize| {
+        let (address, port) = from(n);
+        let got = host.receive(1, 77, &segment(&address, port, &own, 80, [5, 0], SYN, b""));
+        assert_ne!(got & BEGAN, 0, "{got:x}");
+        open.push_back((n, got - BEGAN));
+    };
+    (0..count).for_each(|n| add(&mut host, &mut open, n));
+    drain(&mut host, 1);
+    let before = time(&mut host);
+    let mut random = Random(1);
+    for n in count..count * 200 {
+        let (old, i) = open.swap_remove_back(random.below(count)).unwrap();
+        let (address, port) = from(old);
+        host.receive(1, 77, &segment(&address, port, &own, 80, [6, 0], RST, b""));
+        drain(&mut host, 1);
+        assert!(unsafe { (calls.end)(host.it, i, 2) });
+        add(&mut host, &mut open, n);
+        drain(&mut host, 1);
+    }
+    let after = time(&mut host);
+    println!("a miss in a table for {count} connections: {before:.0} ns, and {after:.0} ns after they were replaced 199 times");
+    assert!(after < 4.0 * before, "with 512 connections before and after, a miss takes {before:.0} ns and then {after:.0} ns");
+}
+
+/// Runs all of them, and then fails if any did.
+fn findings(calls: Calls) {
+    let all: [(&str, fn(Calls)); 6] = [
+        ("invalid source addresses", finding_invalid_sources),
+        ("OPEN to a multicast address", finding_open_to_multicast),
+        ("a SYN flood takes the pool for good", finding_syn_flood),
+        ("FIN-WAIT-2 without an end", finding_fin_wait_2_forever),
+        ("refusals starve connections", finding_refusals_starve_connections),
+        ("the table gets slow", finding_slow_table),
+    ];
+    let failed: Vec<&str> =
+        all.iter().filter(|(_, run)| std::panic::catch_unwind(|| run(calls)).is_err()).map(|(name, _)| *name).collect();
+    assert!(failed.is_empty(), "{} of {} findings: {failed:#?}", failed.len(), all.len());
 }
