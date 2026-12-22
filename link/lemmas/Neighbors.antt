@@ -2,17 +2,19 @@
 
 -- What the loops over the neighbors and the waiting packets have seen.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.link.specs.Neighbors use IsIdle, IsVictim, Knows, rank
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Neighbors use IsFree, IsIdle, IsVictim, Knows, Meets, Wants, has_time, keeps_slot, newcomer, rank, wanted, worth
 from Rattle.link.specs.Neighbors use Sound as Neighbors-are-sound
-from Rattle.link.specs.Waiting use IsEmpty, IsPlace, MayGo, Others
+from Rattle.link.specs.Waiting use IsPlace, MayGo, Others
+from Rattle.link.specs.Waiting use rank as Waiting-rank
 from Rattle.link.types use
     neighbors-Hop as Hop, neighbors-Neighbor as Neighbor, neighbors-Neighbors as Neighbors, waiting-Slot as Slot, waiting-Waiting as Waiting
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same
 from native.List use get_elem?, length, length-set, set
-from std.Bool use Bool, false, true
-from std.List use List
+from std.Bool use Bool, false, true, ◌||◌
+from native.Bool use eqb, leb
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -34,22 +36,17 @@ pub record Asking (n : Neighbors) (now seen : ℕ) (found : Option ℕ) (wake : 
   pub later : found ≡ none → now < 18446744073709551615 → now < wake
 
 -- The slot that goes first of those that were seen.
-abbrev pub Least : Neighbors → (now seen : ℕ) → Option ℕ → (least : ℕ) → Type 0
-Least n now seen none least = seen ≡ 0
-Least n now seen (some i) least = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x) × (least ≡ rank now x)
-    × ((j : ℕ) (y : Neighbor) → j < seen → get_elem? n.all j ≡ some y → least ≤ rank now y)
+abbrev pub Least : Neighbors → (now : ℕ) → (is_ours : Bool) → (seen best : ℕ) → (least : ℕ × ℕ) → Type 0
+Least n now is_ours seen best least =
+    ((j : ℕ) (y : Neighbor) → j < seen → get_elem? n.all j ≡ some y → worth least ≤ rank now is_ours y)
+    × (((seen ≡ 0) × (least ≡ (7, 0)))
+      ⊎ ((best < length n.all) × (x : Neighbor) × (get_elem? n.all best ≡ some x) × (worth least ≡ rank now is_ours x) × (least.0 ≤ 6)))
 
--- The oldest packets of those that were seen, of all and of one hop's.
-pub record Placed (w : Waiting) (now : ℕ) (hop : Hop) (seen : ℕ) (oldest : Option ℕ) (least : ℕ) (own : Option ℕ) (own_least : ℕ)
-    : Type 0 where
-  pub full : (j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → ¬ IsEmpty now y
-  pub nobody : oldest ≡ none → seen ≡ 0
-  pub oldest_is : (k : ℕ) → oldest ≡ some k → (k < length w.slots) × (s : Slot) × (get_elem? w.slots k ≡ some s) × (s.until ≡ least)
-  pub all : (j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → least ≤ y.until
-  pub none_own : own ≡ none → (j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → ¬ (y.hop ≡ hop)
-  pub own_is : (k : ℕ) → own ≡ some k
-      → (k < length w.slots) × (s : Slot) × (get_elem? w.slots k ≡ some s) × (s.until ≡ own_least) × (s.hop ≡ hop)
-  pub all_own : (j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → y.hop ≡ hop → own_least ≤ y.until
+abbrev pub Placed : Waiting → (now : ℕ) → Hop → (is_ours : Bool) → (seen best : ℕ) → (least : ℕ × ℕ) → Type 0
+Placed w now hop is_ours seen best least =
+    ((j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → worth least ≤ Waiting-rank now hop is_ours y)
+    × ((least ≡ (5, 0))
+      ⊎ ((best < length w.slots) × (x : Slot) × (get_elem? w.slots best ≡ some x) × (worth least ≡ Waiting-rank now hop is_ours x) × (least.0 < 5)))
 
 -- A slot whose packet may go now.
 pub record IsReady (w : Waiting) (now : ℕ) (n : Neighbors) (room k : ℕ) (mac : List ℕ) : Type 0 where
@@ -80,6 +77,17 @@ pub set-sound : (n new : Neighbors) (i : ℕ) (x : Neighbor) → Neighbors-are-s
     → new.wake ≤ n.wake → (x.is_used ≡ true → 0 < x.tries → new.wake ≤ x.ask_at) → Neighbors-are-sound new
 set-sound n new i x sound is le right = asked-sound n new i x n.wake is (λ j y was used tries _. sound.wake j y was used tries) le right
 
+-- Of a list with one item changed.
+at_either : {A : Type 0} (old new : List A) (k i : ℕ) (y : A) → new ≡ set old k y → k < length old
+    → ((i ≡ k) × (get_elem? new i ≡ some y)) ⊎ (get_elem? new i ≡ get_elem? old i)
+at_either old new k i y is inside = elim (split i k) [
+    | inl same ↦ inl (same, rw same (ap (λ l. get_elem? l k) is ∙ at_set_same old k y inside))
+    | inr ne ↦ inr (ap (λ l. get_elem? l i) is ∙ at_set_other old k i y ne)
+  ]
+  where
+    split : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+    split a b = grind
+
 pub others-set : (old new : Waiting) (i : ℕ) (s : Slot) → i < length old.slots → new.slots ≡ set old.slots i s → Others old new i
 others-set old new i s lt is = record {
   inside = lt;
@@ -87,32 +95,105 @@ others-set old new i s lt is = record {
   same = λ j ne. ap (λ l. get_elem? l j) is ∙ at_set_other old.slots i j s ne;
 }
 
-pub least-victim : (n : Neighbors) (now seen : ℕ) (best : Option ℕ) (least : ℕ) → Least n now seen best least → length n.all ≤ seen
-    → IsVictim n now best
-least-victim n now seen none least h past = omega (h, past)
-least-victim n now seen (some i) least (inside, x, at, is, each) past =
-    (inside, x, at, λ j y there. subst (λ r. r ≤ rank now y) is (each j y (let lt = at_bound n.all j there in omega (lt, past)) there))
+pub set-same : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ some x → set l i x ≡ l
+set-same [] i x at = refl
+set-same (y ∷ l) zero x at = grind_qf only at
+set-same (y ∷ l) (suc i) x at = ap (λ l. y ∷ l) (set-same l i x at)
+
+pub unwanted : (now : ℕ) (is_ours : Bool) (x : Neighbor) → now < x.until
+    → ((x.until ≤ now + 15000000) → (x.tries ≡ 0) → (x.ask_at ≤ now) → ⊥) → (is_ours ≡ true → x.is_ours ≡ true) → wanted now is_ours x ≡ x
+unwanted now is_ours x known no_need same = grind
+
+pub upper : (class value : ℕ) → value < 18446744073709551616 → worth (class, value) / 18446744073709551616 ≡ class
+upper class value lt = omega lt
+
+pub least-victim : (n : Neighbors) (now : ℕ) (is_ours : Bool) (seen best class value : ℕ) → value < 18446744073709551616
+    → Least n now is_ours seen best (class, value) → length n.all ≤ seen
+    → ((class ≡ 3) ⊎ (6 ≤ class) → IsVictim n now is_ours none) × ((class ≢ 3) → class < 6 → IsVictim n now is_ours (some best))
+least-victim n now is_ours seen best class value small (each, inl (e, is)) past =
+  (λ _. inl (omega (e, past)), λ _ lt. absurd (omega (ap (λ r. r.0) is, lt)))
+least-victim n now is_ours seen best class value small (each, inr (inside, x, at, is, _)) past =
+  (λ keeps. inr (best, x, at, rw (sym is) (rw (upper class value small) (kept keeps)), lowest)
+  , λ ne lt. (inside, x, at, rw (sym is) (rw (upper class value small) (loses ne lt)), lowest))
+  where
+    lowest : (j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → rank now is_ours x ≤ rank now is_ours y
+    lowest j y there = subst (λ r. r ≤ rank now is_ours y) is (each j y (let lt = at_bound n.all j there in omega (lt, past)) there)
+    kept : (class ≡ 3) ⊎ (6 ≤ class) → (eqb class 3 || leb 6 class) ≡ true
+    kept (inl e) = grind
+    kept (inr le) = grind
+    loses : class ≢ 3 → class < 6 → (eqb class 3 || leb 6 class) ≡ false
+    loses ne lt = grind
 
 -- ---- The slot for a packet, once all were seen
 
-pub place-own : (w : Waiting) (now : ℕ) (hop : Hop) (seen : ℕ) (oldest : Option ℕ) (least : ℕ) (own : Option ℕ) (own_least : ℕ)
-    → Placed w now hop seen oldest least own own_least → length w.slots ≤ seen → ¬ (own ≡ none) → IsPlace w now hop own
-place-own w now hop seen oldest least none own_least placed past one = absurd (one refl)
-place-own w now hop seen oldest least (some k) own_least placed past one =
-    let (inside, s, at, until, is_own) = placed.own_is k refl in
-    let early : (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → j < seen =
-      λ j y there. (let lt = at_bound w.slots j there in omega (lt, past)) in
-    (inside, s, at, inr (λ j y there. placed.full j y (early j y there) there, inl (record {
-      own = is_own;
-      least = λ j y there same. subst (λ u. u ≤ y.until) (sym until) (placed.all_own j y (early j y there) there same) })))
+pub least-place : (w : Waiting) (now : ℕ) (hop : Hop) (is_ours : Bool) (seen best class value : ℕ) → value < 18446744073709551616
+    → Placed w now hop is_ours seen best (class, value) → length w.slots ≤ seen
+    → (5 ≤ class → IsPlace w now hop is_ours none) × (class < 5 → IsPlace w now hop is_ours (some best))
+least-place w now hop is_ours seen best class value small (each, found) past =
+  (λ le j y there. (let low = early j y there in omega (low, le)), λ lt. elim found [
+      | inl is ↦ absurd (omega (ap (λ r. r.0) is, lt))
+      | inr (inside, s, at, is, _) ↦ (inside, s, at, omega (is, lt, small), λ j y there. subst (λ r. r ≤ Waiting-rank now hop is_ours y) is (early j y there))
+    ])
+  where
+    early : (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → worth (class, value) ≤ Waiting-rank now hop is_ours y
+    early j y there = each j y (let lt = at_bound w.slots j there in omega (lt, past)) there
 
-pub place-oldest : (w : Waiting) (now : ℕ) (hop : Hop) (seen : ℕ) (oldest : Option ℕ) (least : ℕ) (own : Option ℕ) (own_least : ℕ)
-    → Placed w now hop seen oldest least own own_least → length w.slots ≤ seen → own ≡ none → IsPlace w now hop oldest
-place-oldest w now hop seen none least own own_least placed past is_no = (let e = placed.nobody refl in omega (e, past))
-place-oldest w now hop seen (some k) least own own_least placed past is_no =
-    let (inside, s, at, until) = placed.oldest_is k refl in
-    let early : (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → j < seen =
-      λ j y there. (let lt = at_bound w.slots j there in omega (lt, past)) in
-    (inside, s, at, inr (λ j y there. placed.full j y (early j y there) there, inr (record {
-      none_own = λ j y there. placed.none_own is_no j y (early j y there) there;
-      least = λ j y there. subst (λ u. u ≤ y.until) (sym until) (placed.all j y (early j y there) there) })))
+-- ---- What strangers can't do
+
+-- Whom we ask for something of our own keeps his slot, whomever we want to answer, until we have asked for the last time and
+-- his time to answer is over.
+pub record IsAwaited (now : ℕ) (x : Neighbor) : Type 0 where
+  pub ours : (x.is_used ≡ true) × (x.is_ours ≡ true)
+  pub unknown : x.until ≤ now
+  pub asked : (0 < x.tries) ⊎ (now < x.asked_until)
+
+pub record StillAwaited (new : Neighbors) (i : ℕ) (x : Neighbor) : Type 0 where
+  pub y : Neighbor
+  pub at : get_elem? new.all i ≡ some y
+  pub same : (y.is_used ≡ true) × (y.is_ours ≡ true) × (y.hop ≡ x.hop) × (y.asked_until ≡ x.asked_until)
+
+last-class : (now : ℕ) (x : Neighbor) → IsAwaited now x → keeps_slot (rank now false x) ≡ true
+last-class now x it = grind (it.ours, it.unknown, it.asked)
+
+pub strangers-leave-ours : (old new : Neighbors) (now i : ℕ) (hop : Hop) (x : Neighbor) → Wants old new now false hop
+    → get_elem? old.all i ≡ some x → IsAwaited now x → StillAwaited new i x
+strangers-leave-ours old new now i hop x (inl (k, z, at, change)) here it = elim (at_either old.all new.all k i (wanted now false z) change.now_is change.inside) [
+    | inl (same, is) ↦ let z_is : z ≡ x = grind_qf only (at.at, here, same) in
+        record { y = wanted now false z; at = is; same = rw z_is (it.ours.0, ours-stays x it.ours.1, refl, refl) }
+    | inr is ↦ record { y = x; at = is ∙ here; same = (it.ours.0, it.ours.1, refl, refl) }
+  ]
+  where
+    ours-stays : (x : Neighbor) → x.is_ours ≡ true → (x.is_ours || false) ≡ true
+    ours-stays x is = grind
+strangers-leave-ours old new now i hop x (inr (_, inl (is, _))) here it =
+  record { y = x; at = ap (λ l. get_elem? l i) is ∙ here; same = (it.ours.0, it.ours.1, refl, refl) }
+strangers-leave-ours old new now i hop x (inr (_, inr (k, z, victim, change))) here it =
+  elim (at_either old.all new.all k i (newcomer now false hop z) change.now_is change.inside) [
+    | inl (same, _) ↦ absurd (loses victim same)
+    | inr is ↦ record { y = x; at = is ∙ here; same = (it.ours.0, it.ours.1, refl, refl) }
+  ]
+  where
+    loses : IsVictim old now false (some k) → i ≡ k → ⊥
+    loses (_, w, at, low, _) same = grind_qf only (at, here, same, low, last-class now x it)
+
+-- Nor does anybody who tells us where he is.
+pub meeting-leaves-ours : (old new : Neighbors) (now i : ℕ) (hop : Hop) (mac : List ℕ) (is_new : Bool) (x : Neighbor) → Meets old new now hop mac is_new
+    → get_elem? old.all i ≡ some x → IsAwaited now x → ¬ (x.hop ≡ hop) → get_elem? new.all i ≡ some x
+meeting-leaves-ours old new now i hop mac false x (is, _) here it other = rw is here
+meeting-leaves-ours old new now i hop mac true x (k, _, inl (z, at, _, puts)) here it other =
+  elim (at_either old.all new.all k i _ puts.change.1.now_is puts.change.1.inside) [
+    | inl (same, _) ↦ absurd (other (grind_qf only (at.at, here, same, at.hop_is)))
+    | inr is ↦ is ∙ here
+  ]
+meeting-leaves-ours old new now i hop mac true x (k, _, inr (_, free, puts)) here it other =
+  elim (at_either old.all new.all k i _ puts.change.1.now_is puts.change.1.inside) [
+    | inl (same, _) ↦ absurd (busy free same)
+    | inr is ↦ is ∙ here
+  ]
+  where
+    not-idle : (x : Neighbor) → IsAwaited now x → IsIdle now x → ⊥
+    not-idle x it (inl unused) = grind_qf only (unused, it.ours.0)
+    not-idle x it (inr (_, inl theirs)) = grind_qf only (theirs, it.ours.1)
+    not-idle x it (inr (_, inr (none_left, late))) = elim it.asked [ inl more ↦ omega (more, none_left) | inr early ↦ omega (early, late) ]
+    busy : IsFree old now (some k) → i ≡ k → ⊥
+    busy (_, w, at, idle) same = let w_is : w ≡ x = grind_qf only (at, here, same) in not-idle x it (subst (IsIdle now) w_is idle)

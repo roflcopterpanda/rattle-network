@@ -2,14 +2,15 @@
 
 -- Packets that wait for the Ethernet address of their next hop.
 
-from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
-from Rattle.link.specs.Neighbors use Knows, later
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Neighbors use Knows, later, worth
 from Rattle.link.types use
     neighbors-Hop as Hop, neighbors-Neighbors as Neighbors, waiting-Released as Released, waiting-Slot as Slot,
     waiting-Waiting as Waiting
 from RattleGenerated.Prelude use ◌⊎◌
 from native.List use get_elem?, length, take
-from std.Bool use Bool, false, true
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -26,33 +27,34 @@ pub record Holds (s : Slot) (hop : Hop) (packet : List ℕ) : Type 0 where
   pub len_is : (s.len ≡ length packet) × (s.len ≤ length s.bytes)
   pub text : take s.len s.bytes ≡ packet
 
-abbrev pub IsEmpty : (now : ℕ) → Slot → Type 0
-IsEmpty now s = (s.len ≡ 0) ⊎ (s.until ≤ now)
-
--- No other packet for this hop has waited longer.
-pub record IsOldestOf (w : Waiting) (hop : Hop) (s : Slot) : Type 0 where
-  pub own : s.hop ≡ hop
-  pub least : (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → y.hop ≡ hop → s.until ≤ y.until
-
--- None is for this hop, and none has waited longer.
-pub record IsOldest (w : Waiting) (hop : Hop) (s : Slot) : Type 0 where
-  pub none_own : (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → ¬ (y.hop ≡ hop)
-  pub least : (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → s.until ≤ y.until
+abbrev pub is_same : Hop → Hop → Bool
+is_same a b = eqb a.address b.address && cond a.is_v6 b.is_v6 (not b.is_v6)
 
 -- "The link layer SHOULD save (rather than discard) at least one (the latest) packet of each set of packets destined to
--- the same unresolved IP address" (RFC 1122, 2.3.2.2). So a packet takes an empty slot, or if there is none, that of the
--- oldest for its own hop, or if there is none either, that of the oldest of all.
-abbrev pub IsPlace : Waiting → (now : ℕ) → Hop → Option ℕ → Type 0
-IsPlace w now hop none = length w.slots ≡ 0
-IsPlace w now hop (some i) = (i < length w.slots) × (s : Slot) × (get_elem? w.slots i ≡ some s)
-    × (IsEmpty now s
-      ⊎ (((j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → ¬ IsEmpty now y) × (IsOldestOf w hop s ⊎ IsOldest w hop s)))
+-- the same unresolved IP address" (RFC 1122, 2.3.2.2). And what strangers make us send never takes the slot of something of
+-- our own. So a packet takes the first of these that there is:
+-- 0. an empty slot;
+-- 1. that of an answer to the same hop, if it is an answer itself;
+-- 2. that of any answer;
+-- 3. that of a packet of our own to the same hop;
+-- 4. that of any other of our own;
+-- and in each class the one that has waited longest. An answer takes only one of the first three.
+abbrev pub rank : (now : ℕ) → Hop → (is_ours : Bool) → Slot → ℕ
+rank now hop is_ours s = worth (cond (eqb s.len 0 || leb s.until now) (0, 0)
+    (cond (not s.is_ours) (cond (not is_ours && is_same s.hop hop) 1 2)
+      (cond is_ours (cond (is_same s.hop hop) 3 4) 5), s.until))
 
-abbrev pub Keeps : (old new : Waiting) (now : ℕ) → Hop → (packet : List ℕ) → Bool → Type 0
-Keeps old new now hop packet false = (new ≡ old)
-    × ((length old.slots ≡ 0) ⊎ ((i : ℕ) × IsPlace old now hop (some i) × (s : Slot) × (get_elem? old.slots i ≡ some s) × (length s.bytes < length packet)))
-Keeps old new now hop packet true = (i : ℕ) × IsPlace old now hop (some i) × Others old new i
-    × (s : Slot) × (get_elem? new.slots i ≡ some s) × Holds s hop packet × (s.until ≡ later now 4000000)
+abbrev pub IsPlace : Waiting → (now : ℕ) → Hop → (is_ours : Bool) → Option ℕ → Type 0
+IsPlace w now hop is_ours none = (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → 5 * 18446744073709551616 ≤ rank now hop is_ours y
+IsPlace w now hop is_ours (some i) = (i < length w.slots) × (s : Slot) × (get_elem? w.slots i ≡ some s)
+    × (rank now hop is_ours s < 5 * 18446744073709551616)
+    × ((j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → rank now hop is_ours s ≤ rank now hop is_ours y)
+
+abbrev pub Keeps : (old new : Waiting) (now : ℕ) → Hop → (is_ours : Bool) → (packet : List ℕ) → Bool → Type 0
+Keeps old new now hop is_ours packet false = (new ≡ old) × (IsPlace old now hop is_ours none
+    ⊎ ((i : ℕ) × IsPlace old now hop is_ours (some i) × (s : Slot) × (get_elem? old.slots i ≡ some s) × (length s.bytes < length packet)))
+Keeps old new now hop is_ours packet true = (i : ℕ) × IsPlace old now hop is_ours (some i) × Others old new i
+    × (s : Slot) × (get_elem? new.slots i ≡ some s) × Holds s hop packet × (s.is_ours ≡ is_ours) × (s.until ≡ later now 4000000)
 
 -- A packet that has waited for less than 4 seconds, and that `out` has room for.
 pub record MayGo (w : Waiting) (now room j : ℕ) (s : Slot) : Type 0 where

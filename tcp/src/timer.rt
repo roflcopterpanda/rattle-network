@@ -15,6 +15,8 @@ pub const NEVER: u64 = 18446744073709551615;
 const MAX_TIMEOUT: u32 = 60_000_000;
 /// RFC 9293, 3.8.6.2.1: "The override timeout should be in the range 0.1 - 1.0 seconds."
 const OVERRIDE: u64 = 200_000;
+/// How many ACKs for old segments go out in a second.
+const REPEATS: u32 = 10;
 /// RFC 9293, 3.8.3, MUST-23: "R2 for a SYN segment MUST be set large enough to provide retransmission of the segment for
 /// at least 3 minutes."
 const OPENING: u64 = 180_000_000;
@@ -29,7 +31,8 @@ pub struct Settings {
     /// Two maximum segment lifetimes, and not 0.
     pub time_wait: u32,
     /// Give up if the peer makes no progress for this long. RFC 9293, 3.8.3, says that it SHOULD be at least 100 s. `None`
-    /// is for ever. A handshake has 3 minutes in any case, and an idle connection no limit without keep-alive.
+    /// is for ever. A handshake has 3 minutes in any case, a listener's ends then even so, and an idle connection has no limit without
+    /// keep-alive.
     pub user_timeout: Option<u64>,
     /// Ask a silent peer whether it is there after this long.
     pub keep_alive: Option<u64>,
@@ -79,6 +82,16 @@ pub struct Estimate {
     pub is_measured: bool,
 }
 
+/// What keeps strangers and broken peers from drawing an ACK with each segment.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// When we may challenge the peer again.
+    pub challenge_at: u64,
+    /// Until then, `repeats` counts the ACKs for old segments.
+    pub repeats_until: u64,
+    pub repeats: u32,
+}
+
 #[derive(Clone, Copy)]
 pub struct Timer {
     pub wait: Wait,
@@ -99,9 +112,10 @@ pub struct Timer {
     pub timed_at: u64,
     /// When something new was last sent.
     pub sent_at: u64,
-    /// When we may challenge the peer again.
-    pub challenge_at: u64,
+    pub limits: Limits,
     pub syn_resent: bool,
+    /// Whether the window has opened after it was 0, and nothing new was acknowledged since.
+    pub was_shut: bool,
     pub estimate: Estimate,
 }
 
@@ -154,6 +168,26 @@ pub fn needed(is_lingering: bool, is_in_flight: bool, is_waiting: bool, is_shut:
         Wait::Small
     } else {
         Wait::Idle
+    }
+}
+
+/// Something is still to be sent or to be acknowledged.
+#[inline(always)]
+fn is_unfinished(wait: Wait) -> bool
+    ensures { result ≡ spec.is_unfinished wait }
+{
+    matches!(wait, Wait::Flight | Wait::Shut | Wait::Small)
+}
+
+/// Whether only the peer's window changed, so that nothing new was sent or acknowledged.
+#[inline(always)]
+fn only_window(old: Wait, new: Wait) -> bool
+    ensures { result ≡ spec.only_window old new }
+{
+    match (old, new) {
+        (Wait::Flight | Wait::Small, Wait::Shut) => true,
+        (Wait::Shut, _) => is_unfinished(new),
+        _ => false,
     }
 }
 
@@ -218,7 +252,8 @@ impl Timer {
             timed_end: 0,
             timed_at: 0,
             sent_at: 0,
-            challenge_at: 0,
+            limits: Limits { challenge_at: 0, repeats_until: 0, repeats: 0 },
+            was_shut: false,
             syn_resent: false,
             estimate: Estimate { smoothed: 0, variation: 0, is_measured: false },
         }
@@ -281,39 +316,43 @@ impl Timer {
         requires allowed { spec.IsAllowed settings.now }
         ensures { spec.StartsFor settings.now self.old now wait self.new }
     {
-        self.wait = wait;
-        self.give_up_at = after(now, settings.user_timeout);
-        match wait {
-            Wait::Idle => {
-                self.at = after(now, settings.keep_alive);
-                self.give_up_at = NEVER;
-            }
-            Wait::Flight => self.at = now + self.timeout as u64,
-            Wait::Shut => {
-                self.probe_delay = self.timeout;
-                self.at = now + self.timeout as u64;
-            }
-            Wait::Small => {
-                self.at = now + OVERRIDE;
-                self.give_up_at = NEVER;
-            }
-            Wait::Linger => {
-                self.at = now + settings.time_wait as u64;
-                self.give_up_at = NEVER;
-            }
+        let goes_on = is_unfinished(self.wait) && is_unfinished(wait);
+        let deadline = match wait {
+            Wait::Idle => after(now, settings.keep_alive),
+            Wait::Flight | Wait::Shut => now + self.timeout as u64,
+            Wait::Small => now + OVERRIDE,
+            Wait::Linger => now + settings.time_wait as u64,
+        };
+        self.at = if only_window(self.wait, wait) { earlier(self.at, deadline) } else { deadline };
+        if !(goes_on && self.give_up_at < NEVER) {
+            self.give_up_at = match wait {
+                Wait::Flight | Wait::Shut => after(now, settings.user_timeout),
+                _ => NEVER,
+            };
         }
+        if let Wait::Shut = self.wait && goes_on {
+            self.was_shut = true;
+        }
+        if let Wait::Shut = wait {
+            self.probe_delay = self.timeout;
+        }
+        self.wait = wait;
     }
 
-    /// The SYN or the SYN-ACK is to be sent. If there is a user timeout, its ACK has at least [`OPENING`] to come.
-    pub fn open(&mut self, now: u64, settings: &Settings)
+    /// The SYN or the SYN-ACK is to be sent. If there is a user timeout, its ACK has at least [`OPENING`] to come. Without
+    /// one it has that if it is for a stranger's SYN, and no limit if `is_ours`.
+    pub fn open(&mut self, now: u64, settings: &Settings, is_ours: bool)
+        requires idle { self.old.wait ≡ types.timer-Wait.Idle }
         requires sound { spec.Sound settings.now self.old }
         requires soon { now < spec.latest }
         requires allowed { spec.IsAllowed settings.now }
-        ensures { spec.OpensFor settings.now self.old now self.new }
+        ensures { spec.OpensFor settings.now is_ours self.old now self.new }
     {
         self.start(now, settings, Wait::Flight);
         if let Some(delay) = settings.user_timeout {
             self.give_up_at = now + if delay > OPENING { delay } else { OPENING };
+        } else if !is_ours {
+            self.give_up_at = now + OPENING;
         }
     }
 
@@ -360,6 +399,7 @@ impl Timer {
             self.timeout = max(settings.min_timeout, 3_000_000);
         }
         self.syn_resent = false;
+        self.was_shut = false;
         match self.wait {
             Wait::Flight => {
                 self.at = now + self.timeout as u64;
@@ -383,7 +423,7 @@ impl Timer {
                 self.at = after(now, settings.keep_alive);
                 self.give_up_at = NEVER;
             }
-            Wait::Shut => self.give_up_at = after(now, settings.user_timeout),
+            Wait::Shut if !self.was_shut => self.give_up_at = after(now, settings.user_timeout),
             _ => {}
         }
     }
@@ -480,10 +520,27 @@ impl Timer {
         requires { now < spec.latest }
         ensures { spec.Challenges self.old now self.new result }
     {
-        if now < self.challenge_at {
+        if now < self.limits.challenge_at {
             return false;
         }
-        self.challenge_at = now + 1_000_000;
+        self.limits.challenge_at = now + 1_000_000;
+        true
+    }
+
+    /// Whether the ACK for what came before may be sent again, which it may [`REPEATS`] times a second.
+    pub fn may_repeat(&mut self, now: u64) -> bool
+        requires { now < spec.latest }
+        ensures { spec.Repeats self.old now self.new result }
+    {
+        if now >= self.limits.repeats_until {
+            self.limits.repeats_until = now + 1_000_000;
+            self.limits.repeats = 1;
+            return true;
+        }
+        if self.limits.repeats >= REPEATS {
+            return false;
+        }
+        self.limits.repeats += 1;
         true
     }
 }

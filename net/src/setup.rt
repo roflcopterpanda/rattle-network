@@ -50,7 +50,7 @@ pub fn repeat<T: Copy>(value: T, count: usize) -> Vec<T>
 /// It is never more than half full.
 fn table(seed: Seed, count: usize) -> Table
     requires { count ≤ 268435456 }
-    ensures { table_spec.IsNew result }
+    ensures { table_spec.IsNew result × (result.seed ≡ seed) × (count < length result.slots) }
 {
     Table::new(seed, repeat(Slot::Empty, 2 * count + 2))
 }
@@ -65,13 +65,14 @@ fn ready(count: usize) -> Ready
 fn queue(entries: usize, bytes: usize) -> Queue
     requires { (0 < entries) × (entries ≤ 1073741824) × (bytes ≤ 1073741824) }
     ensures { setup_spec.IsNewQueue result }
+    ensures size { setup_spec.HasSize entries bytes result }
 {
     Queue::new(vec![no_entry(); entries], vec![0; bytes])
 }
 
 fn sockets(sizes: &Sizes) -> Vec<Socket>
     requires { setup_spec.Fit sizes.now }
-    ensures { setup_spec.AreFresh result × (length result ≡ sizes.now.sockets) }
+    ensures { setup_spec.AreFresh sizes.now result × (length result ≡ sizes.now.sockets) }
 {
     let mut all = Vec::new();
     for _ in 0..sizes.sockets {
@@ -83,7 +84,7 @@ fn sockets(sizes: &Sizes) -> Vec<Socket>
 fn connections(config: &Config, sizes: &Sizes) -> Vec<Connection>
     requires sizes { setup_spec.Fit sizes.now }
     requires config { endpoint_spec.IsConfig config.now }
-    ensures { setup_spec.AreFree result × (length result ≡ sizes.now.connections) }
+    ensures { setup_spec.AreFree sizes.now result × (length result ≡ sizes.now.connections) }
 {
     let mut all = Vec::new();
     for _ in 0..sizes.connections {
@@ -104,6 +105,10 @@ pub fn interface(
     ensures sound { spec.Sound result }
     ensures routes { result.routes ≡ routes }
     ensures sizes { setup_spec.HasRoom sizes.now result }
+    ensures quiet { setup_spec.IsQuiet result }
+    ensures configs { (result.streams.config4 ≡ config4) × (result.streams.config6 ≡ config6) }
+    // Each table has a seed of its own.
+    ensures seeds { seeds ≡ result.datagrams.table.seed ∷ result.streams.known.seed ∷ result.streams.listening.seed ∷ [] }
 {
     let [first, second, third] = seeds;
     let sockets = sockets(sizes);

@@ -4,13 +4,15 @@
 -- listener, and otherwise it may be refused. A connection then does what TCP's contracts say, and all others stay as
 -- they are. So TCP's theorems hold for each connection by itself.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌
-from Rattle.net.specs.Connection use Goes, Hears, IsHalfOpen, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌, ◌/◌
+from Rattle.net.specs.Connection use Goes, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Key use IsUnicast, destination, exact_key
-from Rattle.net.specs.Owners use Binding, Keeps, Owns, unbound
+from Rattle.net.specs.Owners use Binding, IsFirstFree, Keeps, Owns, unbound
 from Rattle.net.specs.Ready use Waits
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
+from Rattle.net.specs.Refusals use Gives, putting, taking
+from Rattle.net.specs.Refusals use Sound as Refusals-is-sound
 from Rattle.net.specs.Table use Has, IsFull
 from Rattle.tcp.specs.Timer use never
 from Rattle.net.types use connection-End as End
@@ -18,7 +20,7 @@ from Rattle.net.types.connection-End use Aborted
 from Rattle.net.specs.Table use Sound as Table-is-sound
 from Rattle.net.types use
     connection-Connection as Connection, datagrams-BindError as BindError, key-Key as Key, ready-Ready as Ready,
-    streams-ConnectError as ConnectError, streams-Ending as Ending, streams-Event as Event, streams-Listener as Listener, streams-Refusal as Refusal,
+    streams-ConnectError as ConnectError, streams-Ending as Ending, streams-Event as Event, streams-Listener as Listener, refusals-Refusal as Refusal, refusals-Refusals as Refusals,
     streams-Streams as Streams, table-Table as Table
 from Rattle.net.types.datagrams-BindError use Full as Is_full, InUse, IsBound, NoPort
 from Rattle.net.types.streams-ConnectError use InUse as In_use, NoAddress, NoPort as No_port, NoRoom
@@ -65,8 +67,10 @@ pub record FitsIn (mtu head : ℕ) (c : Config) : Type 0 where
   pub config : IsConfig c
   pub fits : head + max (20 + c.mss) 44 ≤ mtu
 
--- The table finds a connection by its addresses and ports.
+-- The table finds a connection by its addresses and ports. It has more slots than there are connections, so there is a key's
+-- room for each (`Lemmas.Table.has-room`), and a place is all that a new one needs.
 pub record Knows (t : Table) (connections : List Connection) : Type 0 where
+  pub room : length connections < length t.slots
   pub sound : Table-is-sound t
   pub has : (key : Key) (i : ℕ) → Has t key i
     ↔ ((c : Connection) × (get_elem? connections i ≡ some c) × (c.is_known ≡ true) × (key ≡ key_of c))
@@ -95,7 +99,7 @@ pub record Sound (s : Streams) : Type 0 where
   pub ready : Ready-is-sound (length s.connections) s.ready
   -- No connection is forgotten: it has its turn, or none of its timers is due before `wake`.
   pub rests : (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests s.ready s.wake i c
-  pub refusal : (r : Refusal) → s.refusal ≡ some r → IsReset r.segment
+  pub refusals : Refusals-is-sound s.refusals
   pub over : Ready-is-sound (length s.connections) s.over
   pub last : LastIsRight s
 
@@ -151,16 +155,42 @@ ListensTo s a port owner = Owns (length s.listeners) (listeners_of s) (destinati
 abbrev pub IsCrowded : Streams → Type 0
 IsCrowded s = (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true
 
-pub record IsOldest (s : Streams) (i : ℕ) : Type 0 where
+abbrev pub NoneIs : (Connection → Type 0) → Streams → Type 0
+NoneIs P s = (j : ℕ) (c : Connection) → conn s j ≡ some c → ¬ P c
+
+-- The first of those that are `P`.
+pub record IsFirst (P : Connection → Type 0) (time : Connection → ℕ) (s : Streams) (i : ℕ) : Type 0 where
   pub it : Connection
   pub here : conn s i ≡ some it
-  pub open_ : IsHalfOpen it
-  pub first : (j : ℕ) (c : Connection) → conn s j ≡ some c → IsHalfOpen c → it.began_at ≤ c.began_at
+  pub is : P it
+  pub first : (j : ℕ) (c : Connection) → conn s j ≡ some c → P c → time it ≤ time c
 
--- A place is free, or all are taken and this is the half-open connection that has waited longest.
+abbrev pub began : Connection → ℕ
+began c = c.began_at
+
+-- When the wait of TIME-WAIT is over. It takes the same time for all, so the first to end began first.
+abbrev pub waits_until : Connection → ℕ
+waits_until c = c.end.timer.at
+
+-- Who gives way to a new connection when all places are taken, be it a peer's SYN or our own `connect`:
+-- 1. The one that has been longest in TIME-WAIT, of those that the application has let go of. RFC 9293, 3.6.1 has them wait
+--    for 2 MSL (MUST-13), so this is only for when there is nothing else. Both sides have all by then, so nobody loses
+--    anything but what the wait is good for. If the peer lost our last ACK, it gets a RST for its FIN. And late segments
+--    could disturb a new connection of the same two ports (RFC 1337), which has another ISS, and timestamps, by which
+--    RFC 6191 takes such a connection even at once. If nobody gave way, one client could shut out all others by ending
+--    connections, and pay nothing for it.
+-- 2. The half-open one that has waited longest (RFC 4987, 3.4). SYNs without an end can come from anywhere. If they took all
+--    places, nobody else could connect. They come second, since a half-open one can be that of a client whose ACK is on its
+--    way, and to end it is to refuse that client.
+-- Nobody else does: not one that the application has, which may have text to read or an end to hear of, nor one that it has
+-- let go of whose text or FIN is still on its way. That one goes at its `leave_at`.
+abbrev pub GivesWay : Streams → ℕ → Type 0
+GivesWay s i = IsFirst IsSpent waits_until s i ⊎ (NoneIs IsSpent s × IsFirst IsHalfOpen began s i)
+
+-- A place is free, or all are taken and this one gives way.
 pub record IsPlace (s : Streams) (i : ℕ) (c : Connection) : Type 0 where
   pub here : conn s i ≡ some c
-  pub free : (c.is_used ≡ false) ⊎ (IsCrowded s × IsOldest s i)
+  pub free : (c.is_used ≡ false) ⊎ (IsCrowded s × GivesWay s i)
 
 -- A new connection is in place `i`.
 pub record Begun (s s' : Streams) (i : ℕ) (addresses : Addresses) (port remote_port : ℕ) (is_new : Bool) (at : ℕ) (Starts : (incoming : ℕ) → Endpoint → Type 0) : Type 0 where
@@ -175,7 +205,7 @@ pub record Begun (s s' : Streams) (i : ℕ) (addresses : Addresses) (port remote
   pub starts : Starts (length was.incoming) now.end
   pub others : Others i s s'
 
--- A half-open connection is gone.
+-- One that gave way is gone.
 pub record Evicts (s s' : Streams) (i : ℕ) : Type 0 where
   pub was : Connection
   pub here : conn s i ≡ some was
@@ -183,40 +213,44 @@ pub record Evicts (s s' : Streams) (i : ℕ) : Type 0 where
   pub others : Others i s s'
   pub listening : s'.listening ≡ s.listening
   pub ready : s'.ready ≡ s.ready
-  pub refusal : s'.refusal ≡ s.refusal
   pub fewer : (key : Key) (v : ℕ) → Has s'.known key v → Has s.known key v
-  pub room : ¬ IsFull s'.known
 
--- A listener's new connection. It is in a free place, or in that of the oldest half-open one.
-abbrev pub Joins : (s s' : Streams) (at i : ℕ) (addresses : Addresses) (port remote_port : ℕ) (Starts : (incoming : ℕ) → Endpoint → Type 0) → Type 0
-Joins s s' at i a port remote_port Starts = (c : Connection) × IsPlace s i c
-    × (Begun s s' i a port remote_port true at Starts
-      ⊎ ((mid : Streams) × Evicts s mid i × Begun mid s' i a port remote_port true at Starts))
+-- A new connection, a listener's or our own. It is in a free place, or in that of the one that gives way.
+abbrev pub Joins : (s s' : Streams) (at i : ℕ) (addresses : Addresses) (port remote_port : ℕ) (is_new : Bool) (Starts : (incoming : ℕ) → Endpoint → Type 0) → Type 0
+Joins s s' at i a port remote_port is_new Starts = (c : Connection) × IsPlace s i c
+    × (Begun s s' i a port remote_port is_new at Starts
+      ⊎ ((mid : Streams) × Evicts s mid i × Begun mid s' i a port remote_port is_new at Starts))
 
 abbrev pub NoPlace : Streams → Type 0
-NoPlace s = IsCrowded s × ((j : ℕ) (c : Connection) → conn s j ≡ some c → ¬ IsHalfOpen c)
+NoPlace s = IsCrowded s × NoneIs IsSpent s × NoneIs IsHalfOpen s
 
 -- A RST may be waiting for the peer. RFC 9293, 3.10.7.1 says when, and there is none for a RST.
 pub record IsRefusalOf (a : Addresses) (h : Header) (r : Refusal) : Type 0 where
   pub addresses : r.addresses ≡ swapped a
   pub ports : (r.port ≡ h.destination_port) × (r.remote_port ≡ h.source_port)
 
-abbrev pub refused : Addresses → Header → Option Segment → Option Refusal → Option Refusal
-refused a h none old = old
-refused a h (some s) old =
+abbrev pub refused : Addresses → Header → Option Segment → Option Refusal
+refused a h none = none
+refused a h (some s) =
     some record { addresses = swapped a; port = h.destination_port; remote_port = h.source_port; segment = s }
 
 abbrev pub reply_to : Header → (len : ℕ) → Option Segment
 reply_to h len = refusal_of (refusal h.ack h.rst h.syn h.fin h.sequence h.acknowledgment len)
 
-pub record Refuses (s s' : Streams) (a : Addresses) (h : Header) (len : ℕ) : Type 0 where
+-- `after` is what the refusals are once the segment has its place there with that RST.
+pub record Refuses (s s' : Streams) (a : Addresses) (h : Header) (len : ℕ) (after : Option Refusal → Refusals) : Type 0 where
   pub setup : SameSetup s s'
   pub connections : s'.connections ≡ s.connections
-  pub refusal : (((h.ack ≡ true) ⊎ ListensTo s a h.destination_port none) × (s'.refusal ≡ refused a h (reply_to h len) s.refusal))
-    ⊎ ((h.ack ≡ false) × (l : ℕ) × ListensTo s a h.destination_port (some l) × (r : Option Segment) × Declines h len r × (s'.refusal ≡ refused a h r s.refusal))
+  pub refusal : (((h.ack ≡ true) ⊎ ListensTo s a h.destination_port none) × (s'.refusals ≡ after (refused a h (reply_to h len))))
+    ⊎ ((h.ack ≡ false) × (l : ℕ) × ListensTo s a h.destination_port (some l) × (r : Option Segment) × Declines h len r × (s'.refusals ≡ after (refused a h r)))
 
+-- A new connection has two numbers that nobody else should know, and each has bits of `random` that nothing else uses: the
+-- lower 32 are the ISS, and the upper 32 what its timestamps count from.
 abbrev pub iss_of : (random : ℕ) → ℕ
 iss_of random = random % 4294967296
+
+abbrev pub base_of : (random : ℕ) → ℕ
+base_of random = random / 4294967296
 
 -- A long segment's text is stored while it is summed. If the sum is wrong, it is left in free bytes of a buffer, where
 -- nobody reads it.
@@ -236,14 +270,23 @@ Arrived s s' now random a bytes (Was_changed i) =
 Arrived s s' now random a bytes (Began i) =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
     × (l : ℕ) × ListensTo s a h.destination_port (some l)
-    × Joins s s' now i (swapped a) h.destination_port h.source_port
-        (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) h (Ok e))
+    × Joins s s' now i (swapped a) h.destination_port h.source_port true
+        (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) (base_of random) h (Ok e))
 Arrived s s' now random a bytes Unowned =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
-    × Refuses s s' a h (length bytes - h.header_len)
+    × Refuses s s' a h (length bytes - h.header_len) (taking s.refusals)
 Arrived s s' now random a bytes Full =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
-    × (h.ack ≡ false) × (NoPlace s ⊎ IsFull s.known) × SameSetup s s' × (s'.connections ≡ s.connections)
+    × (h.ack ≡ false) × NoPlace s × SameSetup s s' × (s'.connections ≡ s.connections)
+
+-- Each segment whose sum is right takes a place among those that are refused, also one for a connection. So whoever has a
+-- RST to come can't see in it which connections others have.
+abbrev pub TakesPlace : (s s' : Streams) → Event → Type 0
+TakesPlace s s' Broken = s'.refusals ≡ s.refusals
+TakesPlace s s' (Was_changed i) = s'.refusals ≡ taking s.refusals none
+TakesPlace s s' (Began i) = s'.refusals ≡ taking s.refusals none
+TakesPlace s s' Unowned = (r : Option Refusal) × (s'.refusals ≡ taking s.refusals r)
+TakesPlace s s' Full = s'.refusals ≡ taking s.refusals none
 
 -- ---- Going out
 
@@ -277,16 +320,16 @@ pub record Sends (now : ℕ) (s s' : Streams) (out : List ℕ) (len : ℕ) : Typ
 
 pub record SendsRefusal (s s' : Streams) (out : List ℕ) (len : ℕ) : Type 0 where
   pub refusal : Refusal
-  pub was : s.refusal ≡ some refusal
+  pub was : Gives s.refusals s'.refusals (some refusal)
   pub packet : PacksEmpty refusal.addresses refusal.port refusal.remote_port refusal.segment (take len out)
-  pub rest : s' ≡ record s { refusal = none; was_refusal = true }
+  pub rest : s' ≡ record s { refusals = s'.refusals; was_refusal = true }
 
 -- Every connection was asked, and has nothing.
 pub record IsQuiet (now : ℕ) (s s' : Streams) : Type 0 where
   pub setup : SameSetup s s'
   pub each : (j : ℕ) → StaysOrQuiets now s s' j
   pub empty : s'.ready.count ≡ 0
-  pub refusal : s'.refusal ≡ s.refusal
+  pub refusals : s'.refusals ≡ s.refusals
   -- Nobody was forgotten.
   pub went : (j k : ℕ) → Waits s.ready j k → HasNothing now s s' j
   pub rests : (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true → HasNothing now s s' j ⊎ Sleeps (now + 1) c
@@ -294,15 +337,15 @@ pub record IsQuiet (now : ℕ) (s s' : Streams) : Type 0 where
 -- A RST has its turn after each packet of a connection, or if there is none. So strangers can't take more than every
 -- other packet from the connections, however many RSTs they cause.
 abbrev pub Transmits : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
-Transmits now s s' out none = IsQuiet now s s' × (s.refusal ≡ none)
+Transmits now s s' out none = IsQuiet now s s' × (s.refusals.count ≡ 0)
 Transmits now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s'
     × (((s.was_refusal ≡ false) × SendsRefusal s s' out len)
-      ⊎ (((s.was_refusal ≡ true) ⊎ (s.refusal ≡ none)) × (s'.was_refusal ≡ false) × (s'.refusal ≡ s.refusal) × Sends now s s' out len)
+      ⊎ (((s.was_refusal ≡ true) ⊎ (s.refusals.count ≡ 0)) × (s'.was_refusal ≡ false) × (s'.refusals ≡ s.refusals) × Sends now s s' out len)
       ⊎ ((mid : Streams) × IsQuiet now s mid × SendsRefusal mid s' out len))
 
 -- Nothing has to be sent before then, if nothing else happens. It is 0 only if something waits, or a host would spin.
 abbrev pub IsDeadline : Streams → ℕ → Type 0
-IsDeadline s at = ((at ≡ 0) × ((s.refusal ≢ none) ⊎ (0 < s.ready.count))) ⊎ ((at ≡ s.wake) × (s.refusal ≡ none) × (s.ready.count ≡ 0)
+IsDeadline s at = ((at ≡ 0) × ((0 < s.refusals.count) ⊎ (0 < s.ready.count))) ⊎ ((at ≡ s.wake) × (s.refusals.count ≡ 0) × (s.ready.count ≡ 0)
     × ((i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Sleeps at c))
 
 -- ---- Parts of the calls
@@ -310,14 +353,14 @@ IsDeadline s at = ((at ≡ 0) × ((s.refusal ≢ none) ⊎ (0 < s.ready.count)))
 abbrev pub config_for : Streams → Addresses → Config
 config_for s a = family s.config4 s.config6 a
 
--- Only the memory of the last segment differs.
+-- Only the memory of the last segment differs, and that it has its place among those that are refused.
 pub record SameButLast (s s' : Streams) : Type 0 where
   pub setup : SameSetup s s'
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
   pub listening : s'.listening ≡ s.listening
   pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
-  pub refusal : (s'.refusal ≡ s.refusal) × (s'.was_refusal ≡ s.was_refusal)
+  pub refusals : (s'.refusals ≡ taking s.refusals none) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
 
 -- Only the listeners and their table differ.
@@ -327,22 +370,29 @@ pub record SameButLists (s s' : Streams) : Type 0 where
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
   pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
-  pub refusal : (s'.refusal ≡ s.refusal) × (s'.was_refusal ≡ s.was_refusal)
+  pub refusals : (s'.refusals ≡ s.refusals) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
   pub last : (s'.last ≡ s.last) × (s'.last_owner ≡ s.last_owner)
 
 abbrev pub refusing : Streams → Option Refusal → Streams
-refusing s r = record s { refusal = r }
+refusing s r = record s { refusals = putting s.refusals r }
 
 -- What becomes of a segment that is for no connection.
 abbrev pub Unknown : (s s' : Streams) → (now random : ℕ) → Addresses → Header → (len : ℕ) → Event → Type 0
 Unknown s s' now random a h len Broken = ⊥
 Unknown s s' now random a h len (Was_changed i) = ⊥
 Unknown s s' now random a h len (Began i) = (l : ℕ) × ListensTo s a h.destination_port (some l)
-    × Joins s s' now i (swapped a) h.destination_port h.source_port
-        (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) h (Ok e))
-Unknown s s' now random a h len Unowned = Refuses s s' a h len
-Unknown s s' now random a h len Full = (h.ack ≡ false) × (NoPlace s ⊎ IsFull s.known) × SameSetup s s' × (s'.connections ≡ s.connections)
+    × Joins s s' now i (swapped a) h.destination_port h.source_port true
+        (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) (base_of random) h (Ok e))
+Unknown s s' now random a h len Unowned = Refuses s s' a h len (putting s.refusals)
+Unknown s s' now random a h len Full = (h.ack ≡ false) × NoPlace s × SameSetup s s' × (s'.connections ≡ s.connections)
+
+abbrev pub LeavesRefusals : (s s' : Streams) → Event → Type 0
+LeavesRefusals s s' Unowned = ⊤
+LeavesRefusals s s' Broken = ⊤
+LeavesRefusals s s' (Was_changed i) = ⊤
+LeavesRefusals s s' (Began i) = s'.refusals ≡ s.refusals
+LeavesRefusals s s' Full = s'.refusals ≡ s.refusals
 
 -- Everybody keeps the place in line, and some may be behind them.
 pub record Wakes (now : ℕ) (s s' : Streams) : Type 0 where
@@ -356,7 +406,7 @@ pub record Asked (now : ℕ) (s s' : Streams) (i : ℕ) (c c' : Connection) : Ty
   pub here : (conn s i ≡ some c) × (conn s' i ≡ some c')
   pub others : Others i s s'
   pub closer : (j k : ℕ) → Waits s.ready j (k + 1) → Waits s'.ready j k
-  pub refusal : s'.refusal ≡ s.refusal
+  pub refusals : s'.refusals ≡ s.refusals
   pub over : (j k : ℕ) → Waits s.over j k → Waits s'.over j k
 
 abbrev pub Asks : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
@@ -369,9 +419,9 @@ Asks now s s' out (some len) = (i : ℕ) × (c : Connection) × (c' : Connection
     × ((k : ℕ) × Waits s'.ready i k)
 
 abbrev pub Serves : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
-Serves now s s' out none = SameSetup s s' × ((j : ℕ) → StaysOrQuiets now s s' j) × (s'.ready.count ≡ 0) × (s'.refusal ≡ s.refusal)
+Serves now s s' out none = SameSetup s s' × ((j : ℕ) → StaysOrQuiets now s s' j) × (s'.ready.count ≡ 0) × (s'.refusals ≡ s.refusals)
     × ((j k : ℕ) → Waits s.ready j k → HasNothing now s s' j)
-Serves now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s' × (s'.refusal ≡ s.refusal) × Sends now s s' out len
+Serves now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s' × (s'.refusals ≡ s.refusals) × Sends now s s' out len
 
 -- ---- For the application
 
@@ -419,13 +469,13 @@ Ended s s' (some e) = (s' ≡ record s { over = s'.over }) × IsOver s e.connect
     × (n : ℕ) × Waits s.over e.connection n × ((j k : ℕ) (r : End) → Waits s.over j k → k < n → ¬ IsOver s j r)
     × ((j k : ℕ) → Waits s.over j (k + (n + 1)) → Waits s'.over j k)
 
-abbrev pub Connected : (s s' : Streams) (now : ℕ) (addresses : Addresses) (port remote_port iss : ℕ) → Result ℕ ConnectError → Type 0
-Connected s s' now a port remote_port iss (Ok i) = IsUnicast (destination a) ×
-    Begun s s' i a port remote_port false now (λ incoming e. Connects (family s.config4 s.config6 a) incoming iss e)
-Connected s s' now a port remote_port iss (Err NoAddress) = (s' ≡ s) × ¬ IsUnicast (destination a)
-Connected s s' now a port remote_port iss (Err No_port) = (s' ≡ s) × ((port ≡ 0) ⊎ (remote_port ≡ 0))
-Connected s s' now a port remote_port iss (Err In_use) = (s' ≡ s) × ¬ Nobody s (swapped a) remote_port port
-Connected s s' now a port remote_port iss (Err NoRoom) = (s' ≡ s) × (IsCrowded s ⊎ IsFull s.known)
+abbrev pub Connected : (s s' : Streams) (now : ℕ) (addresses : Addresses) (port remote_port random : ℕ) → Result ℕ ConnectError → Type 0
+Connected s s' now a port remote_port random (Ok i) = IsUnicast (destination a) ×
+    Joins s s' now i a port remote_port false (λ incoming e. Connects (family s.config4 s.config6 a) incoming (iss_of random) (base_of random) e)
+Connected s s' now a port remote_port random (Err NoAddress) = (s' ≡ s) × ¬ IsUnicast (destination a)
+Connected s s' now a port remote_port random (Err No_port) = (s' ≡ s) × ((port ≡ 0) ⊎ (remote_port ≡ 0))
+Connected s s' now a port remote_port random (Err In_use) = (s' ≡ s) × ¬ Nobody s (swapped a) remote_port port
+Connected s s' now a port remote_port random (Err NoRoom) = (s' ≡ s) × NoPlace s
 
 pub record Binds (s s' : Streams) (l : ℕ) (b : Binding) : Type 0 where
   pub now : listeners_of s' l ≡ b
@@ -450,6 +500,9 @@ pub record Unbinds (s s' : Streams) (l : ℕ) : Type 0 where
   pub connections : s'.connections ≡ s.connections
   pub setup : (s'.mtu ≡ s.mtu) × (s'.config4 ≡ s.config4) × (s'.config6 ≡ s.config6)
 
-abbrev pub IsFreePort : Streams → Addresses → (remote_port : ℕ) → Option ℕ → Type 0
-IsFreePort s a remote_port none = (port : ℕ) → 49152 ≤ port → port < 65536 → ¬ Nobody s (swapped a) remote_port port
-IsFreePort s a remote_port (some port) = (49152 ≤ port) × (port < 65536) × Nobody s (swapped a) remote_port port
+-- RFC 6056, 3.3.1: "next_ephemeral = min_ephemeral + (random() % num_ephemeral)", and then one after the other until one is
+-- free.
+abbrev pub IsFreePort : Streams → Addresses → (remote_port random : ℕ) → Option ℕ → Type 0
+IsFreePort s a remote_port random none = (port : ℕ) → 49152 ≤ port → port < 65536 → ¬ Nobody s (swapped a) remote_port port
+IsFreePort s a remote_port random (some port) = (49152 ≤ port) × (port < 65536) × Nobody s (swapped a) remote_port port
+    × IsFirstFree random (λ port. Nobody s (swapped a) remote_port port) port

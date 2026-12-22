@@ -190,7 +190,7 @@ impl Host {
             Received::Other => self.unusual(now, random, false, bytes),
             Received::Broken => self.unusual(now, random, true, bytes),
             Received::Udp(Arrival::Unowned) => {
-                self.refuse(now, bytes);
+                self.refuse(now, random, bytes);
                 Heard::Ip(what)
             }
             _ => Heard::Ip(what),
@@ -210,7 +210,7 @@ impl Host {
         match what {
             Received::Other => self.message(bytes),
             Received::Udp(Arrival::Unowned) => {
-                self.refuse(now, bytes);
+                self.refuse(now, random, bytes);
                 Heard::Ip(what)
             }
             _ => Heard::Ip(what),
@@ -259,15 +259,15 @@ impl Host {
     /// Nobody waits for a datagram. "If the datagram can not be delivered, a Destination Unreachable with code 3 should
     /// be sent" (RFC 1122, 3.2.2.1), but only to one host, for what was sent to us alone, and not too often.
     #[inline(never)]
-    fn refuse(&mut self, now: u64, bytes: &[u8])
+    fn refuse(&mut self, now: u64, random: u64, bytes: &[u8])
         requires sound { spec.AreSound self.old.ip self.old.control self.old.sender }
         ensures sound { spec.AreSound self.new.ip self.new.control self.new.sender }
-        ensures done { spec.Refuses self.old self.new now bytes.now }
+        ensures done { spec.Refuses self.old self.new now random bytes.now }
     {
         let Some(it) = packet::open(bytes) else {
             return;
         };
-        if !self.ip.is_ours(&it.addresses) || !self.may_answer(&it.addresses) || !self.control.may_fail(now) {
+        if !self.ip.is_ours(&it.addresses) || !self.may_answer(&it.addresses) || !self.control.may_fail(now, random) {
             return;
         }
         let (header, most) = unreachable(&it.addresses);

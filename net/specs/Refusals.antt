@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: MIT
+
+-- The RSTs that wait. RFC 9293, 3.10.7.1 has one for each segment that isn't a RST and that nobody waits for, and we may
+-- lose some, as a network does. But which are lost mustn't tell anything: whoever forges a segment right after one of his own
+-- must not learn from his own RST what became of the forged one, or he finds others' connections.
+--
+-- So all segments count alike. One that comes takes the next place, with a RST or without (`taking`), and a RST that
+-- hasn't gone out is lost after 32 others have come, whatever became of those (`Lemmas.Refusals.others-leave-it`).
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌%◌, ◌-◌, ◌<◌
+from Rattle.net.types use refusals-Refusal as Refusal, refusals-Refusals as Refusals
+from Rattle.tcp.specs.Endpoint use IsReset
+from native.Bool use eqb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+
+abbrev pub at : Refusals → ℕ → Option Refusal
+at r p = get_or r.places p none
+
+abbrev pub one : Option Refusal → ℕ
+one none = 0
+one (some _) = 1
+
+abbrev pub filled : List (Option Refusal) → ℕ
+filled [] = 0
+filled (r ∷ l) = one r + filled l
+
+abbrev pub AreResets : Option Refusal → Type 0
+AreResets r = (x : Refusal) → r ≡ some x → IsReset x.segment
+
+pub record Sound (r : Refusals) : Type 0 where
+  pub size : length r.places ≡ 32
+  pub next : r.next < 32
+  pub count : r.count ≡ filled r.places
+  pub resets : (p : ℕ) → AreResets (at r p)
+
+abbrev pub taking : Refusals → Option Refusal → Refusals
+taking r x = record {
+  places = set r.places r.next x; next = cond (eqb (r.next + 1) 32) 0 (r.next + 1); count = r.count - one (at r r.next) + one x }
+
+-- It is known only later what the last one that came gets.
+abbrev pub latest : Refusals → ℕ
+latest r = cond (eqb r.next 0) 31 (r.next - 1)
+
+abbrev pub putting : Refusals → Option Refusal → Refusals
+putting r none = r
+putting r (some x) = record { places = set r.places (latest r) (some x); next = r.next; count = r.count - one (at r (latest r)) + 1 }
+
+-- The oldest goes first, which is the first from `next` on.
+abbrev pub Gives : (old new : Refusals) → Option Refusal → Type 0
+Gives old new none = (new ≡ old) × (old.count ≡ 0)
+Gives old new (some x) = (i : ℕ) × (i < 32) × (at old ((old.next + i) % 32) ≡ some x)
+    × ((j : ℕ) → j < i → at old ((old.next + j) % 32) ≡ none)
+    × (new ≡ record { places = set old.places ((old.next + i) % 32) none; next = old.next; count = old.count - 1 })

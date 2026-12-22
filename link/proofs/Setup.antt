@@ -3,19 +3,25 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Setup ⦃this_target : ThisTarget⦄ where
 
-from Rattle.link.crate.needs use setup-neighbors-new-requires-goal, setup-parts-loop-slots-preserved-goal, setup-waiting-loop-slots-preserved-goal
+from Rattle.link.crate.needs use setup-neighbors-new-requires-goal, setup-neighbors-returns-clause-nobody-goal, setup-parts-loop-slots-preserved-goal, setup-waiting-loop-slots-preserved-goal
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.net.specs.Lemmas.Lists use item-is
 from Rattle.fragments.specs.Reassembly use EachSound
-from Rattle.link.specs.Lemmas.Setup use AllNew, all-pushed, each-pushed
+from Rattle.link.specs.Lemmas.Setup use AllNew, AllWait, wait-pushed, all-pushed, each-pushed
 from RattleGenerated.Prelude use ◌+◌
-from native.List use length, length-append
+from native.List use get_elem?, length, length-append
 from std.List use [], ◌∷◌
+from std.Option use some
 from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 pub setup-neighbors-new-requires {𝓁} : setup-neighbors-new-requires-goal {𝓁}
 setup-neighbors-new-requires known = λ i n at.
   ap (λ x. x.is_used) (sym (item-is known.repeat.result i n n at) ∙ known.repeat.ensures.value.0 i n (at_bound known.repeat.result i at))
+
+pub setup-neighbors-returns-clause-nobody {𝓁} : setup-neighbors-returns-clause-nobody-goal {𝓁}
+setup-neighbors-returns-clause-nobody known = λ i n at.
+  let there = subst (λ all. get_elem? all i ≡ some n) known.new.ensures.value.1 at in
+  ap (λ x. x.is_used) (sym (item-is known.repeat.result i n n there) ∙ known.repeat.ensures.value.0 i n (at_bound known.repeat.result i there))
 
 pub setup-waiting-loop-slots-preserved {𝓁} : setup-waiting-loop-slots-preserved-goal {𝓁}
 setup-waiting-loop-slots-preserved known =
@@ -28,9 +34,10 @@ setup-waiting-loop-slots-preserved known =
 
 pub setup-parts-loop-slots-preserved {𝓁} : setup-parts-loop-slots-preserved-goal {𝓁}
 setup-parts-loop-slots-preserved known =
-  let (count, all) = known.loop-slots.invariant in
+  let (count, all, free) = known.loop-slots.invariant in
   ( (let long : length known.borrow-push.new ≡ length known.loop-slots.slots + 1 =
         ap length known.push.ensures.value ∙ length-append known.loop-slots.slots [ known.new.result ] in
      grind)
   , subst (EachSound known.args.size) (sym known.push.ensures.value)
-      (each-pushed known.args.size known.loop-slots.slots known.new.result all known.new.ensures.value.0) )
+      (each-pushed known.args.size known.loop-slots.slots known.new.result all known.new.ensures.value.0)
+  , subst AllWait (sym known.push.ensures.value) (wait-pushed known.loop-slots.slots known.new.result free known.new.ensures.value.1) )

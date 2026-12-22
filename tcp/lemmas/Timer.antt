@@ -3,10 +3,10 @@
 -- What the timers' contracts come to over a connection's whole life, and how exact the estimator is.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use ◌≢◌
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Timer use
     Acknowledges, Challenges, Hears, IsAllowed, IsRunning, KeepsAlive, Measures, Probes, Receives, Resends, Sends, Sound, Starts, StartsFor,
-    OpensFor, ResendsEarly, WaitsFor, answered, override, distance, latest, max_timeout, min, never, with_ack_at
+    OpensFor, ResendsEarly, WaitsFor, answered, max, most_tries, opening, tries_at, override, distance, latest, max_timeout, min, never, with_ack_at
 from Rattle.tcp.types use
     Flight, Idle, Shut, Small,
     timer-Estimate as Estimate, timer-Settings as Settings, timer-Timer as Timer, timer-Wait as Wait
@@ -22,7 +22,7 @@ pub data History (s : Settings) : (t : Timer) (last first : ℕ) → Type 0 wher
   waits : {t t' : Timer} {last first : ℕ} (now : ℕ) (w : Wait) → last ≤ now → now < latest
       → History s t last first → WaitsFor s t now w t' → History s t' now first
   opens : {t t' : Timer} {last first : ℕ} (now : ℕ) → last ≤ now → now < latest
-      → History s t last first → OpensFor s t now t' → t'.unanswered ≡ t.unanswered → History s t' now first
+      → (is_ours : Bool) → History s t last first → OpensFor s is_ours t now t' → t'.unanswered ≡ t.unanswered → History s t' now first
   starts : {t t' : Timer} {last first : ℕ} (now : ℕ) (w : Wait) → last ≤ now → now < latest
       → History s t last first → StartsFor s t now w t' → History s t' now first
   sends : {t t' : Timer} {last first : ℕ} (now end : ℕ) → last ≤ now → now < latest
@@ -61,7 +61,7 @@ pub record Kept (s : Settings) (t : Timer) (last first : ℕ) : Type 0 where
 pub kept : (s : Settings) → IsAllowed s → {t : Timer} {last first : ℕ} → History s t last first → Kept s t last first
 kept s good (begins now it) = grind (it.sound)
 kept s good (waits now w later soon before it) = let known = kept s good before in grind
-kept s good (opens now later soon before it same) = let known = kept s good before in grind
+kept s good (opens now later soon is_ours before it same) = let known = kept s good before in grind
 kept s good (starts now w later soon before it) = let known = kept s good before in grind
 kept s good (sends now end later soon before it) = let known = kept s good before in let sound = it.sound s known.sound in grind
 kept s good (acknowledged now ack echoed later soon before it) = let known = kept s good before in grind
@@ -86,3 +86,19 @@ exact old new r measured it =
   let s = it.smoothed measured in
   let v = it.variation measured in
   (omega, omega, omega, omega)
+
+-- ---- How often a SYN-ACK is sent
+
+-- The first RTO is a second or more (`Starts.timeout`), so the 3 minutes end before the ninth. If the user timeout is
+-- longer there is one more in each minute of it.
+abbrev next : ℕ → ℕ
+next t = min (2 * t) max_timeout
+
+pub no-more-tries : (timeout : ℕ) → 1000000 ≤ timeout → timeout ≤ max_timeout → opening < tries_at timeout most_tries
+no-more-tries timeout least most = omega
+    (doubles timeout, doubles (next timeout), doubles (next (next timeout)), doubles (next (next (next timeout))),
+      doubles (next (next (next (next timeout)))), doubles (next (next (next (next (next timeout))))),
+      doubles (next (next (next (next (next (next timeout)))))))
+  where
+    doubles : (t : ℕ) → (2 * t ≤ min (2 * t) max_timeout) ⊎ (max_timeout ≤ min (2 * t) max_timeout)
+    doubles t = grind

@@ -244,6 +244,20 @@ asking() {  # NAME ADDRESS: what we ask Linux
   check "$1: we send 50 MB" send "$2" 9000 50000000
 }
 
+# Runs the host while Linux answers getrandom with an error, always (`+`) or from the first to the third time (1..3).
+without_random() {  # ERROR WHEN
+  cat > "$DIR/traced" <<E
+#!/bin/bash
+exec strace -qq -o /dev/null -e trace=getrandom -e inject=getrandom:error=$1:when=$2 "$HOST" "\$@"
+E
+  chmod +x "$DIR/traced"
+  timeout 10 tools/tap.py t0 "$DIR/traced" $OURS4/24 - - ping $LINUX4 56 1
+}
+stops_without_random() {
+  without_random ENOSYS 1+ > "$DIR/random" 2>&1
+  [ $? = 1 ] && grep "Linux gives no random bytes" "$DIR/random"
+}
+
 ip link set lo up
 WIRE=()
 if [ "${1:-}" = bulk ]; then
@@ -289,6 +303,12 @@ check "errors are limited" limited
 if has_v6; then serving IPv6 "[$OURS6]" $OURS6; else echo "skip  IPv6: this kernel has none"; fi
 stop
 asking IPv4 $LINUX4 "3 3"
+if command -v strace > /dev/null; then
+  check "no random bytes: we stop and say so" stops_without_random
+  check "random bytes come late: we ask again" without_random EINTR 1..3
+else
+  echo "skip  random bytes: no strace"
+fi
 
 linux_count() { python3 - "$1" <<'P'
 import sys

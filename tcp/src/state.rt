@@ -464,9 +464,10 @@ impl Connection {
             return closes(told, Reply::NoReply);
         }
         if !is_acceptable(self.expected, self.receive_window, header.sequence, size) && !self.is_only_ack(header) {
+            let reply = self.unacceptable_reply(header, size);
             let again = header.fin && !header.rst && !header.syn && is_time_wait(self.state)
-                && header.sequence.wrapping_add(size) == self.expected;
-            return only(again, self.unacceptable_reply(header, size));
+                && header.sequence.wrapping_add(size) == self.expected && matches!(reply, Reply::Ack);
+            return only(again, reply);
         }
         if header.rst {
             return only(false, Reply::Challenge);

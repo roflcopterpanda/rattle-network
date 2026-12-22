@@ -131,6 +131,51 @@ fn destination6(packet: &[u8]) -> [u8; 16]
     address
 }
 
+/// Whether a packet of ours is only an answer to somebody, who may be anybody: ICMP's but for a ping of our own, a RST, or a
+/// SYN-ACK.
+fn is_answer(packet: &[u8]) -> bool
+    ensures { result ≡ spec.is_answer packet.now }
+{
+    if packet.len() >= 28 && byte(packet, 0) / 16 == 4 {
+        is_answer4(packet)
+    } else if packet.len() >= 48 && byte(packet, 0) / 16 == 6 {
+        is_answer6(packet)
+    } else {
+        false
+    }
+}
+
+fn is_answer4(packet: &[u8]) -> bool
+    requires { 28 ≤ length packet.now }
+    ensures { result ≡ spec.is_answer4 packet.now }
+{
+    let is_first = byte(packet, 6) % 32 == 0 && byte(packet, 7) == 0;
+    if byte(packet, 9) == 1 {
+        return !(is_first && byte(packet, 20) == 8);
+    }
+    byte(packet, 9) == 6 && is_first && packet.len() >= 34 && answers(byte(packet, 33))
+}
+
+fn is_answer6(packet: &[u8]) -> bool
+    requires { 48 ≤ length packet.now }
+    ensures { result ≡ spec.is_answer6 packet.now }
+{
+    if byte(packet, 6) == icmp::V6 {
+        return byte(packet, 40) != 128;
+    }
+    if byte(packet, 6) == 44 && byte(packet, 40) == icmp::V6 {
+        return !(byte(packet, 42) == 0 && byte(packet, 43) < 8 && packet.len() > 48 && byte(packet, 48) == 128);
+    }
+    byte(packet, 6) == 6 && packet.len() >= 54 && answers(byte(packet, 53))
+}
+
+/// Whether a segment with these flags is a RST or a SYN-ACK.
+fn answers(flags: u8) -> bool
+    ensures { result ≡ spec.answers flags }
+{
+    flags / 4 % 2 == 1 || flags / 2 % 2 == 1 && flags / 16 % 2 == 1
+}
+
 /// By our nets and routes. The only group that packets go to is IPv4's broadcast.
 #[inline(always)]
 fn way(routes: &Routes, packet: &[u8]) -> Way
@@ -512,8 +557,9 @@ impl Station {
         let to = match way(&self.host.ip.routes, packet) {
             Way::Everyone => BROADCAST,
             Way::Via(hop) => {
-                let Some(mac) = self.neighbors.resolve(now, &hop) else {
-                    self.waiting.keep(now, &hop, packet);
+                let is_ours = !is_answer(packet);
+                let Some(mac) = self.neighbors.resolve(now, &hop, is_ours) else {
+                    self.waiting.keep(now, &hop, is_ours, packet);
                     return Sent::Again;
                 };
                 mac
