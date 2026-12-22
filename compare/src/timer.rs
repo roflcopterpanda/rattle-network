@@ -129,6 +129,10 @@ impl Both {
         self.out[3]
     }
 
+    /// All that may go out now is in flight.
+    fn settled(&mut self, now: u64, flight: u64) {
+        self.call(26, now, [flight, 0, 0, 0]);
+    }
     fn progress(&mut self, count: u64, flight: u64) -> bool {
         self.call(20, 0, [count, flight, 0, 0]) == 1
     }
@@ -413,6 +417,13 @@ fn congestion() {
     for (mss, window) in [(536, 5360), (1460, 14600), (1500, 14600), (8960, 17920), (65535, 131070)] {
         assert_eq!(Both::new(USUAL, true, mss).cwnd(), window);
     }
+    // RFC 9438, 5.8: cwnd grows only if it is used, up to less than a segment.
+    for flight in [0, 9 * MSS] {
+        c.settled(0, flight);
+        c.progress(MSS, flight);
+        assert_eq!(c.cwnd(), 10 * MSS);
+    }
+    c.settled(0, 9 * MSS + 1);
     // [progress_to_ca_via_rto] and [slow_start_works]
     for i in 1..=30 {
         c.progress(MSS, 0);
@@ -444,6 +455,7 @@ fn congestion() {
 
     // [fast_recovery_works], [progress_to_ca_via_loss] and [fast_retransmit_dup_acks_counter]
     let mut c = Both::new(USUAL, true, MSS);
+    c.settled(0, 10 * MSS);
     (0..22).for_each(|_| { c.progress(MSS, 0); });
     let flight = 32 * MSS;
     assert_eq!([c.duplicate(flight), c.duplicate(flight)], [false, false]);
@@ -469,6 +481,7 @@ fn congestion() {
     assert_eq!(c.place(0, 65535), (0, 10_000));
     assert_eq!(c.place(9_500, 65535), (9_500, 500));
     assert_eq!(c.place(9_500, 9_600), (9_500, 100));
+    c.settled(0, 10_000);
     assert_eq!(c.place(10_001, 65535), (10_001, 0));
     c.timed_out(5_500);
     assert_eq!(c.place(5_500, 65535), (0, 1000));
@@ -482,6 +495,10 @@ fn congestion() {
     assert_eq!(c.place(2_500, 65535), (0, 2_500));
     c.sent_again(2_500);
     assert_eq!(c.place(2_500, 65535), (2_500, 500));
+    // What is in flight behind a gap may be more than cwnd ever let out at once, so it doesn't count then.
+    let mut c = Both::new(USUAL, true, 1000);
+    c.timed_out(400_000);
+    assert_eq!((c.cwnd(), c.ssthresh()), (1000, 5000));
     // Without congestion control, only the peer's window counts, and lost segments go out again all the same.
     let mut c = Both::new(USUAL, false, 1000);
     assert_eq!(c.place(20_000, 65535), (20_000, 45_535));
@@ -498,6 +515,7 @@ fn cubic() {
     for (round_trip, most) in [(1.0f64, 200.0f64), (10.0, 100.0), (10.0, 1000.0), (50.0, 500.0), (100.0, 100.0), (100.0, 5000.0), (300.0, 30_000.0)] {
         let mut c = Both::cubic(MSS as u64);
         let mut now = 1e6;
+        c.settled(now as u64, c.cwnd());
         let trip = (round_trip * 1000.0) as u64;
         // Slow start until the first loss.
         while (c.cwnd() as f64) < most * MSS {
@@ -582,6 +600,7 @@ fn transfer(random: &mut Random, is_on: bool, has_stamps: bool, loss: usize, tot
             }
             network.extend(put(random, now, false, una + at, len, now));
         }
+        s.settled(now, nxt - una);
         let wait = s.needed(false, nxt > una, nxt < total, false);
         s.wait_for(now, wait);
         // P9.

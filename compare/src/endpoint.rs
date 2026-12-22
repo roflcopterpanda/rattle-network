@@ -1245,6 +1245,7 @@ pub fn test() {
     test_timeout_closes();
     test_network();
     sack::test();
+    attacks::test();
 }
 
 pub use sack::loss;

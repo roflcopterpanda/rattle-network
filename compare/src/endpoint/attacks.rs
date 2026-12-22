@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Proofs of concept of the security review of SACK and CUBIC. They only print what happens.
+//! Attacks on SACK and CUBIC from a security review. `show` prints what happens, and `test` holds those to a bound that
+//! once worked.
 
 use super::*;
 
@@ -96,33 +97,44 @@ fn run(
     r
 }
 
-/// ssthresh after a timeout comes from SND.NXT - SND.UNA, which counts what the peer has.
+const KINDS: [(&str, bool, bool); 3] = [("NewReno, no SACK", false, false), ("SACK, NewReno", true, false), ("SACK, CUBIC", true, true)];
+
+/// Segment 20 is lost `times` times, and what is behind it all arrives. Gives cwnd before that, the time in ms and ssthresh
+/// at the timeout, and the largest cwnd later.
+fn threshold_of(sack: bool, cubic: bool, times: u32) -> (u64, Option<(u64, u64)>, u64) {
+    let mut p = open(settings(sack, cubic, false), LARGE);
+    let (mut before, mut after, mut largest) = (0, None, 0);
+    run(&mut p, 10 * MS, 1500 * MS, &|v| v, &mut |_, at, n| at == 20_000 && n <= times, &mut |l| {
+        if after.is_none() {
+            if l.c[2] == 3 {
+                after = Some((l.now / MS, l.c[1]));
+            } else if l.c[2] == 0 {
+                before = l.c[0];
+            }
+        } else {
+            largest = largest.max(l.c[0]);
+        }
+    });
+    (before, after, largest)
+}
+
+/// SND.NXT - SND.UNA counts what the peer has, so ssthresh after a timeout can't be taken from it alone.
 fn threshold_of_a_timeout() {
     println!("\n== ssthresh after a timeout. First segment 20 lost 2 times, round trip 10 ms, nothing else is ever lost");
-    for (name, sack, cubic) in [("NewReno, no SACK", false, false), ("SACK, NewReno", true, false), ("SACK, CUBIC", true, true)] {
+    for (name, sack, cubic) in KINDS {
         for times in [1, 2] {
-            let mut p = open(settings(sack, cubic, false), LARGE);
-            let (mut before, mut after, mut largest) = (0, None, 0);
-            run(&mut p, 10 * MS, 1500 * MS, &|v| v, &mut |_, at, n| at == 20_000 && n <= times, &mut |l| {
-                if after.is_none() {
-                    if l.c[2] == 3 {
-                        after = Some((l.now / MS, l.c[1]));
-                    } else if l.c[2] == 0 {
-                        before = l.c[0];
-                    }
-                } else {
-                    largest = largest.max(l.c[0]);
-                }
-            });
+            let (before, after, largest) = threshold_of(sack, cubic, times);
             println!("{name:18} lost {times}x: cwnd before {before:8}, (ms, ssthresh) at the timeout {after:?}, largest cwnd later {largest}");
         }
     }
 }
 
-/// The same behind a link that carries 20 segments a round trip and has a queue of 20.
-fn overshoot() {
+/// The same behind a link that carries 20 segments a round trip and has a queue of 20. Gives ssthresh of each kind with a
+/// timeout.
+fn overshoot() -> Vec<u64> {
+    let mut thresholds = vec![];
     println!("\n== a link of 20 segments each round trip of 10 ms, queue 20: what the queue drops in the second after a timeout");
-    for (name, sack, cubic) in [("NewReno, no SACK", false, false), ("SACK, NewReno", true, false), ("SACK, CUBIC", true, true)] {
+    for (name, sack, cubic) in KINDS {
         let mut p = open(settings(sack, cubic, false), LARGE);
         let dropped = std::cell::Cell::new(0u32);
         let (mut queued, mut then, mut hits) = (0.0f64, 0u64, 0);
@@ -144,14 +156,18 @@ fn overshoot() {
                 at_timeout = Some((u64::MAX - 2000 * MS, threshold, before));
             }
         });
-        if at_timeout.is_none() { println!("{name}: no timeout") }
+        match at_timeout {
+            Some(a) => thresholds.push(a.1),
+            None => println!("{name:18} no timeout"),
+        }
     }
+    thresholds
 }
 
 /// More holes than the scoreboard has ranges.
 fn many_holes() {
     println!("\n== N separate segments of one flight (about 500 segments) are lost once each, round trip 50 ms");
-    for (name, sack, cubic) in [("no SACK", false, false), ("SACK, NewReno", true, false), ("SACK, CUBIC", true, true)] {
+    for (name, sack, cubic) in KINDS {
         for holes in [1u32, 8, 15, 16, 17, 18, 20, 24, 32, 64, 128] {
             for gap in [2u32, 4] {
                 let mut p = open(settings(sack, cubic, false), LARGE);
@@ -172,7 +188,7 @@ fn many_holes() {
                     was = l.c[2];
                 });
                 let took = (done.unwrap_or(u64::MAX) - began.unwrap()) / MS;
-                println!("{name:14} {holes:4} holes, each {gap}th segment: all there after {took:6} ms, {timeouts} timeouts, {again} segments sent that the peer had");
+                println!("{name:18} {holes:4} holes, each {gap}th segment: all there after {took:6} ms, {timeouts} timeouts, {again} segments sent that the peer had");
             }
         }
     }
@@ -195,20 +211,28 @@ fn inflated_round_trip() {
     }
 }
 
-/// The same with regular losses: what CUBIC sends in 60 s, if one segment is lost each 2 s.
+/// What arrives of CUBIC in this time if one segment is lost each 2 s, and the largest cwnd. The peer echoes a timestamp that
+/// is `old` ms too old, or none at all.
+fn sent_with_echo(old: Option<u32>, time: u64) -> (u64, u64) {
+    let mut p = open(settings(true, true, old.is_some()), 1 << 24);
+    let (mut next, mut most, mut there, mut was) = (300 * MS, 0, 0u64, 0u32);
+    run(&mut p, 100 * MS, time, &|v| v.wrapping_sub(old.unwrap_or(0)), &mut |now, _, _| {
+        let lost = now >= next;
+        if lost { next = now + 2000 * MS }
+        lost
+    }, &mut |l| {
+        (most, there) = (most.max(l.c[0]), there + l.there.wrapping_sub(was) as u64);
+        was = l.there;
+    });
+    (there, most)
+}
+
 fn greedy() {
     println!("\n== true round trip 100 ms, a segment is lost each 2 s: MB that arrive in 60 s");
-    for (name, times, old) in [("no timestamps", false, 0u32), ("true echo", true, 0), ("echo 1 s old", true, 1000), ("5 s", true, 5000), ("10 s", true, 10_000), ("20 s", true, 20_000), ("50 s", true, 50_000)] {
-        let mut p = open(settings(true, true, times), 1 << 24);
-        let mut next = 300 * MS;
-        let (mut most, mut there) = (0, 0u64);
-        let mut was = 0u32;
-        run(&mut p, 100 * MS, 60_000 * MS, &|v| v.wrapping_sub(old), &mut |now, _, _| {
-            let lost = now >= next;
-            if lost { next = now + 2000 * MS }
-            lost
-        }, &mut |l| { most = most.max(l.c[0]); there += l.there.wrapping_sub(was) as u64; was = l.there });
-        println!("{name:14}: {:8.1} MB, largest cwnd {} segments", there as f64 / 1e6, most / 1000);
+    for old in [None, Some(0), Some(1000), Some(5000), Some(10_000), Some(20_000), Some(50_000)] {
+        let (there, most) = sent_with_echo(old, 60_000 * MS);
+        let name = old.map_or("no timestamps".into(), |o| format!("echo {o} ms old"));
+        println!("{name:18}: {:8.1} MB, largest cwnd {} segments", there as f64 / 1e6, most / 1000);
     }
 }
 
@@ -244,28 +268,170 @@ fn optimistic() {
     }
 }
 
-/// An application that sends little lets cwnd grow all the same.
+/// The application writes one segment each 20 ms with a round trip of 10 ms.
+fn little(p: &mut Play, at: &mut u32, turns: u64) {
+    for _ in 0..turns {
+        p.end.write(&[1; 1000]);
+        while p.maybe().is_some() {}
+        p.wait(10);
+        *at += 1000;
+        p.put(seg("A", R, L.wrapping_add(*at), 65535, b""));
+        while p.maybe().is_some() {}
+        p.wait(10);
+    }
+}
+
+/// How much goes out at once after so many seconds of that.
+fn burst_after(sack: bool, cubic: bool, seconds: u64) -> (u64, usize) {
+    let mut p = open(settings(sack, cubic, false), LARGE);
+    little(&mut p, &mut 0, seconds * 50);
+    p.end.write(&vec![1; LARGE]);
+    let mut burst = 0;
+    while let Some(s) = p.maybe() { burst += s.text.len() }
+    (p.end.congestion()[0], burst)
+}
+
+/// An application that sends little must not let cwnd grow.
 fn little_text() {
     println!("\n== one segment each 20 ms, round trip 10 ms, for so long, and then all at once: how much goes out in one burst");
-    for (name, sack, cubic) in [("NewReno", false, false), ("SACK, CUBIC", true, true)] {
+    for (name, sack, cubic) in KINDS {
         for seconds in [1u64, 10, 60, 600] {
-            let mut p = open(settings(sack, cubic, false), LARGE);
-            let mut at = 0u32;
-            for _ in 0..seconds * 50 {
-                p.end.write(&[1; 1000]);
-                while p.maybe().is_some() {}
-                p.wait(10);
-                at += 1000;
-                p.put(seg("A", R, L + at, 65535, b""));
-                while p.maybe().is_some() {}
-                p.wait(10);
-            }
-            p.end.write(&vec![1; LARGE]);
-            let mut burst = 0;
-            while let Some(s) = p.maybe() { burst += s.text.len() }
-            println!("{name:12} {seconds:4} s: cwnd {}, burst {burst}", p.end.congestion()[0]);
+            let (window, burst) = burst_after(sack, cubic, seconds);
+            println!("{name:18} {seconds:4} s: cwnd {window}, burst {burst}");
         }
     }
+}
+
+/// CUBIC after a loss: bulk for a while, then little for so many seconds, and then bulk again. Gives cwnd at the end of the
+/// pause and 1 s later.
+fn cubic_after_a_pause(seconds: u64) -> (u64, u64) {
+    let mut p = open(settings(true, true, false), LARGE);
+    let mut at = 0u32;
+    let bulk = |p: &mut Play, at: &mut u32, trips: u64, hole: u64| {
+        for k in 0..trips {
+            let len = p.end.look()[6] as usize;
+            p.end.write(&vec![1; LARGE - len]);
+            let from = *at;
+            let mut sent = 0;
+            while let Some(s) = p.maybe() { sent += s.text.len() as u32 }
+            p.wait(20);
+            if k == hole {
+                p.put(Seg { sack: vec![(L + from + 1000, L + from + sent)], ..seg("A", R, L + from, 65535, b"") });
+                while let Some(s) = p.maybe() { sent = sent.max(s.seq.wrapping_sub(L) - from + s.text.len() as u32) }
+                p.wait(20);
+            }
+            *at += sent;
+            p.put(seg("A", R, L + *at, 65535, b""));
+        }
+    };
+    bulk(&mut p, &mut at, 20, 5);
+    // What was written goes out first. Then there is little.
+    while p.end.look()[6] != 0 {
+        while let Some(s) = p.maybe() { at = at.max(s.seq.wrapping_sub(L) + s.text.len() as u32) }
+        p.wait(20);
+        p.put(seg("A", R, L + at, 65535, b""));
+    }
+    little(&mut p, &mut at, seconds * 50);
+    let before = p.end.congestion()[0];
+    bulk(&mut p, &mut at, 50, NEVER);
+    (before, p.end.congestion()[0])
+}
+
+/// Two connections with the same application, network and peer, but that the second peer echoes any timestamps. RTO can't
+/// differ, since it is always a minute. Then cwnd is the same after each step. It grows with an ACK only if the last flight
+/// left no room for one more segment, and in slow start it does then.
+fn test_windows_of_random_senders() {
+    let mut random = Random(9438);
+    let (mut grew, mut kept, mut limited) = (0, 0, 0);
+    for round in 0..400 {
+        let mut set = settings(round % 2 == 0, round % 3 != 0, true);
+        (set[0], set[9]) = (60_000 * MS, (round / 2 % 2) as u64);
+        let mut both = [open(set, 1 << 20), open(set, 1 << 20)];
+        let trip = [1, 10, 50, 200][random.below(4)];
+        let mut r = Receiver::default();
+        let mut wrote = 0;
+        for _ in 0..150 {
+            let more = [0, 1, 700, 1000, 5000, 100_000, 1 << 20][random.below(7)];
+            let taken = both.each_mut().map(|p| p.end.write(&vec![1; more]));
+            assert_eq!(taken[0], taken[1]);
+            wrote += taken[0] as u32;
+            let mut acks = vec![];
+            while let Some(s) = both[0].maybe() {
+                let other = both[1].get();
+                assert_eq!((s.seq, s.text.len()), (other.seq, other.text.len()));
+                let at = s.seq.wrapping_sub(L);
+                if !s.text.is_empty() && random.below(200) != 0 {
+                    r.takes(at, at + s.text.len() as u32);
+                    acks.push(Seg { times: s.times.map(|(v, _)| (5, v)), ..r.ack(if set[10] != 0 { 3 } else { 0 }) });
+                }
+            }
+            both[1].quiet();
+            assert!(r.next <= wrote);
+            let p = &both[0].end;
+            let (look, before) = (p.look(), p.congestion());
+            let flight = (look[3] as u32).wrapping_sub(look[2] as u32) as u64;
+            let mss = look[9];
+            let has_room = flight + mss <= before[0];
+            limited += has_room as u32;
+            both.iter_mut().for_each(|p| p.wait(trip));
+            for (k, ack) in acks.iter().enumerate() {
+                if acks.len() > 1 && random.below(3) == 0 && k + 1 < acks.len() {
+                    continue;
+                }
+                let was = both[0].end.congestion();
+                let old = both[0].end.look()[2] as u32;
+                both[0].put(ack.clone());
+                let echo = ack.times.map(|(v, e)| (v, e.wrapping_sub([0, 1, 1000, 100_000, 1 << 30][random.below(5)])));
+                both[1].put(Seg { times: echo, ..ack.clone() });
+                let (now, new) = (both[0].end.congestion(), both[0].end.look()[2] as u32);
+                assert_eq!(now, both[1].end.congestion(), "the echo changes cwnd");
+                if was[2] == 2 {
+                    // Without SACK each duplicate ACK stands for a segment that left the network.
+                } else if has_room {
+                    assert!(now[0] <= was[0], "cwnd grows from {} to {} with {flight} in flight", was[0], now[0]);
+                    kept += 1;
+                } else if was[2] == 0 && now[2] == 0 && old != new && was[0] < was[1] {
+                    assert!(now[0] > was[0], "slow start stays at {} with {flight} in flight", was[0]);
+                    grew += 1;
+                }
+            }
+            if acks.is_empty() && flight != 0 {
+                // The last of a flight was lost.
+                both.iter_mut().for_each(|p| p.now = p.end.deadline().max(p.now));
+            }
+        }
+    }
+    println!("cwnd: 400 pairs of random senders, {grew} ACKs that let it grow, {kept} that must not, {limited} flights with room");
+    assert!(grew > 1000 && kept > 1000);
+}
+
+pub fn test() {
+    // The round trip of CUBIC is what our own clock says, whatever the peer echoes.
+    let honest = sent_with_echo(Some(0), 20_000 * MS);
+    for old in [1000, 10_000, 50_000] {
+        assert_eq!(sent_with_echo(Some(old), 20_000 * MS), honest, "echo {old} ms too old");
+    }
+    // Without that it would still grow: 10 segments are the initial window.
+    assert!(honest.1 >= 60_000, "{honest:?}");
+    // After a timeout ssthresh is no more than what cwnd let into the network, by RFC 5681 a half, by RFC 9438 0.7 of it.
+    for (name, sack, cubic) in KINDS {
+        let (before, after, _) = threshold_of(sack, cubic, 2);
+        let (_, threshold) = after.expect("a timeout");
+        assert!((2000..=if cubic { before * 7 / 10 } else { before / 2 }).contains(&threshold), "{name}: {threshold} of {before}");
+    }
+    // The path holds 40 segments.
+    let thresholds = overshoot();
+    assert!(thresholds.len() == 3 && thresholds.iter().all(|t| *t <= 60_000), "{thresholds:?}");
+    for (name, sack, cubic) in KINDS {
+        for seconds in [1, 60] {
+            assert_eq!(burst_after(sack, cubic, seconds), (10_000, 10_000), "{name} after {seconds} s");
+        }
+    }
+    // The time in which CUBIC wasn't used doesn't count, but it grows on afterwards.
+    let (short, long) = (cubic_after_a_pause(0), cubic_after_a_pause(60));
+    println!("CUBIC's cwnd after a pause of 0 and 60 s, and after 1 s more: {short:?} {long:?}");
+    assert!(long.0 == short.0 && long.1 > long.0 && long.1 <= short.1 * 11 / 10);
+    test_windows_of_random_senders();
 }
 
 /// Text from before the window: each segment draws an ACK, and tells the peer of any range that the sender chose.
@@ -514,7 +680,7 @@ fn late_clocks() {
 pub fn show(which: Option<&str>) {
     let all: [(&str, fn()); 13] = [
         ("greedy", greedy),
-        ("overshoot", overshoot),
+        ("overshoot", || drop(overshoot())),
         ("storms", storms),
         ("threshold", threshold_of_a_timeout), ("holes", many_holes), ("trip", inflated_round_trip), ("optimistic", optimistic),
         ("little", little_text), ("repeats", forged_repeats), ("blind", blind_blocks), ("never", never_acknowledged),
