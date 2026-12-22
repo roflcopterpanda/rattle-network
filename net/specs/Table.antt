@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.net.specs.Key use hash
 from Rattle.net.types use key-Key as Key, table-Slot as Slot, table-Table as Table
-from Rattle.net.types.table-Slot use Empty, Gone, Live
+from Rattle.net.types.table-Slot use Empty, Live
 from RattleGenerated.Prelude use ◌↔◌, ◌≢◌, ◌⊎◌
 from native.Bool use ltb
 from native.List use get_or, length
@@ -30,6 +30,10 @@ home size hash = hash * size / 4294967296
 abbrev pub place : (size start step : ℕ) → ℕ
 place size start step = cond (ltb (start + step) size) (start + step) (start + step - size)
 
+-- How many steps it is from one slot to another.
+abbrev pub gap : (size from to : ℕ) → ℕ
+gap size from to = cond (ltb to from) (to + size - from) (to - from)
+
 abbrev pub start : Table → Key → ℕ
 start t key = home (length t.slots) (hash t.seed key)
 
@@ -40,8 +44,17 @@ pub record Reached (slots : List Slot) (start at : ℕ) : Type 0 where
   pub is : at ≡ place (length slots) start steps
   pub way : (i : ℕ) → i < steps → slot slots (place (length slots) start i) ≢ Empty
 
+pub record HasEmpty (slots : List Slot) : Type 0 where
+  pub at : ℕ
+  pub inside : at < length slots
+  pub empty : slot slots at ≡ Empty
+
+-- Every slot has a key or is empty, also after any number of keys have come and gone. And one is empty. So a search goes
+-- over keys of the table alone, each at most once, and ends at an empty slot if it doesn't find its key before
+-- (`Lemmas.Table.search`).
 pub record Sound (t : Table) : Type 0 where
   pub size : length t.slots ≤ 1073741824
+  pub ends : HasEmpty t.slots
   pub reached : (at : ℕ) (key : Key) (value : ℕ) → at < length t.slots → slot t.slots at ≡ Live key value
     → Reached t.slots (start t key) at
   pub unique : (one other : ℕ) (key : Key) (value more : ℕ) → one < length t.slots → other < length t.slots
@@ -57,10 +70,13 @@ abbrev pub Finds : Table → Key → Option ℕ → Type 0
 Finds t key none = (value : ℕ) → ¬ Has t key value
 Finds t key (some value) = Has t key value
 
--- It gives false only if every slot is in use.
+-- Every slot but one is in use.
+pub record IsFull (t : Table) : Type 0 where
+  pub last : ℕ
+  pub others : (at : ℕ) → at < length t.slots → at ≢ last → (k : Key) × (v : ℕ) × (slot t.slots at ≡ Live k v)
+
 pub record Inserts (old new : Table) (key : Key) (value : ℕ) (result : Bool) : Type 0 where
-  pub full : result ≡ false → (new ≡ old)
-      × ((at : ℕ) → at < length old.slots → (k : Key) × (v : ℕ) × (slot old.slots at ≡ Live k v))
+  pub full : result ≡ false → (new ≡ old) × IsFull old
   pub done : result ≡ true → Sound new × (length new.slots ≡ length old.slots)
       × ((k : Key) (v : ℕ) → Has new k v ↔ (Has old k v ⊎ ((k ≡ key) × (v ≡ value))))
 

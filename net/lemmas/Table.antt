@@ -2,12 +2,12 @@
 
 -- Each step of the table's loops, and what is known when they end.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.net.specs.Key use hash
 from Rattle.net.specs.Lemmas.Key use hash-lt
-from Rattle.net.specs.Table use Finds, Has, Inserts, IsNew, Reached, Removes, Sound, home, place, slot, start
+from Rattle.net.specs.Table use Finds, Has, Inserts, HasEmpty, IsFull, IsNew, Reached, Removes, Sound, gap, home, place, slot, start
 from Rattle.net.types use key-Key as Key, key-Seed as Seed, table-Slot as Slot, table-Table as Table
-from Rattle.net.types.table-Slot use Empty, Gone, Live
+from Rattle.net.types.table-Slot use Empty, Live
 from RattleGenerated.Prelude use false, inl, inr, true, ◌↔◌, ◌≢◌, ◌⊎◌
 from std.Bool use true≢false
 from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
@@ -117,7 +117,74 @@ passes t key i at passed lt full other = record
 pub begins : (t : Table) (key : Key) (at : ℕ) → at ≡ start t key → 0 < length t.slots → at ≡ place (length t.slots) (start t key) 0
 begins t key at is positive = is ∙ sym (place-zero (length t.slots) (start t key) (home-lt t key positive))
 
+-- Whoever isn't there is missed at an empty slot, and before that are only other keys of the table. So a search takes at
+-- most one step more than there are keys, whatever came and went before.
+pub record Search (t : Table) (key : Key) : Type 0 where
+  pub steps : ℕ
+  pub inside : steps < length t.slots
+  pub ends : slot t.slots (place (length t.slots) (start t key) steps) ≡ Empty
+  pub keys : (i : ℕ) → i < steps → (k : Key) × (v : ℕ) × (slot t.slots (place (length t.slots) (start t key) i) ≡ Live k v)
+  pub apart : (i j : ℕ) → i < j → j < steps → place (length t.slots) (start t key) i ≢ place (length t.slots) (start t key) j
+
+pub live-or-empty : (s : Slot) → (s ≡ Empty) ⊎ ((k : Key) × (v : ℕ) × (s ≡ Live k v))
+live-or-empty Empty = inl refl
+live-or-empty (Live k v) = inr (k, v, refl)
+
+pub search : (t : Table) (key : Key) → Sound t → Search t key
+search t key sound = first (length t.slots) (home-lt t key (omega sound.ends.inside)) 0 (omega) (λ i lt. absurd (omega lt))
+  where
+    last : (i n : ℕ) → i < n + 1 → (i ≡ n) ⊎ (i < n)
+    last i n low = omega
+    distinct : (i j : ℕ) → i < j → j < length t.slots → start t key < length t.slots
+        → place (length t.slots) (start t key) i ≢ place (length t.slots) (start t key) j
+    distinct i j less low lt = grind
+    first : (fuel : ℕ) → (start t key) < (length t.slots) → (n : ℕ) → n + fuel ≡ (length t.slots)
+        → ((i : ℕ) → i < n → (k : Key) × (v : ℕ) × (slot t.slots (place (length t.slots) (start t key) i) ≡ Live k v)) → Search t key
+    first zero lt n all before =
+      let (i, less, is) = place-every (length t.slots) (start t key) sound.ends.at lt sound.ends.inside in
+      let (k, v, live) = before i (omega (less, all)) in
+      absurd (empty-live (sym sound.ends.empty ∙ ap (slot t.slots) is ∙ live))
+    first (suc fuel) lt n all before = elim (live-or-empty (slot t.slots (place (length t.slots) (start t key) n))) [
+        | inl empty ↦ record
+            { steps = n
+            ; inside = omega all
+            ; ends = empty
+            ; keys = before
+            ; apart = λ i j less low. distinct i j less (omega (low, all)) lt
+            }
+        | inr live ↦ first fuel lt (n + 1) (omega all) λ i low. elim (last i n low) [
+            | inl same ↦ rw same live
+            | inr less ↦ before i less
+          ]
+      ]
+
 -- ---- A new key
+
+pub record HasOther (slots : List Slot) (from : ℕ) : Type 0 where
+  pub at : ℕ
+  pub inside : at < length slots
+  pub other : at ≢ from
+  pub empty : slot slots at ≡ Empty
+
+-- The first `i - 1` slots behind `from` aren't empty.
+pub record NoneYet (slots : List Slot) (from i at : ℕ) : Type 0 where
+  pub at_is : i ≤ length slots → at ≡ place (length slots) from i
+  pub none : (p : ℕ) → p < length slots → p ≢ from → gap (length slots) from p < i → slot slots p ≢ Empty
+
+pub none-more : (slots : List Slot) (from i at : ℕ) → NoneYet slots from i at → from < length slots → 0 < i → i < length slots
+    → slot slots at ≢ Empty → NoneYet slots from (i + 1) (place (length slots) at 1)
+none-more slots from i at yet lt positive less full = record
+  { at_is = λ le. rw (yet.at_is (omega less)) (place-next (length slots) from i lt less)
+  ; none = λ p low ne near. elim (split p near) [
+      | inl before ↦ yet.none p low ne before
+      | inr same ↦ rw (here p low same ∙ sym (yet.at_is (omega less))) full
+    ]
+  }
+  where
+    split : (p : ℕ) → gap (length slots) from p < i + 1 → (gap (length slots) from p < i) ⊎ (gap (length slots) from p ≡ i)
+    split p near = omega near
+    here : (p : ℕ) → p < length slots → gap (length slots) from p ≡ i → p ≡ place (length slots) from i
+    here p low same = grind only (low, same, lt, less)
 
 pub record Crowded (t : Table) (key : Key) (i at : ℕ) : Type 0 where
   pub at_is : 0 < length t.slots → at ≡ place (length t.slots) (start t key) i
@@ -165,7 +232,7 @@ moved t new key at size still r = record
 
 mod _ (t : Table) (key : Key) (value i at : ℕ) (sound : Sound t) (new : (v : ℕ) → ¬ Has t key v)
     (crowded : Crowded t key i at) (less : i < length t.slots) (inside : at < length t.slots)
-    (free : (k : Key) (v : ℕ) → slot t.slots at ≢ Live k v) where
+    (free : (k : Key) (v : ℕ) → slot t.slots at ≢ Live k v) (more : HasOther t.slots at) where
   abbrev after : List Slot
   after = set t.slots at (Live key value)
 
@@ -214,6 +281,7 @@ mod _ (t : Table) (key : Key) (value i at : ℕ) (sound : Sound t) (new : (v : �
   sound_after : Sound (with_slots t after)
   sound_after = record
     { size = omega (size, sound.size)
+    ; ends = record { at = more.at; inside = omega (size, more.inside); empty = there more.at more.other ∙ more.empty }
     ; reached = λ p k v lt live. elim (was p k v lt live) [
         | inl (same, is, _) ↦ rw same (rw is (moved t after key at size still place_is))
         | inr (low, old) ↦ moved t after k p size still (sound.reached p k v low old)
@@ -245,41 +313,51 @@ mod _ (t : Table) (key : Key) (value i at : ℕ) (sound : Sound t) (new : (v : �
       back k v (inl has) = now_has k v has
       back k v (inr (is, same)) = rw is (rw same record { at = at; inside = omega (size, inside); live = here })
 
-pub is-full : (t : Table) (key : Key) (value i at : ℕ) → Crowded t key i at → i ≡ length t.slots
-    → Inserts t t key value false
-is-full t key value i at crowded all = record
-  { full = λ _. (refl, all-live t key i at crowded all)
+pub is-full : (t : Table) (key : Key) (value at : ℕ)
+    → ((p : ℕ) → p < length t.slots → p ≢ at → slot t.slots p ≢ Empty) → Inserts t t key value false
+is-full t key value at clear = record
+  { full = λ _. (refl, record { last = at; others = λ p lt ne. elim (live-or-empty (slot t.slots p)) [
+      | inl empty ↦ absurd (clear p lt ne empty)
+      | inr live ↦ live
+    ] })
   ; done = λ yes. absurd (true≢false (sym yes))
   }
 
+pub never-all : (t : Table) (key : Key) (i at : ℕ) → Sound t → Crowded t key i at → i ≢ length t.slots
+never-all t key i at sound crowded all =
+  let (k, v, live) = all-live t key i at crowded all sound.ends.at sound.ends.inside in
+  empty-live (sym sound.ends.empty ∙ live)
+
 -- ---- A key less
 
--- No slot but `from` has changed, for as far as keys are concerned.
-pub record Clears (old new : Table) (from : ℕ) : Type 0 where
+pub record HasBut (slots : List Slot) (but : ℕ) (key : Key) (value : ℕ) : Type 0 where
+  pub at : ℕ
+  pub inside : at < length slots
+  pub other : at ≢ but
+  pub live : slot slots at ≡ Live key value
+
+-- The key at `from` is gone, and all others are somewhere.
+pub record Closes (old new : Table) (from : ℕ) : Type 0 where
   pub sound : Sound new
   pub size : length new.slots ≡ length old.slots
-  pub gone : (k : Key) (v : ℕ) → slot new.slots from ≢ Live k v
-  pub same : (p : ℕ) (k : Key) (v : ℕ) → p ≢ from → slot new.slots p ≡ Live k v ↔ slot old.slots p ≡ Live k v
+  pub has : (k : Key) (v : ℕ) → Has new k v ↔ HasBut old.slots from k v
 
-pub removes : (old new : Table) (key : Key) (value from : ℕ) → Sound old → Clears old new from
+pub removes : (old new : Table) (key : Key) (value from : ℕ) → Sound old → Closes old new from
     → from < length old.slots → slot old.slots from ≡ Live key value → Removes old new key
-removes old new key value from sound clears lt live = record
-  { sound = clears.sound
-  ; size = clears.size
+removes old new key value from sound closes lt live = record
+  { sound = closes.sound
+  ; size = closes.size
   ; has = λ k v. (forth k v, back k v)
   }
   where
     forth : (k : Key) (v : ℕ) → Has new k v → Has old k v × (k ≢ key)
     forth k v has =
-      let ne : has.at ≢ from = λ same. clears.gone k v (ap (slot new.slots) (sym same) ∙ has.live) in
-      let was : slot old.slots has.at ≡ Live k v = (clears.same has.at k v ne).0 has.live in
-      let low : has.at < length old.slots = omega (has.inside, clears.size) in
-      (record { at = has.at; inside = low; live = was },
-        λ is. ne (sound.unique has.at from key v value low lt (was ∙ ap (λ k. Live k v) is) live))
+      let was = (closes.has k v).0 has in
+      (record { at = was.at; inside = was.inside; live = was.live },
+        λ is. was.other (sound.unique was.at from key v value was.inside lt (was.live ∙ ap (λ k. Live k v) is) live))
     back : (k : Key) (v : ℕ) → Has old k v × (k ≢ key) → Has new k v
-    back k v (has, other) =
-      let ne : has.at ≢ from = λ same. other (grind_qf only (has.live, same, live)) in
-      record { at = has.at; inside = omega (has.inside, clears.size); live = (clears.same has.at k v ne).1 has.live }
+    back k v (has, other) = (closes.has k v).1 record
+      { at = has.at; inside = has.inside; live = has.live; other = λ same. other (grind_qf only (has.live, same, live)) }
 
 pub removes-none : (t : Table) (key : Key) → Sound t → ((v : ℕ) → ¬ Has t key v) → Removes t t key
 removes-none t key sound none_has = record
@@ -288,111 +366,263 @@ removes-none t key sound none_has = record
   ; has = λ k v. (λ has. (has, λ is. none_has v (rw (sym is) has)), λ has. has.0)
   }
 
--- A slot without a key takes the place of the one at `at`. It may be empty if nobody looks for a key over it.
-mod _ (t : Table) (at : ℕ) (s : Slot) (sound : Sound t) (inside : at < length t.slots) (quiet : (k : Key) (v : ℕ) → s ≢ Live k v)
-    (over : (p : ℕ) (k : Key) (v : ℕ) → slot t.slots p ≡ Live k v → (r : Reached t.slots (start t k) p) (j : ℕ) → j < r.steps
-      → place (length t.slots) (start t k) j ≡ at → s ≢ Empty) where
-  abbrev less : List Slot
-  less = set t.slots at s
+-- `i` slots behind `from` have been looked at. The hole still has its old key, or that of the next hole. All others are
+-- where a search finds them, and no way to one between the hole and `at` goes over the hole.
+pub record Closing (t : Table) (from : ℕ) (slots : List Slot) (hole at i : ℕ) : Type 0 where
+  pub size : length slots ≡ length t.slots
+  pub steps : ℕ
+  pub hole_is : (steps ≤ i) × (hole ≡ place (length t.slots) from steps)
+  pub at_is : at ≡ place (length t.slots) from (i + 1)
+  pub ends : (e : ℕ) × (e < length t.slots) × (slot slots e ≡ Empty) × (i < gap (length t.slots) from e)
+  pub full : slot slots hole ≢ Empty
+  pub reached : (p : ℕ) (k : Key) (v : ℕ) → p < length t.slots → slot slots p ≡ Live k v → Reached slots (start t k) p
+  pub clean : (p : ℕ) (k : Key) (v : ℕ) → p < length t.slots → slot slots p ≡ Live k v → p ≢ hole
+    → gap (length t.slots) hole p < gap (length t.slots) hole at
+    → gap (length t.slots) (start t k) p < gap (length t.slots) hole p
+  pub unique : (one other : ℕ) (k : Key) (v w : ℕ) → one < length t.slots → other < length t.slots → one ≢ hole → other ≢ hole
+    → slot slots one ≡ Live k v → slot slots other ≡ Live k w → one ≡ other
+  pub has : (k : Key) (v : ℕ) → HasBut slots hole k v ↔ HasBut t.slots from k v
 
-  less-size : length less ≡ length t.slots
-  less-size = length-set t.slots at s
-
-  less-at : slot less at ≡ s
-  less-at = set-here t.slots at s inside
-
-  less-there : (p : ℕ) → p ≢ at → slot less p ≡ slot t.slots p
-  less-there p ne = set-other t.slots at p s ne
-
-  less-was : (p : ℕ) (k : Key) (v : ℕ) → slot less p ≡ Live k v → slot t.slots p ≡ Live k v
-  less-was p k v live = elim (same_or_not p at) [
-      | inl same ↦ absurd (quiet k v (sym less-at ∙ ap (slot less) (sym same) ∙ live))
-      | inr ne ↦ sym (less-there p ne) ∙ live
-    ]
-
-  less-reached : (p : ℕ) (k : Key) (v : ℕ) → slot t.slots p ≡ Live k v → Reached t.slots (start t k) p
-      → Reached less (start (with_slots t less) k) p
-  less-reached p k v live r = record
-    { steps = r.steps
-    ; inside = omega (r.inside, less-size)
-    ; is = r.is ∙ sym (same r.steps)
-    ; way = λ j lt empty. elim (same_or_not (place (length t.slots) (start t k) j) at) [
-        | inl is ↦ over p k v live r j lt is (sym less-at ∙ ap (slot less) (sym is ∙ sym (same j)) ∙ empty)
-        | inr ne ↦ r.way j lt (sym (less-there (place (length t.slots) (start t k) j) ne) ∙ ap (slot less) (sym (same j)) ∙ empty)
-      ]
-    }
-    where
-      same : (j : ℕ) → place (length less) (start (with_slots t less) k) j ≡ place (length t.slots) (start t k) j
-      same j = ap (λ n. place n (home n (hash t.seed k)) j) less-size
-
-  pub quiets : Clears t (with_slots t less) at
-  quiets = record
-    { sound = record
-        { size = omega (less-size, sound.size)
-        ; reached = λ p k v lt live.
-            let was = less-was p k v live in
-            less-reached p k v was (sound.reached p k v (omega (lt, less-size)) was)
-        ; unique = λ one other k v w lt lt' live live'.
-            sound.unique one other k v w (omega (lt, less-size)) (omega (lt', less-size)) (less-was one k v live) (less-was other k w live')
-        }
-    ; size = less-size
-    ; gone = λ k v live. quiet k v (sym less-at ∙ live)
-    ; same = λ p k v ne. (λ live. less-was p k v live, λ live. less-there p ne ∙ live)
-    }
-
--- The slot behind `at` is empty, so nobody looks for a key over `at`.
-pub record Clearing (old new : Table) (from at : ℕ) : Type 0 where
-  pub clears : Clears old new from
-  pub inside : at < length old.slots
-  pub next : slot new.slots (place (length new.slots) at 1) ≡ Empty
-
--- Any slot can be `Gone`.
-pub marks : (t : Table) (from : ℕ) → Sound t → from < length t.slots → Clears t (with_slots t (set t.slots from Gone)) from
-marks t from sound lt = quiets t from Gone sound lt (λ k v is. grind_qf only is) (λ p k v live r j less is same. grind_qf only same)
-
-pub empties : (old new : Table) (from at : ℕ) → Clearing old new from at → slot new.slots at ≡ Gone
-    → Clears old (with_slots new (set new.slots at Empty)) from
-empties old new from at clearing gone = record
-  { sound = clears.sound
-  ; size = clears.size ∙ clearing.clears.size
-  ; gone = λ k v live. elim (same_or_not from at) [
-      | inl same ↦ clears.gone k v (ap (slot (set new.slots at Empty)) (sym same) ∙ live)
-      | inr ne ↦ clearing.clears.gone k v ((clears.same from k v ne).0 live)
-    ]
-  ; same = λ p k v ne. (λ live. (clearing.clears.same p k v ne).0 (before p k v live),
-      λ live. after p k v ((clearing.clears.same p k v ne).1 live))
+pub closing : (t : Table) (from : ℕ) → Sound t → from < length t.slots → slot t.slots from ≢ Empty
+    → Closing t from t.slots from (place (length t.slots) from 1) 0
+closing t from sound lt full = record
+  { size = refl
+  ; steps = 0
+  ; hole_is = (omega, sym (place-zero (length t.slots) from lt))
+  ; at_is = refl
+  ; ends = (sound.ends.at, sound.ends.inside, sound.ends.empty, apart sound.ends.at sound.ends.inside
+      (λ same. full (ap (slot t.slots) same ∙ sound.ends.empty)))
+  ; full = full
+  ; reached = sound.reached
+  ; clean = λ p k v low live ne near. absurd (close p low ne near)
+  ; unique = λ one other k v w lt lt' _ _ live live'. sound.unique one other k v w lt lt' live live'
+  ; has = λ k v. (λ has. has, λ has. has)
   }
   where
-    lt : at < length new.slots
-    lt = omega (clearing.inside, clearing.clears.size)
-    clears : Clears new (with_slots new (set new.slots at Empty)) at
-    clears = quiets new at Empty clearing.clears.sound lt (λ k v. empty-live) λ p k v live r j less is _.
-        let first : start new k < length new.slots = home-lt new k (omega lt) in
-        let next : place (length new.slots) (start new k) (j + 1) ≡ place (length new.slots) at 1 =
-            sym (place-next (length new.slots) (start new k) j first (omega (less, r.inside)))
-            ∙ ap (λ n. place (length new.slots) n 1) is in
-        elim (last j r.steps less) [
-          | inl same ↦ empty-live (sym clearing.next ∙ ap (slot new.slots) (sym next
-              ∙ ap (place (length new.slots) (start new k)) same ∙ sym r.is) ∙ live)
-          | inr more ↦ r.way (j + 1) more (ap (slot new.slots) next ∙ clearing.next)
-        ]
-    before : (p : ℕ) (k : Key) (v : ℕ) → slot (set new.slots at Empty) p ≡ Live k v → slot new.slots p ≡ Live k v
-    before p k v live = elim (same_or_not p at) [
-        | inl same ↦ absurd (clears.gone k v (ap (slot (set new.slots at Empty)) (sym same) ∙ live))
-        | inr ne ↦ (clears.same p k v ne).0 live
-      ]
-    after : (p : ℕ) (k : Key) (v : ℕ) → slot new.slots p ≡ Live k v → slot (set new.slots at Empty) p ≡ Live k v
-    after p k v live = (clears.same p k v λ same. grind_qf only (live, same, gone)).1 live
+    apart : (e : ℕ) → e < length t.slots → from ≢ e → 0 < gap (length t.slots) from e
+    apart e low ne = grind
+    close : (p : ℕ) → p < length t.slots → p ≢ from
+        → gap (length t.slots) from p < gap (length t.slots) from (place (length t.slots) from 1) → ⊥
+    close p low ne near = grind
 
-pub clears-more : (old new : Table) (from at before : ℕ) → Clearing old new from at → slot new.slots at ≡ Gone
-    → ((at ≡ 0) × (before ≡ length new.slots - 1)) ⊎ ((at ≢ 0) × (before ≡ at - 1))
-    → Clearing old (with_slots new (set new.slots at Empty)) from before
-clears-more old new from at before clearing gone is =
-  let lt : at < length new.slots = omega (clearing.inside, clearing.clears.size) in
-  let (inside, behind) = place-before (length new.slots) at lt before is in
-  record
-    { clears = empties old new from at clearing gone
-    ; inside = omega (inside, clearing.clears.size)
-    ; next = ap (λ n. slot (set new.slots at Empty) (place n before 1)) (length-set new.slots at Empty)
-        ∙ ap (slot (set new.slots at Empty)) behind ∙ set-here new.slots at Empty lt
+-- What the numbers mean, while there are slots left.
+places : (size from steps i hole at e : ℕ) → from < size → e < size → steps ≤ i → hole ≡ place size from steps
+    → at ≡ place size from (i + 1) → i < gap size from e
+    → (at < size) × (hole < size) × (at ≢ hole) × (gap size hole at ≡ i + 1 - steps) × (i + 1 < size + 0 ⊎ (i + 1 ≡ size))
+places size from steps i hole at e lt low le is is' far = grind
+
+mod _ (t : Table) (from : ℕ) (slots : List Slot) (hole at i : ℕ) (sound : Sound t) (lt : from < length t.slots)
+    (closing : Closing t from slots hole at i) where
+  abbrev count : ℕ
+  count = length t.slots
+
+  abbrev e : ℕ
+  e = closing.ends.0
+
+  pub where_is : (at < length t.slots) × (hole < length t.slots) × (at ≢ hole) × (i < length t.slots)
+  where_is =
+    let is = places count from closing.steps i hole at e lt closing.ends.1 closing.hole_is.0 closing.hole_is.1 closing.at_is closing.ends.3 in
+    (is.0, is.1, is.2, below count from e i lt closing.ends.1 closing.ends.3)
+    where
+      below : (size from e i : ℕ) → from < size → e < size → i < gap size from e → i < size
+      below size from e i lt low far = grind
+
+  begin : (k : Key) → start t k < count
+  begin k = home-lt t k (omega lt)
+
+  -- At the next slot, whose key `k` isn't empty.
+  mod _ (k : Key) (v : ℕ) (live : slot slots at ≡ Live k v) where
+    further : i + 1 < gap count from e
+    further = more count from e i at lt closing.ends.1 closing.ends.3 closing.at_is
+        (λ same. empty-live (sym closing.ends.2 ∙ ap (slot slots) (sym same) ∙ live))
+      where
+        more : (size from e i at : ℕ) → from < size → e < size → i < gap size from e → at ≡ place size from (i + 1) → at ≢ e
+            → i + 1 < gap size from e
+        more size from e i at lt low far is ne = grind
+
+    next_is : place count at 1 ≡ place count from (i + 1 + 1)
+    next_is = rw closing.at_is (place-next count from (i + 1) lt (room count from e i lt closing.ends.1 further))
+      where
+        room : (size from e i : ℕ) → from < size → e < size → i + 1 < gap size from e → i + 1 < size
+        room size from e i lt low far = grind
+
+    pub stays : gap (length t.slots) (start t k) at < gap (length t.slots) hole at
+        → Closing t from slots hole (place (length t.slots) at 1) (i + 1)
+    stays near = record
+      { size = closing.size
+      ; steps = closing.steps
+      ; hole_is = (omega closing.hole_is.0, closing.hole_is.1)
+      ; at_is = next_is
+      ; ends = (e, closing.ends.1, closing.ends.2, further)
+      ; full = closing.full
+      ; reached = closing.reached
+      ; clean = λ p k' v' low live' ne close. elim (split count hole at p where_is.0 where_is.1 where_is.2 low close) [
+          | inl before ↦ closing.clean p k' v' low live' ne before
+          | inr same ↦
+              let key : k' ≡ k = grind_qf only (live', same, live) in
+              rw same (rw key near)
+        ]
+      ; unique = closing.unique
+      ; has = closing.has
+      }
+      where
+        split : (size hole at p : ℕ) → at < size → hole < size → at ≢ hole → p < size
+            → gap size hole p < gap size hole (place size at 1) → (gap size hole p < gap size hole at) ⊎ (p ≡ at)
+        split size hole at p lt lt' ne low close = grind
+
+    moved_slots : List Slot
+    moved_slots = set slots hole (Live k v)
+
+    pub moves : gap (length t.slots) hole at ≤ gap (length t.slots) (start t k) at
+        → Closing t from (set slots hole (Live k v)) at (place (length t.slots) at 1) (i + 1)
+    moves far = record
+      { size = length-set slots hole (Live k v) ∙ closing.size
+      ; steps = i + 1
+      ; hole_is = (omega, closing.at_is)
+      ; at_is = next_is
+      ; ends = (e, closing.ends.1,
+          other e (λ same. closing.full (ap (slot slots) (sym same) ∙ closing.ends.2)) ∙ closing.ends.2, further)
+      ; full = λ empty. empty-live (sym empty ∙ other at where_is.2 ∙ live)
+      ; reached = λ p k' v' low live'. elim (same_or_not p hole) [
+          | inl same ↦
+              let key : k' ≡ k = grind_qf only (live', same, here) in
+              rw same (rw key (keep k hole (shorter (closing.reached at k v where_is.0 live))))
+          | inr ne ↦ keep k' p (closing.reached p k' v' low (sym (other p ne) ∙ live'))
+        ]
+      ; clean = λ p k' v' low live' ne close. absurd (none count at p where_is.0 low ne close)
+      ; unique = λ one other' k' v' w low low' ne ne' live' live''.
+          same one other' k' v' w low low' ne ne' live' live'' (same_or_not one hole) (same_or_not other' hole)
+      ; has = λ k' v'. (λ h. (closing.has k' v').0 (forth k' v' h (same_or_not h.at hole)),
+          λ h. let was = (closing.has k' v').1 h in back k' v' was (same_or_not was.at at))
+      }
+      where
+        in_size : hole < length slots
+        in_size = omega (where_is.1, closing.size)
+        here : slot (set slots hole (Live k v)) hole ≡ Live k v
+        here = set-here slots hole (Live k v) in_size
+        other : (p : ℕ) → p ≢ hole → slot (set slots hole (Live k v)) p ≡ slot slots p
+        other p ne = set-other slots hole p (Live k v) ne
+        same_size : length (set slots hole (Live k v)) ≡ length slots
+        same_size = length-set slots hole (Live k v)
+        none : (size at p : ℕ) → at < size → p < size → p ≢ at → gap size at p < gap size at (place size at 1) → ⊥
+        none size at p lt low ne close = grind
+        keep : (k' : Key) (p : ℕ) → Reached slots (start t k') p → Reached (set slots hole (Live k v)) (start t k') p
+        keep k' p r = record
+          { steps = r.steps
+          ; inside = omega (r.inside, same_size)
+          ; is = r.is ∙ ap (λ n. place n (start t k') r.steps) (sym same_size)
+          ; way = λ j less empty.
+              let there : place (length (set slots hole (Live k v))) (start t k') j ≡ place (length slots) (start t k') j =
+                ap (λ n. place n (start t k') j) same_size in
+              let empty' = ap (slot (set slots hole (Live k v))) (sym there) ∙ empty in
+              elim (same_or_not (place (length slots) (start t k') j) hole) [
+                | inl is ↦ empty-live (sym empty' ∙ ap (slot (set slots hole (Live k v))) is ∙ here)
+                | inr ne ↦ r.way j less (sym (other (place (length slots) (start t k') j) ne) ∙ empty')
+              ]
+          }
+        cut : (size start hole at steps : ℕ) → start < size → hole < size → at < size → steps < size → at ≡ place size start steps
+            → gap size hole at ≤ gap size start at → (gap size start hole ≤ steps) × (hole ≡ place size start (gap size start hole))
+        cut size start hole at steps lt lt' lt'' less is far = grind
+        shorter : Reached slots (start t k) at → Reached slots (start t k) hole
+        shorter r =
+          let is : at ≡ place count (start t k) r.steps = r.is ∙ ap (λ n. place n (start t k) r.steps) closing.size in
+          let (le, there) = cut count (start t k) hole at r.steps (begin k) where_is.1 where_is.0 (omega (r.inside, closing.size)) is far in
+          record
+            { steps = gap count (start t k) hole
+            ; inside = omega (le, r.inside)
+            ; is = there ∙ ap (λ n. place n (start t k) (gap count (start t k) hole)) (sym closing.size)
+            ; way = λ j less. r.way j (omega (less, le))
+            }
+        same : (one other' : ℕ) (k' : Key) (v' w : ℕ) → one < count → other' < count → one ≢ at → other' ≢ at
+            → slot (set slots hole (Live k v)) one ≡ Live k' v' → slot (set slots hole (Live k v)) other' ≡ Live k' w
+            → (one ≡ hole) ⊎ (one ≢ hole) → (other' ≡ hole) ⊎ (other' ≢ hole) → one ≡ other'
+        same one other' k' v' w low low' ne ne' live' live'' (inl is) (inl is') = is ∙ sym is'
+        same one other' k' v' w low low' ne ne' live' live'' (inl is) (inr far') =
+          let key : k' ≡ k = grind_qf only (live', is, here) in
+          absurd (ne' (closing.unique other' at k' w v low' where_is.0 far' where_is.2 (sym (other other' far') ∙ live'')
+            (live ∙ ap (λ k. Live k v) (sym key))))
+        same one other' k' v' w low low' ne ne' live' live'' (inr far') (inl is') =
+          let key : k' ≡ k = grind_qf only (live'', is', here) in
+          absurd (ne (closing.unique one at k' v' v low where_is.0 far' where_is.2 (sym (other one far') ∙ live')
+            (live ∙ ap (λ k. Live k v) (sym key))))
+        same one other' k' v' w low low' ne ne' live' live'' (inr far') (inr far'') =
+          closing.unique one other' k' v' w low low' far' far'' (sym (other one far') ∙ live') (sym (other other' far'') ∙ live'')
+        forth : (k' : Key) (v' : ℕ) (h : HasBut (set slots hole (Live k v)) at k' v') → (h.at ≡ hole) ⊎ (h.at ≢ hole) → HasBut slots hole k' v'
+        forth k' v' h (inl is) = record
+          { at = at; inside = omega (where_is.0, closing.size); other = where_is.2; live = live ∙ grind_qf only (h.live, is, here) }
+        forth k' v' h (inr ne) = record
+          { at = h.at; inside = omega (h.inside, same_size); other = ne; live = sym (other h.at ne) ∙ h.live }
+        back : (k' : Key) (v' : ℕ) (h : HasBut slots hole k' v') → (h.at ≡ at) ⊎ (h.at ≢ at) → HasBut (set slots hole (Live k v)) at k' v'
+        back k' v' h (inl is) = record
+          { at = hole; inside = omega (in_size, same_size); other = λ x. where_is.2 (sym x); live = here ∙ grind_qf only (h.live, is, live) }
+        back k' v' h (inr ne) = record
+          { at = h.at; inside = omega (h.inside, same_size); other = ne; live = other h.at h.other ∙ h.live }
+
+  -- At an empty slot.
+  pub closed : slot slots at ≡ Empty → Closes t (with_slots t (set slots hole Empty)) from
+  closed empty = record
+    { sound = record
+        { size = omega (same_size, closing.size, sound.size)
+        ; ends = record { at = hole; inside = omega (where_is.1, same_size, closing.size); empty = here }
+        ; reached = λ p k v low live.
+            let ne = not_hole p k v live in
+            let was = sym (other p ne) ∙ live in
+            let low' : p < count = omega (low, same_size, closing.size) in
+            keep p k v low' ne was (closing.reached p k v low' was)
+        ; unique = λ one two k v w low low' live live'.
+            let ne = not_hole one k v live in
+            let ne' = not_hole two k w live' in
+            closing.unique one two k v w (omega (low, same_size, closing.size)) (omega (low', same_size, closing.size)) ne ne'
+              (sym (other one ne) ∙ live) (sym (other two ne') ∙ live')
+        }
+    ; size = same_size ∙ closing.size
+    ; has = λ k v.
+        ( (λ h. (closing.has k v).0 record
+            { at = h.at; inside = omega (h.inside, same_size); other = not_hole h.at k v h.live
+            ; live = sym (other h.at (not_hole h.at k v h.live)) ∙ h.live })
+        , (λ h. let was = (closing.has k v).1 h in record
+            { at = was.at; inside = omega (was.inside, same_size); live = other was.at was.other ∙ was.live }) )
     }
+    where
+      same_size : length (set slots hole Empty) ≡ length slots
+      same_size = length-set slots hole Empty
+      here : slot (set slots hole Empty) hole ≡ Empty
+      here = set-here slots hole Empty (omega (where_is.1, closing.size))
+      other : (p : ℕ) → p ≢ hole → slot (set slots hole Empty) p ≡ slot slots p
+      other p ne = set-other slots hole p Empty ne
+      not_hole : (p : ℕ) (k : Key) (v : ℕ) → slot (set slots hole Empty) p ≡ Live k v → p ≢ hole
+      not_hole p k v live same = empty-live (sym here ∙ ap (slot (set slots hole Empty)) (sym same) ∙ live)
+      -- Whose way goes over the hole is behind `at`, or it was clean.
+      over : (size start hole at p steps j : ℕ) → start < size → hole < size → at < size → p < size → steps < size → j < steps
+          → p ≡ place size start steps → place size start j ≡ hole → p ≢ at
+          → (gap size hole p < gap size hole at → gap size start p < gap size hole p)
+          → (at_step : ℕ) × (at_step < steps) × (place size start at_step ≡ at)
+      over size start hole at p steps j lt lt' lt'' low less less' is is' ne clean =
+        (j + gap size hole at, inside, there)
+        where
+          far : gap size hole at < gap size hole p
+          far = grind
+          inside : j + gap size hole at < steps
+          inside = grind
+          there : place size start (j + gap size hole at) ≡ at
+          there = grind
+      keep : (p : ℕ) (k : Key) (v : ℕ) → p < count → p ≢ hole → slot slots p ≡ Live k v → Reached slots (start t k) p
+          → Reached (set slots hole Empty) (start (with_slots t (set slots hole Empty)) k) p
+      keep p k v low ne live r = record
+        { steps = r.steps
+        ; inside = omega (r.inside, same_size)
+        ; is = r.is ∙ sym (there r.steps)
+        ; way = λ j less none. elim (same_or_not (place (length slots) (start t k) j) hole) [
+            | inl is ↦
+                let p_is : p ≡ place count (start t k) r.steps = r.is ∙ ap (λ n. place n (start t k) r.steps) closing.size in
+                let hole_is : place count (start t k) j ≡ hole = ap (λ n. place n (start t k) j) (sym closing.size) ∙ is in
+                let (n, before, at_is) = over count (start t k) hole at p r.steps j (begin k) where_is.1 where_is.0 low
+                      (omega (r.inside, closing.size)) less p_is hole_is
+                      (λ same. empty-live (sym empty ∙ ap (slot slots) (sym same) ∙ live)) (closing.clean p k v low live ne) in
+                r.way n before (ap (λ m. slot slots (place m (start t k) n)) closing.size ∙ ap (slot slots) at_is ∙ empty)
+            | inr nope ↦ r.way j less (sym (other (place (length slots) (start t k) j) nope) ∙ ap (slot (set slots hole Empty)) (sym (there j)) ∙ none)
+          ]
+        }
+        where
+          there : (j : ℕ) → place (length (set slots hole Empty)) (start (with_slots t (set slots hole Empty)) k) j ≡ place (length slots) (start t k) j
+          there j = ap (λ n. place n (home n (hash t.seed k)) j) same_size ∙ ap (λ n. place (length slots) (home n (hash t.seed k)) j) closing.size

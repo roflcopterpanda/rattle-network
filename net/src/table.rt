@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! A hash table from keys to sockets, in room that the caller gives. Each key is behind its hash's place, with no
-//! empty slot between.
+//! empty slot between. If a key is taken out, those behind it move up, so nothing of it stays that later searches would
+//! have to pass.
 
 use crate::key::{Key, Seed};
 
@@ -11,8 +12,6 @@ ghost { use Rattle.net.specs.Table as spec };
 #[derive(Clone, Copy)]
 pub enum Slot {
     Empty,
-    /// A key was here, and others may be behind it.
-    Gone,
     Live(Key, u32),
 }
 
@@ -39,10 +38,19 @@ fn home(size: usize, hash: u32) -> usize
     ((hash as u64 * size as u64) / 4294967296) as usize
 }
 
+/// How many steps it is from one slot to another.
+#[inline(always)]
+fn gap(size: usize, from: usize, to: usize) -> usize
+    requires { (from < size) × (to < size) × (size ≤ 1073741824) }
+    ensures { result ≡ spec.gap size from to }
+{
+    if to < from { to + size - from } else { to - from }
+}
+
 impl Table {
     /// All `slots` have to be empty. There should be twice as many as there will be keys, or more.
     pub fn new(seed: Seed, slots: Vec<Slot>) -> Table
-        requires size { length slots ≤ 1073741824 }
+        requires size { (0 < length slots) × (length slots ≤ 1073741824) }
         requires empty { (i : ℕ) → i < length slots → spec.slot slots i ≡ types.table-Slot.Empty }
         ensures value { (result.seed ≡ seed) × (result.slots ≡ slots) }
         ensures { spec.IsNew result }
@@ -60,7 +68,6 @@ impl Table {
         for i in 0..size {
             match &self.slots[at] {
                 Slot::Empty => return None,
-                Slot::Gone => {}
                 Slot::Live(other, value) => {
                     if other.is(key) {
                         return Some(*value);
@@ -72,7 +79,24 @@ impl Table {
         None
     }
 
-    /// Adds a key that isn't there. It gives false if there is no room.
+    /// Whether a slot other than this one is empty.
+    fn has_more(&self, from: usize) -> bool
+        requires { (from < length self.now.slots) × (length self.now.slots ≤ 1073741824) }
+        ensures yes { result ≡ true → parts.HasOther self.now.slots from }
+        ensures no { result ≡ false → (p : ℕ) → p < length self.now.slots → p ≢ from → spec.slot self.now.slots p ≢ types.table-Slot.Empty }
+    {
+        let size = self.slots.len();
+        let mut at = after(size, from);
+        for i in 1..size {
+            if matches!(&self.slots[at], Slot::Empty) {
+                return true;
+            }
+            at = after(size, at);
+        }
+        false
+    }
+
+    /// Adds a key that isn't there. It gives false if there is no room: one slot stays empty, where searches end.
     pub fn insert(&mut self, key: &Key, value: u32) -> bool
         requires sound { spec.Sound self.old }
         requires new { (v : ℕ) → ¬ spec.Has self.old key.now v }
@@ -81,12 +105,12 @@ impl Table {
         let size = self.slots.len();
         let mut at = home(size, key.hash(&self.seed));
         for i in 0..size {
-            match &self.slots[at] {
-                Slot::Live(_, _) => {}
-                _ => {
-                    self.slots[at] = Slot::Live(*key, value);
-                    return true;
+            if matches!(&self.slots[at], Slot::Empty) {
+                if !self.has_more(at) {
+                    return false;
                 }
+                self.slots[at] = Slot::Live(*key, value);
+                return true;
             }
             at = after(size, at);
         }
@@ -101,37 +125,39 @@ impl Table {
         let size = self.slots.len();
         let mut at = home(size, key.hash(&self.seed));
         for i in 0..size {
-            let is_found = match &self.slots[at] {
+            match &self.slots[at] {
                 Slot::Empty => return,
-                Slot::Gone => false,
-                Slot::Live(other, _) => other.is(key),
-            };
-            if is_found {
-                self.clear(at);
-                return;
+                Slot::Live(other, _) => {
+                    if other.is(key) {
+                        self.close(at);
+                        return;
+                    }
+                }
             }
             at = after(size, at);
         }
     }
 
-    /// Clears a slot. If nothing is behind it, neither does anything look for its way over the slots before it.
-    fn clear(&mut self, from: usize)
+    /// Takes out the key in a slot. Each key behind it, up to the next empty slot, moves to the hole if the way to it
+    /// goes over that, and leaves a hole itself.
+    fn close(&mut self, from: usize)
         requires sound { spec.Sound self.old }
-        requires inside { from < length self.old.slots }
-        ensures { parts.Clears self.old self.new from }
+        requires live { (from < length self.old.slots) × (spec.slot self.old.slots from ≢ types.table-Slot.Empty) }
+        ensures { parts.Closes self.old self.new from }
     {
         let size = self.slots.len();
-        self.slots[from] = Slot::Gone;
-        if !matches!(&self.slots[after(size, from)], Slot::Empty) {
-            return;
-        }
-        let mut at = from;
+        let mut hole = from;
+        let mut at = after(size, from);
         for i in 0..size {
-            if !matches!(&self.slots[at], Slot::Gone) {
-                return;
+            let Slot::Live(key, value) = self.slots[at] else {
+                break;
+            };
+            if gap(size, home(size, key.hash(&self.seed)), at) >= gap(size, hole, at) {
+                self.slots[hole] = Slot::Live(key, value);
+                hole = at;
             }
-            self.slots[at] = Slot::Empty;
-            at = if at == 0 { size - 1 } else { at - 1 };
+            at = after(size, at);
         }
+        self.slots[hole] = Slot::Empty;
     }
 }
