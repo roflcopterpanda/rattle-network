@@ -1,0 +1,348 @@
+-- SPDX-License-Identifier: MIT
+
+-- TCP's connections and listeners. Each segment is for the connection that has its addresses and ports, or else for a
+-- listener, and otherwise it may be refused. A connection then does what TCP's contracts say, and all others stay as
+-- they are. So TCP's theorems hold for each connection by itself.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌
+from Rattle.net.specs.Connection use Goes, Hears, IsNamed, Packs, PacksEmpty, Quiets, family, packet_len, swapped
+from Rattle.net.specs.Connection use Sound as Connection-is-sound
+from Rattle.net.specs.Key use destination, exact_key
+from Rattle.net.specs.Owners use Binding, Keeps, Owns, unbound
+from Rattle.net.specs.Ready use Waits
+from Rattle.net.specs.Ready use Sound as Ready-is-sound
+from Rattle.net.specs.Table use Has
+from Rattle.net.specs.Table use Sound as Table-is-sound
+from Rattle.net.types use
+    connection-Connection as Connection, datagrams-BindError as BindError, key-Key as Key, ready-Ready as Ready,
+    streams-ConnectError as ConnectError, streams-Event as Event, streams-Listener as Listener, streams-Refusal as Refusal,
+    streams-Streams as Streams, table-Table as Table
+from Rattle.net.types.datagrams-BindError use Full as Is_full, InUse, IsBound, NoPort
+from Rattle.net.types.streams-ConnectError use InUse as In_use, NoPort as No_port, NoRoom
+from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Unowned
+from Rattle.tcp.specs.Endpoint use Accepts, Connects, Ends, IsConfig, IsReset, Reads, Writes, refusal_of
+from Rattle.tcp.specs.Receive use Delivers
+from Rattle.tcp.specs.State use Closes, closed, max, refusal
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment
+from Rattle.tcp.types.state-State use Closed
+from Rattle.wire.specs.Tcp use decode
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses, tcp-Header as Header
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌, ◌↔◌
+from native.List use drop, get_elem?, get_or, length, set, take
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub conn : Streams → ℕ → Option Connection
+conn s i = get_elem? s.connections i
+
+abbrev pub config_of : Streams → Connection → Config
+config_of s c = family s.config4 s.config6 c.addresses
+
+abbrev pub key_of : Connection → Key
+key_of c = exact_key (swapped c.addresses) c.remote_port c.port
+
+abbrev pub no_listener : Listener
+no_listener = record { local = none; port = 0 }
+
+abbrev pub binding_of : Listener → Binding
+binding_of l = record { local = l.local; port = l.port }
+
+abbrev pub listener_at : List Listener → ℕ → Binding
+listener_at listeners i = binding_of (get_or listeners i no_listener)
+
+abbrev pub listeners_of : Streams → ℕ → Binding
+listeners_of s i = listener_at s.listeners i
+
+-- ---- What is well formed
+
+-- Every segment fits a packet, whose IP header has `head` bytes.
+pub record FitsIn (mtu head : ℕ) (c : Config) : Type 0 where
+  pub config : IsConfig c
+  pub fits : head + max (20 + c.mss) 40 ≤ mtu
+
+-- The table finds a connection by its addresses and ports.
+pub record Knows (t : Table) (connections : List Connection) : Type 0 where
+  pub sound : Table-is-sound t
+  pub has : (key : Key) (i : ℕ) → Has t key i
+    ↔ ((c : Connection) × (get_elem? connections i ≡ some c) × (c.is_known ≡ true) × (key ≡ key_of c))
+
+-- None of the endpoint's timers is due before `wake`.
+abbrev pub Sleeps : (wake : ℕ) → Endpoint → Type 0
+Sleeps wake e = e.connection.state ≢ Closed → (wake ≤ e.timer.at) × (wake ≤ e.timer.give_up_at) × (wake ≤ e.timer.ack_at)
+
+-- A connection has its turn, or needs none before `wake`.
+abbrev pub Rests : Ready → (wake i : ℕ) → Connection → Type 0
+Rests r wake i c = ((k : ℕ) × Waits r i k) ⊎ Sleeps wake c.end
+
+abbrev pub LastIsRight : Streams → Type 0
+LastIsRight s = (i : ℕ) → s.last_owner ≡ some i → Has s.known s.last i
+
+pub record Sound (s : Streams) : Type 0 where
+  pub mtu : s.mtu ≤ 65535
+  pub configs : FitsIn s.mtu 20 s.config4 × FitsIn s.mtu 40 s.config6
+  -- So TCP's own invariant holds for each connection in use.
+  pub each : (i : ℕ) (c : Connection) → conn s i ≡ some c → Connection-is-sound (config_of s c) c
+  pub named : (i : ℕ) (c : Connection) → conn s i ≡ some c → IsNamed c
+  pub knows : Knows s.known s.connections
+  pub few : length s.listeners ≤ 1073741824
+  pub listening : Keeps s.listening (length s.listeners) (listeners_of s)
+  pub ready : Ready-is-sound (length s.connections) s.ready
+  -- No connection is forgotten: it has its turn, or none of its timers is due before `wake`.
+  pub rests : (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests s.ready s.wake i c
+  pub refusal : (r : Refusal) → s.refusal ≡ some r → IsReset r.segment
+  pub last : LastIsRight s
+
+-- What only `new` and `listen` change.
+pub record SameSetup (old new : Streams) : Type 0 where
+  pub mtu : new.mtu ≡ old.mtu
+  pub configs : (new.config4 ≡ old.config4) × (new.config6 ≡ old.config6)
+  pub listeners : new.listeners ≡ old.listeners
+  pub count : length new.connections ≡ length old.connections
+
+-- All connections but one are as they were.
+pub record Others (i : ℕ) (old new : Streams) : Type 0 where
+  pub setup : SameSetup old new
+  pub same : (j : ℕ) → j ≢ i → conn new j ≡ conn old j
+
+-- Connection `i` was `c` and is `c'`.
+pub record Changed (old new : Streams) (i : ℕ) (c c' : Connection) : Type 0 where
+  pub here : conn old i ≡ some c
+  pub connections : new.connections ≡ set old.connections i c'
+  pub mtu : new.mtu ≡ old.mtu
+  pub configs : (new.config4 ≡ old.config4) × (new.config6 ≡ old.config6)
+  pub listeners : new.listeners ≡ old.listeners
+
+-- ---- Coming in
+
+pub record IsFor (c : Connection) (a : Addresses) (remote_port port : ℕ) : Type 0 where
+  pub known : c.is_known ≡ true
+  pub addresses : c.addresses ≡ swapped a
+  pub ports : (c.remote_port ≡ remote_port) × (c.port ≡ port)
+
+abbrev pub Nobody : Streams → Addresses → (remote_port port : ℕ) → Type 0
+Nobody s a remote_port port = (i : ℕ) (c : Connection) → conn s i ≡ some c → ¬ IsFor c a remote_port port
+
+abbrev pub Locates : Streams → Addresses → (remote_port port : ℕ) → Option ℕ → Type 0
+Locates s a remote_port port none = Nobody s a remote_port port
+Locates s a remote_port port (some i) = (c : Connection) × (conn s i ≡ some c) × IsFor c a remote_port port
+
+abbrev pub ListensTo : Streams → Addresses → (port : ℕ) → Option ℕ → Type 0
+ListensTo s a port owner = Owns (length s.listeners) (listeners_of s) (destination a) port owner
+
+-- A free place now has a new connection.
+pub record Begun (s s' : Streams) (i : ℕ) (addresses : Addresses) (port remote_port : ℕ) (Starts : (incoming : ℕ) → Endpoint → Type 0) : Type 0 where
+  pub was : Connection
+  pub now : Connection
+  pub free : (conn s i ≡ some was) × (was.is_used ≡ false)
+  pub here : (conn s' i ≡ some now) × (now.is_used ≡ true) × (now.is_known ≡ true)
+  pub owner : (now.addresses ≡ addresses) × (now.port ≡ port) × (now.remote_port ≡ remote_port)
+  pub starts : Starts (length was.incoming) now.end
+  pub others : Others i s s'
+
+-- A RST may be waiting for the peer. RFC 9293, 3.10.7.1 says when, and there is none for a RST.
+pub record IsRefusalOf (a : Addresses) (h : Header) (r : Refusal) : Type 0 where
+  pub addresses : r.addresses ≡ swapped a
+  pub ports : (r.port ≡ h.destination_port) × (r.remote_port ≡ h.source_port)
+
+abbrev pub refused : Addresses → Header → Option Segment → Option Refusal → Option Refusal
+refused a h none old = old
+refused a h (some s) old =
+    some record { addresses = swapped a; port = h.destination_port; remote_port = h.source_port; segment = s }
+
+abbrev pub reply_to : Header → (len : ℕ) → Option Segment
+reply_to h len = refusal_of (refusal h.ack h.rst h.syn h.fin h.sequence h.acknowledgment len)
+
+pub record Refuses (s s' : Streams) (a : Addresses) (h : Header) (len : ℕ) : Type 0 where
+  pub setup : SameSetup s s'
+  pub connections : s'.connections ≡ s.connections
+  pub refusal : (ListensTo s a h.destination_port none × (s'.refusal ≡ refused a h (reply_to h len) s.refusal))
+    ⊎ ((l : ℕ) × ListensTo s a h.destination_port (some l) × (r : Option Segment) × (s'.refusal ≡ refused a h r s.refusal))
+
+abbrev pub iss_of : (random : ℕ) → ℕ
+iss_of random = random % 4294967296
+
+abbrev pub Arrived : (s s' : Streams) → (now random : ℕ) → Addresses → (bytes : List ℕ) → Event → Type 0
+Arrived s s' now random a bytes Broken = (decode a bytes ≡ none) × (s' ≡ s)
+Arrived s s' now random a bytes (Was_changed i) =
+    (h : Header) × (decode a bytes ≡ some h) × (c : Connection) × (c' : Connection) × (conn s i ≡ some c) × (conn s' i ≡ some c')
+    × IsFor c a h.source_port h.destination_port × Hears (config_of s c) now h (drop h.header_len bytes) c c' × Others i s s'
+Arrived s s' now random a bytes (Began i) =
+    (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
+    × (l : ℕ) × ListensTo s a h.destination_port (some l)
+    × Begun s s' i (swapped a) h.destination_port h.source_port
+        (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) h (Ok e))
+Arrived s s' now random a bytes Unowned =
+    (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
+    × Refuses s s' a h (length bytes - h.header_len)
+Arrived s s' now random a bytes Full =
+    (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
+    × SameSetup s s' × (s'.connections ≡ s.connections)
+
+-- ---- Going out
+
+abbrev pub StaysOrQuiets : (now : ℕ) (s s' : Streams) (j : ℕ) → Type 0
+StaysOrQuiets now s s' j = (c : Connection) → conn s j ≡ some c
+    → (c' : Connection) × (conn s' j ≡ some c') × ((c' ≡ c) ⊎ Quiets (config_of s c) now c c')
+
+abbrev pub HasNothing : (now : ℕ) (s s' : Streams) (j : ℕ) → Type 0
+HasNothing now s s' j = (c : Connection) × (conn s j ≡ some c)
+    × ((c.is_used ≡ false) ⊎ ((c' : Connection) × (conn s' j ≡ some c') × Quiets (config_of s c) now c c'))
+
+pub record Sends (now : ℕ) (s s' : Streams) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub i : ℕ
+  pub segment : Segment
+  pub was : Connection
+  pub after : Connection
+  pub here : (conn s i ≡ some was) × (conn s' i ≡ some after)
+  pub goes : Goes (config_of s was) now was after (some segment)
+  pub packet : Packs after segment (take len out)
+  pub others : (j : ℕ) → j ≢ i → StaysOrQuiets now s s' j
+  -- Whoever had to wait has had its turn, or is closer to it. So each is asked after fewer packets than there are
+  -- connections.
+  pub closer : (j k : ℕ) → Waits s.ready j k → j ≢ i
+    → HasNothing now s s' j ⊎ ((k' : ℕ) × (k' < k) × Waits s'.ready j k')
+
+pub record SendsRefusal (s s' : Streams) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub refusal : Refusal
+  pub was : s.refusal ≡ some refusal
+  pub packet : PacksEmpty refusal.addresses refusal.port refusal.remote_port refusal.segment (take len out)
+  pub rest : s' ≡ record s { refusal = none }
+
+abbrev pub Transmits : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
+Transmits now s s' out none =
+    SameSetup s s' × ((j : ℕ) → StaysOrQuiets now s s' j) × (s'.ready.count ≡ 0) × (s.refusal ≡ none) × (s'.refusal ≡ none)
+    -- Nobody was forgotten.
+    × ((j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true → HasNothing now s s' j ⊎ Sleeps (now + 1) c.end)
+Transmits now s s' out (some len) =
+    (len ≤ s.mtu) × SameSetup s s' × (SendsRefusal s s' out len ⊎ ((s.refusal ≡ none) × Sends now s s' out len))
+
+-- Nothing has to be sent before then, if nothing else happens.
+abbrev pub IsDeadline : Streams → ℕ → Type 0
+IsDeadline s at = (at ≡ 0) ⊎ ((s.refusal ≡ none)
+    × ((i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Sleeps at c.end))
+
+-- ---- Parts of the calls
+
+abbrev pub config_for : Streams → Addresses → Config
+config_for s a = family s.config4 s.config6 a
+
+-- Only the memory of the last segment differs.
+pub record SameButLast (s s' : Streams) : Type 0 where
+  pub setup : SameSetup s s'
+  pub connections : s'.connections ≡ s.connections
+  pub known : s'.known ≡ s.known
+  pub listening : s'.listening ≡ s.listening
+  pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
+  pub refusal : s'.refusal ≡ s.refusal
+
+-- Only the listeners and their table differ.
+pub record SameButLists (s s' : Streams) : Type 0 where
+  pub mtu : s'.mtu ≡ s.mtu
+  pub configs : (s'.config4 ≡ s.config4) × (s'.config6 ≡ s.config6)
+  pub connections : s'.connections ≡ s.connections
+  pub known : s'.known ≡ s.known
+  pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
+  pub refusal : s'.refusal ≡ s.refusal
+  pub last : (s'.last ≡ s.last) × (s'.last_owner ≡ s.last_owner)
+
+abbrev pub refusing : Streams → Option Refusal → Streams
+refusing s r = record s { refusal = r }
+
+-- What becomes of a segment that is for no connection.
+abbrev pub Unknown : (s s' : Streams) → (random : ℕ) → Addresses → Header → (len : ℕ) → Event → Type 0
+Unknown s s' random a h len Broken = ⊥
+Unknown s s' random a h len (Was_changed i) = ⊥
+Unknown s s' random a h len (Began i) = (l : ℕ) × ListensTo s a h.destination_port (some l)
+    × Begun s s' i (swapped a) h.destination_port h.source_port
+        (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) h (Ok e))
+Unknown s s' random a h len Unowned = Refuses s s' a h len
+Unknown s s' random a h len Full = SameSetup s s' × (s'.connections ≡ s.connections)
+
+-- Everybody keeps the place in line, and some may be behind them.
+pub record Wakes (now : ℕ) (s s' : Streams) : Type 0 where
+  pub same : s' ≡ record s { ready = s'.ready; wake = s'.wake }
+  pub stay : (j k : ℕ) → Waits s.ready j k → Waits s'.ready j k
+  pub wake : now < s'.wake
+
+-- The first in line, `i`, was asked.
+pub record Asked (now : ℕ) (s s' : Streams) (i : ℕ) (c c' : Connection) : Type 0 where
+  pub first : Waits s.ready i 0
+  pub here : (conn s i ≡ some c) × (conn s' i ≡ some c')
+  pub others : Others i s s'
+  pub closer : (j k : ℕ) → Waits s.ready j (k + 1) → Waits s'.ready j k
+  pub refusal : s'.refusal ≡ s.refusal
+
+abbrev pub Asks : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
+Asks now s s' out none = (i : ℕ) × (c : Connection) × (c' : Connection) × Asked now s s' i c c'
+    × (((c.is_used ≡ false) × (c' ≡ c)) ⊎ Quiets (config_of s c) now c c')
+    × ((j k : ℕ) → Waits s'.ready j k → Waits s.ready j (k + 1))
+    × (s'.ready.count + 1 ≡ s.ready.count)
+Asks now s s' out (some len) = (i : ℕ) × (c : Connection) × (c' : Connection) × Asked now s s' i c c'
+    × (segment : Segment) × Goes (config_of s c) now c c' (some segment) × Packs c' segment (take len out) × (len ≤ s.mtu)
+
+abbrev pub Serves : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
+Serves now s s' out none = SameSetup s s' × ((j : ℕ) → StaysOrQuiets now s s' j) × (s'.ready.count ≡ 0) × (s'.refusal ≡ s.refusal)
+    × ((j k : ℕ) → Waits s.ready j k → HasNothing now s s' j)
+Serves now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s' × Sends now s s' out len
+
+-- ---- For the application
+
+-- One connection's endpoint does something, and all else stays.
+pub record Does (s s' : Streams) (i : ℕ) (Step : (c c' : Connection) → Type 0) : Type 0 where
+  pub was : Connection
+  pub now : Connection
+  pub here : (conn s i ≡ some was) × (conn s' i ≡ some now)
+  pub step : Step was now
+  pub others : Others i s s'
+
+abbrev pub InUse_at : Streams → ℕ → Type 0
+InUse_at s i = (c : Connection) × (conn s i ≡ some c) × (c.is_used ≡ true)
+
+abbrev pub WritesTo : (text : List ℕ) (count : ℕ) (c c' : Connection) → Type 0
+WritesTo text count c c' = Writes c.end c'.end c.outgoing c'.outgoing text count
+    × (c' ≡ record c { end = c'.end; outgoing = c'.outgoing })
+
+abbrev pub ReadsFrom : (old new : List ℕ) (count : ℕ) (c c' : Connection) → Type 0
+ReadsFrom old new count c c' = Reads (length c.incoming) c.end c'.end count
+    × Delivers c.end.receive c'.end.receive c.incoming old new count
+    × (c' ≡ record c { end = c'.end })
+
+abbrev pub CloseIt : (c c' : Connection) → Type 0
+CloseIt c c' = Ends c.end c'.end Closes × (c' ≡ record c { end = c'.end })
+
+abbrev pub AbortIt : (c c' : Connection) → Type 0
+AbortIt c c' = Ends c.end c'.end (λ old new. new ≡ closed old) × (c' ≡ record c { end = c'.end })
+
+abbrev pub Releases : (s s' : Streams) (i : ℕ) → Bool → Type 0
+Releases s s' i false = s' ≡ s
+Releases s s' i true = Does s s' i (λ c c'. (c.is_known ≡ false) × (c' ≡ record c { is_used = false }))
+
+abbrev pub Connected : (s s' : Streams) (addresses : Addresses) (port remote_port iss : ℕ) → Result ℕ ConnectError → Type 0
+Connected s s' a port remote_port iss (Ok i) =
+    Begun s s' i a port remote_port (λ incoming e. Connects (family s.config4 s.config6 a) incoming iss e)
+Connected s s' a port remote_port iss (Err No_port) = (s' ≡ s) × ((port ≡ 0) ⊎ (remote_port ≡ 0))
+Connected s s' a port remote_port iss (Err In_use) = (s' ≡ s) × ¬ Nobody s (swapped a) remote_port port
+Connected s s' a port remote_port iss (Err NoRoom) = s' ≡ s
+
+pub record Binds (s s' : Streams) (l : ℕ) (b : Binding) : Type 0 where
+  pub now : listeners_of s' l ≡ b
+  pub was : (listeners_of s l).port ≡ 0
+  pub others : (j : ℕ) → j ≢ l → listeners_of s' j ≡ listeners_of s j
+  pub connections : s'.connections ≡ s.connections
+
+abbrev pub CantBind : Streams → (l : ℕ) → Binding → BindError → Type 0
+CantBind s l b NoPort = b.port ≡ 0
+CantBind s l b IsBound = (listeners_of s l).port ≢ 0
+CantBind s l b InUse = (j : ℕ) × (j < length s.listeners) × (listeners_of s j ≡ b)
+CantBind s l b Is_full = ⊤
+
+abbrev pub Bound : (s s' : Streams) (l : ℕ) → Binding → Result ⊤ BindError → Type 0
+Bound s s' l b (Ok _) = Binds s s' l b
+Bound s s' l b (Err e) = (s' ≡ s) × CantBind s l b e
+
+pub record Unbinds (s s' : Streams) (l : ℕ) : Type 0 where
+  pub now : (listeners_of s' l).port ≡ 0
+  pub others : (j : ℕ) → j ≢ l → listeners_of s' j ≡ listeners_of s j
+  pub connections : s'.connections ≡ s.connections
