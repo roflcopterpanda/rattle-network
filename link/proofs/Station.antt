@@ -6,8 +6,9 @@ mod Station ⦃this_target : ThisTarget⦄ where
 from Rattle.link.crate.needs use
     station-byte-returns-goal, 
     station-impl-Station-send-returns-clause-done-goal, station-impl-Station-send-returns-else-resolve-clause-done-goal,
-    station-impl-Station-send-returns-in-Nowhere-clause-done-goal, station-impl-Station-transmit-loop-out-init-goal,
-    station-impl-Station-transmit-loop-out-preserved-goal, station-impl-Station-question-returns-then-is_v6-goal, station-put-returns-goal, station-put_header-returns-goal
+    station-impl-Station-send-returns-in-Nowhere-clause-done-goal, station-impl-Station-transmit-loop-count-init-goal,
+    station-impl-Station-transmit-loop-count-preserved-goal, station-impl-Station-question-returns-then-is_v6-goal, station-put-returns-goal, station-put_header-returns-goal
+from Prim.Native.Nat use suc, ◌<◌
 from Rattle.link.specs.Host use Transmits as Host-transmits
 from Rattle.link.specs.Neighbors use Knows
 from Rattle.link.specs.Station use Carries, IsTo, Quiet, Steps, ether_type, way
@@ -24,15 +25,18 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 pub station-byte-returns {𝓁} : station-byte-returns-goal {𝓁}
 station-byte-returns known = sym (item-is known.args.bytes.now known.args.i 0 known.element-bytes.value known.element-bytes.is)
 
-pub station-impl-Station-transmit-loop-out-init {𝓁} : station-impl-Station-transmit-loop-out-init-goal {𝓁}
-station-impl-Station-transmit-loop-out-init known = (known.requires.sound, refl, Quiet.stay known.args.self.old)
+pub station-impl-Station-transmit-loop-count-init {𝓁} : station-impl-Station-transmit-loop-count-init-goal {𝓁}
+station-impl-Station-transmit-loop-count-init known = (known.requires.sound, refl, omega, Quiet.stay known.args.self.old)
 
-pub station-impl-Station-transmit-loop-out-preserved {𝓁} : station-impl-Station-transmit-loop-out-preserved-goal {𝓁}
-station-impl-Station-transmit-loop-out-preserved known =
+pub station-impl-Station-transmit-loop-count-preserved {𝓁} : station-impl-Station-transmit-loop-count-preserved-goal {𝓁}
+station-impl-Station-transmit-loop-count-preserved known =
   ( known.step.ensures.sound
-  , known.step.ensures.mtu ∙ known.loop-out.invariant.1
-  , Quiet.more known.args.self.old known.loop-out.self known.borrow-step-2.new known.borrow-step.new known.loop-out.invariant.2
-      (subst (Steps known.args.now known.loop-out.self known.borrow-step-2.new known.borrow-step.new) known.in-Again.is known.step.ensures.done))
+  , known.step.ensures.mtu ∙ known.loop-count.invariant.1
+  , (let early : known.loop-count.count < 16 = grind_qf only (known.loop-count-test.is) in omega (early))
+  , subst (λ c. Quiet known.args.now c known.args.self.old known.borrow-step-2.new)
+      (let e : suc known.loop-count.count ≡ known.count.result = grind_qf only (known.count.is) in e)
+      (Quiet.more known.loop-count.count known.args.self.old known.loop-count.self known.borrow-step-2.new known.borrow-step.new known.loop-count.invariant.3
+      (subst (Steps known.args.now known.loop-count.self known.borrow-step-2.new known.borrow-step.new) known.in-Again.is known.step.ensures.done)))
 
 pub station-put-returns {𝓁} : station-put-returns-goal {𝓁}
 station-put-returns known =

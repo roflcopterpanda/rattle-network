@@ -3,9 +3,9 @@
 -- What the loops over the neighbors and the waiting packets have seen.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.link.specs.Neighbors use IsVictim, Knows, rank
+from Rattle.link.specs.Neighbors use IsIdle, IsVictim, Knows, rank
 from Rattle.link.specs.Neighbors use Sound as Neighbors-are-sound
-from Rattle.link.specs.Waiting use MayGo, Others
+from Rattle.link.specs.Waiting use IsEmpty, IsPlace, MayGo, Others
 from Rattle.link.types use
     neighbors-Hop as Hop, neighbors-Neighbor as Neighbor, neighbors-Neighbors as Neighbors, waiting-Slot as Slot, waiting-Waiting as Waiting
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
@@ -22,6 +22,9 @@ Unknown n now hop seen = (j : ℕ) (x : Neighbor) → j < seen → get_elem? n.a
 abbrev pub Absent : Neighbors → Hop → (seen : ℕ) → Type 0
 Absent n hop seen = (j : ℕ) (x : Neighbor) → j < seen → get_elem? n.all j ≡ some x → x.is_used ≡ true → ¬ (x.hop ≡ hop)
 
+abbrev pub AllBusy : Neighbors → (now seen : ℕ) → Type 0
+AllBusy n now seen = (j : ℕ) (x : Neighbor) → j < seen → get_elem? n.all j ≡ some x → ¬ IsIdle now x
+
 pub record Asking (n : Neighbors) (now seen : ℕ) (found : Option ℕ) (wake : ℕ) : Type 0 where
   pub nobody : found ≡ none → (j : ℕ) (x : Neighbor) → j < seen → get_elem? n.all j ≡ some x → x.is_used ≡ true → 0 < x.tries → now < x.ask_at
   pub somebody : (k : ℕ) → found ≡ some k
@@ -35,6 +38,18 @@ abbrev pub Least : Neighbors → (now seen : ℕ) → Option ℕ → (least : �
 Least n now seen none least = seen ≡ 0
 Least n now seen (some i) least = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x) × (least ≡ rank now x)
     × ((j : ℕ) (y : Neighbor) → j < seen → get_elem? n.all j ≡ some y → least ≤ rank now y)
+
+-- The oldest packets of those that were seen, of all and of one hop's.
+pub record Placed (w : Waiting) (now : ℕ) (hop : Hop) (seen : ℕ) (oldest : Option ℕ) (least : ℕ) (own : Option ℕ) (own_least : ℕ)
+    : Type 0 where
+  pub full : (j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → ¬ IsEmpty now y
+  pub nobody : oldest ≡ none → seen ≡ 0
+  pub oldest_is : (k : ℕ) → oldest ≡ some k → (k < length w.slots) × (s : Slot) × (get_elem? w.slots k ≡ some s) × (s.until ≡ least)
+  pub all : (j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → least ≤ y.until
+  pub none_own : own ≡ none → (j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → ¬ (y.hop ≡ hop)
+  pub own_is : (k : ℕ) → own ≡ some k
+      → (k < length w.slots) × (s : Slot) × (get_elem? w.slots k ≡ some s) × (s.until ≡ own_least) × (s.hop ≡ hop)
+  pub all_own : (j : ℕ) (y : Slot) → j < seen → get_elem? w.slots j ≡ some y → y.hop ≡ hop → own_least ≤ y.until
 
 -- A slot whose packet may go now.
 pub record IsReady (w : Waiting) (now : ℕ) (n : Neighbors) (room k : ℕ) (mac : List ℕ) : Type 0 where
@@ -77,3 +92,27 @@ pub least-victim : (n : Neighbors) (now seen : ℕ) (best : Option ℕ) (least :
 least-victim n now seen none least h past = omega (h, past)
 least-victim n now seen (some i) least (inside, x, at, is, each) past =
     (inside, x, at, λ j y there. subst (λ r. r ≤ rank now y) is (each j y (let lt = at_bound n.all j there in omega (lt, past)) there))
+
+-- ---- The slot for a packet, once all were seen
+
+pub place-own : (w : Waiting) (now : ℕ) (hop : Hop) (seen : ℕ) (oldest : Option ℕ) (least : ℕ) (own : Option ℕ) (own_least : ℕ)
+    → Placed w now hop seen oldest least own own_least → length w.slots ≤ seen → ¬ (own ≡ none) → IsPlace w now hop own
+place-own w now hop seen oldest least none own_least placed past one = absurd (one refl)
+place-own w now hop seen oldest least (some k) own_least placed past one =
+    let (inside, s, at, until, is_own) = placed.own_is k refl in
+    let early : (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → j < seen =
+      λ j y there. (let lt = at_bound w.slots j there in omega (lt, past)) in
+    (inside, s, at, inr (λ j y there. placed.full j y (early j y there) there, inl (record {
+      own = is_own;
+      least = λ j y there same. subst (λ u. u ≤ y.until) (sym until) (placed.all_own j y (early j y there) there same) })))
+
+pub place-oldest : (w : Waiting) (now : ℕ) (hop : Hop) (seen : ℕ) (oldest : Option ℕ) (least : ℕ) (own : Option ℕ) (own_least : ℕ)
+    → Placed w now hop seen oldest least own own_least → length w.slots ≤ seen → own ≡ none → IsPlace w now hop oldest
+place-oldest w now hop seen none least own own_least placed past is_no = (let e = placed.nobody refl in omega (e, past))
+place-oldest w now hop seen (some k) least own own_least placed past is_no =
+    let (inside, s, at, until) = placed.oldest_is k refl in
+    let early : (j : ℕ) (y : Slot) → get_elem? w.slots j ≡ some y → j < seen =
+      λ j y there. (let lt = at_bound w.slots j there in omega (lt, past)) in
+    (inside, s, at, inr (λ j y there. placed.full j y (early j y there) there, inr (record {
+      none_own = λ j y there. placed.none_own is_no j y (early j y there) there;
+      least = λ j y there. subst (λ u. u ≤ y.until) (sym until) (placed.all j y (early j y there) there) })))

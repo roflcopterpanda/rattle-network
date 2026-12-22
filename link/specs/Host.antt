@@ -127,6 +127,7 @@ Hears h h' bytes (Ip _) = ⊥
 Hears h h' bytes Ignored = (h' ≡ h)
     × ((o : Opened) (m : Header) → HasMessage h bytes o m → IsUseless h (drop 8 (payload bytes o)) o.addresses m)
 Hears h h' bytes (Echo is_room) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_echo) × (h'.ip ≡ h.ip)
+    × (h'.is_control_next ≡ h.is_control_next)
     × Pushes h.control h'.control (swapped o.addresses) (answer o.addresses m) (drop 8 (payload bytes o)) is_room
 Hears h h' bytes (Pong p) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_pong) × (h' ≡ h)
     × (p ≡ record { addresses = o.addresses; ident = m.first; sequence = m.second; start = o.start + 8; end = o.end })
@@ -153,13 +154,14 @@ NoneIsDue h now bytes = (o : Opened) → opened bytes ≡ some o
       ⊎ ((h.control.errors ≡ 0) × (h.control.since ≤ now) × (now < h.control.since + 1000000))
 
 abbrev pub Refuses : (h h' : Host) → (now : ℕ) → (bytes : List ℕ) → Type 0
-Refuses h h' now bytes = (h'.ip ≡ h.ip)
-    × (((waiting h'.control.queue ≡ waiting h.control.queue) × NoneIsDue h now bytes)
+Refuses h h' now bytes = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next)
+    × (((h' ≡ h) × NoneIsDue h now bytes)
       ⊎ ((o : Opened) × (between : Control) × (is_room : Bool) × Complains h h' now bytes o between is_room))
 
 -- `between` is the host after the interface has seen the packet.
 abbrev pub Receives : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Heard → Type 0
 Receives h h' now random bytes (Ip what) = (between : Host) × (between.control ≡ h.control)
+    × (between.is_control_next ≡ h.is_control_next)
     × Interface-receives h.ip between.ip now random bytes what
     × (((h' ≡ between) × ¬ (what ≡ Udp Unowned)) ⊎ ((what ≡ Udp Unowned) × Refuses between h' now bytes))
 Receives h h' now random bytes heard = Interface-receives h.ip h.ip now random bytes Other × Hears h h' bytes heard
@@ -170,7 +172,7 @@ Receives h h' now random bytes heard = Interface-receives h.ip h.ip now random b
 pub record ControlSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
   pub sends : Control-transmits h.control h'.control out (some len)
   pub turn : ((h.is_control_next ≡ true) × (h'.ip ≡ h.ip) × (h'.is_control_next ≡ false))
-      ⊎ ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
+      ⊎ ((h'.is_control_next ≡ h.is_control_next) × (out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
 
 pub record IpSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
   pub sends : Interface-transmits now h.ip h'.ip out (some len)
@@ -181,16 +183,16 @@ pub record IpSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type
 -- Nothing is sent only if nobody has anything.
 abbrev pub Transmits : (now : ℕ) (h h' : Host) (out : List ℕ) → Option ℕ → Type 0
 Transmits now h h' out none = ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
-    × (h'.control ≡ h.control) × (waiting h.control.queue ≡ [])
+    × (h'.control ≡ h.control) × (h'.is_control_next ≡ h.is_control_next) × (waiting h.control.queue ≡ [])
 Transmits now h h' out (some len) = ControlSends now h h' out len ⊎ IpSends now h h' out len
 
--- If nothing else happens, there is nothing to send before then.
+-- If nothing else happens, there is nothing to send before then. It is at once if a message waits.
 abbrev pub IsNextTime : Host → ℕ → Type 0
-IsNextTime h at = (at ≡ 0) ⊎ ((waiting h.control.queue ≡ []) × Interface-next-time h.ip at)
+IsNextTime h at = ((at ≡ 0) × ¬ (waiting h.control.queue ≡ [])) ⊎ ((waiting h.control.queue ≡ []) × Interface-next-time h.ip at)
 
 -- ---- For the application
 
 abbrev pub Pings : (h h' : Host) → Option Addresses → (ident sequence : ℕ) → (text : List ℕ) → Bool → Type 0
 Pings h h' none ident sequence text result = (h' ≡ h) × (result ≡ false)
-Pings h h' (some a) ident sequence text result = (h'.ip ≡ h.ip)
+Pings h h' (some a) ident sequence text result = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next)
     × Pushes h.control h'.control a (request a ident sequence) text result

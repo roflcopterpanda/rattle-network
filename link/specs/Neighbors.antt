@@ -72,23 +72,34 @@ IsVictim n now (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.a
     × ((j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → rank now x ≤ rank now y)
 
 -- A slot of nobody whose address is right, or whom we ask for.
+abbrev pub IsIdle : (now : ℕ) → Neighbor → Type 0
+IsIdle now x = (x.is_used ≡ false) ⊎ ((x.tries ≡ 0) × (x.until ≤ now) × (x.asked_until ≤ now))
+
 abbrev pub IsFree : Neighbors → (now : ℕ) → Option ℕ → Type 0
-IsFree n now none = ⊤
-IsFree n now (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x)
-    × ((x.is_used ≡ false) ⊎ ((x.tries ≡ 0) × (x.until ≤ now) × (x.asked_until ≤ now)))
+IsFree n now none = (i : ℕ) (x : Neighbor) → get_elem? n.all i ≡ some x → ¬ IsIdle now x
+IsFree n now (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x) × IsIdle now x
 
 -- He may be asked at once, or when the one before him might have been.
 abbrev pub newcomer : (now : ℕ) → Hop → (before : Neighbor) → Neighbor
 newcomer now hop before = record {
   is_used = true; hop = hop; mac = [ 0, 0, 0, 0, 0, 0 ]; until = 0; asked_until = 0; tries = 3; ask_at = max now before.ask_at }
 
--- He is asked again for `hop`, or somebody else loses his slot to him, or there is no slot or no need. The first case
--- has no need: his address is right for a while.
+-- We ask for him: three times if his address isn't right now, or once if it is, but for no more than 15 seconds.
+abbrev pub tries_for : (now : ℕ) → Neighbor → ℕ
+tries_for now x = cond (leb x.until now) 3 1
+
+-- No need to ask: his address is right for longer, or we ask for him already, or have just done so.
+abbrev pub NoNeed : (now : ℕ) → Neighbor → Type 0
+NoNeed now x = (now < x.until) × ((now + 15000000 < x.until) ⊎ (0 < x.tries) ⊎ (now < x.ask_at))
+
+-- There is no slot, or no need to ask for `hop`; or he is asked for; or we don't have him, and somebody loses his slot
+-- to him.
 abbrev pub Wants : (old new : Neighbors) → (now : ℕ) → Hop → Type 0
 Wants old new now hop =
-    ((new.all ≡ old.all) × ((length old.all ≡ 0) ⊎ ((i : ℕ) × (x : Neighbor) × IsAt old i hop x × (now < x.until))))
-    ⊎ ((i : ℕ) × (tries : ℕ) × (x : Neighbor) × IsAt old i hop x × (0 < tries) × Changes old new i x (record x { tries = tries }))
-    ⊎ ((i : ℕ) × (x : Neighbor) × IsVictim old now (some i) × Changes old new i x (newcomer now hop x))
+    ((new.all ≡ old.all) × ((length old.all ≡ 0) ⊎ ((i : ℕ) × (x : Neighbor) × IsAt old i hop x × NoNeed now x)))
+    ⊎ ((i : ℕ) × (x : Neighbor) × IsAt old i hop x × ¬ NoNeed now x
+      × Changes old new i x (record x { tries = tries_for now x }))
+    ⊎ (Finds old hop none × (i : ℕ) × (x : Neighbor) × IsVictim old now (some i) × Changes old new i x (newcomer now hop x))
 
 -- If there is nobody to ask now, `wake` is later than now. So a caller that comes back then doesn't come for nothing.
 abbrev pub Requests : (old new : Neighbors) → (now : ℕ) → Option Hop → Type 0
@@ -114,7 +125,9 @@ Learns old new now hop mac is_override true = (i : ℕ) × (x : Neighbor) × IsA
     × (is_station mac ≡ true) × ((is_override ≡ true) ⊎ (x.until ≤ now) ⊎ (x.mac ≡ mac)) × Puts old new i now hop mac
 
 abbrev pub Meets : (old new : Neighbors) (now : ℕ) → Hop → (mac : List ℕ) → Bool → Type 0
-Meets old new now hop mac false = new ≡ old
+Meets old new now hop mac false = (new ≡ old)
+    × ((is_station mac ≡ false) ⊎ ((i : ℕ) × (x : Neighbor) × IsAt old i hop x × (now < x.until))
+      ⊎ (Finds old hop none × IsFree old now none))
 Meets old new now hop mac true = (i : ℕ) × (is_station mac ≡ true)
     × (((x : Neighbor) × IsAt old i hop x × (x.until ≤ now)) ⊎ (Finds old hop none × IsFree old now (some i)))
     × Puts old new i now hop mac

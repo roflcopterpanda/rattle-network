@@ -11,8 +11,9 @@ from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.types use icmp-Header as Header, pseudo-Addresses as Addresses
 from Rattle.wire.types.pseudo-Addresses use V4, V6
 from RattleGenerated.Prelude use ⊤, ◌⊎◌
+from native.Bool use leb, ltb
 from native.List use length, take
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -51,14 +52,20 @@ pub record Pushes (old new : Control) (a : Addresses) (h : Header) (body : List 
   pub mtu : new.mtu ≡ old.mtu
   pub budget : (new.errors ≡ old.errors) × (new.since ≡ old.since)
 
--- At most 100 errors for each value of `since`, which only moves on after a second, or if the clock goes back.
+-- 100 errors for a second, which begins with the first that is asked for after the one before is over, or if the clock
+-- goes back.
+abbrev pub is_over : Control → (now : ℕ) → Bool
+is_over c now = ltb now c.since || leb (c.since + 1000000) now
+
+abbrev pub budget : Control → (now : ℕ) → ℕ
+budget c now = cond (is_over c now) 100 c.errors
+
 pub record Allows (old new : Control) (now : ℕ) (result : Bool) : Type 0 where
   pub mtu : new.mtu ≡ old.mtu
   pub queue : new.queue ≡ old.queue
-  pub same_second : new.since ≡ old.since
-      → (result ≡ true → new.errors + 1 ≡ old.errors ⊎ ((now ≡ old.since) × (new.errors ≡ 99)))
-  pub next_second : (new.since ≡ old.since) ⊎ ((new.since ≡ now) × ((now < old.since) ⊎ (old.since + 1000000 ≤ now)))
-  pub refused : result ≡ false → (old.errors ≡ 0) × (new ≡ old) × (old.since ≤ now) × (now < old.since + 1000000)
+  pub since : new.since ≡ cond (is_over old now) now old.since
+  pub counted : result ≡ true → new.errors + 1 ≡ budget old now
+  pub refused : result ≡ false → (budget old now ≡ 0) × (new ≡ old)
 
 -- A whole packet with this message.
 abbrev pub packet : Addresses → (message : List ℕ) → List ℕ

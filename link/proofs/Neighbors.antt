@@ -7,15 +7,16 @@ from Rattle.link.crate.needs use
     neighbors-impl-Neighbors-next_request-returns-clause-done-goal, neighbors-impl-Neighbors-next_request-returns-clause-sound-goal,
     neighbors-impl-Neighbors-next_request-returns-else-found-clause-done-goal,
     neighbors-impl-Neighbors-next_request-returns-else-found-clause-sound-goal, neighbors-impl-Neighbors-set-returns-clause-sound-goal,
-    neighbors-impl-Neighbors-victim-returns-goal
+    neighbors-impl-Neighbors-free-returns-goal, neighbors-impl-Neighbors-victim-returns-goal,
+    neighbors-impl-Neighbors-want-returns-in-Some-clause-done-goal
 from Rattle.link.specs.Lemmas.Neighbors use asked-sound, least-victim, set-sound
-from Rattle.link.specs.Neighbors use newcomer
+from Rattle.link.specs.Neighbors use Finds, newcomer, tries_for
 from Prim.Native.Nat use ◌≤◌, ◌<◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
 from native.List use get_elem?, length, set
 from RattleGenerated.Prelude use inl, inr
 from std.Option use none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 
 pub neighbors-impl-Neighbors-set-returns-clause-sound {𝓁} : neighbors-impl-Neighbors-set-returns-clause-sound-goal {𝓁}
@@ -66,3 +67,21 @@ pub neighbors-impl-Neighbors-victim-returns {𝓁} : neighbors-impl-Neighbors-vi
 neighbors-impl-Neighbors-victim-returns known =
   least-victim known.args.self.now known.args.now known.loop-i.i known.loop-i.best known.loop-i.least known.loop-i.invariant
     (grind_qf only (known.loop-i-test.is, known.len.ensures.value))
+
+pub neighbors-impl-Neighbors-free-returns {𝓁} : neighbors-impl-Neighbors-free-returns-goal {𝓁}
+neighbors-impl-Neighbors-free-returns known = λ j x at.
+  let past : length known.args.self.now.all ≤ known.loop-i.i = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
+  let lt = at_bound known.args.self.now.all j at in
+  known.loop-i.invariant j x (omega (lt, past)) at
+
+pub neighbors-impl-Neighbors-want-returns-in-Some-clause-done {𝓁} : neighbors-impl-Neighbors-want-returns-in-Some-clause-done-goal {𝓁}
+neighbors-impl-Neighbors-want-returns-in-Some-clause-done known =
+  let i = known.in-Some.field-0 in
+  let old = known.args.self.old in
+  let (x, is_at) = subst (Finds old known.args.hop.now) known.in-Some.is known.find.ensures.value in
+  let (x', change) = known.ask.ensures.done.change in
+  let same : x' ≡ x = grind_qf only (change.was, is_at.at) in
+  let late : x.until ≤ known.args.now = known.requires.unknown i x is_at in
+  let three : tries_for known.args.now x ≡ 3 = grind in
+  inr (inl (i, x, is_at, λ need. omega (need.0, late), record {
+    inside = is_at.inside; was = is_at.at; now_is = grind_qf only (change.now_is, same, three) }))
