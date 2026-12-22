@@ -1,0 +1,73 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Sender ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.fragments.crate.needs use sender-impl-Sender-push-returns-clause-sound-goal, sender-impl-Sender-transmit-returns-clause-done-goal
+from Rattle.fragments.specs.Lemmas.Sender use fit-more, inside-more, longest-short, part-fits, part-inside
+from Rattle.fragments.specs.Idents use number
+from Rattle.fragments.specs.Sender use GoesOn, IsInside, Numbers, common_of, is_v6, path_of
+from Rattle.fragments.specs.Split use fragment, head_len, part_len
+from Rattle.udp.specs.Queue use Grants, datagram, waiting
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from RattleGenerated.Prelude use inl, inr
+from native.List use drop, length, length-append, take, take-append-drop
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use map
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub sender-impl-Sender-push-returns-clause-sound {𝓁} : sender-impl-Sender-push-returns-clause-sound-goal {𝓁}
+sender-impl-Sender-push-returns-clause-sound known =
+  let s = known.args.self.old in
+  let a = known.args.addresses.now in
+  let path = path_of a known.args.protocol known.args.hop_limit in
+  let text = known.in-Some.field-0.new in
+  let granted = subst (Grants s.queue known.borrow-grant.new path (8 + known.len.result)) (ap (map (λ r. r.new)) known.in-Some.is) known.grant-room.ensures.done in
+  let size : length text ≡ 8 + length known.args.body.now = grind_qf only (known.end-room, known.borrow-split_at_mut.length, known.grant-room.ensures.len known.in-Some.field-0 known.in-Some.is, known.len.ensures.value) in
+  let more = (granted.taken refl).0 in
+  rw known.end-self record
+    { mtu = known.requires.sound.mtu
+    ; queue = granted.sound
+    ; fit = rw more (fit-more (waiting s.queue) (datagram path text) known.requires.sound.fit (omega (size)) (omega (size, known.requires.fits)))
+    ; at = known.requires.sound.at
+    ; inside = rw more (inside-more s.at (waiting s.queue) (datagram path text) known.requires.sound.inside (omega (size)))
+    }
+
+pub sender-impl-Sender-transmit-returns-clause-done {𝓁} : sender-impl-Sender-transmit-returns-clause-done-goal {𝓁}
+sender-impl-Sender-transmit-returns-clause-done known =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let sound = known.requires.sound in
+  let x = datagram known.peek-path.result.0 known.peek-path.result.1.now in
+  let a = x.path.addresses in
+  let (rest, first) = known.peek-path.ensures.value in
+  let payload = known.in-Some.field-0.0.now ++ known.in-Some.field-0.1.now in
+  let is_text : payload ≡ x.payload = grind_qf only (known.split_first_chunk-start.ensures.value, known.in-Some.is, take-append-drop 8 x.payload) in
+  let whole : 8 + length known.in-Some.field-0.1.now ≡ length x.payload = grind_qf only (known.split_first_chunk-start.ensures.value, known.in-Some.is, known.ranges-start.start-length, ap length is_text, length-append known.in-Some.field-0.0.now known.in-Some.field-0.1.now) in
+  let part : known.put-len.result ≡ part_len a old.mtu (length x.payload) old.at = known.put-len.ensures.len ∙ ap (λ t. part_len a old.mtu t old.at) whole in
+  let inside : old.at < length x.payload = subst (IsInside old.at) first sound.inside in
+  let size = known.len.ensures.value in
+  let ident : known.if-at-eq0.self-ident ≡ new.ident = ap (λ s. s.ident) (sym known.end-self) in
+  let kind : known.match-addresses.is_v6 ≡ is_v6 a = elim known.match-addresses.branch [
+      | inl way ↦ way.is_v6-is ∙ ap is_v6 (sym way.in-V4.is)
+      | inr way ↦ way.is_v6-is ∙ ap is_v6 (sym way.in-V6.is) ] in
+  let numbers : Numbers old new a = elim known.if-at-eq0.branch [
+      | inl way ↦ inl (way.if-at-eq0.is
+          , (rw known.end-self (way.self-ident-is ∙ way.next-ident.ensures.value ∙ ap (λ v. number old.idents.keys old.idents.is_odd v old.idents.count) kind))
+          , (rw known.end-self (way.self-idents-is ∙ way.next-ident.ensures.counted)))
+      | inr way ↦ inr (omega (way.if-at-eq0.is), rw known.end-self way.self-ident-is, rw known.end-self way.self-idents-is) ] in
+  let goes : GoesOn old new x (old.at + known.put-len.result) = elim known.if-end-len.branch [
+      | inl way ↦ inl (omega (way.if-end-len.is, size, known.end.is), rw known.end-self (way.self-at-is ∙ known.end.is), rw known.end-self way.self-queue-is)
+      | inr way ↦ inr (omega (way.if-end-len.is, size, known.end.is, part, part-inside a old.mtu (length x.payload) old.at inside)
+          , rw known.end-self way.self-at-is
+          , rw known.end-self (rw way.self-queue-is (let (y, is) = way.pop.ensures.value.rest in grind_qf only (first, is)))) ] in
+  (x, record
+    { setup = ap (λ s. s.mtu) known.end-self
+    ; first = (rest, first)
+    ; numbers = numbers
+    ; written = rw known.end-out (ap (λ n. take (n + known.put-len.result) known.borrow-put.new) known.head_len.ensures.value ∙ known.put-len.ensures.packet
+        ∙ ap (λ t. fragment (common_of x known.if-at-eq0.self-ident) old.mtu t old.at) is_text ∙ ap (λ i. fragment (common_of x i) old.mtu x.payload old.at) ident)
+    ; len_is = (omega (part, known.head_len.ensures.value), omega (part, known.head_len.ensures.value, part-fits a old.mtu (length x.payload) old.at sound.mtu.0))
+    ; goes_on = subst (λ n. GoesOn old new x (old.at + n)) part goes
+    })

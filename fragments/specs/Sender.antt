@@ -1,0 +1,90 @@
+-- SPDX-License-Identifier: MIT
+
+-- What is sent in fragments: a queue of payloads, the first of which may be partly out.
+--
+-- "The IPv4 ID field MUST NOT be reused" for fragments that can still meet (RFC 6864, 4.3), and for IPv6 "the
+-- Identification must be different than that of any other fragmented packet sent recently" (RFC 8200, 4.5). So each
+-- payload gets the next number of `Idents`, all its fragments have the same one, and the lemmas about `Idents` say how
+-- long it takes until a number comes again.
+--
+-- Every call sends some of the first payload while there is one (`Transmits`), so what waits gets less by each
+-- (`goes-down` in the lemmas), and the last fragment goes out.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Idents use counted, number
+from Rattle.fragments.specs.Split use fragment, head_len, part_len
+from Rattle.fragments.types use sender-Sender as Sender, split-Common as Common
+from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
+from Rattle.udp.specs.Queue use Sound as Queue-is-sound
+from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use ⊤, ◌⊎◌
+from native.List use length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The fields for the lengths have 16 bits. IPv4's counts its header.
+abbrev pub longest : Addresses → ℕ
+longest (V4 _ _) = 65515
+longest (V6 _ _) = 65535
+
+abbrev pub is_v6 : Addresses → Bool
+is_v6 (V4 _ _) = false
+is_v6 (V6 _ _) = true
+
+abbrev pub path_of : Addresses → (protocol hop_limit : ℕ) → Path
+path_of a protocol hop_limit = record { addresses = a; source_port = protocol; destination_port = hop_limit }
+
+-- What the fragments of a payload have in common.
+abbrev pub common_of : Datagram → (ident : ℕ) → Common
+common_of x ident = record {
+  addresses = x.path.addresses; protocol = x.path.source_port % 256; traffic_class = 0;
+  hop_limit = x.path.destination_port % 256; ident = ident }
+
+abbrev pub AllFit : List Datagram → Type 0
+AllFit [] = ⊤
+AllFit (x ∷ rest) = (8 ≤ length x.payload) × (length x.payload ≤ longest x.path.addresses) × AllFit rest
+
+-- Some of the first one is still to be sent.
+abbrev pub IsInside : (at : ℕ) → List Datagram → Type 0
+IsInside at [] = at ≡ 0
+IsInside at (x ∷ _) = at < length x.payload
+
+pub record Sound (s : Sender) : Type 0 where
+  pub mtu : (68 ≤ s.mtu) × (s.mtu ≤ 65535)
+  pub queue : Queue-is-sound s.queue
+  pub fit : AllFit (waiting s.queue)
+  pub at : s.at % 8 ≡ 0
+  pub inside : IsInside s.at (waiting s.queue)
+
+pub record Pushes (old new : Sender) (path : Path) (payload : List ℕ) (result : Bool) : Type 0 where
+  pub taken : result ≡ true → waiting new.queue ≡ waiting old.queue ++ [ datagram path payload ]
+  pub left : result ≡ false → (new.queue ≡ old.queue) × IsFull old.queue (length payload)
+  pub same : new ≡ record old { queue = new.queue }
+
+-- A payload gets its number when its first fragment goes out.
+abbrev pub Numbers : (old new : Sender) → Addresses → Type 0
+Numbers old new a =
+    ((old.at ≡ 0) × (new.ident ≡ number old.idents.keys old.idents.is_odd (is_v6 a) old.idents.count) × (new.idents ≡ counted old.idents))
+    ⊎ ((0 < old.at) × (new.ident ≡ old.ident) × (new.idents ≡ old.idents))
+
+-- The payload stays while there is more of it.
+abbrev pub GoesOn : (old new : Sender) → Datagram → (end : ℕ) → Type 0
+GoesOn old new x end =
+    ((end < length x.payload) × (new.at ≡ end) × (new.queue ≡ old.queue))
+    ⊎ ((end ≡ length x.payload) × (new.at ≡ 0) × (waiting old.queue ≡ x ∷ waiting new.queue))
+
+pub record Sends (old new : Sender) (out : List ℕ) (len : ℕ) (x : Datagram) : Type 0 where
+  pub setup : new.mtu ≡ old.mtu
+  pub first : (rest : List Datagram) × (waiting old.queue ≡ x ∷ rest)
+  pub numbers : Numbers old new x.path.addresses
+  pub written : take len out ≡ fragment (common_of x new.ident) old.mtu x.payload old.at
+  pub len_is : (len ≡ head_len x.path.addresses + part_len x.path.addresses old.mtu (length x.payload) old.at) × (len ≤ old.mtu)
+  pub goes_on : GoesOn old new x (old.at + part_len x.path.addresses old.mtu (length x.payload) old.at)
+
+abbrev pub Transmits : (old new : Sender) (out : List ℕ) → Option ℕ → Type 0
+Transmits old new out none = (new ≡ old) × (waiting old.queue ≡ [])
+Transmits old new out (some len) = (x : Datagram) × Sends old new out len x
