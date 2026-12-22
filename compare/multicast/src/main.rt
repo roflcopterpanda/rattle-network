@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: MIT
+
+//! Times multicast, for `compare/stack/src/bin/multicast.rs`, which does the same with smoltcp. Its arguments are
+//!
+//!   flow     from one application to the other: thousands of datagrams a second, in batches of 64
+//!   receive  from `receive`, with the frame in memory, to the bytes in the application's buffer
+//!   stranger the same for a frame to a group that nobody is in, up to where it is dropped
+//!   unicast  the same as `receive` for a datagram to our own address
+//!   link     that without `multicast`, by the station of `link` alone
+//!   clock    what reading the clock twice takes, which is in all of the last four
+//!
+//! then the IP version, the bytes a datagram and the number of groups, which take turns. It prints the median and the
+//! 99th percentile in thousandths of a nanosecond, and for `flow` the median and the worst of its runs.
+
+#![targets("x86_64-linux")]
+
+use link::setup::{Sizes as LinkSizes, station as link_station};
+use multicast::setup::{Sizes as GroupSizes, station};
+use multicast::station::Station;
+use net::key::Seed;
+use net::routes::Routes;
+use net::setup::{Sizes, interface};
+use std::hint::black_box;
+use std::time::Instant;
+use tcp::endpoint::Config;
+use tcp::timer::Settings;
+use wire::pseudo::{Address, Addresses};
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Station as link_spec };
+ghost { use Rattle.multicast.specs.Station as spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+
+const MTU: usize = 1500;
+const BATCH: usize = 64;
+const SAMPLES: usize = 200_000;
+const LATER: u64 = 10_000_000;
+
+fn own(is_v6: bool, n: u8) -> Address {
+    if is_v6 {
+        Address::V6([254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n])
+    } else {
+        Address::V4(167772160 + n as u32)
+    }
+}
+
+/// 239.1.0.0 and on, or ff15:: and on.
+fn group(is_v6: bool, i: usize) -> Address {
+    let (high, low) = ((i / 256 % 256) as u8, (i % 256) as u8);
+    if is_v6 {
+        Address::V6([255, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, high, low])
+    } else {
+        Address::V4(u32::from_be_bytes([239, 1, high, low]))
+    }
+}
+
+fn both(from: &Address, to: &Address) -> Addresses {
+    match (from, to) {
+        (Address::V4(from), Address::V4(to)) => Addresses::V4(*from, *to),
+        (Address::V6(from), Address::V6(to)) => Addresses::V6(*from, *to),
+        _ => Addresses::V4(0, 0),
+    }
+}
+
+fn seed(n: u64) -> Seed {
+    Seed {
+        words: [n ^ 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb, 0xd6e8feb86659fd93, 0xa0761d6478bd642f, 0xe7037ed1a0b428db],
+        last: 0x8ebc6af09c88c6e3589965cc75374cc3,
+    }
+}
+
+fn config(mss: u16) -> Config
+    requires { (13 ≤ mss) × (mss ≤ 65495) }
+    ensures { endpoint_spec.IsConfig result × (result.mss ≡ mss) }
+{
+    let timers = Settings { min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout: None, keep_alive: None };
+    Config { timers, mss, usual_mss: 536, timestamps: false, sack: false, is_congestion_on: false, is_cubic: false, nagle: false }
+}
+
+#[unconfined]
+fn link(is_v6: bool, n: u8) -> link::station::Station
+    ensures { link_spec.Sound result × (result.host.ip.mtu ≡ 1500) }
+{
+    let mut routes = Routes::new(1, 0);
+    let own = own(is_v6, n);
+    routes.add_own(&own, match own { Address::V4(_) => 24, Address::V6(_) => 64 });
+    let sizes = Sizes { sockets: 1, datagrams: 256, datagram_bytes: 1 << 18, connections: 1, stream_bytes: 4096, listeners: 1 };
+    let ip = interface(MTU, routes, config(1460), config(1440), [seed(1), seed(2), seed(3)], &sizes);
+    let mut it = link_station(ip, [2, 0, 0, 0, 0, n], &LinkSizes {
+        neighbors: 8, waiting: 4, messages: 16, message_bytes: 16384, parts: 4, part_bytes: 65535, long: 16, long_bytes: 262144,
+    }, [11, 12, 13, 14]);
+    if it.host.ip.datagrams.sockets.len() != 0 {
+        black_box(it.host.ip.datagrams.bind(0, None, 1000).is_ok());
+    }
+    it
+}
+
+#[unconfined]
+fn host(is_v6: bool, n: u8) -> Station
+    ensures { spec.Sound result }
+{
+    let link = link(is_v6, n);
+    let own4 = match own(false, n) { Address::V4(it) => it, Address::V6(_) => 0 };
+    let sizes = GroupSizes {
+        groups: 1024, members: 64, sockets: 1, datagrams: 256, bytes: 1 << 18, outgoing: 256, outgoing_bytes: 1 << 18,
+        parts: 4, part_bytes: 65535,
+    };
+    let mut it = station(link, own4, [254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n], seed(4), &sizes);
+    if it.groups.sockets.len() != 0 {
+        black_box(it.groups.bind(0, 1000));
+    }
+    it
+}
+
+#[inline(always)]
+fn transmit(it: &mut Station, now: u64, out: &mut [u8]) -> Option<usize>
+    requires sound { spec.Sound it.old }
+    requires soon { now < 2 ^ 63 }
+    ensures { spec.Sound it.new }
+{
+    if out.len() < 14 || out.len() - 14 < it.link.host.ip.mtu || out.len() - 14 < it.groups.mtu {
+        return None;
+    }
+    it.transmit(now, 654321, out)
+}
+
+/// Queues a datagram for a group.
+#[inline(always)]
+fn send(it: &mut Station, now: u64, addresses: &Addresses, bytes: &[u8]) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    it.groups.sockets.len() != 0 && it.groups.send(now, 0, addresses, 1000, bytes).is_ok()
+}
+
+/// Copies the next datagram for a group to `out`, and gives its length.
+#[inline(always)]
+fn take(it: &mut Station, out: &mut [u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if it.groups.sockets.len() != 0 && let Some((_, _, text)) = it.groups.take(0) && let Some(out) = out.get_mut(..text.len()) {
+        out.copy_from_slice(text);
+        text.len()
+    } else {
+        0
+    }
+}
+
+/// The same for one to our own address.
+#[inline(always)]
+fn take_own(it: &mut link::station::Station, out: &mut [u8]) -> usize
+    requires { link_spec.Sound it.old }
+    ensures { link_spec.Sound it.new }
+{
+    if it.host.ip.datagrams.sockets.len() != 0 && let Some((_, text)) = it.host.ip.datagrams.receive(0)
+        && let Some(out) = out.get_mut(..text.len())
+    {
+        out.copy_from_slice(text);
+        text.len()
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn take_unicast(it: &mut Station, out: &mut [u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    take_own(&mut it.link, out)
+}
+
+#[unconfined]
+fn send_unicast(it: &mut Station, to: &Address, bytes: &[u8])
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if it.link.host.ip.datagrams.sockets.len() != 0 {
+        black_box(it.link.host.send(0, to, 1000, bytes).is_ok());
+    }
+}
+
+/// Passes on a frame, if there is one.
+#[unconfined]
+fn pass(from: &mut Station, to: &mut Station) -> Option<Vec<u8>>
+    requires { spec.Sound from.old × spec.Sound to.old }
+    ensures { spec.Sound from.new × spec.Sound to.new }
+{
+    let mut out: Vec<u8> = vec![0; 14 + MTU];
+    let len = transmit(from, LATER, &mut out)?;
+    out.truncate(len);
+    black_box(to.receive(LATER, 0, 654321, &out));
+    Some(out)
+}
+
+/// Joins the groups, and sends all reports about them, so that none is left when something is timed.
+#[unconfined]
+fn join(it: &mut Station, is_v6: bool, count: usize)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let mut out: Vec<u8> = vec![0; 14 + MTU];
+    for i in 0..count {
+        if it.groups.sockets.len() == 0 || it.groups.join(0, 0, &group(is_v6, i), &None).is_err() {
+            println!("no room");
+        }
+    }
+    for now in 0..LATER / 1000 {
+        while let Some(_) = transmit(it, now * 1000, &mut out) {}
+    }
+}
+
+/// The frames of a datagram for each group, from the `first` on.
+#[unconfined]
+fn frames(it: &mut Station, is_v6: bool, first: usize, count: usize, bytes: &[u8]) -> Vec<Vec<u8>>
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let mut all = Vec::new();
+    for i in 0..count {
+        let mut out: Vec<u8> = vec![0; 14 + MTU];
+        send(it, LATER, &both(&own(is_v6, 1), &group(is_v6, first.wrapping_add(i))), bytes);
+        if let Some(len) = transmit(it, LATER, &mut out) {
+            out.truncate(len);
+            all.push(out);
+        }
+    }
+    all
+}
+
+/// The frame of a datagram to the other station's own address, after both know each other's Ethernet address.
+#[unconfined]
+fn unicast(it: &mut Station, other: &mut Station, is_v6: bool, bytes: &[u8]) -> Vec<Vec<u8>>
+    requires { spec.Sound it.old × spec.Sound other.old }
+    ensures { spec.Sound it.new × spec.Sound other.new }
+{
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        send_unicast(it, &own(is_v6, 2), bytes);
+        for _ in 0..4 {
+            let frame = pass(it, other);
+            pass(other, it);
+            if take_unicast(other, &mut vec![0; MTU]) == bytes.len() && let Some(frame) = frame {
+                all.clear();
+                all.push(frame);
+            }
+        }
+    }
+    all
+}
+
+#[unconfined]
+#[inline(always)]
+fn since(start: Instant) -> u64 {
+    (start.elapsed().as_nanos() % (1 << 53)) as u64
+}
+
+/// What to time with each frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Receive,
+    Stranger,
+    Unicast,
+    Link,
+    Clock,
+}
+
+/// The nanoseconds of each datagram by itself.
+#[unconfined]
+fn each(it: &mut Station, kind: Kind, frames: &[Vec<u8>], len: usize) -> Vec<u64>
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let mut into: Vec<u8> = vec![0; MTU];
+    let mut all = Vec::with_capacity(SAMPLES);
+    for n in 0..SAMPLES {
+        let Some(frame) = frames.get(n % frames.len().max(1)) else {
+            return all;
+        };
+        let start = Instant::now();
+        if kind != Kind::Clock {
+            black_box(it.receive(LATER, 0, 654321, frame));
+        }
+        let got = match kind {
+            Kind::Receive => take(it, &mut into),
+            Kind::Unicast => take_unicast(it, &mut into),
+            Kind::Stranger | Kind::Link | Kind::Clock => len,
+        };
+        black_box(&into);
+        all.push(since(start));
+        if got != len {
+            println!("lost");
+        }
+    }
+    all
+}
+
+/// The same with the station of `link` alone.
+#[unconfined]
+fn alone(it: &mut link::station::Station, frames: &[Vec<u8>], len: usize) -> Vec<u64>
+    requires { link_spec.Sound it.old }
+    ensures { link_spec.Sound it.new }
+{
+    let mut into: Vec<u8> = vec![0; MTU];
+    let mut all = Vec::with_capacity(SAMPLES);
+    for n in 0..SAMPLES {
+        let Some(frame) = frames.get(n % frames.len().max(1)) else {
+            return all;
+        };
+        let start = Instant::now();
+        black_box(it.receive(LATER, 654321, frame));
+        let got = take_own(it, &mut into);
+        black_box(&into);
+        all.push(since(start));
+        if got != len {
+            println!("lost");
+        }
+    }
+    all
+}
+
+#[unconfined]
+fn either(it: &mut Station, lone: &mut link::station::Station, kind: Kind, frames: &[Vec<u8>], len: usize) -> Vec<u64>
+    requires { spec.Sound it.old × link_spec.Sound lone.old }
+    ensures { spec.Sound it.new × link_spec.Sound lone.new }
+{
+    if kind == Kind::Link {
+        return alone(lone, frames, len);
+    }
+    each(it, kind, frames, len)
+}
+
+/// Thousands of datagrams a second, in batches to each group in turn.
+#[unconfined]
+fn flow(client: &mut Station, server: &mut Station, is_v6: bool, count: usize, len: usize) -> u64
+    requires { spec.Sound client.old × spec.Sound server.old }
+    ensures { spec.Sound client.new × spec.Sound server.new }
+{
+    let mut bytes: Vec<u8> = vec![7; len];
+    let mut wire: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..BATCH {
+        wire.push(vec![0; 14 + MTU]);
+    }
+    let mut lens: Vec<usize> = vec![0; BATCH];
+    let start = Instant::now();
+    for n in 0..2_000usize {
+        let addresses = both(&own(is_v6, 1), &group(is_v6, n % count.max(1)));
+        for _ in 0..BATCH {
+            send(client, LATER, &addresses, &bytes);
+        }
+        for (out, place) in wire.iter_mut().zip(lens.iter_mut()) {
+            *place = match transmit(client, LATER, out) { Some(len) => len, None => 0 };
+        }
+        for (frame, place) in wire.iter().zip(lens.iter()) {
+            if let Some(frame) = frame.get(..*place) {
+                black_box(server.receive(LATER, 0, 654321, frame));
+            }
+        }
+        for _ in 0..BATCH {
+            if take(server, &mut bytes) != len {
+                println!("lost");
+                return 0;
+            }
+        }
+    }
+    128_000_000_000 / since(start).max(1)
+}
+
+#[unconfined]
+fn number(at: usize) -> usize {
+    match std::env::args().nth(at) {
+        Some(text) => text.parse::<usize>().unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// The element that a thousandth `part` of all isn't above.
+#[unconfined]
+fn quantile(sorted: &[u64], part: usize) -> u64 {
+    match sorted.get(sorted.len() / 1000 * part.min(1000)) {
+        Some(it) => *it,
+        None => 0,
+    }
+}
+
+#[unconfined]
+fn main() {
+    let kind = std::env::args().nth(1).unwrap_or(String::new());
+    let (is_v6, len, count) = (number(2) == 6, number(3), number(4));
+    if count == 0 || count > 1024 || len == 0 || len > 1400 {
+        println!("usage: groups (flow | receive | stranger | unicast | link | clock) (4 | 6) LENGTH GROUPS");
+        return;
+    }
+    let mut client = host(is_v6, 1);
+    let mut server = host(is_v6, 2);
+    join(&mut server, is_v6, count);
+    let bytes: Vec<u8> = vec![7; len];
+    let mut all = Vec::new();
+    if kind == "flow" {
+        for _ in 0..21 {
+            all.push(flow(&mut client, &mut server, is_v6, count, len));
+        }
+        all.sort_unstable();
+        println!("{} {}", quantile_of(&all), all.first().map_or(0, |it| *it));
+        return;
+    }
+    let own = unicast(&mut client, &mut server, is_v6, &bytes);
+    let joined = frames(&mut client, is_v6, 0, count, &bytes);
+    let strange = frames(&mut client, is_v6, 5000, count, &bytes);
+    let mut lone = link(is_v6, 2);
+    let (what, chosen) = match kind.as_str() {
+        "receive" => (Kind::Receive, joined),
+        "stranger" => (Kind::Stranger, strange),
+        "unicast" => (Kind::Unicast, own),
+        "link" => (Kind::Link, own),
+        _ => (Kind::Clock, joined),
+    };
+    for _ in 0..2 {
+        all = either(&mut server, &mut lone, what, &chosen, len);
+    }
+    all.sort_unstable();
+    if all.len() != SAMPLES {
+        println!("no frames");
+        return;
+    }
+    println!("{} {}", quantile(&all, 500).saturating_mul(1000), quantile(&all, 990).saturating_mul(1000));
+}
+
+#[unconfined]
+fn quantile_of(sorted: &[u64]) -> u64 {
+    match sorted.get(sorted.len() / 2) {
+        Some(it) => *it,
+        None => 0,
+    }
+}

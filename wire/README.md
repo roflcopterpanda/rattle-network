@@ -14,6 +14,8 @@ Packet formats, so far:
 | `arp` | ARP for IPv4 over Ethernet (RFC 826) |
 | `icmp` | The first 8 bytes of ICMP (RFC 792) and ICMPv6 (RFC 4443), with the checksum of the message |
 | `ndp` | The bodies and options of IPv6 neighbor discovery (RFC 4861) |
+| `alert` | The Router Alert option of IPv4 (RFC 2113), and that in IPv6's hop-by-hop header (RFC 2711), and headers with it |
+| `membership` | The questions of IGMPv1 to v3 (RFC 9776) and MLDv1 and v2 (RFC 9777), and the front of a report's records |
 
 | Folder | Contents | Checked by |
 |---|---|---|

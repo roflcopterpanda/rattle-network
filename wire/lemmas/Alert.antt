@@ -1,0 +1,106 @@
+-- SPDX-License-Identifier: MIT
+
+-- One option further, and what is written is read back.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wire.specs.Alert use
+    after_checksum, before_checksum, encode4, encode6, is_in4, is_whole4, is_whole6, message6, size4, size6, walk4, walk6
+from Rattle.wire.specs.Checksum use ones_sum
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.specs.Ipv4 use decode as decode4, fields as fields4, is_valid as is_valid4
+from Rattle.wire.specs.Ipv6 use decode as decode6, encode as encode_front6
+from Rattle.wire.specs.Lemmas.Checksum use filled-verifies
+from Rattle.wire.specs.Lemmas.Ipv6 use decode-encode as ipv6-decode-encode
+from Rattle.wire.types use ipv6-Header
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub walk4-on : (steps at : ℕ) (options rest : List ℕ) → rest ≡ drop at options → 0 < steps → 0 < length rest
+    → ¬ (u8_at rest 0 ≡ 0) → ¬ (u8_at rest 0 ≡ 148) → is_whole4 rest ≡ true → walk4 steps at options ≡ walk4 (steps - 1) (at + size4 rest) options
+walk4-on zero at options rest is left more not_end other whole = absurd (omega left)
+walk4-on (suc steps) at options rest is left more not_end other whole = grind_qf only (is, more, not_end, other, whole)
+
+pub walk4-cut : (steps at : ℕ) (options rest : List ℕ) → rest ≡ drop at options → is_whole4 rest ≡ false → walk4 steps at options ≡ false
+walk4-cut zero at options rest is cut = refl
+walk4-cut (suc steps) at options rest is cut = grind_qf only (is, cut)
+
+pub walk4-found : (steps at : ℕ) (options rest : List ℕ) → rest ≡ drop at options → 0 < steps → 0 < length rest
+    → u8_at rest 0 ≡ 148 → is_whole4 rest ≡ true → walk4 steps at options ≡ eqb (u8_at rest 1) 4
+walk4-found zero at options rest is left more alert whole = absurd (omega left)
+walk4-found (suc steps) at options rest is left more alert whole = grind_qf only (is, more, alert, whole)
+
+pub walk6-on : (steps at : ℕ) (options rest : List ℕ) → rest ≡ drop at options → 0 < steps → 0 < length rest
+    → ¬ (u8_at rest 0 ≡ 5) → is_whole6 rest ≡ true → walk6 steps at options ≡ walk6 (steps - 1) (at + size6 rest) options
+walk6-on zero at options rest is left more other whole = absurd (omega left)
+walk6-on (suc steps) at options rest is left more other whole = grind_qf only (is, more, other, whole)
+
+pub walk6-cut : (steps at : ℕ) (options rest : List ℕ) → rest ≡ drop at options → is_whole6 rest ≡ false → walk6 steps at options ≡ false
+walk6-cut zero at options rest is cut = refl
+walk6-cut (suc steps) at options rest is cut = grind_qf only (is, cut)
+
+pub walk6-found : (steps at : ℕ) (options rest : List ℕ) → rest ≡ drop at options → 0 < steps → 0 < length rest
+    → u8_at rest 0 ≡ 5 → is_whole6 rest ≡ true
+    → walk6 steps at options ≡ (eqb (u8_at rest 1) 2 && eqb (u8_at rest 2) 0 && eqb (u8_at rest 3) 0)
+walk6-found zero at options rest is left more alert whole = absurd (omega left)
+walk6-found (suc steps) at options rest is left more alert whole = grind_qf only (is, more, alert, whole)
+
+-- ---- What is written is read back
+
+verifies : (s d len : ℕ) → s < 2 ^ 32 → d < 2 ^ 32 → 24 + len < 65536 → ones_sum (encode4 s d len) ≡ 65535
+verifies s d len small_s small_d fits =
+    filled-verifies (before_checksum len) (after_checksum s d) refl
+      (omega, (omega, (omega fits, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt))))))))))
+      (omega small_s, (omega, (omega, (omega, (omega small_d, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt))))))))))))
+
+all_true : {a b c d e f : Bool} → a ≡ true → b ≡ true → c ≡ true → d ≡ true → e ≡ true → f ≡ true
+    → (a && b && c && d && e && f) ≡ true
+all_true a b c d e f = rw (a, b, c, d, e, f) refl
+
+pub decode-encode4 : (s d : ℕ) (payload : List ℕ) → s < 2 ^ 32 → d < 2 ^ 32 → 24 + length payload < 65536
+    → (decode4 (encode4 s d (length payload) ++ payload) ≡ some record {
+        header_len = 24; traffic_class = 192; total_len = 24 + length payload; identification = 0; dont_fragment = true;
+        more_fragments = false; fragment_offset = 0; ttl = 1; protocol = 2; source = s; destination = d })
+      × (is_in4 (drop 20 (take 24 (encode4 s d (length payload) ++ payload))) ≡ true)
+decode-encode4 s d payload small_s small_d fits =
+    (ap (λ ok. cond ok (some (fields4 whole)) none) valid ∙ ap some same, refl)
+  where
+    len : ℕ
+    len = 24 + length payload
+    whole : List ℕ
+    whole = encode4 s d (length payload) ++ payload
+    joined : (n : ℕ) → n / 256 * 256 + n % 256 ≡ n
+    joined n = omega
+    wide : (n : ℕ) → (n / 16777216 * 256 + n / 65536 % 256) * 65536 + (n / 256 % 256 * 256 + n % 256) ≡ n
+    wide n = omega
+    valid : is_valid4 whole ≡ true
+    valid = all_true grind refl refl
+      (let it : leb 24 (len / 256 * 256 + len % 256) ≡ true = grind (joined len) in it)
+      (let it : leb (len / 256 * 256 + len % 256) (length whole) ≡ true = grind (joined len) in it)
+      (ap (λ s. eqb s 65535) (verifies s d (length payload) small_s small_d fits))
+    same : fields4 whole ≡ record {
+        header_len = 24; traffic_class = 192; total_len = 24 + length payload; identification = 0; dont_fragment = true;
+        more_fragments = false; fragment_offset = 0; ttl = 1; protocol = 2; source = s; destination = d }
+    same = λ i. record {
+        header_len = 24; traffic_class = 192; total_len = joined len i; identification = 0; dont_fragment = true;
+        more_fragments = false; fragment_offset = 0; ttl = 1; protocol = 2; source = wide s i; destination = wide d i }
+
+-- The hop-by-hop header is found, and the message behind it.
+pub message6-found : (payload : List ℕ) → message6 ([ 58, 0, 5, 2, 0, 0, 1, 0 ] ++ payload) ≡ some 8
+message6-found payload = grind
+
+pub decode-encode6 : (s d payload : List ℕ) → length s ≡ 16 → length d ≡ 16 → 8 + length payload < 65536
+    → decode6 (encode6 s d (length payload) ++ payload) ≡ some record {
+        traffic_class = 0; flow_label = 0; payload_len = 8 + length payload; next_header = 0; hop_limit = 1; source = s; destination = d }
+decode-encode6 s d payload size_s size_d fits =
+    ap decode6 (append_assoc (encode_front6 h) options payload)
+    ∙ ipv6-decode-encode h (options ++ payload) record { flow_label_fits = omega }
+        record { traffic_class = omega; payload_len = fits; source = size_s; destination = size_d } omega
+  where
+    options : List ℕ
+    options = [ 58, 0, 5, 2, 0, 0, 1, 0 ]
+    h : ipv6-Header
+    h = record { traffic_class = 0; flow_label = 0; payload_len = 8 + length payload; next_header = 0; hop_limit = 1; source = s; destination = d }

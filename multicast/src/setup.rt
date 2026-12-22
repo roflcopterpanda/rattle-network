@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+
+//! Groups, or a station that has them, with room of their own from the heap. After this nothing allocates.
+
+use crate::group::{Group, Member};
+use crate::groups::Groups;
+use crate::interface::Interface;
+use crate::sockets::Socket;
+use crate::station::Station;
+use link::setup::parts;
+use link::station;
+use net::key::Seed;
+use net::setup::{queue, repeat, table};
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Station as link_spec };
+ghost { use Rattle.multicast.specs.Groups as groups_spec };
+ghost { use Rattle.multicast.specs.Interface as interface_spec };
+ghost { use Rattle.multicast.specs.Lemmas.Setup as spec };
+ghost { use Rattle.multicast.specs.Querier as querier_spec };
+ghost { use Rattle.multicast.specs.Sockets as sockets_spec };
+ghost { use Rattle.multicast.specs.Station as station_spec };
+
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    /// How many groups we want to be in. There are `LEFT` slots more, for groups that we left and that have still to tell it.
+    /// Nothing keeps you from joining groups there too, but then that room is missing.
+    pub groups: usize,
+    /// How many members a group can have, up to 64. A socket is one for each source that it names, or one for any
+    /// source. The RFC wants room for 64 sources: "that limit MUST NOT be less than 64 addresses per list" (RFC 9776, 2).
+    pub members: usize,
+    pub sockets: usize,
+    /// How many datagrams can wait in a socket, and how many bytes they can have together. Each needs 8 more for its time.
+    pub datagrams: usize,
+    pub bytes: usize,
+    /// How many datagrams of all sockets can wait to be sent, and how many bytes they can have together. Each needs one
+    /// more for its hop limit.
+    pub outgoing: usize,
+    pub outgoing_bytes: usize,
+    /// How many datagrams can be joined from fragments at a time, and how long they can be, without the IP header.
+    pub parts: usize,
+    pub part_bytes: usize,
+}
+
+/// So many groups can still have to tell that we left them while we are in as many as `Sizes` allows. If more do, a new group
+/// takes the slot of one of them, and what that one has still to tell isn't told. Then routers go on sending that group
+/// until they have asked for it in vain, which takes minutes. It is best taken from one that has told it once: that report
+/// is only repeated in case it was lost. Any `transmit` tells it for all groups that fit into a packet, so this needs
+/// more leaves between two calls of `transmit` than there are slots.
+pub const LEFT: usize = 32;
+
+fn all_groups(sizes: &Sizes) -> Vec<Group>
+    requires { spec.Fit sizes.now }
+    ensures { spec.AreFresh sizes.now.members result × (length result ≡ sizes.now.groups + 32) }
+{
+    // A report has no room for more, and nobody proves that every caller asks for no more.
+    let members = if sizes.members < 64 { sizes.members } else { 64 };
+    let mut all = Vec::new();
+    for _ in 0..sizes.groups + LEFT {
+        all.push(Group::new(repeat(Member { socket: 0, source: None }, members)));
+    }
+    all
+}
+
+fn all_sockets(sizes: &Sizes) -> Vec<Socket>
+    requires { spec.Fit sizes.now }
+    ensures { spec.AreNew sizes.now.datagrams sizes.now.bytes result × (length result ≡ sizes.now.sockets) }
+{
+    let mut all = Vec::new();
+    for _ in 0..sizes.sockets {
+        all.push(Socket::new(queue(sizes.datagrams, sizes.bytes)));
+    }
+    all
+}
+
+/// The groups of an interface, which is in none yet. Reports come from `own4` and `own6`. `seed` should be hard to guess,
+/// so that nobody can choose groups that the table is slow for. If all routers and switches know IGMPv3 or MLDv2, call
+/// `disable_old_modes` before anything else.
+pub fn groups(mtu: usize, own4: u32, own6: [u8; 16], seed: Seed, sizes: &Sizes) -> Groups
+    requires mtu { (1280 ≤ mtu) × (mtu ≤ 65535) }
+    requires own { groups_spec.MaySpeak own6 }
+    requires sizes { spec.Fit sizes.now }
+    ensures sound { groups_spec.Sound result }
+    ensures room { spec.HasRoom sizes.now result }
+    ensures own { (result.own4 ≡ own4) × (result.own6 ≡ own6) }
+    ensures mtu { result.mtu ≡ mtu }
+    ensures queriers { querier_spec.IsNew result.four × querier_spec.IsNew result.six }
+    ensures seed { result.interface.table.seed ≡ seed }
+{
+    let interface = Interface::new(all_groups(sizes), table(seed, sizes.groups + LEFT));
+    Groups::new(interface, all_sockets(sizes), own4, own6, mtu, queue(sizes.outgoing, sizes.outgoing_bytes))
+}
+
+/// A station that has groups beside its link.
+pub fn station(link: station::Station, own4: u32, own6: [u8; 16], seed: Seed, sizes: &Sizes) -> Station
+    requires link { link_spec.Sound link }
+    requires mtu { (1280 ≤ link.host.ip.mtu) × (link.host.ip.mtu ≤ 65535) }
+    requires own { groups_spec.MaySpeak own6 }
+    requires sizes { spec.Fit sizes.now }
+    ensures sound { station_spec.Sound result }
+    ensures link { result.link ≡ link }
+    ensures room { spec.HasRoom sizes.now result.groups × spec.HasParts sizes.now result.parts × (result.had_group ≡ false) }
+    ensures own { (result.groups.own4 ≡ own4) × (result.groups.own6 ≡ own6) }
+    ensures mtu { result.groups.mtu ≡ link.host.ip.mtu }
+    ensures queriers { querier_spec.IsNew result.groups.four × querier_spec.IsNew result.groups.six }
+    ensures seed { result.groups.interface.table.seed ≡ seed }
+{
+    let groups = groups(link.host.ip.mtu, own4, own6, seed, sizes);
+    Station::new(link, groups, parts(sizes.parts, sizes.part_bytes))
+}

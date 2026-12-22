@@ -1,0 +1,201 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Report ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, written_next
+from Rattle.multicast.crate.needs use
+    report-impl-Group-has_before-loop-i-preserved-goal,
+    report-impl-Group-has_before-returns-then-other-source-goal,
+    report-impl-Group-list-loop-i-preserved-goal,
+    report-impl-Group-write-returns-in-Source-goal,
+    report-impl-Group-write-returns-then-is_any-goal,
+    report-impl-Group-write-put_one-2-requires-clause-small-goal,
+    report-impl-Group-write-returns-goal,
+    report-put-returns-clause-text-goal,
+    report-put_all-loop-i-init-goal,
+    report-put_all-loop-i-preserved-goal,
+    report-put_all-put_source-end-requires-clause-small-goal,
+    report-put_all-returns-clause-end-goal,
+    report-put_all-returns-clause-text-goal,
+    report-put_one-returns-clause-text-goal
+from Rattle.multicast.specs.Address use is_v6
+from Rattle.multicast.specs.Group use IsAny, Lists, member
+from Rattle.multicast.specs.Lemmas.Group use member-at, up-to
+from Rattle.multicast.specs.Lemmas.Report use
+    bytes-more, list-more, list-same, list-small, put-text, says-source, short-take, small-at, source-size, written
+from Rattle.multicast.specs.Report use IsChangeDue, IsList, Names, Says, encode, front, source_bytes, sources_bytes
+from Rattle.multicast.specs.Report.Says use is_any, is_some, to_any, to_some
+from RattleGenerated.Prelude use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, length, length-append, take, take-length
+from std.Bool use false, true
+from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub report-put-returns-clause-text {𝓁} : report-put-returns-clause-text-goal {𝓁}
+report-put-returns-clause-text known =
+  let out = known.args.out in
+  let part = known.args.part.now in
+  let tail = known.split_at_mut-place.result.1.new in
+  let whole : out.new ≡ take known.args.at out.old ++ (part ++ tail) =
+      grind_qf only (known.end-out, known.split_at_mut-rest.ensures, known.split_at_mut-place.ensures, known.copy_from_slice.ensures, known.end-place, known.end-rest, known.end-value-field-0) in
+  rw known.len-2.ensures.value (put-text out.old out.new part tail known.args.at (omega known.requires) whole)
+
+pub report-put_one-returns-clause-text {𝓁} : report-put_one-returns-clause-text-goal {𝓁}
+report-put_one-returns-clause-text known =
+  let front_is = known.put_front-end.ensures.text in
+  let rest = known.put_all.ensures.text in
+  let six = known.is_v6.ensures.value in
+  let len = known.len.ensures.value in
+  rw (known.end-out, rest, front_is, six, len) (append_assoc (take known.args.at known.args.out.old) (front known.args.address.now known.args.kind (length known.args.sources.now)) (sources_bytes (is_v6 known.args.address.now) known.args.sources.now))
+
+pub report-put_all-loop-i-init {𝓁} : report-put_all-loop-i-init-goal {𝓁}
+report-put_all-loop-i-init known =
+  (omega, omega known.requires.room, omega, sym (append-nil (take known.args.at known.args.out.old)))
+
+pub report-put_all-put_source-end-requires-clause-small {𝓁} : report-put_all-put_source-end-requires-clause-small-goal {𝓁}
+report-put_all-put_source-end-requires-clause-small known =
+  λ four. small-at known.args.sources.now known.loop-i.i known.element-sources.value (known.requires.small four) known.element-sources.is
+
+pub report-put_all-loop-i-preserved {𝓁} : report-put_all-loop-i-preserved-goal {𝓁}
+report-put_all-loop-i-preserved known =
+  let six = known.args.six in
+  let l = known.args.sources.now in
+  let i = known.loop-i.i in
+  let s = known.element-sources.value in
+  let inside : i < length l = rw (sym known.len.ensures.value) known.loop-i-test.is in
+  let next : sources_bytes six (take (i + 1) l) ≡ sources_bytes six (take i l) ++ source_bytes six s =
+      ap (sources_bytes six) (take_next l i known.element-sources.is) ∙ bytes-more six (take i l) s in
+  let (_, room, end, text) = known.loop-i.invariant in
+  let size = source-size six s in
+  let e = known.put_source-end.ensures.end in
+  rw known.i.is
+    ( omega inside
+    , omega (inside, room, e, size)
+    , e ∙ ap (λ n. n + length (source_bytes six s)) end ∙ omega (ap length next, length-append (sources_bytes six (take i l)) (source_bytes six s))
+    , known.put_source-end.ensures.text ∙ ap (λ t. t ++ source_bytes six s) text
+      ∙ append_assoc (take known.args.at known.args.out.old) (sources_bytes six (take i l)) (source_bytes six s)
+      ∙ ap (λ t. take known.args.at known.args.out.old ++ t) (sym next) )
+
+pub report-put_all-returns-clause-end {𝓁} : report-put_all-returns-clause-end-goal {𝓁}
+report-put_all-returns-clause-end known =
+  let l = known.args.sources.now in
+  let all : take known.loop-i.i l ≡ l = ap (λ n. take n l) (omega (known.loop-i-test.is, known.len.ensures.value, known.loop-i.invariant.0)) ∙ take-length l in
+  known.loop-i.invariant.2 ∙ ap (λ t. known.args.at + length (sources_bytes known.args.six t)) all
+
+pub report-put_all-returns-clause-text {𝓁} : report-put_all-returns-clause-text-goal {𝓁}
+report-put_all-returns-clause-text known =
+  let l = known.args.sources.now in
+  let all : take known.loop-i.i l ≡ l = ap (λ n. take n l) (omega (known.loop-i-test.is, known.len.ensures.value, known.loop-i.invariant.0)) ∙ take-length l in
+  ap (take known.loop-i.end) known.end-out ∙ known.loop-i.invariant.3 ∙ ap (λ t. take known.args.at known.args.out.old ++ sources_bytes known.args.six t) all
+
+pub report-impl-Group-has_before-returns-then-other-source {𝓁} : report-impl-Group-has_before-returns-then-other-source-goal {𝓁}
+report-impl-Group-has_before-returns-then-other-source known =
+  let g = known.args.self.now in
+  let i = known.loop-i.i in
+  let here : member g i ≡ known.element-value.value = member-at g i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
+  let is : (member g i).source ≡ some known.args.source = ap (λ m. m.source) here ∙ grind_qf in
+  ((λ _. record { at = i; inside = known.loop-i-test.is; is = is }), λ _. refl)
+
+pub report-impl-Group-has_before-loop-i-preserved {𝓁} : report-impl-Group-has_before-loop-i-preserved-goal {𝓁}
+report-impl-Group-has_before-loop-i-preserved known =
+  let g = known.args.self.now in
+  let i = known.loop-i.i in
+  let here : member g i ≡ known.element-value.value = member-at g i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
+  let not_it : (member g i).source ≢ some known.args.source = λ same.
+      let is : known.element-value.value.source ≡ some known.args.source = ap (λ m. m.source) (sym here) ∙ same in
+      grind in
+  rw known.i.is (omega known.loop-i-test.is, up-to i (λ k. (member g k).source ≢ some known.args.source) known.loop-i.invariant.1 not_it)
+
+pub report-impl-Group-list-loop-i-preserved {𝓁} : report-impl-Group-list-loop-i-preserved-goal {𝓁}
+report-impl-Group-list-loop-i-preserved known =
+  let g = known.args.self.now in
+  let i = known.loop-i.i in
+  let here : member g i ≡ known.element-value.value = member-at g i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
+  let (_, few, list) = known.loop-i.invariant in
+  let lt = known.loop-i-test.is in
+  rw known.i.is (elim known.after-match-source.branch [
+    | inl way ↦
+        let s = way.in-Some.field-0 in
+        let source : (member g i).source ≡ some s = ap (λ m. m.source) here ∙ way.in-Some.is in
+        elim way.if-not-has_before.branch [
+          | inl new ↦
+              let next : known.loop-i.n < length known.loop-i.list = at_bound known.loop-i.list known.loop-i.n new.element-list.is in
+              rw (way.list-is, way.n-is, new.list-is, new.n-is, new.n.is)
+                ( omega lt, omega few
+                , rw (written_next known.loop-i.list known.loop-i.n s next)
+                    (list-more g i (take known.loop-i.n known.loop-i.list) s list source
+                      (λ names. let is = way.has_before.ensures.value.1 names in grind_qf only (is, new.if-not-has_before.is))) )
+          | inr old ↦
+              rw (way.list-is, way.n-is, old.list-is, old.n-is)
+                ( omega lt, omega few
+                , list-same g i (take known.loop-i.n known.loop-i.list) list
+                    (λ t is. let same : s ≡ t = grind_qf only (source, is) in subst (Names g i) same (way.has_before.ensures.value.0 old.if-not-has_before.is)) )
+        ]
+    | inr way ↦
+        rw (way.list-is, way.n-is)
+          ( omega lt, omega few
+          , list-same g i (take known.loop-i.n known.loop-i.list) list
+              (λ t is. absurd (grind only (ap (λ m. m.source) (sym here) ∙ is, way.in-None.is))) )
+  ])
+
+pub report-impl-Group-write-returns-in-Source {𝓁} : report-impl-Group-write-returns-in-Source-goal {𝓁}
+report-impl-Group-write-returns-in-Source known =
+  let g = known.args.self.now in
+  let s = known.in-Source.field-0 in
+  let wanted : known.after-if-is_any.is_wanted ≡ true ↔ (IsAny g ⊎ Lists g s) = elim known.after-if-is_any.branch [
+      | inl way ↦ ((λ _. elim way.after-if-is_any-in-Source.branch [
+          | inl ok ↦ inl (known.is_any.ensures.value.0 ok.if-is_any.is)
+          | inr ok ↦ inr (ok.lists.ensures.value.0 ok.if-lists.is) ]), λ _. way.is_wanted-is)
+      | inr way ↦ ((λ ok. absurd (grind only (ok, way.is_wanted-is))), λ w. elim w [
+          | inl any ↦ (let is = known.is_any.ensures.value.1 any in absurd (grind only (is, way.if-is_any.is)))
+          | inr there ↦ (let is = way.lists.ensures.value.1 there in absurd (grind only (is, way.if-lists.is))) ])
+    ] in
+  let kind : ((known.after-if-is_any.is_wanted ≡ true) × (known.if-is_wanted.value ≡ 5)) ⊎ ((known.after-if-is_any.is_wanted ≡ false) × (known.if-is_wanted.value ≡ 6)) = elim known.if-is_wanted.branch [ | inl way ↦ inl (way.if-is_wanted.is, way.value-is) | inr way ↦ inr (way.if-is_wanted.is, way.value-is) ] in
+  written g known.args.now known.args.out.old known.args.out.new known.args.at known.put_one.result known.if-is_wanted.value [ s ]
+    (says-source g known.args.now s known.if-is_wanted.value known.after-if-is_any.is_wanted (known.is_change_due-is_change.ensures.value.0 known.if-is_change.is) known.in-Source.is wanted kind)
+    omega known.put_one.ensures.end (ap (take known.put_one.result) known.end-out ∙ known.put_one.ensures.text)
+
+pub report-impl-Group-write-returns-then-is_any {𝓁} : report-impl-Group-write-returns-then-is_any-goal {𝓁}
+report-impl-Group-write-returns-then-is_any known =
+  let g = known.args.self.now in
+  let any : IsAny g = known.is_any-2.ensures.value.0 known.if-is_any-2.is in
+  let due = known.is_change_due-is_change.ensures.value in
+  let says : Says g known.args.now known.if-is_change-then-is_any.value [] = elim known.if-is_change-then-is_any.branch [
+      | inl way ↦ rw way.value-is (to_any (due.0 way.if-is_change-then-is_any.is) (elim known.if-is_change.branch [
+          | inl whole ↦ whole.in-Whole.is
+          | inr other ↦ absurd (grind only (way.if-is_change-then-is_any.is, other.if-is_change.is)) ]) any)
+      | inr way ↦ rw way.value-is (is_any (λ d. absurd (grind only (due.1 d, way.if-is_change-then-is_any.is))) any)
+    ] in
+  written g known.args.now known.args.out.old known.args.out.new known.args.at known.put_one-then-is_any.result known.if-is_change-then-is_any.value []
+    says omega known.put_one-then-is_any.ensures.end (ap (take known.put_one-then-is_any.result) known.end-out ∙ known.put_one-then-is_any.ensures.text)
+
+pub report-impl-Group-write-put_one-2-requires-clause-small {𝓁} : report-impl-Group-write-put_one-2-requires-clause-small-goal {𝓁}
+report-impl-Group-write-put_one-2-requires-clause-small known =
+  let g = known.args.self.now in
+  let list : known.index.result.now ≡ take known.list-n.result known.borrow-list.new = grind_qf only known.index.ensures in
+  λ four. rw list (list-small g (take known.list-n.result known.borrow-list.new) known.requires.sound four (λ s. (known.list-n.ensures.value.1.all s).0))
+
+pub report-impl-Group-write-returns {𝓁} : report-impl-Group-write-returns-goal {𝓁}
+report-impl-Group-write-returns known =
+  let g = known.args.self.now in
+  let n = known.list-n.result in
+  let l = take n known.borrow-list.new in
+  let list : known.index.result.now ≡ l = grind_qf only known.index.ensures in
+  let is : IsList g g.count l = known.list-n.ensures.value.1 in
+  let none_any : ¬ IsAny g = λ any. absurd (grind only (known.is_any-2.ensures.value.1 any, known.if-is_any-2.is)) in
+  let due = known.is_change_due-is_change.ensures.value in
+  let says : Says g known.args.now known.if-is_change-2.value l = elim known.if-is_change-2.branch [
+      | inl way ↦ rw way.value-is (to_some l (due.0 way.if-is_change-2.is) (elim known.if-is_change.branch [
+          | inl whole ↦ whole.in-Whole.is
+          | inr other ↦ absurd (grind only (way.if-is_change-2.is, other.if-is_change.is)) ]) none_any is)
+      | inr way ↦ rw way.value-is (is_some l (λ d. absurd (grind only (due.1 d, way.if-is_change-2.is))) none_any is)
+    ] in
+  let end = subst (λ l. known.put_one-2.result ≡ known.args.at + length (encode record { kind = known.if-is_change-2.value; address = g.address; sources = l })) list known.put_one-2.ensures.end in
+  let text = subst (λ l. take known.put_one-2.result known.borrow-put_one-2.new ≡ take known.args.at known.args.out.old
+      ++ encode record { kind = known.if-is_change-2.value; address = g.address; sources = l }) list known.put_one-2.ensures.text in
+  written g known.args.now known.args.out.old known.args.out.new known.args.at known.put_one-2.result known.if-is_change-2.value l
+    says (short-take known.borrow-list.new n (omega (known.list-n.ensures.value.0, known.requires.fits))) end (ap (take known.put_one-2.result) known.end-out ∙ text)

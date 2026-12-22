@@ -1,0 +1,113 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Sockets ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.multicast.crate.needs use
+    sockets-deliver-loop-k-preserved-goal, sockets-impl-Socket-arrives-returns-goal, sockets-offer-arrives-requires-goal,
+    sockets-offer-returns-clause-done-goal, sockets-offer-returns-clause-sound-goal
+from Rattle.multicast.specs.Group use Admits, member
+from Rattle.multicast.specs.Lemmas.Group use member-at
+from Rattle.multicast.specs.Lemmas.Sockets use deliver-skip, deliver-step, socket-at, socket-now, socket-other, stamped-long, stamped-more, sound-each
+from Rattle.multicast.specs.Sockets use Arrives, GotOne, Offers, Sound, at, stamped
+from Rattle.multicast.types use sockets-Socket as Socket
+from Rattle.udp.specs.Queue use Grants, Pushes, datagram, waiting
+from RattleGenerated.Prelude use inl, inr
+from native.List use length, length-set, set
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use map, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub sockets-impl-Socket-arrives-returns {𝓁} : sockets-impl-Socket-arrives-returns-goal {𝓁}
+sockets-impl-Socket-arrives-returns known =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let path = known.args.path.now in
+  let time = known.args.time in
+  let payload = known.args.payload.now in
+  let room = known.in-Some.field-0 in
+  let pushed : Pushes old.incoming known.borrow-grant.new path room.new true =
+      subst (λ r. Grants old.incoming known.borrow-grant.new path (8 + known.len.result) (map (λ r. r.new) r)) known.in-Some.is known.grant-room.ensures.done in
+  let text : room.new ≡ stamped time payload = known.end-room ∙ known.split_at_mut-stamp.ensures.writes_back
+      ∙ ap₂ (λ a b. a ++ b) (known.end-stamp ∙ known.copy_from_slice.ensures.value ∙ known.to_be_bytes.ensures.value)
+          (known.end-rest ∙ known.copy_from_slice-2.ensures.value) in
+  let more : waiting new.incoming ≡ waiting old.incoming ++ [ datagram path (stamped time payload) ] =
+      ap (λ s. waiting s.incoming) known.end-self ∙ (pushed.taken refl).0 ∙ ap (λ t. waiting old.incoming ++ [ datagram path t ]) text in
+  record
+    { sound = record
+        { queue = rw (ap (λ s. s.incoming) known.end-self) pushed.sound
+        ; stamped = rw more (stamped-more (waiting old.incoming) (datagram path (stamped time payload)) known.requires.stamped (stamped-long time payload))
+        ; hops = rw (ap (λ s. s.hop_limit) known.end-self) known.requires.hops }
+    ; same = record { setup = (ap (λ s. s.port) known.end-self, ap (λ s. s.hop_limit) known.end-self, ap (λ s. s.loops) known.end-self) }
+    ; taken = λ _. (more, ap (λ s. s.dropped) known.end-self)
+    ; lost = λ is. absurd (grind only is)
+    }
+
+pub sockets-offer-arrives-requires {𝓁} : sockets-offer-arrives-requires-goal {𝓁}
+sockets-offer-arrives-requires known =
+  rw (sym (socket-at known.args.sockets.old known.args.i known.element-sockets.value known.element-sockets.is)) (known.requires.sound known.args.i known.requires.inside)
+
+pub sockets-offer-returns-clause-sound {𝓁} : sockets-offer-returns-clause-sound-goal {𝓁}
+sockets-offer-returns-clause-sound known =
+  let old = known.args.sockets.old in
+  let i = known.args.i in
+  let s = known.borrow-socket.new in
+  let here = socket-at old i known.element-sockets.value known.element-sockets.is in
+  let right : Sound s = elim known.if-port-destination_port.branch [
+      | inl way ↦ way.arrives.ensures.value.sound
+      | inr way ↦ rw (way.end-socket ∙ sym here) (known.requires.sound i known.requires.inside)
+    ] in
+  rw known.end-sockets (sound-each old i s known.requires.inside right known.requires.sound)
+
+pub sockets-offer-returns-clause-done {𝓁} : sockets-offer-returns-clause-done-goal {𝓁}
+sockets-offer-returns-clause-done known =
+  let old = known.args.sockets.old in
+  let i = known.args.i in
+  let s = known.borrow-socket.new in
+  let here = socket-at old i known.element-sockets.value known.element-sockets.is in
+  let now = socket-now old i s known.requires.inside in
+  rw known.end-sockets record
+    { count = length-set old i s
+    ; others = λ j ne. socket-other old i j s ne
+    ; takes = λ is. rw (now, here) (elim known.if-port-destination_port.branch [
+        | inl way ↦ record { result = way.arrives.result; arrives = way.arrives.ensures.value }
+        | inr way ↦ absurd (way.if-port-destination_port.is (ap (λ s. s.port) (sym here) ∙ is))
+      ])
+    ; leaves = λ ne. now ∙ elim known.if-port-destination_port.branch [
+        | inl way ↦ absurd (ne (ap (λ s. s.port) here ∙ way.if-port-destination_port.is))
+        | inr way ↦ way.end-socket ∙ sym here
+      ]
+    }
+
+pub sockets-deliver-loop-k-preserved {𝓁} : sockets-deliver-loop-k-preserved-goal {𝓁}
+sockets-deliver-loop-k-preserved known =
+  let old = known.args.sockets.old in
+  let mid = known.loop-k.sockets in
+  let g = known.args.group.now in
+  let k = known.loop-k.k in
+  let source = known.args.source in
+  let path = known.args.path.now in
+  let time = known.args.time in
+  let payload = known.args.payload.now in
+  let (_, sound, done) = known.loop-k.invariant in
+  let it = known.element-value.value in
+  let here : member g k ≡ it = member-at g k known.deref-member.result.now it known.deref-member.ensures.value known.element-value.is in
+  let size : known.len.result ≡ length old = known.len.ensures.value ∙ known.loop-k.sockets-keeps_length in
+  rw known.k.is (elim known.after-if-socket-len.branch [
+    | inl way ↦
+        rw way.sockets-is
+          ( omega known.loop-k-test.is
+          , way.offer.ensures.sound
+          , deliver-step k old mid way.borrow-offer.new g source path time payload known.requires.group known.loop-k-test.is known.if-destination_port-eq0.is
+              (rw here (way.admits.ensures.value.0 way.if-admits.is)) (rw (here, sym size) way.if-socket-len.is) done (rw here way.offer.ensures.done) )
+    | inr way ↦
+        rw way.sockets-is
+          ( omega known.loop-k-test.is
+          , sound
+          , deliver-skip k old mid g source path time payload done (elim way.not-then-socket-len.branch [
+              | inl out ↦ inl (rw (here, sym size) out.if-socket-len.is)
+              | inr refuses ↦ inr (λ yes. let is = refuses.admits.ensures.value.1 (rw (sym here) yes) in grind_qf only (is, refuses.if-admits.is))
+            ]) )
+  ])

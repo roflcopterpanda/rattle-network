@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.wire.specs.Lemmas.Ipv6 use take-front
+from native.List use drop, drop-take, length, take, take-append, take_of_length-le
+from std.List use List, append_assoc, ◌++◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- Two parts are written before `end`, and what is behind them stays.
+pub finished : (out old ip head : List ℕ) (start end : ℕ) → out ≡ (ip ++ head) ++ drop start old → length (ip ++ head) ≡ start → start ≤ end
+    → take end out ≡ ip ++ (head ++ drop start (take end old))
+finished out old ip head start end is size le =
+  ap (take end) is
+  ∙ take-append end (ip ++ head) (drop start old)
+  ∙ whole (ip ++ head) (take (end - length (ip ++ head)) (drop start old)) end (omega (size, le))
+  ∙ ap (λ n. (ip ++ head) ++ take (end - n) (drop start old)) size
+  ∙ ap (λ t. (ip ++ head) ++ t) (sym (drop-take start end old))
+  ∙ append_assoc ip head (drop start (take end old))
+  where
+    whole : (a b : List ℕ) (n : ℕ) → length a ≤ n → take n a ++ b ≡ a ++ b
+    whole a b n le = ap (λ t. t ++ b) (take_of_length-le a le)

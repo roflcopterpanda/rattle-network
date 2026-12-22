@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+
+//! The groups that an interface is in, found by their addresses.
+
+use crate::address::{is_group, is_ssm, is_v6, number};
+use crate::group::{Group, JoinError, Member, NEVER};
+use net::key::{is_unicast, Key};
+use net::table::Table;
+use wire::pseudo::Address;
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Address as address_spec };
+ghost { use Rattle.multicast.specs.Group as group_spec };
+ghost { use Rattle.multicast.specs.Interface as spec };
+ghost { use Rattle.net.specs.Table as table_spec };
+
+#[derive(Drop)]
+pub struct Interface {
+    pub groups: Vec<Group>,
+    /// Which slot each group has.
+    pub table: Table,
+    /// Nothing is due before that.
+    pub wake: u64,
+    /// No change is due before that. Changes are told before anything else, so this says whether to look for one.
+    pub change_wake: u64,
+}
+
+/// Which sources a socket asks for, as a group keeps it.
+fn source_of(address: &Address, source: &Option<Address>) -> Result<Option<u128>, JoinError>
+    ensures { spec.Asks address.now source.now result }
+{
+    if !is_group(address) {
+        return Err(JoinError::NoGroup);
+    }
+    match source {
+        None => if is_ssm(address) { Err(JoinError::NeedsSource) } else { Ok(None) },
+        Some(source) => {
+            if is_v6(source) != is_v6(address) || !is_unicast(source) {
+                return Err(JoinError::BadSource);
+            }
+            Ok(Some(number(source)))
+        }
+    }
+}
+
+impl Interface {
+    /// The groups have to be fresh. The table should have twice as many slots as there are groups, or more. It has to have
+    /// two more.
+    pub fn new(groups: Vec<Group>, table: Table) -> Interface
+        requires groups { (i : ℕ) → i < length groups → spec.IsFresh (spec.at_list groups i) }
+        requires count { length groups ≤ 1073741824 }
+        requires room { length groups + 1 < length table.slots }
+        requires table { table_spec.IsNew table }
+        ensures sound { spec.Sound result }
+        ensures value { result.groups ≡ groups }
+        ensures table { result.table ≡ table }
+    {
+        Interface { groups, table, wake: NEVER, change_wake: NEVER }
+    }
+
+    /// The slot of a group.
+    #[inline(always)]
+    pub fn find(&self, address: &Address) -> Option<usize>
+        requires { spec.Sound self.now }
+        ensures { spec.Finds self.now address.now result }
+    {
+        match self.table.find(&Key::bound(address, 1)) {
+            None => None,
+            Some(i) => Some(i as usize),
+        }
+    }
+
+    /// A slot whose group nobody is in, and by whose loss the routers miss least.
+    fn spare(&self) -> Option<usize>
+        requires { spec.Sound self.now }
+        ensures { spec.FindsSpare self.now result }
+    {
+        let mut best = 0;
+        let mut least = 3;
+        let mut i = 0;
+        while i < self.groups.len() {
+            let loss = self.groups[i].loss();
+            if loss == 0 {
+                return Some(i);
+            }
+            if loss < least {
+                best = i;
+                least = loss;
+            }
+            i += 1;
+        }
+        if least == 3 { None } else { Some(best) }
+    }
+
+    /// Finds a slot for a new group.
+    fn claim(&mut self, address: &Address) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires new { (i : ℕ) → ¬ spec.Is self.old i address.now }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Claims self.old self.new address.now result }
+    {
+        let i = self.spare()?;
+        self.free(i);
+        if !self.table.insert(&Key::bound(address, 1), i as u32) {
+            return None;
+        }
+        self.groups[i].open(address);
+        Some(i)
+    }
+
+    fn free(&mut self, i: usize)
+        requires sound { spec.Sound self.old }
+        requires spare { (i < length self.old.groups) × group_spec.IsSpare (spec.at self.old i) }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Frees self.old self.new i }
+    {
+        let it = &self.groups[i];
+        if !it.is_used {
+            return;
+        }
+        let key = Key::bound(&it.address, 1);
+        self.table.remove(&key);
+        let it = &mut self.groups[i];
+        it.is_used = false;
+        it.left = 0;
+        it.change_at = NEVER;
+    }
+
+    /// Lets a socket into a group, for one source or for any.
+    pub fn join(&mut self, now: u64, socket: u32, address: &Address, source: &Option<Address>) -> Result<(), JoinError>
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Joined self.old self.new now socket address.now source.now result }
+    {
+        let source = source_of(address, source)?;
+        let member = Member { socket, source };
+        let i = match self.find(address) {
+            Some(i) => i,
+            None => match self.claim(address) {
+                Some(i) => i,
+                None => return Err(JoinError::ManyGroups),
+            },
+        };
+        self.join_at(now, i, &member)
+    }
+
+    fn join_at(&mut self, now: u64, i: usize, member: &Member) -> Result<(), JoinError>
+        requires sound { spec.Sound self.old }
+        requires inside { (i < length self.old.groups) × ((spec.at self.old i).is_used ≡ true) }
+        requires fits { group_spec.Fits (group_spec.is_v6 (spec.at self.old i)) member.now }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.JoinedAt self.old self.new now i member.now result }
+    {
+        let it = &mut self.groups[i];
+        it.join(now, member)?;
+        let at = it.change_at;
+        if at < self.wake {
+            self.wake = at;
+        }
+        if at < self.change_wake {
+            self.change_wake = at;
+        }
+        Ok(())
+    }
+
+    /// Takes a socket out of a group, for this source or for any, as it joined.
+    pub fn leave(&mut self, now: u64, socket: u32, address: &Address, source: &Option<Address>) -> bool
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Left self.old self.new now socket address.now source.now result }
+    {
+        let Ok(source) = source_of(address, source) else {
+            return false;
+        };
+        let Some(i) = self.find(address) else {
+            return false;
+        };
+        self.leave_at(now, i, &Member { socket, source })
+    }
+
+    fn leave_at(&mut self, now: u64, i: usize, member: &Member) -> bool
+        requires sound { spec.Sound self.old }
+        requires inside { (i < length self.old.groups) × ((spec.at self.old i).is_used ≡ true) }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.LeftAt self.old self.new now i member.now result }
+        ensures same { result ≡ false → spec.at self.new i ≡ spec.at self.old i → self.new ≡ self.old }
+    {
+        let it = &mut self.groups[i];
+        let is_done = it.leave(now, member);
+        let at = it.change_at;
+        if at < self.wake {
+            self.wake = at;
+        }
+        if at < self.change_wake {
+            self.change_wake = at;
+        }
+        is_done
+    }
+
+    /// Takes a socket out of all groups.
+    pub fn clear(&mut self, now: u64, socket: u32)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Clears self.old self.new now socket }
+    {
+        let mut i = 0;
+        while i < self.groups.len() {
+            self.clear_at(now, i, socket);
+            i += 1;
+        }
+    }
+
+    fn clear_at(&mut self, now: u64, i: usize, socket: u32)
+        requires sound { spec.Sound self.old }
+        requires inside { i < length self.old.groups }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.ClearsAt self.old self.new now i socket }
+    {
+        let it = &mut self.groups[i];
+        it.clear(now, socket);
+        let at = it.change_at;
+        if at < self.wake {
+            self.wake = at;
+        }
+        if at < self.change_wake {
+            self.change_wake = at;
+        }
+    }
+}

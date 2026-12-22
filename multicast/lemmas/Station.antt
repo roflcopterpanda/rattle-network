@@ -1,0 +1,133 @@
+-- SPDX-License-Identifier: MIT
+
+-- A question that a router sends to our station alone, in a frame for us and maybe to one of our own addresses, is heard
+-- like one that goes to all (`alone`). `link` has no use for it, and so it comes to the groups.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.fragments.specs.Piece use opened as piece_opened
+from Rattle.link.specs.Control use protocol
+from Rattle.link.specs.Host use Direct, Hears
+from Rattle.link.specs.Host use Receives as Host-receives
+from Rattle.link.specs.Station use IsForHost
+from Rattle.link.specs.Station use Receives as Link-receives
+from Rattle.link.types use host-Heard as Heard, host-Host as HostOf, station-Got as LinkGot, station-Station as LinkStation
+from Rattle.link.types.host-Heard use Echo, Ignored, Ip, Part as A_part, Pong, Report
+from Rattle.link.types.station-Got use Foreign, Host
+from Rattle.link.types.station-Got use Link as Used
+from Rattle.multicast.specs.Groups use Does, HearsAsked
+from Rattle.multicast.specs.Lemmas.Look use heard, protocols
+from Rattle.multicast.specs.Look use CanAsk, Joined, asked, source
+from Rattle.multicast.specs.Station use FromOthers, Leaves, Receives, is_left, with_link
+from Rattle.multicast.specs.Station use is_ours as is_for_groups
+from Rattle.multicast.types use look-Asked as Asked, look-Seen as Seen, station-Got as Got, station-Station as Station
+from Rattle.multicast.types.look-Seen use Asked as Question, Other
+from Rattle.multicast.types.station-Got use Group, Link, Part
+from Rattle.multicast.types.station-Got use Joined as Whole
+from Rattle.net.specs.Interface use Receives as Interface-receives
+from Rattle.net.specs.Key use destination
+from Rattle.net.specs.Packet use opened
+from Rattle.net.specs.Routes use is_ours
+from Rattle.net.types use interface-Interface as Interface, interface-Received as Received, packet-Opened as Opened, routes-Routes as Routes
+from Rattle.net.types.datagrams-Arrival use Unowned
+from Rattle.net.types.interface-Received use Broken, Foreign as Not_ours, Other as Unknown, Tcp, Udp
+from Rattle.wire.types use ethernet-Header as Header
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.Bool use leb
+from native.List use drop, length
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.wire.specs.Ethernet as ethernet
+
+-- It is a whole packet, but not of a protocol that the host knows.
+pub record IsStrange (packet : List ℕ) (o : Opened) : Type 0 where
+  pub opens : opened packet ≡ some o
+  pub whole : piece_opened packet ≡ none
+  pub others : (o.protocol ≢ 6) × (o.protocol ≢ 17) × (o.protocol ≢ protocol o.addresses)
+
+one : (packet : List ℕ) (a b : Opened) → opened packet ≡ some a → opened packet ≡ some b → a ≡ b
+one packet a b x y = grind only (x, y)
+
+abbrev IsLeft : LinkGot → (r r' : Routes) → Type 0
+IsLeft got r r' = (is_left got ≡ true) × (r' ≡ r)
+
+by-interface : (n n' : Interface) (now random : ℕ) (packet : List ℕ) (o : Opened) (what : Received) → IsStrange packet o
+    → Interface-receives n n' now random packet what → (is_left (Host (Ip what)) ≡ true) × (n'.routes ≡ n.routes) × (what ≢ Udp Unowned)
+by-interface n n' now random packet o Not_ours s r = (refl, ap (λ n. n.routes) r.3, λ e. absurd (grind only (e)))
+by-interface n n' now random packet o Unknown s r = (refl, ap (λ n. n.routes) r.4, λ e. absurd (grind only (e)))
+by-interface n n' now random packet o Broken s (_, inl off) = absurd (grind only (off, s.opens))
+by-interface n n' now random packet o Broken s (_, inr (x, is, kind, _)) =
+  let same = one packet x o is.opens s.opens in
+  elim kind [ | inl tcp ↦ absurd (s.others.0 (ap (λ o. o.protocol) (sym same) ∙ tcp)) | inr udp ↦ absurd (s.others.1 (ap (λ o. o.protocol) (sym same) ∙ udp)) ]
+by-interface n n' now random packet o (Udp what) s r = absurd (s.others.1 (ap (λ o. o.protocol) (one packet o r.0 s.opens r.1.opens) ∙ r.2))
+by-interface n n' now random packet o (Tcp what) s r = absurd (s.others.0 (ap (λ o. o.protocol) (one packet o r.0 s.opens r.1.opens) ∙ r.2))
+
+known-kind : (packet : List ℕ) (o x : Opened) → IsStrange packet o → opened packet ≡ some x → x.protocol ≡ protocol x.addresses → ⊥
+known-kind packet o x s opens kind = s.others.2 (subst (λ o. o.protocol ≡ protocol o.addresses) (one packet x o opens s.opens) kind)
+
+by-direct : (h h' : HostOf) (now random : ℕ) (packet : List ℕ) (o : Opened) (what : Heard) → IsStrange packet o → Direct h h' now random packet what
+    → IsLeft (Host what) h.ip.routes h'.ip.routes
+by-direct h h' now random packet o Ignored s r = (refl, ap (λ h. h.ip.routes) r.1.0)
+by-direct h h' now random packet o (Ip what) s (between, _, r, after) =
+  let x = by-interface h.ip between.ip now random packet o what s r in
+  elim after [
+    | inl (same, _) ↦ (x.0, ap (λ h. h.ip.routes) same ∙ x.1)
+    | inr (udp, _) ↦ absurd (x.2 udp) ]
+by-direct h h' now random packet o (A_part x) s r = absurd r.1
+by-direct h h' now random packet o (Echo x) s (_, r) = absurd (known-kind packet o r.0 s r.2.opens r.2.kind_is)
+by-direct h h' now random packet o (Pong x) s (_, r) = absurd (known-kind packet o r.0 s r.2.opens r.2.kind_is)
+by-direct h h' now random packet o (Report x) s (_, r) = absurd (known-kind packet o r.0 s r.1.opens r.1.kind_is)
+
+by-host : (h h' : HostOf) (now random : ℕ) (packet : List ℕ) (o : Opened) (what : Heard) → IsStrange packet o → Host-receives h h' now random packet what
+    → IsLeft (Host what) h.ip.routes h'.ip.routes
+by-host h h' now random packet o what s (inl (p, r, x, wanted, _, _)) = absurd (grind (wanted, s.whole))
+by-host h h' now random packet o what s (inr (_, direct)) = by-direct h h' now random packet o what s direct
+
+pub left : (s s' : LinkStation) (now random : ℕ) (frame : List ℕ) (got : LinkGot) (h : Header) (o : Opened) → Link-receives s s' now random frame got
+    → ethernet.decode frame ≡ some h → IsForHost s h (drop 14 frame) → IsStrange (drop 14 frame) o
+    → IsLeft got s.host.ip.routes s'.host.ip.routes
+left s s' now random frame (Host what) h o r is for strange = by-host s.host s'.host now random (drop 14 frame) o what strange r.4
+left s s' now random frame Foreign h o (_, inl off) is for strange = absurd (grind only (off, is))
+left s s' now random frame Foreign h o (_, inr (h', is', nobody)) is for strange =
+  let same : h' ≡ h = grind only (is, is') in absurd ((subst (λ h. ¬ IsForHost s h (drop 14 frame)) same nobody.0) for)
+left s s' now random frame Used h o (h', is', kind) is for strange =
+  let same : h' ≡ h = grind only (is, is') in
+  elim kind [
+    | inl (arp, _) ↦ (let t = subst (λ h. h.ether_type ≡ 2054) same arp.0 in
+        elim for [ | inl four ↦ absurd (grind only (t, four.0)) | inr six ↦ absurd (grind only (t, six.0)) ])
+    | inr (found, _) ↦ (let t = subst (λ h. h.ether_type ≡ 34525) same found.0 in
+        elim for [ | inl four ↦ absurd (grind only (t, four.0)) | inr six ↦ absurd (grind only (six.2, found.2)) ]) ]
+
+long : (frame : List ℕ) (h : Header) → ethernet.decode frame ≡ some h → 14 ≤ length frame
+long frame h is = elim (either (leb 14 (length frame))) [ | inl right ↦ grind only (right) | inr short ↦ absurd (grind (is, short)) ]
+  where
+    either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    either true = inl refl
+    either false = inr refl
+
+pub alone : (old new : Station) (now time random : ℕ) (frame : List ℕ) (result : Got) (h : Header) (o : Opened) (joined : Bool) (q : Asked)
+    → Receives old new now time random frame result → is_for_groups frame ≡ false → ethernet.decode frame ≡ some h → IsForHost old.link h (drop 14 frame)
+    → opened (drop 14 frame) ≡ some o → piece_opened (drop 14 frame) ≡ none → Joined old.groups.interface (destination o.addresses) joined
+    → asked (is_ours old.link.host.ip.routes (destination o.addresses)) joined (drop 14 frame) o ≡ some q
+    → CanAsk old.link.host.ip.routes (source o.addresses) → (result ≡ Group (Question q)) × HearsAsked old.groups new.groups now q
+alone old new now time random frame result h o joined q r mine decodes for opens whole j is can =
+  let f = r.others mine in
+  let strange : IsStrange (drop 14 frame) o = record { opens = opens; whole = whole; others = protocols _ joined (drop 14 frame) o q is } in
+  let x = left old.link f.link now random frame f.got h o f.hears decodes for strange in
+  let is' : asked (is_ours f.link.host.ip.routes (destination o.addresses)) joined (drop 14 frame) o ≡ some q = rw x.1 is in
+  let can' : CanAsk f.link.host.ip.routes (source o.addresses) = rw x.1 can in
+  by result (f.left x.0 (long frame h decodes)) is' can'
+  where
+    f : FromOthers old new now time random frame result
+    f = r.others mine
+    by : (result : Got) → Leaves (with_link old f.link) new now time (drop 14 frame) f.got result
+        → asked (is_ours f.link.host.ip.routes (destination o.addresses)) joined (drop 14 frame) o ≡ some q
+        → CanAsk f.link.host.ip.routes (source o.addresses) → (result ≡ Group (Question q)) × HearsAsked old.groups new.groups now q
+    by (Link got) (_, _, hear) is' can' = let e = heard old.groups.interface f.link.host.ip.routes (drop 14 frame) Other o joined q hear.looks opens j is' can' in absurd (grind only (e))
+    by (Group seen) (_, hear, _) is' can' =
+      let e = heard old.groups.interface f.link.host.ip.routes (drop 14 frame) seen o joined q hear.looks opens j is' can' in
+      (ap Group e, subst (Does old.groups new.groups now time (drop 14 frame)) e hear.does)
+    by (Whole start end seen) x is' can' = absurd x
+    by Part x is' can' = absurd x

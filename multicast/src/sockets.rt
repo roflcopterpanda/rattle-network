@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT
+
+//! The sockets, and which of them get a datagram.
+
+use crate::group::{admits, Group};
+use udp::queue::{Path, Queue};
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Group as group_spec };
+ghost { use Rattle.multicast.specs.Sockets as spec };
+ghost { use Rattle.udp.specs.Queue as queue_spec };
+ghost { use std.Option as option };
+
+/// How many bytes a datagram has in a queue before its payload: the time when it came.
+pub const STAMP: usize = 8;
+
+#[derive(Drop)]
+pub struct Socket {
+    /// The port that its datagrams go to, or 0.
+    pub port: u16,
+    /// The TTL or hop limit of what it sends.
+    pub hop_limit: u8,
+    /// Whether what it sends also comes to the sockets of this host that are in the group.
+    pub loops: bool,
+    pub incoming: Queue,
+    /// How many datagrams came while there was no room for them.
+    pub dropped: u64,
+}
+
+impl Socket {
+    pub fn new(incoming: Queue) -> Socket
+        requires sound { queue_spec.Sound incoming }
+        requires empty { incoming.count ≡ 0 }
+        ensures new { spec.IsFresh result }
+        ensures room { result.incoming ≡ incoming }
+    {
+        Socket { port: 0, hop_limit: 1, loops: false, incoming, dropped: 0 }
+    }
+
+    /// A datagram for this socket has come. If there is no room for all of it, it is dropped and counted.
+    #[inline(always)]
+    pub fn arrives(&mut self, path: &Path, time: u64, payload: &[u8]) -> bool
+        requires { spec.Sound self.old }
+        ensures { spec.Arrives self.old self.new path.now time payload.now result }
+    {
+        let Some(room) = self.incoming.grant(path, STAMP + payload.len()) else {
+            self.dropped = self.dropped.wrapping_add(1);
+            return false;
+        };
+        let (stamp, rest) = room.split_at_mut(STAMP);
+        stamp.copy_from_slice(&time.to_be_bytes());
+        rest.copy_from_slice(payload);
+        true
+    }
+
+    /// The first datagram that has come, which stays, and when it came.
+    #[inline(always)]
+    pub fn peek(&self) -> Option<(Path, u64, &[u8])>
+        requires { spec.Sound self.now }
+        ensures { spec.Peeks self.now (option.map (λ r. (r.0, r.1, r.2.now)) result) }
+    {
+        if self.incoming.is_empty() {
+            return None;
+        }
+        let (path, bytes) = self.incoming.peek();
+        let (stamp, payload) = bytes.split_first_chunk::<8>()?;
+        Some((path, u64::from_be_bytes(*stamp), payload))
+    }
+
+    /// Takes out the first datagram that has come.
+    #[inline(always)]
+    pub fn receive(&mut self) -> Option<(Path, u64, &[u8])>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Receives self.old self.new (option.map (λ r. (r.0, r.1, r.2.now)) result) }
+    {
+        if self.incoming.is_empty() {
+            return None;
+        }
+        let (path, bytes) = self.incoming.receive();
+        let (stamp, payload) = bytes.split_first_chunk::<8>()?;
+        Some((path, u64::from_be_bytes(*stamp), payload))
+    }
+}
+
+/// Gives a datagram to each socket that is in the group for its source, and has its port.
+#[inline(always)]
+pub fn deliver(sockets: &mut [Socket], group: &Group, source: u128, path: &Path, time: u64, payload: &[u8])
+    requires sound { spec.AllSound sockets.old }
+    requires group { group_spec.Sound group.now }
+    ensures sound { spec.AllSound sockets.new }
+    ensures done { spec.Delivers sockets.old sockets.new group.now source path.now time payload.now }
+{
+    if path.destination_port == 0 {
+        return;
+    }
+    let mut k = 0;
+    while k < group.count {
+        let member = &group.members[k];
+        if (member.socket as usize) < sockets.len() && admits(member, source) {
+            offer(sockets, member.socket as usize, path, time, payload);
+        }
+        k += 1;
+    }
+}
+
+#[inline(always)]
+fn offer(sockets: &mut [Socket], i: usize, path: &Path, time: u64, payload: &[u8])
+    requires sound { spec.AllSound sockets.old }
+    requires inside { i < length sockets.old }
+    ensures sound { spec.AllSound sockets.new }
+    ensures done { spec.Offers sockets.old sockets.new i path.now time payload.now }
+{
+    let socket = &mut sockets[i];
+    if socket.port == path.destination_port {
+        socket.arrives(path, time, payload);
+    }
+}

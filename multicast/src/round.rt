@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MIT
+
+//! What all groups have to tell: what routers ask for, and what is due.
+
+use crate::address::is_v6;
+use crate::group::NEVER;
+use crate::interface::Interface;
+use crate::report::delay;
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Interface as interface_spec };
+ghost { use Rattle.multicast.specs.Report as report_spec };
+ghost { use Rattle.multicast.specs.Round as spec };
+
+/// What IGMPv1, IGMPv2 and MLDv1 say of one group.
+#[derive(Clone, Copy)]
+pub enum Old {
+    /// Nothing is due.
+    Nothing,
+    /// We are out of the group, which IGMPv1 can't say.
+    Quiet,
+    Leave,
+    Report,
+}
+
+/// What a slot adds to a packet.
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// It has nothing to tell now.
+    Nothing,
+    /// The packet has no room for what it has to tell.
+    Full,
+    /// It is told, and the packet's text ends there.
+    Told(usize),
+}
+
+/// Another random number for each slot. The golden ratio's multiples lie far from each other, and their low bits are the
+/// worst.
+#[inline(always)]
+fn mix(random: u64, i: usize) -> u64
+    ensures { result ≡ spec.mix random i }
+{
+    random.wrapping_add(i as u64).wrapping_mul(11400714819323198485) / 1048576
+}
+
+impl Interface {
+    /// Whether a group of this IP version has something to tell now, or if `only`, whether it has changed.
+    #[inline(always)]
+    fn is_theirs(&self, i: usize, six: bool, only: bool, now: u64) -> bool
+        requires { i < length self.now.groups }
+        ensures { result ≡ true ↔ spec.IsTheirs six only now (interface_spec.at self.now i) }
+    {
+        let it = &self.groups[i];
+        it.is_used && is_v6(&it.address) == six && if only { it.is_change_due(now) } else { it.is_due(now) }
+    }
+
+    /// Writes what a group has to tell, if there is room.
+    fn pack_at(&mut self, i: usize, six: bool, only: bool, now: u64, random: u64, out: &mut [u8], at: usize) -> Step
+        requires sound { interface_spec.Sound self.old }
+        requires inside { (i < length self.old.groups) × (at ≤ length out.old) }
+        requires time { now < 2 ^ 63 }
+        ensures sound { interface_spec.Sound self.new }
+        ensures done { spec.PacksAt self.old self.new i six only now out.old out.new at result }
+        ensures drawn { report_spec.Drawn (interface_spec.at self.old i) (interface_spec.at self.new i) now random }
+    {
+        if !self.is_theirs(i, six, only, now) {
+            return Step::Nothing;
+        }
+        if out.len() - at < 36 + 16 * self.groups[i].count {
+            return Step::Full;
+        }
+        let end = self.groups[i].write(now, out, at);
+        self.settle_at(i, now, random);
+        Step::Told(end)
+    }
+
+    fn settle_at(&mut self, i: usize, now: u64, random: u64)
+        requires sound { interface_spec.Sound self.old }
+        requires inside { i < length self.old.groups }
+        requires due { report_spec.IsDue (interface_spec.at self.old i) now }
+        requires time { now < 2 ^ 63 }
+        ensures sound { interface_spec.Sound self.new }
+        ensures others { interface_spec.Others self.old self.new i }
+        ensures done { report_spec.Settles (interface_spec.at self.old i) (interface_spec.at self.new i) now }
+        ensures drawn { report_spec.Drawn (interface_spec.at self.old i) (interface_spec.at self.new i) now random }
+    {
+        self.groups[i].settle(now, random);
+    }
+
+    /// Writes the records of the groups of an IP version that have something to tell now, from a slot on until one doesn't
+    /// fit. It gives how many there are, where they end, and the slot that is next.
+    pub fn pack(&mut self, six: bool, only: bool, now: u64, random: u64, out: &mut [u8], start: usize, from: usize) -> (u16, usize, usize)
+        requires sound { interface_spec.Sound self.old }
+        requires room { (start + 1060 ≤ length out.old) × (length out.old ≤ 65535) }
+        requires time { now < 2 ^ 63 }
+        ensures sound { interface_spec.Sound self.new }
+        ensures done { spec.Packed self.old self.new six only now out.old out.new start from result.0 result.1 result.2 }
+        ensures drawn { spec.AllDrawn self.old self.new now random }
+    {
+        let mut end = start;
+        let mut count = 0;
+        let mut i = from;
+        while i < self.groups.len() {
+            match self.pack_at(i, six, only, now, mix(random, i), out, end) {
+                Step::Nothing => {}
+                Step::Full => return (count, end, i),
+                Step::Told(next) => {
+                    end = next;
+                    count += 1;
+                }
+            }
+            i += 1;
+        }
+        (count, end, i)
+    }
+
+    fn old_at(&mut self, i: usize, six: bool, only: bool, oldest: bool, now: u64, random: u64) -> Old
+        requires sound { interface_spec.Sound self.old }
+        requires inside { i < length self.old.groups }
+        requires time { now < 2 ^ 63 }
+        ensures sound { interface_spec.Sound self.new }
+        ensures others { interface_spec.Others self.old self.new i }
+        ensures done { spec.OldAt (interface_spec.at self.old i) (interface_spec.at self.new i) six only oldest now result }
+        ensures drawn { report_spec.Drawn (interface_spec.at self.old i) (interface_spec.at self.new i) now random }
+    {
+        if !self.is_theirs(i, six, only, now) {
+            return Old::Nothing;
+        }
+        let is_empty = self.groups[i].count == 0;
+        self.settle_at(i, now, random);
+        if !is_empty {
+            Old::Report
+        } else if oldest {
+            Old::Quiet
+        } else {
+            Old::Leave
+        }
+    }
+
+    /// The next group of an IP version, from a slot on, that has something to tell to an old router, and whether it is that we
+    /// left.
+    pub fn old_next(&mut self, six: bool, only: bool, oldest: bool, now: u64, random: u64, from: usize) -> Option<(usize, bool)>
+        requires sound { interface_spec.Sound self.old }
+        requires time { now < 2 ^ 63 }
+        ensures sound { interface_spec.Sound self.new }
+        ensures done { spec.OldNext self.old self.new six only oldest now from result }
+        ensures drawn { spec.AllDrawn self.old self.new now random }
+    {
+        let mut i = from;
+        while i < self.groups.len() {
+            match self.old_at(i, six, only, oldest, now, mix(random, i)) {
+                Old::Leave => return Some((i, true)),
+                Old::Report => return Some((i, false)),
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// A router asks about one group.
+    pub fn ask(&mut self, i: usize, at: u64)
+        requires sound { interface_spec.Sound self.old }
+        requires inside { i < length self.old.groups }
+        ensures sound { interface_spec.Sound self.new }
+        ensures others { interface_spec.Others self.old self.new i }
+        ensures done { report_spec.Asked (interface_spec.at self.old i) (interface_spec.at self.new i) at }
+        ensures changes { self.new.change_wake ≡ self.old.change_wake }
+    {
+        let it = &mut self.groups[i];
+        it.ask(at);
+        let at = it.answer_at;
+        if at < self.wake {
+            self.wake = at;
+        }
+    }
+
+    /// A router asks about all groups of an IP version. They answer at random times within `spread`.
+    pub fn ask_all(&mut self, six: bool, now: u64, spread: u64, random: u64)
+        requires sound { interface_spec.Sound self.old }
+        requires time { now + spread < 2 ^ 64 }
+        ensures sound { interface_spec.Sound self.new }
+        ensures done { spec.AskedAll (length self.old.groups) self.old self.new six now spread }
+    {
+        let mut i = 0;
+        while i < self.groups.len() {
+            if is_v6(&self.groups[i].address) == six {
+                let at = if spread == 0 { now } else { now + delay(mix(random, i), spread) };
+                self.ask(i, at);
+            }
+            i += 1;
+        }
+    }
+
+    /// Finds when the next change is told.
+    pub fn rest_changes(&mut self)
+        requires { interface_spec.Sound self.old }
+        ensures sound { interface_spec.Sound self.new }
+        ensures done { spec.RestsChanges self.old self.new }
+    {
+        let mut wake = NEVER;
+        let mut i = 0;
+        while i < self.groups.len() {
+            let at = self.groups[i].change_at;
+            if at < wake {
+                wake = at;
+            }
+            i += 1;
+        }
+        self.change_wake = wake;
+    }
+
+    /// Finds when the next group has something to tell.
+    pub fn rest(&mut self)
+        requires { interface_spec.Sound self.old }
+        ensures sound { interface_spec.Sound self.new }
+        ensures done { spec.Rests self.old self.new }
+    {
+        let mut wake = NEVER;
+        let mut i = 0;
+        while i < self.groups.len() {
+            let it = &self.groups[i];
+            if it.change_at < wake {
+                wake = it.change_at;
+            }
+            if it.answer_at < wake {
+                wake = it.answer_at;
+            }
+            i += 1;
+        }
+        self.wake = wake;
+    }
+}

@@ -1,0 +1,203 @@
+-- SPDX-License-Identifier: MIT
+
+-- Which frames are for groups, and what comes of them.
+--
+-- In short:
+-- * A frame that isn't for a group does to `link` what it does without multicast (`Receives`). Only if `link` has no use
+--   for the packet in it do the groups look at it (`Leaves`).
+-- * A fragment takes room only if a socket is in its group for its source (`Joins`, by `IsKept`).
+-- * Who gets a datagram that was put together is told so, and where it lies (`Joined`).
+-- * The two take turns to send, and neither waits while the other has nothing (`Transmits`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Piece use opened, text
+from Rattle.fragments.specs.Reassembly use Hears
+from Rattle.fragments.specs.Reassembly use IsSound as Parts-are-sound
+from Rattle.fragments.types use piece-Piece as Piece, reassembly-Heard as Heard, reassembly-Reassembly as Reassembly
+from Rattle.fragments.types.reassembly-Heard use Whole
+from Rattle.link.specs.Station use IsNextTime
+from Rattle.link.specs.Station use Receives as Link-receives
+from Rattle.link.specs.Station use Sound as Link-is-sound
+from Rattle.link.specs.Station use Transmits as Link-transmits
+from Rattle.link.types use station-Got as LinkGot, station-Station as LinkStation
+from Rattle.link.types.host-Heard use Ignored, Ip
+from Rattle.link.types.station-Got use Host
+from Rattle.multicast.specs.Address use number
+from Rattle.multicast.specs.Group use Knows
+from Rattle.multicast.specs.Groups use IsDeadline as Groups-deadline
+from Rattle.multicast.specs.Groups use Receives as Groups-receives
+from Rattle.multicast.specs.Groups use Sound as Groups-are-sound
+from Rattle.multicast.specs.Groups use Transmits as Groups-transmits
+from Rattle.multicast.specs.Interface use Is, at
+from Rattle.multicast.specs.Look use source
+from Rattle.multicast.types use groups-Groups as Groups, look-Seen as Seen, station-Got as Got, station-Station as Station
+from Rattle.multicast.types.look-Seen use Other
+from Rattle.multicast.types.station-Got use Group, Joined, Link, Part
+from Rattle.net.specs.Key use IsUnicast, destination
+from Rattle.net.types.interface-Received use Foreign, Other as Unknown
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use ethernet-Header as Header, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.wire.specs.Ethernet as ethernet
+
+pub record AreSound (link : LinkStation) (groups : Groups) (parts : Reassembly) : Type 0 where
+  pub link_sound : Link-is-sound link
+  pub groups_sound : Groups-are-sound groups
+  pub parts_sound : Parts-are-sound parts
+
+abbrev pub Sound : Station → Type 0
+Sound s = AreSound s.link s.groups s.parts
+
+-- ---- Which frames
+
+-- 01:00:5e and the last 23 bits of an IPv4 group (RFC 1112, 6.4).
+abbrev pub is_ours4 : (frame : List ℕ) → Bool
+is_ours4 f = leb 34 (length f) && eqb (u8_at f 0) 1 && eqb (u8_at f 1) 0 && eqb (u8_at f 2) 94 && ltb (u8_at f 3) 128
+    && eqb (u8_at f 12) 8 && eqb (u8_at f 13) 0
+
+-- 33:33 and the last four bytes of an IPv6 group (RFC 2464, 7). The next header is UDP, or the options before MLD, or a
+-- fragment's.
+abbrev pub is_ours6 : (frame : List ℕ) → Bool
+is_ours6 f = leb 54 (length f) && eqb (u8_at f 0) 51 && eqb (u8_at f 1) 51 && eqb (u8_at f 12) 134 && eqb (u8_at f 13) 221
+    && (eqb (u8_at f 20) 17 || eqb (u8_at f 20) 0 || eqb (u8_at f 20) 44)
+
+abbrev pub is_ours : (frame : List ℕ) → Bool
+is_ours f = is_ours4 f || is_ours6 f
+
+-- The frame was for our station. But the packet has a protocol that the host doesn't know, or it went to another address,
+-- such as a group's.
+abbrev pub is_left : LinkGot → Bool
+is_left (Host Ignored) = true
+is_left (Host (Ip Foreign)) = true
+is_left (Host (Ip Unknown)) = true
+is_left _ = false
+
+-- ---- Fragments
+
+abbrev pub is_udp_as : Addresses → (at protocol : ℕ) → Bool
+is_udp_as (V4 _ _) at protocol = eqb protocol 17
+is_udp_as (V6 _ _) at protocol = not (eqb at 0) || eqb protocol 17
+
+abbrev pub is_udp : Piece → Bool
+is_udp p = is_udp_as p.addresses p.at p.protocol
+
+-- A socket is in the group, for this source or for any.
+pub record IsRead (g : Groups) (a : Addresses) : Type 0 where
+  pub sender : IsUnicast (source a)
+  pub slot : ℕ
+  pub is : Is g.interface slot (destination a)
+  pub knows : Knows (at g.interface slot) (some (number (source a)))
+
+-- A fragment that we keep.
+pub record IsKept (g : Groups) (packet : List ℕ) (p : Piece) : Type 0 where
+  pub is : opened packet ≡ some p
+  pub udp : is_udp p ≡ true
+  pub read : IsRead g p.addresses
+
+-- ---- A frame comes
+
+abbrev pub Hear : (old : Station) (groups : Groups) (now time : ℕ) (packet : List ℕ) → Seen → Type 0
+Hear old groups now time packet seen = Groups-receives old.groups groups now time old.link.host.ip.routes packet seen
+
+pub record SameButGroups (old new : Station) : Type 0 where
+  pub link : new.link ≡ old.link
+  pub had : new.had_group ≡ old.had_group
+
+abbrev pub Joins : (old new : Station) (now time : ℕ) (packet : List ℕ) → Got → Type 0
+Joins old new now time packet (Link got) = ⊥
+-- It isn't a fragment that anybody wants.
+Joins old new now time packet (Group seen) = (new ≡ old) × (seen ≡ Other) × ((p : Piece) → ¬ IsKept old.groups packet p)
+-- It was the last one, and then it is as if the packet that lies there had come.
+Joins old new now time packet (Joined start end seen) =
+    (p : Piece) × IsKept old.groups packet p × Hears old.parts new.parts now p (text packet p) (Whole start end)
+      × Hear old new.groups now time (drop start (take end new.parts.whole)) seen × SameButGroups old new
+Joins old new now time packet Part =
+    (p : Piece) × (heard : Heard) × IsKept old.groups packet p × Hears old.parts new.parts now p (text packet p) heard
+      × ((start end : ℕ) → heard ≢ Whole start end) × (new.groups ≡ old.groups) × SameButGroups old new
+
+pub record SameButHeard (old new : Station) : Type 0 where
+  pub link : new.link ≡ old.link
+  pub parts : new.parts ≡ old.parts
+  pub had : new.had_group ≡ old.had_group
+
+-- `link` had no use for it.
+abbrev pub Leaves : (old new : Station) (now time : ℕ) (packet : List ℕ) (left : LinkGot) → Got → Type 0
+Leaves old new now time packet left (Link got) = (new ≡ old) × (got ≡ left) × Hear old old.groups now time packet Other
+Leaves old new now time packet left (Group seen) = (seen ≢ Other) × Hear old new.groups now time packet seen × SameButHeard old new
+Leaves old new now time packet left (Joined start end seen) = ⊥
+Leaves old new now time packet left Part = ⊥
+
+abbrev pub with_link : Station → LinkStation → Station
+with_link s l = record { link = l; groups = s.groups; parts = s.parts; had_group = s.had_group }
+
+pub record FromOthers (old new : Station) (now time random : ℕ) (frame : List ℕ) (result : Got) : Type 0 where
+  pub got : LinkGot
+  pub link : LinkStation
+  pub hears : Link-receives old.link link now random frame got
+  pub used : is_left got ≡ false → (new ≡ with_link old link) × (result ≡ Link got)
+  pub left : is_left got ≡ true → 14 ≤ length frame → Leaves (with_link old link) new now time (drop 14 frame) got result
+  pub short : length frame < 14 → (new ≡ with_link old link) × (result ≡ Link got)
+
+pub record FromGroup (old new : Station) (now time : ℕ) (frame : List ℕ) (result : Got) : Type 0 where
+  pub seen : Seen
+  pub groups : Groups
+  pub hears : Hear old groups now time (drop 14 frame) seen
+  pub used : seen ≢ Other → (new.groups ≡ groups) × SameButHeard old new × (result ≡ Group seen)
+  pub other : seen ≡ Other → Joins old new now time (drop 14 frame) result
+
+pub record Receives (old new : Station) (now time random : ℕ) (frame : List ℕ) (result : Got) : Type 0 where
+  pub others : is_ours frame ≡ false → FromOthers old new now time random frame result
+  pub group : is_ours frame ≡ true → FromGroup old new now time frame result
+
+-- ---- What goes out
+
+-- The Ethernet address is the one of the packet's destination.
+abbrev pub mac_of : (packet : List ℕ) → List ℕ
+mac_of p = cond (eqb (u8_at p 0 / 16) 6)
+    [ 51, 51, u8_at p 36, u8_at p 37, u8_at p 38, u8_at p 39 ]
+    [ 1, 0, 94, u8_at p 17 % 128, u8_at p 18, u8_at p 19 ]
+
+abbrev pub header : (packet mac : List ℕ) → Header
+header p mac = record { destination = mac_of p; source = mac; ether_type = cond (eqb (u8_at p 0 / 16) 6) 34525 2048 }
+
+pub record IsFrame (old new : Station) (now : ℕ) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub packet_len : ℕ
+  pub len_is : len ≡ 14 + packet_len
+  pub sends : Groups-transmits old.groups new.groups now (drop 14 out) (some packet_len)
+  pub begins : take 14 out ≡ ethernet.encode (header (drop 14 out) old.link.mac)
+
+abbrev pub FromGroupsAs : (old new : Station) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+FromGroupsAs old new now out none = Groups-transmits old.groups new.groups now (drop 14 out) none × (new.had_group ≡ old.had_group)
+FromGroupsAs old new now out (some len) = IsFrame old new now out len × (new.had_group ≡ true)
+
+pub record FromGroups (old new : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub does : FromGroupsAs old new now out result
+  pub rest : (new.link ≡ old.link) × (new.parts ≡ old.parts)
+
+pub record FromLink (old new : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub does : Link-transmits now old.link new.link out result
+  pub rest : (new.groups ≡ old.groups) × (new.parts ≡ old.parts) × (new.had_group ≡ false)
+
+-- Each of the two goes first if the last frame was the other's, and the other is asked if it has nothing.
+pub data Transmits (old new : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  first_groups : old.had_group ≡ false → FromGroups old new now out result → result ≢ none → Transmits old new now out result
+  then_link : (mid : Station) (o : List ℕ) → old.had_group ≡ false → FromGroups old mid now o none → FromLink mid new now out result
+    → Transmits old new now out result
+  first_link : old.had_group ≡ true → FromLink old new now out result → result ≢ none → Transmits old new now out result
+  then_groups : (mid : Station) (o : List ℕ) → old.had_group ≡ true → FromLink old mid now o none → FromGroups mid new now out result
+    → Transmits old new now out result
+
+pub record IsDeadline (s : Station) (time : ℕ) : Type 0 where
+  pub link : ℕ
+  pub groups : ℕ
+  pub link_is : IsNextTime s.link link
+  pub groups_is : Groups-deadline s.groups groups
+  pub low : (time ≤ link) × (time ≤ groups)
+  pub exact : (time ≡ link) ⊎ (time ≡ groups)

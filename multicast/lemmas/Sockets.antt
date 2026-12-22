@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.multicast.specs.Group use Admits, Clash, Meet, member
+from Rattle.multicast.specs.Group use Sound as Group-is-sound
+from Rattle.multicast.specs.Sockets use AllSound, AllStamped, Arrives, DeliversTo, GotOne, IsFor, IsIn, Offers, Sound, at, no_socket, stamped
+from Rattle.multicast.types use group-Group as Group, group-Member as Member, sockets-Socket as Socket
+from Rattle.net.specs.Lemmas.Lists use item-is
+from Rattle.udp.specs.Queue use Datagram
+from Rattle.udp.types use queue-Path as Path
+from RattleGenerated.Prelude use inl, inr, ⊤, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub stamped-more : (l : List Datagram) (x : Datagram) → AllStamped l → 8 ≤ length x.payload → AllStamped (l ++ [ x ])
+stamped-more [] x all here = (here, tt)
+stamped-more (y ∷ l) x all here = (all.0, stamped-more l x all.1 here)
+
+same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+pub socket-at : (l : List Socket) (i : ℕ) (s : Socket) → get_elem? l i ≡ some s → at l i ≡ s
+socket-at l i s is = item-is l i no_socket s is
+
+pub socket-now : (l : List Socket) (i : ℕ) (s : Socket) → i < length l → at (set l i s) i ≡ s
+socket-now l i s lt = get_or-set_same l i s no_socket lt
+
+pub socket-other : (l : List Socket) (i j : ℕ) (s : Socket) → j ≢ i → at (set l i s) j ≡ at l j
+socket-other l i j s ne = get_or-set-ne l i j s no_socket (λ same. ne (sym same))
+
+-- Two members of one socket don't both admit a source.
+admit-meet : (a b : Option ℕ) (source : ℕ) → Admits record { socket = 0; source = a } source → Admits record { socket = 0; source = b } source → Meet a b
+admit-meet none b source x y = tt
+admit-meet (some a) none source x y = tt
+admit-meet (some a) (some b) source x y = x ∙ sym y
+
+pub not-before : (g : Group) (k source : ℕ) → Group-is-sound g → k < g.count → Admits (member g k) source → ¬ IsIn g k (member g k).socket source
+not-before g k source sound lt here before =
+  sound.apart before.at k before.inside lt
+    record { socket = before.is; source = admit-meet (member g before.at).source (member g k).source source before.admits here }
+
+more : (g : Group) (k i source port : ℕ) (s : Socket) → IsFor g k i source s port → IsFor g (k + 1) i source s port
+more g k i source port s f = record
+  { port_is = f.port_is
+  ; is_in = record { at = f.is_in.at; inside = (let lt = f.is_in.inside in omega lt); is = f.is_in.is; admits = f.is_in.admits } }
+
+less : (g : Group) (k i source port : ℕ) (s : Socket) → ¬ (((member g k).socket ≡ i) × Admits (member g k) source) → IsFor g (k + 1) i source s port → IsFor g k i source s port
+less g k i source port s not_here f = record
+  { port_is = f.port_is
+  ; is_in = record
+      { at = f.is_in.at
+      ; inside = let lt = f.is_in.inside in elim (let e : (f.is_in.at < k) ⊎ (f.is_in.at ≡ k) = omega lt in e) [
+          | inl low ↦ low
+          | inr same ↦ absurd (not_here (ap (λ j. (member g j).socket) (sym same) ∙ f.is_in.is, subst (λ j. Admits (member g j) source) same f.is_in.admits))
+        ]
+      ; is = f.is_in.is; admits = f.is_in.admits } }
+
+pub deliver-start : (l : List Socket) (g : Group) (source : ℕ) (path : Path) (time : ℕ) (payload : List ℕ) → DeliversTo 0 l l g source path time payload
+deliver-start l g source path time payload = record
+  { count = refl; gets = λ i lt f. let none_yet = f.is_in.inside in absurd (omega none_yet); others = λ i _. refl }
+
+-- A member that isn't there, or doesn't want it.
+pub deliver-skip : (k : ℕ) (old new : List Socket) (g : Group) (source : ℕ) (path : Path) (time : ℕ) (payload : List ℕ)
+    → DeliversTo k old new g source path time payload → (length old ≤ (member g k).socket) ⊎ ¬ Admits (member g k) source
+    → DeliversTo (k + 1) old new g source path time payload
+deliver-skip k old new g source path time payload d why = record
+  { count = d.count
+  ; gets = λ i lt f. d.gets i lt (less g k i source path.destination_port (at old i) (λ (is, admits). elim why [
+      | inl out ↦ omega (out, is, lt)
+      | inr refuses ↦ refuses admits ]) f)
+  ; others = λ i no_one. d.others i (λ f. no_one (more g k i source path.destination_port (at old i) f))
+  }
+
+pub deliver-step : (k : ℕ) (old mid new : List Socket) (g : Group) (source : ℕ) (path : Path) (time : ℕ) (payload : List ℕ)
+    → Group-is-sound g → k < g.count → path.destination_port ≢ 0 → Admits (member g k) source → (member g k).socket < length old
+    → DeliversTo k old mid g source path time payload → Offers mid new (member g k).socket path time payload
+    → DeliversTo (k + 1) old new g source path time payload
+deliver-step k old mid new g source path time payload sound lt port here inside d o = record
+  { count = o.count ∙ d.count
+  ; gets = λ i less_than f. elim (same_or_not i me) [
+      | inl same ↦ rw same (subst (λ s. GotOne s (at new me) path time payload) untouched
+          (o.takes (ap (λ s. s.port) untouched ∙ ap (λ j. (at old j).port) (sym same) ∙ f.port_is.0)))
+      | inr ne ↦ rw (o.others i ne) (d.gets i less_than (less g k i source path.destination_port (at old i) (λ (is, _). ne (sym is)) f))
+    ]
+  ; others = λ i no_one. elim (same_or_not i me) [
+      | inl same ↦ rw same (o.leaves (λ is. no_one (rw same record
+            { port_is = (ap (λ s. s.port) (sym untouched) ∙ is, port)
+            ; is_in = record { at = k; inside = omega; is = refl; admits = here } })) ∙ untouched)
+      | inr ne ↦ o.others i ne ∙ d.others i (λ f. no_one (more g k i source path.destination_port (at old i) f))
+    ]
+  }
+  where
+    me : ℕ
+    me = (member g k).socket
+    untouched : at mid me ≡ at old me
+    untouched = d.others me (λ f. not-before g k source sound lt here f.is_in)
+
+pub stamped-long : (time : ℕ) (payload : List ℕ) → 8 ≤ length (stamped time payload)
+stamped-long time payload = omega
+
+pub sound-each : (l : List Socket) (i : ℕ) (s : Socket) → i < length l → Sound s → AllSound l → AllSound (set l i s)
+sound-each l i s lt right all j less_than = elim (same_or_not j i) [
+    | inl is ↦ rw is (rw (socket-now l i s lt) right)
+    | inr ne ↦ rw (socket-other l i j s ne) (all j (subst (λ n. j < n) (length-set l i s) less_than))
+  ]

@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: MIT
+
+//! The groups of one interface, for all its sockets: what comes, what is sent, and what is told to routers.
+
+use crate::address::{is_group, number};
+use crate::group::{JoinError, PAUSE};
+use crate::interface::Interface;
+use crate::look::{source, Asked, Seen};
+use crate::message::{finish, front};
+use crate::querier::{Querier, PRESENT};
+use crate::report::delay;
+use crate::sockets::{deliver, Socket};
+use net::packet::{header_len, put_udp};
+use net::key::is_unicast;
+use net::owners::destination;
+use net::routes::Routes;
+use udp::queue::{Path, Queue};
+use wire::icmp::Header;
+use wire::membership::{DONE6, LEAVE4, OLDEST_REPORT4, OLD_REPORT4, OLD_REPORT6, REPORT4, REPORT6};
+use wire::pseudo::{Address, Addresses};
+
+ghost { from native.List use length };
+ghost { from native.List use take };
+ghost { use Rattle.multicast.specs.Groups as spec };
+ghost { use Rattle.multicast.specs.Interface as interface_spec };
+ghost { use Rattle.multicast.specs.Querier as querier_spec };
+ghost { use Rattle.multicast.specs.Round as round_spec };
+ghost { use Rattle.multicast.specs.Sockets as sockets_spec };
+ghost { use Rattle.multicast.specs.Station as station_spec };
+ghost { use Rattle.udp.specs.Queue as queue_spec };
+ghost { use std.Option as option };
+
+/// Where the next report begins. The one after goes on behind the last group that was told, and IPv4 and IPv6 take turns, so
+/// that however often we are asked, no group waits for ever.
+#[derive(Clone, Copy)]
+pub struct Next {
+    pub is_v6: bool,
+    pub slot: usize,
+}
+
+#[derive(Drop)]
+pub struct Groups {
+    pub interface: Interface,
+    pub sockets: Vec<Socket>,
+    pub four: Querier,
+    pub six: Querier,
+    /// Where our reports come from. The IPv6 one is link-local, or unspecified as long as there is none.
+    pub own4: u32,
+    pub own6: [u8; 16],
+    /// The most bytes in a packet.
+    pub mtu: usize,
+    /// What is to be sent: one byte with the hop limit, and then the payload.
+    pub outgoing: Queue,
+    /// Whether the last packet was a report. Then a datagram goes first, so that questions don't keep it back.
+    pub had_report: bool,
+    /// Where the next report begins, and where the next one does that is only about changes.
+    pub next: Next,
+    pub next_change: Next,
+    /// How often what comes in was chosen anew: it differs after each call that joins, leaves, binds or closes. So a
+    /// driver knows when to look at `filter` again.
+    pub changes: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum SendError {
+    /// The socket has no port, or the peer's is 0.
+    NoPort,
+    /// It isn't to a group.
+    NoGroup,
+    /// It doesn't fit a packet. A datagram to a group isn't split.
+    TooLong,
+    Full,
+}
+
+impl Groups {
+    /// No socket may be bound yet, or have joined a group.
+    pub fn new(interface: Interface, sockets: Vec<Socket>, own4: u32, own6: [u8; 16], mtu: usize, outgoing: Queue) -> Groups
+        requires interface { interface_spec.Sound interface }
+        requires sockets { sockets_spec.AllSound sockets × (length sockets ≤ 1073741824) }
+        requires mtu { (1280 ≤ mtu) × (mtu ≤ 65535) }
+        requires outgoing { queue_spec.Sound outgoing × (outgoing.count ≡ 0) }
+        requires own { spec.MaySpeak own6 }
+        ensures sound { spec.Sound result }
+        ensures same { (result.interface ≡ interface) × (result.sockets ≡ sockets) × (result.mtu ≡ mtu) }
+        ensures own { (result.own4 ≡ own4) × (result.own6 ≡ own6) }
+        ensures outgoing { (result.outgoing ≡ outgoing) × (result.had_report ≡ false) × (result.changes ≡ 0) × (result.next ≡ record { is_v6 = false; slot = 0 }) × (result.next_change ≡ record { is_v6 = false; slot = 0 }) }
+        ensures queriers { querier_spec.IsNew result.four × querier_spec.IsNew result.six }
+    {
+        let next = Next { is_v6: false, slot: 0 };
+        Groups { interface, sockets, four: Querier::new(), six: Querier::new(), own4, own6, mtu, outgoing, had_report: false, next, next_change: next, changes: 0 }
+    }
+
+    /// Whoever asks, we always talk as IGMPv3 and MLDv2. This can only be chosen at the beginning.
+    ///
+    /// Otherwise a single forged question of an older version keeps all reports from naming sources for more than four
+    /// minutes. So choose it if all routers and switches know IGMPv3, or MLDv2. An old router can't read such reports.
+    pub fn disable_old_modes(&mut self)
+        requires sound { spec.Sound self.old }
+        requires new { querier_spec.IsNew self.old.four × querier_spec.IsNew self.old.six }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.without_old_modes self.old }
+    {
+        self.four.disable_old_modes();
+        self.six.disable_old_modes();
+    }
+
+    // ---- What comes
+
+    /// A packet has come to a group, or a question to one of our addresses, which are in `routes`. `time` is what each socket
+    /// gets with a datagram, such as the driver's clock.
+    ///
+    /// `random` has to be another random number at each call, here and in `transmit`. When we answer, and when a change is told
+    /// again, is drawn from it. Were it always the same, all hosts that a router asks could answer at the same moment.
+    #[inline(always)]
+    pub fn receive(&mut self, now: u64, time: u64, random: u64, routes: &Routes, packet: &[u8]) -> Seen
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Receives self.old self.new now time routes.now packet.now result }
+    {
+        let seen = self.interface.look(routes, packet);
+        match &seen {
+            Seen::Data(it) => {
+                deliver(&mut self.sockets, &self.interface.groups[it.slot], it.source, &it.path, time, &packet[it.start..it.end]);
+            }
+            Seen::Asked(it) => self.asked(now, random, it),
+            _ => {}
+        }
+        seen
+    }
+
+    #[inline(never)]
+    fn asked(&mut self, now: u64, random: u64, it: &Asked)
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.HearsAsked self.old self.new now it.now }
+    {
+        let wait = it.wait as u64 * 1000;
+        let most = if wait < PAUSE { PAUSE } else { wait };
+        match &it.group {
+            None => {
+                // Whoever isn't on the link may ask our own address, but not make us talk as an old host.
+                let version = if it.is_to_all { it.version } else { 3 };
+                if it.is_v6 {
+                    self.six.hears(now, version, most, PRESENT + wait, random);
+                } else {
+                    self.four.hears(now, version, most, PRESENT + 10 * wait, random);
+                }
+            }
+            Some(group) => {
+                if let Some(i) = self.interface.find(group) {
+                    self.interface.ask(i, now + delay(random, most));
+                }
+            }
+        }
+    }
+
+    /// Whether a socket is in the group that a datagram goes to, for its source.
+    pub fn wants(&self, addresses: &Addresses) -> bool
+        requires { spec.Sound self.now }
+        ensures { result ≡ true ↔ station_spec.IsRead self.now addresses.now }
+    {
+        let from = source(addresses);
+        if !is_unicast(&from) {
+            return false;
+        }
+        match self.interface.find(&destination(addresses)) {
+            Some(i) => self.interface.groups[i].knows(&Some(number(&from))),
+            None => false,
+        }
+    }
+
+    // ---- For the application
+
+    /// Gives a socket what comes to a port, in the groups that it joins. Many sockets may have the same port.
+    pub fn bind(&mut self, socket: usize, port: u16) -> bool
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Binds self.old self.new socket port result }
+    {
+        let it = &mut self.sockets[socket];
+        if port == 0 || it.port != 0 {
+            return false;
+        }
+        it.port = port;
+        self.changes = self.changes.wrapping_add(1);
+        true
+    }
+
+    /// Sets how many routers may pass on what a socket sends, which is at first 1 so that it stays on the link, and whether
+    /// our own sockets get it too, which they don't at first. A hop limit of 0 isn't allowed.
+    pub fn tune(&mut self, socket: usize, hop_limit: u8, loops: bool) -> bool
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Tunes self.old self.new socket hop_limit loops result }
+    {
+        if hop_limit == 0 {
+            return false;
+        }
+        let it = &mut self.sockets[socket];
+        it.hop_limit = hop_limit;
+        it.loops = loops;
+        true
+    }
+
+    /// Puts a socket into a group, for one source or for any.
+    pub fn join(&mut self, now: u64, socket: usize, group: &Address, source: &Option<Address>) -> Result<(), JoinError>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        requires soon { now < 2 ^ 63 }
+        ensures sound { spec.Sound self.new }
+        ensures done { interface_spec.Joined self.old.interface self.new.interface now socket group.now source.now result }
+        ensures rest { spec.Counts self.old self.new (spec.is_ok result) }
+    {
+        self.interface.join(now, socket as u32, group, source)?;
+        self.changes = self.changes.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Takes a socket out of a group, for one source or for any, as it has joined. Nothing that comes after this gets to it,
+    /// but what is in its queue already stays there. Only `close` drops that. The next `transmit` that isn't a datagram's turn
+    /// tells routers, and so for `join`.
+    pub fn leave(&mut self, now: u64, socket: usize, group: &Address, source: &Option<Address>) -> bool
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        requires soon { now < 2 ^ 63 }
+        ensures sound { spec.Sound self.new }
+        ensures done { interface_spec.Left self.old.interface self.new.interface now socket group.now source.now result }
+        ensures rest { spec.Counts self.old self.new result }
+    {
+        if !self.interface.leave(now, socket as u32, group, source) {
+            return false;
+        }
+        self.changes = self.changes.wrapping_add(1);
+        true
+    }
+
+    /// Takes a socket out of all groups, frees its port, and drops what has come.
+    pub fn close(&mut self, now: u64, socket: usize)
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        requires soon { now < 2 ^ 63 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Closes self.old self.new now socket }
+    {
+        self.interface.clear(now, socket as u32);
+        self.changes = self.changes.wrapping_add(1);
+        let it = &mut self.sockets[socket];
+        it.port = 0;
+        it.incoming.clear();
+    }
+
+    /// The first datagram that has come to a socket, which stays, and when it came.
+    #[inline(always)]
+    pub fn peek(&self, socket: usize) -> Option<(Path, u64, &[u8])>
+        requires sound { spec.Sound self.now }
+        requires inside { socket < length self.now.sockets }
+        ensures { sockets_spec.Peeks (sockets_spec.at self.now.sockets socket) (option.map (λ r. (r.0, r.1, r.2.now)) result) }
+    {
+        self.sockets[socket].peek()
+    }
+
+    /// Takes out the first datagram that has come to a socket.
+    #[inline(always)]
+    pub fn take(&mut self, socket: usize) -> Option<(Path, u64, &[u8])>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Takes self.old self.new socket (option.map (λ r. (r.0, r.1, r.2.now)) result) }
+    {
+        self.sockets[socket].receive()
+    }
+
+    /// Queues a datagram. `addresses` are ours, which the caller chooses, and the group. If the socket `loops`, the
+    /// sockets here that are in the group get it now.
+    pub fn send(&mut self, now: u64, socket: usize, addresses: &Addresses, port: u16, payload: &[u8]) -> Result<(), SendError>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Sends self.old self.new now socket addresses.now port payload.now result }
+    {
+        let own = self.sockets[socket].port;
+        if own == 0 || port == 0 {
+            return Err(SendError::NoPort);
+        }
+        if !is_group(&destination(addresses)) {
+            return Err(SendError::NoGroup);
+        }
+        if payload.len() > self.mtu - header_len(addresses) - 8 {
+            return Err(SendError::TooLong);
+        }
+        let path = Path { addresses: *addresses, source_port: own, destination_port: port };
+        let Some(room) = self.outgoing.grant(&path, 1 + payload.len()) else {
+            return Err(SendError::Full);
+        };
+        let (first, rest) = room.split_at_mut(1);
+        first[0] = self.sockets[socket].hop_limit;
+        rest.copy_from_slice(payload);
+        if self.sockets[socket].loops {
+            self.echo(now, &path, payload);
+        }
+        Ok(())
+    }
+
+    fn echo(&mut self, now: u64, path: &Path, payload: &[u8])
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Echoes self.old self.new now path.now payload.now }
+    {
+        if let Some(i) = self.interface.find(&destination(&path.addresses)) {
+            let source = number(&source(&path.addresses));
+            deliver(&mut self.sockets, &self.interface.groups[i], source, path, now, payload);
+        }
+    }
+
+    // ---- What goes out
+
+    /// If the time has come to answer about all groups, asks them.
+    fn stir(&mut self, six: bool, now: u64, random: u64)
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Stirs self.old self.new six now }
+    {
+        let spread = if six { self.six.fires(now) } else { self.four.fires(now) };
+        if let Some(spread) = spread {
+            self.interface.ask_all(six, now, spread, random);
+        }
+    }
+
+    /// Writes the next packet at the start of `out`, and gives its length. Its destination is a group. What we joined or left
+    /// goes before all answers. `random` has to be another random number at each call, as for `receive`.
+    #[inline(always)]
+    pub fn transmit(&mut self, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        requires room { self.old.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Transmits self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
+    {
+        if self.had_report && !self.outgoing.is_empty() {
+            self.had_report = false;
+            return Some(self.transmit_datagram(out));
+        }
+        if now >= self.deadline_of_reports() {
+            if let Some(len) = self.transmit_report(now, random, out) {
+                self.had_report = true;
+                return Some(len);
+            }
+        }
+        if self.outgoing.is_empty() { None } else { Some(self.transmit_datagram(out)) }
+    }
+
+    #[inline(always)]
+    fn transmit_datagram(&mut self, out: &mut [u8]) -> usize
+        requires sound { spec.Sound self.old }
+        requires some { 0 < self.old.outgoing.count }
+        requires room { self.old.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.TransmitsDatagram self.old self.new out.new result }
+    {
+        let (path, bytes) = self.outgoing.receive();
+        let hop_limit = if bytes.len() == 0 { 1 } else { bytes[0] };
+        let payload = if bytes.len() == 0 { bytes } else { &bytes[1..] };
+        put_udp(&path, hop_limit, payload, out)
+    }
+
+    #[inline(never)]
+    fn transmit_report(&mut self, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        requires room { self.old.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.TransmitsReport self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
+    {
+        self.stir(false, now, random);
+        self.stir(true, now, random);
+        let (out, _) = out.split_at_mut(self.mtu);
+        if now >= self.interface.change_wake {
+            if let Some(len) = self.reports(true, now, random, out) {
+                return Some(len);
+            }
+        }
+        self.reports(false, now, random, out)
+    }
+
+    /// The next report of all, or only of changes. All slots of both IP versions are looked through by three: what is left of
+    /// this turn, the other's turn, and this one's from the beginning.
+    fn reports(&mut self, only: bool, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        requires room { self.old.mtu ≡ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.ReportsIn 3 only self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
+    {
+        if let Some(len) = self.report(only, now, random, out) {
+            return Some(len);
+        }
+        if let Some(len) = self.report(only, now, random, out) {
+            return Some(len);
+        }
+        if let Some(len) = self.report(only, now, random, out) {
+            return Some(len);
+        }
+        if only {
+            self.interface.rest_changes();
+        } else {
+            self.interface.rest();
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn cursor(&self, only: bool) -> Next
+        ensures { result ≡ spec.cursor self.now only }
+    {
+        if only { self.next_change } else { self.next }
+    }
+
+    #[inline(always)]
+    fn set_cursor(&mut self, only: bool, next: Next)
+        ensures { self.new ≡ spec.with_cursor self.old only next }
+    {
+        if only {
+            self.next_change = next;
+        } else {
+            self.next = next;
+        }
+    }
+
+    /// The next report of the IP version whose turn it is. If there is none, it is the other's turn.
+    fn report(&mut self, only: bool, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        requires room { self.old.mtu ≡ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Reports only self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
+    {
+        let Next { is_v6: six, slot } = self.cursor(only);
+        let querier = if six { self.six } else { self.four };
+        if querier.is_old(now) {
+            return self.report_old(only, querier.is_oldest(now), now, random, out);
+        }
+        let addresses = to_routers(six, self.own4, &self.own6);
+        let start = front(&addresses);
+        let (count, end, stop) = self.interface.pack(six, only, now, random, out, start, slot);
+        if count == 0 {
+            self.set_cursor(only, Next { is_v6: !six, slot: 0 });
+            return None;
+        }
+        let kind = if six { REPORT6 } else { REPORT4 };
+        finish(out, &addresses, &Header { kind, code: 0, first: 0, second: count }, end);
+        self.set_cursor(only, Next { is_v6: six, slot: stop });
+        Some(end)
+    }
+
+    fn report_old(&mut self, only: bool, oldest: bool, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        requires room { self.old.mtu ≡ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.ReportsOld only self.old self.new oldest now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
+    {
+        let Next { is_v6: six, slot } = self.cursor(only);
+        let Some((i, is_leave)) = self.interface.old_next(six, only, oldest, now, random, slot) else {
+            self.set_cursor(only, Next { is_v6: !six, slot: 0 });
+            return None;
+        };
+        self.set_cursor(only, Next { is_v6: six, slot: i + 1 });
+        let own4 = self.own4;
+        let own6 = self.own6;
+        Some(put_old(out, &self.interface.groups[i].address, is_leave, oldest, own4, &own6))
+    }
+
+    #[inline(always)]
+    fn deadline_of_reports(&self) -> u64
+        ensures { spec.IsReportTime self.now.interface self.now.four self.now.six result }
+    {
+        let mut at = self.interface.wake;
+        if self.four.general_at < at {
+            at = self.four.general_at;
+        }
+        if self.six.general_at < at {
+            at = self.six.general_at;
+        }
+        at
+    }
+
+    /// When `transmit` may next have something, if nothing else happens before.
+    #[inline(always)]
+    pub fn deadline(&self) -> u64
+        ensures { spec.IsDeadline self.now result }
+    {
+        if self.outgoing.is_empty() { self.deadline_of_reports() } else { 0 }
+    }
+}
+
+/// From us to all routers that know the newest reports.
+fn to_routers(six: bool, own4: u32, own6: &[u8; 16]) -> Addresses
+    ensures { result ≡ spec.to_routers six own4 own6.now }
+{
+    if six {
+        Addresses::V6(*own6, [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22])
+    } else {
+        Addresses::V4(own4, 3758096406)
+    }
+}
+
+/// Writes an old message about one group.
+fn put_old(out: &mut [u8], address: &Address, is_leave: bool, oldest: bool, own4: u32, own6: &[u8; 16]) -> usize
+    requires { (1280 ≤ length out.old) × (length out.old ≤ 65535) }
+    ensures inside { result ≤ length out.new }
+    ensures packet { take result out.new ≡ spec.old_packet address.now is_leave oldest own4 own6.now }
+{
+    match address {
+        Address::V4(group) => {
+            let kind = if is_leave { LEAVE4 } else if oldest { OLDEST_REPORT4 } else { OLD_REPORT4 };
+            let to = if is_leave { 3758096386 } else { *group };
+            let header = Header { kind, code: 0, first: (*group / 65536) as u16, second: (*group % 65536) as u16 };
+            finish(out, &Addresses::V4(own4, to), &header, 32);
+            32
+        }
+        Address::V6(group) => {
+            let kind = if is_leave { DONE6 } else { OLD_REPORT6 };
+            let to = if is_leave { [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] } else { *group };
+            let (_, rest) = out.split_at_mut(56);
+            let (body, _) = rest.split_at_mut(16);
+            body.copy_from_slice(group);
+            finish(out, &Addresses::V6(*own6, to), &Header { kind, code: 0, first: 0, second: 0 }, 72);
+            72
+        }
+    }
+}
