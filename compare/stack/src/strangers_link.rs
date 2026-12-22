@@ -39,42 +39,95 @@ fn idents(calls: Frames) -> (usize, usize) {
     (right, 5000)
 }
 
-/// Forged pings from 250 addresses of our own net come `gap` us apart. We ping the gateway once a second, which answers our
-/// question for its address after `delay` us. Gives how many of 30 pings go out.
-fn neighbor_flood(calls: Frames, gap: u64, delay: u64) -> usize {
+/// Something comes from an address of our own net that somebody forged, `gap` us apart: a ping, a SYN, or a datagram to a
+/// closed port. Once a second we send something of our own by the gateway, which answers our question for its address after
+/// `delay` us. Its entry never lasts, as it moves each time. Gives how many of 30 go out.
+fn neighbor_flood(calls: Frames, kind: usize, own_kind: usize, gap: u64, delay: u64) -> usize {
     let mut it = station(calls, 64, 64);
+    it.bind(0, 53);
     let mut random = Random(3);
-    let gateway = [10, 0, 0, 2];
-    let mut answers: VecDeque<u64> = VecDeque::new();
+    let mut answers: VecDeque<(u64, u8)> = VecDeque::new();
     let mut reached = 0;
-    let mut flood = 0;
     // The flood is there first.
-    let mut own = 5 * SECOND;
-    while it.now < 35 * SECOND {
-        if flood <= it.now && gap != 0 {
+    let (mut flood, mut own) = (0, 5 * SECOND);
+    let mut n = 0;
+    while it.now < 35 * SECOND + delay {
+        if flood <= it.now {
             flood = it.now + gap;
-            let from = [10, 0, 0, 3 + random.below(250) as u8];
-            it.receive(&packet(OURS, OTHER, &echo(false, &from, &HOST, false, b"")));
+            let from = [10, 0, 0, 40 + random.below(210) as u8];
+            it.receive(&packet(OURS, OTHER, &match kind {
+                0 => echo(false, &from, &HOST, false, b""),
+                1 => segment(&from, 1000 + random.below(60_000) as u16, &HOST, 80, [5, 0], 2, b""),
+                2 => segment(&from, 1000, &HOST, 81, [5, 0], 2, b""),
+                _ => datagram(&from, 1000, &HOST, 1, b""),
+            }));
         }
-        if own <= it.now {
+        if own <= it.now && n < 30 {
             own = it.now + SECOND;
-            it.ping(&gateway, 1, b"own");
+            let to = [10, 0, 0, 2 + n];
+            n += 1;
+            if own_kind == 0 {
+                it.ping(&to, 1, b"own");
+            } else {
+                assert_eq!(it.send(0, &to, 9, b"own"), 0);
+            }
         }
-        while answers.front().is_some_and(|&at| at <= it.now) {
-            answers.pop_front();
-            it.receive(&tells(&gateway, PEER));
+        while answers.front().is_some_and(|&(at, _)| at <= it.now) {
+            it.receive(&tells(&[10, 0, 0, answers.pop_front().unwrap().1], PEER));
         }
         for frame in it.all() {
-            if frame[12..14] == [8, 6] && frame[38..42] == gateway {
-                answers.push_back(it.now + delay);
+            if frame[12..14] == [8, 6] && frame[41] < 40 {
+                answers.push_back((it.now + delay, frame[41]));
             }
-            if frame[..6] == PEER && frame.ends_with(b"own") {
-                reached += 1;
-            }
+            reached += usize::from(frame[..6] == PEER && frame.ends_with(b"own"));
         }
-        it.now += 10;
+        it.now += 50;
     }
     reached
+}
+
+/// The answers to strangers took the slots of the neighbors that we asked for something of our own.
+fn test_neighbor_flood(calls: Frames) {
+    for kind in 0..4 {
+        for own_kind in [0, 1] {
+            for (gap, delay) in [(10_000, 200), (1000, 200), (100, 200), (100, 500_000), (1000, 900_000)] {
+                assert_eq!(neighbor_flood(calls, kind, own_kind, gap, delay), 30, "of our own, in flood {kind} each {gap} us, with {delay} us for an answer");
+            }
+        }
+    }
+}
+
+/// Nor do those that never answer keep us from others, though we send them something all the time.
+fn test_dead_neighbors(calls: Frames) {
+    let mut it = station(calls, 8, 8);
+    it.bind(0, 53);
+    for tick in 0..400 {
+        it.now = tick * SECOND / 100;
+        for n in 100..110 {
+            it.ping(&[10, 0, 0, n], 1, b"dead");
+        }
+        it.all();
+    }
+    it.ping(&[10, 0, 0, 2], 1, b"own");
+    let mut reached = None;
+    for tick in 400..800 {
+        it.now = tick * SECOND / 100;
+        for n in 100..110 {
+            it.ping(&[10, 0, 0, n], 1, b"dead");
+        }
+        if tick % 10 == 0 {
+            it.ping(&[10, 0, 0, 2], 1, b"own");
+        }
+        for frame in it.all() {
+            if frame[12..14] == [8, 6] && frame[41] == 2 {
+                it.receive(&tells(&[10, 0, 0, 2], PEER));
+            }
+            if frame[..6] == PEER {
+                reached = reached.or(Some(it.now - 4 * SECOND));
+            }
+        }
+    }
+    assert!(reached.is_some_and(|after| after <= 3 * SECOND), "reached after {reached:?} us");
 }
 
 /// SAD DNS (CVE-2020-25705). The limit on errors is one for all. So 100 datagrams with somebody else's address as their
@@ -106,12 +159,15 @@ fn sad_dns(calls: Frames) -> Vec<u16> {
     found
 }
 
+pub(super) fn test(calls: Frames) {
+    test_neighbor_flood(calls);
+    test_dead_neighbors(calls);
+    println!("what strangers send doesn't keep our own from its neighbors");
+}
+
 pub fn run() {
     let calls = Frames::load(Calls::load());
     let (right, of) = idents(calls);
     println!("numbers of fragmented datagrams that are guessed after 65536 were seen: {right} of {of}");
-    for (gap, delay) in [(0, 200), (100_000, 200), (50_000, 200), (20_000, 200), (15_000, 200), (10_000, 200), (5000, 200), (1000, 200)] {
-        println!("a flood of a forged ping each {gap} us, a gateway that answers ARP after {delay} us: {} of 30 pings go out", neighbor_flood(calls, gap, delay));
-    }
     println!("blocks of 100 ports with an open one, by the limit on errors: {:?} (it is 50123)", sad_dns(calls));
 }
