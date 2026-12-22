@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Table ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.net.crate.needs use
+    table-impl-Table-clear-loop-i-init-goal, table-impl-Table-clear-loop-i-preserved-goal, table-impl-Table-clear-returns-goal,
+    table-impl-Table-clear-returns-then-not-matches-2-goal, table-impl-Table-clear-returns-then-not-matches-goal,
+    table-impl-Table-find-loop-i-preserved-goal, table-impl-Table-find-returns-goal, table-impl-Table-find-returns-in-Empty-goal,
+    table-impl-Table-find-returns-then-is-goal, table-impl-Table-insert-loop-i-preserved-goal,
+    table-impl-Table-insert-returns-goal, table-impl-Table-insert-returns-in_default-goal,
+    table-impl-Table-remove-loop-i-preserved-goal, table-impl-Table-remove-returns-goal,
+    table-impl-Table-remove-returns-in-Empty-goal, table-impl-Table-remove-returns-then-is_found-goal
+from Rattle.net.specs.Lemmas.Table use
+    Clearing, clears-more, crowds, home-lt, inserts, is-full, marks, missed, passes, removes, removes-none, with_slots
+from Rattle.net.specs.Table use place, slot
+from Rattle.net.types use key-Key as Key, table-Slot as Slot
+from Rattle.net.types.table-Slot use Empty, Gone, Live
+from RattleGenerated.Prelude use inl, inr, ◌≢◌
+from RattleLanguage.Target use address_space
+from native.List use get_elem?, get_elem?-eq-get_or, length, length-set, set
+from std.Bool use true≢false
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+slot-is : (slots : List Slot) (at : ℕ) (s : Slot) → get_elem? slots at ≡ some s → at < length slots → slot slots at ≡ s
+slot-is slots at s is lt = grind_qf only (is, get_elem?-eq-get_or slots Empty lt)
+
+next-is : (i m : ℕ) → i < 1073741824 → m ≡ 18446744073709551616 → (i + 1) % m ≡ i + 1
+next-is i m lt is = rw is omega
+
+pub table-impl-Table-find-returns-in-Empty {𝓁} : table-impl-Table-find-returns-in-Empty-goal {𝓁}
+table-impl-Table-find-returns-in-Empty known =
+  let t = known.args.self.now in
+  let here = slot-is t.slots known.loop-i.at known.element-value.value grind_qf grind_qf in
+  missed t known.args.key.now known.loop-i.i known.loop-i.at known.requires known.loop-i.invariant (inr (here ∙ known.in-Empty.is))
+
+pub table-impl-Table-find-returns-then-is {𝓁} : table-impl-Table-find-returns-then-is-goal {𝓁}
+table-impl-Table-find-returns-then-is known =
+  let here = slot-is known.args.self.now.slots known.loop-i.at known.element-value.value grind_qf grind_qf in
+  record { at = known.loop-i.at; inside = grind_qf; live = here ∙ grind_qf }
+
+pub table-impl-Table-find-loop-i-preserved {𝓁} : table-impl-Table-find-loop-i-preserved-goal {𝓁}
+table-impl-Table-find-loop-i-preserved known =
+  let t = known.args.self.now in
+  let here = slot-is t.slots known.loop-i.at known.element-value.value grind_qf grind_qf in
+  let next = next-is known.loop-i.i (address_space known.target) grind_qf grind_qf in
+  let after : known.after-at.result ≡ place (length t.slots) known.loop-i.at 1 = grind_qf in
+  let full : slot t.slots known.loop-i.at ≢ Empty = λ empty. grind_qf only (known.match-deref.branch, sym here ∙ empty) in
+  let other : (v : ℕ) → slot t.slots known.loop-i.at ≢ Live known.args.key.now v =
+      λ v live. elim known.match-deref.branch [
+        | inl way ↦ grind_qf only (way.in-Gone.is, sym here ∙ live)
+        | inr way ↦ grind_qf only (way.in-Live.is, sym here ∙ live, way.is.ensures, way.if-is.is)
+      ] in
+  rw next (rw after (passes t known.args.key.now known.loop-i.i known.loop-i.at known.loop-i.invariant grind_qf full other))
+
+pub table-impl-Table-find-returns {𝓁} : table-impl-Table-find-returns-goal {𝓁}
+table-impl-Table-find-returns known =
+  missed known.args.self.now known.args.key.now known.loop-i.i known.loop-i.at known.requires known.loop-i.invariant
+    (inl grind_qf)
+
+pub table-impl-Table-insert-returns-in_default {𝓁} : table-impl-Table-insert-returns-in_default-goal {𝓁}
+table-impl-Table-insert-returns-in_default known =
+  let t = known.args.self.old in
+  let at = known.loop-i.at in
+  let here = slot-is t.slots at known.element-value.value grind_qf grind_qf in
+  let free : (k : Key) (v : ℕ) → slot t.slots at ≢ Live k v = λ k v live. grind_qf only (known.in_default.is, sym here ∙ live) in
+  let slots : known.borrow-deref_mut.new ≡ set t.slots at (Live known.args.key.now known.args.value) = grind_qf in
+  let new : known.args.self.new ≡ with_slots t (set t.slots at (Live known.args.key.now known.args.value)) =
+      known.end-self ∙ ap (with_slots t) slots in
+  rw new (inserts t known.args.key.now known.args.value known.loop-i.i at known.requires.sound known.requires.new
+    known.loop-i.invariant.1 grind_qf grind_qf free)
+
+pub table-impl-Table-insert-loop-i-preserved {𝓁} : table-impl-Table-insert-loop-i-preserved-goal {𝓁}
+table-impl-Table-insert-loop-i-preserved known =
+  let t = known.args.self.old in
+  let here = slot-is t.slots known.loop-i.at known.element-value.value grind_qf grind_qf in
+  let next = next-is known.loop-i.i (address_space known.target) grind_qf grind_qf in
+  let after : known.after-at.result ≡ place (length t.slots) known.loop-i.at 1 = grind_qf in
+  (refl, rw next (rw after (crowds t known.args.key.now known.loop-i.i known.loop-i.at known.loop-i.invariant.1 grind_qf
+    known.in-Live.field-0 known.in-Live.field-1 (here ∙ known.in-Live.is))))
+
+pub table-impl-Table-insert-returns {𝓁} : table-impl-Table-insert-returns-goal {𝓁}
+table-impl-Table-insert-returns known =
+  let t = known.args.self.old in
+  rw known.end-self (is-full t known.args.key.now known.args.value known.loop-i.i known.loop-i.at known.loop-i.invariant.1 grind_qf)
+
+pub table-impl-Table-remove-returns-in-Empty {𝓁} : table-impl-Table-remove-returns-in-Empty-goal {𝓁}
+table-impl-Table-remove-returns-in-Empty known =
+  let t = known.args.self.old in
+  let here = slot-is t.slots known.loop-i.at known.element-value.value grind_qf grind_qf in
+  rw known.end-self (removes-none t known.args.key.now known.requires
+    (missed t known.args.key.now known.loop-i.i known.loop-i.at known.requires known.loop-i.invariant.1 (inr (here ∙ known.in-Empty.is))))
+
+pub table-impl-Table-remove-returns {𝓁} : table-impl-Table-remove-returns-goal {𝓁}
+table-impl-Table-remove-returns known =
+  let t = known.args.self.old in
+  rw known.end-self (removes-none t known.args.key.now known.requires
+    (missed t known.args.key.now known.loop-i.i known.loop-i.at known.requires known.loop-i.invariant.1 (inl grind_qf)))
+
+pub table-impl-Table-remove-returns-then-is_found {𝓁} : table-impl-Table-remove-returns-then-is_found-goal {𝓁}
+table-impl-Table-remove-returns-then-is_found known =
+  let t = known.args.self.old in
+  let here = slot-is t.slots known.loop-i.at known.element-value.value grind_qf grind_qf in
+  elim known.match-deref.branch [
+    | inl way ↦ absurd (true≢false (sym known.if-is_found.is ∙ way.is_found-is))
+    | inr way ↦
+        let key : way.in-Live.field-0 ≡ known.args.key.now = grind_qf only (way.is_found-is, known.if-is_found.is, way.is-is_found.ensures) in
+        removes t known.args.self.new known.args.key.now way.in-Live.field-1 known.loop-i.at known.requires known.clear.ensures.value
+          grind_qf (here ∙ way.in-Live.is ∙ ap (λ k. Live k way.in-Live.field-1) key)
+  ]
+
+pub table-impl-Table-remove-loop-i-preserved {𝓁} : table-impl-Table-remove-loop-i-preserved-goal {𝓁}
+table-impl-Table-remove-loop-i-preserved known =
+  let t = known.args.self.old in
+  let here = slot-is t.slots known.loop-i.at known.element-value.value grind_qf grind_qf in
+  let next = next-is known.loop-i.i (address_space known.target) grind_qf grind_qf in
+  let after : known.after-at.result ≡ place (length t.slots) known.loop-i.at 1 = grind_qf in
+  let full : slot t.slots known.loop-i.at ≢ Empty = λ empty. grind_qf only (known.match-deref.branch, sym here ∙ empty) in
+  let other : (v : ℕ) → slot t.slots known.loop-i.at ≢ Live known.args.key.now v =
+      λ v live. elim known.match-deref.branch [
+        | inl way ↦ grind_qf only (way.in-Gone.is, sym here ∙ live)
+        | inr way ↦ grind_qf only (way.in-Live.is, sym here ∙ live, way.is-is_found.ensures, way.is_found-is, known.if-is_found.is)
+      ] in
+  (refl, rw next (rw after (passes t known.args.key.now known.loop-i.i known.loop-i.at known.loop-i.invariant.1 grind_qf full other)))
+
+pub table-impl-Table-clear-returns-then-not-matches {𝓁} : table-impl-Table-clear-returns-then-not-matches-goal {𝓁}
+table-impl-Table-clear-returns-then-not-matches known =
+  let t = known.args.self.old in
+  let from = known.args.from in
+  let slots : known.borrow-deref_mut.new ≡ set t.slots from Gone = grind_qf in
+  let new : known.args.self.new ≡ with_slots t (set t.slots from Gone) = known.end-self ∙ ap (with_slots t) slots in
+  rw new (marks t from known.requires.sound known.requires.inside)
+
+pub table-impl-Table-clear-loop-i-init {𝓁} : table-impl-Table-clear-loop-i-init-goal {𝓁}
+table-impl-Table-clear-loop-i-init known =
+  let t = known.args.self.old in
+  let from = known.args.from in
+  let slots : known.borrow-deref_mut.new ≡ set t.slots from Gone = grind_qf in
+  let size = length-set t.slots from Gone in
+  let after : known.matches!after.result ≡ place (length (set t.slots from Gone)) from 1 = grind_qf in
+  let empty : known.element-value-2.value ≡ Empty = grind_qf only (known.matches!match-deref.branch, known.if-not-matches.is) in
+  rw slots record
+    { clears = marks t from known.requires.sound known.requires.inside
+    ; inside = known.requires.inside
+    ; next = ap (slot (set t.slots from Gone)) (sym after)
+        ∙ slot-is (set t.slots from Gone) known.matches!after.result known.element-value-2.value grind_qf grind_qf ∙ empty
+    }
+
+pub table-impl-Table-clear-loop-i-preserved {𝓁} : table-impl-Table-clear-loop-i-preserved-goal {𝓁}
+table-impl-Table-clear-loop-i-preserved known =
+  let t = known.args.self.old in
+  let at = known.loop-i.at in
+  let now = with_slots t known.loop-i.self-slots in
+  let slots : known.borrow-deref_mut-2.new ≡ set known.loop-i.self-slots at Empty = grind_qf in
+  let inside = known.loop-i.invariant.inside in
+  let size = known.loop-i.invariant.clears.size in
+  let gone : known.element-value-3.value ≡ Gone = grind_qf only (known.matches!match-deref-2.branch, known.if-not-matches-2.is) in
+  let here = slot-is known.loop-i.self-slots at known.element-value-3.value grind_qf (omega (inside, size)) in
+  rw slots (clears-more t now known.args.from at known.if-at-eq0.value known.loop-i.invariant (here ∙ gone) grind_qf)

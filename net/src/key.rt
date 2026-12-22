@@ -4,6 +4,8 @@
 
 use wire::pseudo::{Address, Addresses};
 
+ghost { use Rattle.net.specs.Key as spec };
+
 /// A connection has both addresses and ports. A listener or a UDP socket has only its own, and maybe no address.
 #[derive(Clone, Copy)]
 pub struct Key {
@@ -13,12 +15,6 @@ pub struct Key {
     pub ports: u64,
 }
 
-pub const ANY: u64 = 0;
-pub const BOUND_V4: u64 = 1;
-pub const BOUND_V6: u64 = 2;
-pub const EXACT_V4: u64 = 3;
-pub const EXACT_V6: u64 = 4;
-
 /// The numbers that make a table's hashes hard to guess: random ones, which nobody else knows.
 #[derive(Clone, Copy)]
 pub struct Seed {
@@ -27,54 +23,69 @@ pub struct Seed {
 }
 
 #[inline(always)]
-fn low(n: u128) -> u64 {
+fn low(n: u128) -> u64
+    ensures { result ≡ n % 2 ^ 64 }
+{
     (n % 18446744073709551616) as u64
 }
 
 #[inline(always)]
-fn high(n: u128) -> u64 {
+fn high(n: u128) -> u64
+    ensures { result ≡ n / 2 ^ 64 }
+{
     (n / 18446744073709551616) as u64
 }
 
 #[inline(always)]
-fn product(a: u64, b: u64) -> u128 {
+fn product(a: u64, b: u64) -> u128
+    ensures { result ≡ a * b }
+{
     a as u128 * b as u128
 }
 
 impl Key {
     #[inline(always)]
-    pub fn is(&self, other: &Key) -> bool {
+    pub fn is(&self, other: &Key) -> bool
+        ensures { result ≡ true ↔ self.now ≡ other.now }
+    {
         self.ports == other.ports && self.local == other.local && self.remote == other.remote
     }
 
     /// The key of the sockets for any of our addresses.
     #[inline(always)]
-    pub fn any(port: u16) -> Key {
+    pub fn any(port: u16) -> Key
+        ensures { result ≡ spec.any_key port }
+    {
         Key { local: 0, remote: 0, ports: port as u64 }
     }
 
     /// The key of the sockets for this address of ours.
     #[inline(always)]
-    pub fn bound(local: &Address, port: u16) -> Key {
+    pub fn bound(local: &Address, port: u16) -> Key
+        ensures value { result ≡ spec.bound_key local.now port }
+        ensures address { spec.IsAddress local.now }
+    {
         match local {
-            Address::V4(a) => Key { local: *a as u128, remote: 0, ports: port as u64 + BOUND_V4 * 4294967296 },
+            Address::V4(a) => Key { local: *a as u128, remote: 0, ports: port as u64 + 4294967296 },
             Address::V6(a) => {
-                Key { local: u128::from_be_bytes(*a), remote: 0, ports: port as u64 + BOUND_V6 * 4294967296 }
+                Key { local: u128::from_be_bytes(*a), remote: 0, ports: port as u64 + 8589934592 }
             }
         }
     }
 
     /// The key of a connection, whose packets come with these addresses and ports.
     #[inline(always)]
-    pub fn exact(from: &Addresses, remote_port: u16, port: u16) -> Key {
+    pub fn exact(from: &Addresses, remote_port: u16, port: u16) -> Key
+        ensures { result ≡ spec.exact_key from.now remote_port port }
+    {
         let ports = port as u64 + remote_port as u64 * 65536;
         match from {
             Addresses::V4(remote, local) => {
-                Key { local: *local as u128, remote: *remote as u128, ports: ports + EXACT_V4 * 4294967296 }
+                Key { local: *local as u128, remote: *remote as u128, ports: ports + 12884901888 }
             }
             Addresses::V6(remote, local) => Key {
                 local: u128::from_be_bytes(*local), remote: u128::from_be_bytes(*remote),
-                ports: ports + EXACT_V6 * 4294967296,
+                ports: ports + 17179869184,
             },
         }
     }
@@ -82,7 +93,9 @@ impl Key {
     /// UMAC's hash NH, and then a random multiple's upper bits. Whoever doesn't know the seed can't choose keys that
     /// collide, unless by chance.
     #[inline(always)]
-    pub fn hash(&self, seed: &Seed) -> u32 {
+    pub fn hash(&self, seed: &Seed) -> u32
+        ensures { result ≡ spec.hash seed.now self.now }
+    {
         let s = &seed.words;
         let a = product(low(self.local).wrapping_add(s[0]), low(self.remote).wrapping_add(s[1]));
         let b = product(high(self.local).wrapping_add(s[2]), high(self.remote).wrapping_add(s[3]));
