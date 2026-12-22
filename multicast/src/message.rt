@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+
+//! The packets around what is told to routers.
+
+use wire::alert;
+use wire::checksum;
+use wire::icmp::{self, Header};
+use wire::pseudo::Addresses;
+
+ghost { from native.List use drop };
+ghost { from native.List use length };
+ghost { from native.List use take };
+ghost { use Rattle.multicast.specs.Message as spec };
+
+/// How many bytes are before the records: the IP header with the Router Alert, and 8 bytes as ICMP has them.
+#[inline(always)]
+pub fn front(addresses: &Addresses) -> usize
+    ensures { result ≡ spec.front addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => 32,
+        Addresses::V6(_, _) => 56,
+    }
+}
+
+/// Puts all that in front of what is there from `front` to `end`.
+pub fn finish(out: &mut [u8], addresses: &Addresses, header: &Header, end: usize)
+    requires { (spec.front addresses.now ≤ end) × (end ≤ length out.old) × (end ≤ 65535) }
+    ensures { take end out.new ≡ spec.packet addresses.now header.now (drop (spec.front addresses.now) (take end out.old)) }
+{
+    let start = front(addresses);
+    let (before, rest) = out.split_at_mut(start);
+    let body = &rest[..end - start];
+    let sum = checksum::sum(body);
+    let (ip, head) = before.split_at_mut(start - 8);
+    head.copy_from_slice(&icmp::emit(addresses, header, body.len(), sum));
+    let len = 8 + body.len() as u16;
+    match addresses {
+        Addresses::V4(source, destination) => ip.copy_from_slice(&alert::emit4(*source, *destination, len)),
+        Addresses::V6(source, destination) => ip.copy_from_slice(&alert::emit6(source, destination, len)),
+    }
+}

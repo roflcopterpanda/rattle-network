@@ -22,6 +22,7 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `link/`: Ethernet, ARP, neighbor discovery, ICMP and ICMPv6, and `net`'s routes and several addresses | Proved, and tested by random frames given to it and smoltcp, in smoltcp's scenarios, and with smoltcp over a simulated bad Ethernet |
 | `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
 | `fragments/`: splitting and joining for IPv4 and IPv6, and `link`'s host with them | Proved (section 10), and tested against smoltcp over IPv4 both ways, against itself over a simulated bad network, against a model with random and hostile fragments, and with Linux over IPv4 |
+| `multicast/`: groups for IPv4 and IPv6 with IGMPv3, IGMPv2, MLDv2 and MLDv1, for any source or named ones, many sockets for one group, and sending | Proved (section 11), and tested over IPv4 with Linux and with a switch that drops what isn't reported, and over both IP versions against a model of a router and smoltcp. IPv6 isn't tested with Linux, as our test machine's kernel has none |
 | The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Met over IP packets in memory in the last run, for both IP versions (section 8): round trips and packet rates are well ahead, and so is bulk TCP at MTU 1500. At MTU 9000 and 65535 we lead by 2 to 16%, which is less than the rounds differ. Over Ethernet in memory (section 9) it is the same but for bulk TCP over IPv4 at MTU 9000 and 65535: level by medians, and behind by 16% and 5% by best times. Over TAP both are level within the noise. Ours is a proved program in all of these |
 
 ## 1. What Rattle gives us, and what it doesn't
@@ -98,7 +99,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
-| **M8** | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast |
+| **M8** (done, but IPv6 with Linux isn't tested) | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast (it is, by 7 to 8 ns) |
 
 ### The AF_XDP driver shares Linux's address (planned)
 
@@ -141,7 +142,7 @@ each program needs a queue of the card of its own, and a frame goes to only one 
 | Path MTU discovery | Neither has it (section 10) |
 | Routes and a default gateway, several addresses | Proved |
 | DHCPv4, DNS, IPv6 autoconfiguration (SLAAC), mDNS | Not planned: the host's own kernel does these, and the application gives us the addresses and routes |
-| Multicast (IGMP, MLD) | M8 |
+| Multicast (IGMP, MLD) | Proved (section 11). Also named sources, IGMPv3, and sockets that share a group, which smoltcp doesn't have |
 | ICMP and raw sockets | Not planned. `Host` pings and reports ICMP errors |
 | IEEE 802.15.4, 6LoWPAN, RPL (low-power radio), IPsec headers | Not planned |
 | Bare-metal and other processors than x86-64 | Impossible with Rattle today |
@@ -283,7 +284,7 @@ room, and nothing is allocated after that.
 **What is accepted.** A packet has to be whole, with a right IPv4 header checksum, a total length that fits (bytes after
 it are ignored, as Ethernet pads short frames), and our own address as its destination. The source
 of TCP and UDP has to be another host's: unicast, and neither ours nor a net's broadcast address.
-`net` itself drops fragments, which `link::host` joins (section 10), and multicast is dropped until M8. Of what goes to an IPv4 broadcast
+`net` itself drops fragments, which `link::host` joins (section 10), and what goes to a group is for `multicast::station` (section 11), so `net` drops it. Of what goes to an IPv4 broadcast
 address, only datagrams are taken. An IPv6 extension header is a
 protocol that nobody here speaks. `receive` says what came of it:
 
@@ -664,3 +665,223 @@ a result that does nothing, at once and behind a rare condition, 30 calls left o
 those behind teardrop and the ping of death. All but one are refused. That one refuses protocol 77 in a first fragment, which we don't
 speak, so it is the same program. For about a third the prover only said that an answer in `proofs/` didn't fit any more. For
 these we read the contracts, which give the new state as an equation, and say when each result may happen.
+
+## 11. Design: multicast (M8)
+
+It is made for who receives market data: many groups, one or a few sockets, small datagrams, and no time to lose.
+
+**The parts.** `multicast/` stands beside `link::station` and changes nothing in it.
+
+| Module | Does |
+|---|---|
+| `wire::alert`, `wire::membership` | The Router Alert of IPv4 and IPv6 around a message, questions and the records of reports |
+| `address`, `group`, `interface` | What a group's address is, who is in it, and all groups with the hash table that finds them |
+| `sockets` | A socket: its port, hop limit and queue, and how many datagrams were dropped because that was full |
+| `look` | What a packet to a group is, and which questions are ignored |
+| `querier`, `report`, `round`, `message` | When to answer, in which version, and with what |
+| `groups` | It all in one: `bind`, `join`, `leave`, `close`, `tune`, `peek`, `take`, `send`, `receive`, `transmit`, `deadline` |
+| `filter` | What a driver or a network card has to let in: each group with its MAC, and the ports |
+| `station` | `link::station::Station` with groups, and with room of its own for their fragments |
+| `setup` | Makes it from sizes. Nothing is allocated after that |
+
+`Groups::changes` goes up whenever a group or port may have come or gone. So a driver compares one number, and reads
+`wanted` and `port` again only if it differs. `peek` gives a datagram where it lies in the queue, with the time that the driver gave to `receive`.
+
+**What is proved.** For every input and with no axioms:
+
+- **Who gets a datagram.** Every socket that has the datagram's port, and joined its group for any source or for this one, gets it once,
+  unchanged, with its source and time. If its queue is full it doesn't, and then its `dropped` goes up by one. No other socket changes
+  in any way. What comes after a call of `leave` or `close` doesn't get to the socket. What is in its queue by then stays there after
+  `leave`, and `close` drops it.
+- A datagram to a group is dropped only if nobody is in the group, the length or checksum is wrong, the source can't be one, or something
+  is between the IPv6 header and UDP: with other extension headers than a fragment's it is dropped (RFC 8200 wants them to be read).
+  Between fragments it may also be lost, see below.
+- **Who gets the result of `receive` is told if a datagram was put together** (`Got::Joined`): then its bytes are in `parts.whole`, and not in the frame.
+- **What the network is told is the merge of all sockets** (RFC 9776, 3.2), also what a driver lets in (`complete` in
+  `lemmas/Filter.antt`: a socket is in a group exactly if a slot of the filter has it). If a socket joins or leaves and the merge
+  stays the same, nothing is reported. Else it is told twice (RFC 9776, 5.1), the second time 0.1 to 1 seconds later. When exactly is
+  drawn from the caller's `random`, so it is as random as that.
+- **With a full table, a group can be joined right after another was left** (`room-after` in `lemmas/Interface.antt`), also if `transmit` wasn't
+  called between the two. For the leaves that have still to be told there are 32 slots more than `Sizes::groups` (`setup::LEFT`). While these
+  suffice, every leave is told twice. If more groups are left before a `transmit`, a new one takes the slot of a group whose leave was told
+  once, if there is any, or else of one whose leave then isn't told at all. Routers go on sending that one until they ask for it in vain.
+- **What was joined or left is told before all answers** (`ReportsAll`), with the next `transmit` that isn't a datagram's turn.
+- **No group waits for ever** (`within` in `lemmas/Turns.antt`). With n slots, a change is told by one of the next 2n reports, whatever is asked
+  meanwhile. An answer that is due is told by one of the next 2n reports that aren't about changes. IPv4 and IPv6 take turns, and each report goes
+  on behind the last group told.
+- **A question about a group that we are in is answered before its time is up** (`lemmas/Owed.antt`), if `transmit` is called when `deadline`
+  says so, and then again until it has nothing: one call is one packet, and with a thousand groups and an old router the answer is a thousand
+  packets. `question` makes the debt, `transmit` keeps or pays it, and `deadline` isn't later than it. The times that this needs hold from the
+  setup on (`timely` in `lemmas/Setup.antt`). A question's time below 100 ms counts as 100 ms, and after an answer a group is silent for 100 ms, so who asks more
+  often gets one answer for all.
+- **Every question is heard unless the specification has a reason to ignore it** (`heard` and `ignored` in `lemmas/Look.antt`), and
+  these are all:
+
+  | A question is ignored if | RFC |
+  |---|---|
+  | its TTL or hop limit isn't 1 | 9776, 4; 9777, 6.2 |
+  | it has no Router Alert (but IGMPv1's needn't) | 9776, 9.1 ("SHOULD"); 9777, 6.2 |
+  | the MLD source isn't link-local | 9777, 6.2 |
+  | the checksum, length or type is wrong | 9776, 4.1.2, 4 and 7.1; 9777, 5.1.2, 5 and 8.1 |
+  | it was sent neither to us, nor to all systems, nor to a group that we are in | 9776, 4.1.12; 9777, 5.1.15 |
+  | its source can't be a host: a group, a broadcast address, loopback, or ourselves. 0.0.0.0 is accepted for IPv4, since switches use it | none, see below |
+  | it is a general one for IPv4 and was sent to a group | 9776, 9.1 ("SHOULD") |
+
+  One to our own unicast address is accepted, as both RFCs demand, and some switches send them (`alone` in `lemmas/Station.antt`).
+- **Hostile messages.** No packet changes who is in a group, or takes a slot. Others' reports do nothing. However many
+  questions come, a group is told of at most once in 100 ms, but for its own changes.
+- Strangers' fragments take no room: a fragment is kept only if some socket wants its source and group.
+- Our reports have TTL 1, a Router Alert, and a link-local source for MLD, or `::`. No datagram is sent with a TTL of 0.
+- While an older router is heard, its version is spoken, for the time that RFC 9776 (8.12) and RFC 9777 (9.12) give. **Only a general question
+  to 224.0.0.1 or ff02::1 counts for this,** since no router forwards those (`strangers` in `lemmas/Modes.antt`).
+- **After `disable_old_modes`, nothing that comes ever changes how we talk:** each report is one of IGMPv3 or MLDv2 (`lemmas/Modes.antt`,
+  for `Groups` and for a whole `Station`). An old question is then answered like any other, in time and with a pause of 100 ms. All
+  other promises hold with old modes and without.
+- 224.0.0.1, ff02::1 and groups of scope 0 and 1 are never reported.
+- `Station` keeps all that `link` promises. A frame that `link` has a use for is handled as before.
+- Reports and datagrams take turns, and so do groups and all else, so neither holds up the other for more than one packet. IPv4's and
+  IPv6's reports take turns too, but one that is about changes comes before all answers of both.
+- **Setup gives what `Sizes` says:** so many slots, members, sockets, places in queues and places for fragments, and nothing is owed yet.
+
+**What isn't proved.**
+
+- That answers are spread evenly. When a change is repeated follows from `random` in the contract of `transmit`, and when a general question is answered
+  follows from it in `Querier`'s. But when each group answers within that is only bounded in the contracts of `Groups`, so there an answer that
+  always came at the same moment would pass. And nothing says that the caller's `random` is random.
+- What is lost while more than `parts` datagrams come in fragments at a time: see "Where we had to choose".
+- How often `transmit` has to be called, and what is late if it isn't: the bounds are numbers of reports, and not times.
+- That a driver's filter lets the questions and fragments in. `filter.rt` lists what it needs, and only the groups in it are proved.
+- That `Got` and the other results of `receive` are fast, or what the driver does with the filter.
+- That a network card or switch follows. `tools/multicast.py` tests one that does.
+- That no ICMP error is sent about a datagram to a group. It follows from `link`'s contract, and is tested, but isn't stated for `Station`.
+
+**Where we had to choose.** Please look at these:
+
+- **Loopback is off by default,** as in smoltcp, and unlike Linux. `tune` turns it on for a socket: then what it sends also goes to all
+  our own sockets in the group.
+- **A datagram for a group that is longer than the MTU isn't sent** (`TooLong`). Joining works for up to 65,507 bytes.
+- **An old question to one of our own addresses changes no mode.** RFC 9776 (4.1.12) says that "a system MUST accept and process any Query whose
+  IP Destination Address field contains any of the addresses (unicast or multicast) assigned to the interface". We answer it, but as
+  IGMPv3 or MLDv2, and that is less than the RFC wants. A TTL of 1 doesn't show that a packet is from the link: who is n routers away sends it with n + 1.
+  So otherwise anybody on the internet could keep us from naming sources for minutes, with 28 bytes. The price: a switch that knows only IGMPv2 and asks
+  each station at its own address can't read our answers, and cuts us off. RFC 2236 (9) has such questions go to 224.0.0.1, so it would break that RFC.
+- **A question whose source can't be a host is ignored,** which no RFC says. Sources outside our nets are accepted, since such queriers exist, and
+  to ignore one would cut us off.
+- **The pause before a change is told again is at least 100 ms.** The RFC wants a time "chosen at random from the range (0, [Unsolicited Report Interval])", but
+  two reports that follow each other at once are lost together.
+- **A leave may stay untold** if more than 32 groups are left and others joined in a full table before a `transmit`. The new groups count more. Call
+  `transmit` after 32, or ask for more `Sizes::groups` than you need.
+- **One question of 52 bytes can draw 1.1 MB of reports** if we are in 1000 IPv6 groups with 64 sources each, and again after 100 ms. It has to come from the
+  link, and it costs that link more than us. A pause that grows with the size of the answer would help, but a right router might ask again within it.
+- **Four small fragments can push out a feed's datagram** if `parts` is 4: the one that began first makes room. They have to be for a group that we are in, and from a source
+  that a socket wants, so name sources, or ask for more `parts`. The port doesn't count, for only the first fragment has it.
+- Unicast to a port that only a socket in `groups` has gets "port unreachable", since such sockets only get what goes to a group. For both, bind
+  one in `link` too.
+- **Sockets name only the sources that they want,** and none that they don't (RFC 5790 has the same subset). So a group is told as "any", or as a list.
+- One group has room for 64 members at most, that is pairs of socket and source. A limit on sources "MUST NOT be less than 64 addresses per list"
+  (RFC 9776, 2), so choose 64 for `Sizes::members`. Fewer save memory, if you know that they are enough.
+- A socket that has a group for any source can't also join it for one, and the other way round (`IsMember`).
+- A socket needs a source for 232.0.0.0/8 and ff3x::/32 (RFC 4607, 4604). An old router is told of these as of any group, though, for it has no other words.
+- **Old modes are on by default, and trading networks should turn them off** if all their routers and switches know IGMPv3 or MLDv2. A
+  single forged question of IGMPv1, IGMPv2 or MLDv1 otherwise keeps us from naming any source for more than four minutes. Both RFCs recommend "a configuration option to disable" these modes, that "SHOULD be
+  disabled by default" (RFC 9776, 7.2.1, and RFC 9777, 8.2.1). It is `Groups::disable_old_modes`: one switch for IPv4 and IPv6, and the
+  contract only lets it be called before anything has come. Neither RFC says what a host then does with an old question. We
+  answer it in the new format, since a right router can read that, and silence could cut off a feed. A router that really is old can't
+  read it.
+- We have no log, so an old question isn't logged either. Both RFCs say that a host that knows SSM "SHOULD log an error" then.
+- A question about sources is answered with the group's whole state, and not only with the sources that it names (RFC 9776, 5.2). It is never less than what was asked.
+- Who hears another's report doesn't keep silent for it. With IGMPv2 that would be allowed, and with IGMPv3 there is no such rule.
+- Leaving isn't told to an IGMPv1 router, which has no message for it.
+- A datagram to a group in a frame for our own MAC is accepted, as some access points convert them, but not if it is in fragments.
+- When our link-local address changes, no new report is sent (RFC 9777, 5.2.14, "SHOULD").
+
+**Tests.** `sudo tools/multicast.py` runs all with Linux, in a network namespace of its own:
+
+- **A switch that drops what isn't reported.** This is what cuts off feeds in practice. It asks with IGMPv3, v2 or v1 at 224.0.0.1, or with IGMPv3 at our address alone, forgets
+  a group that isn't reported for two intervals and an answer's time, and loses as many of our messages as a robustness of 2 can bear: every second
+  about a group. Over nine intervals not one datagram in six groups was missing. With all reports lost it cut off all of them, so it does look.
+- Linux and our side answer the same questions with the same records. Both sides' datagrams arrive.
+- 500 groups are all told within the second that the question gives.
+- One forged question of IGMPv1 or IGMPv2, with old modes and without: with them, sources are named no more, and without them all goes on.
+- Two sockets in a group, sources that aren't wanted, groups that share a MAC, fragments among 10,000 of strangers, a full queue, wrong
+  and hostile messages, and 200,000 questions a second.
+
+`tools/compare.sh test` runs 600 random histories over both IP versions next to a model of a router, that knows only our reports and must always know who is in which
+group. Then it changes bytes of right frames at random, 400,000 times. Half of both run without old modes. It also forges an old question of each
+kind, MLDv1's too, and looks at the answers to it and to a right one four minutes later.
+
+**A bug in smoltcp 0.14.0** that the tests showed: over IPv6 it reports "change to include" of no source when it joins, and "change to exclude" when it
+leaves. That is the wrong way round (RFC 9777, 5.2.13), so a router takes a join for a leave.
+
+**Numbers.** `tools/compare.sh multicast` on Ethernet frames in memory at an MTU of 1500, 22 December 2026, on a machine that others used too.
+Each is the median of 5 processes in turns. `receive` is the time from a frame in memory to its bytes in the application's
+buffer, for each of 200,000 datagrams by itself, and has the 21 to 26 ns in it that reading the clock takes. smoltcp is asked with
+`poll_ingress_single`, its shortest way. The groups take turns.
+
+| Receive, median / 99th percentile, ns | smoltcp IPv4 | ours IPv4 | smoltcp IPv6 | ours IPv6 |
+|---|---|---|---|---|
+| 18 bytes, 1 group | 65 / 88 | 60 / 67 | 76 / 109 | 64 / 69 |
+| 64 bytes | 66 / 89 | 60 / 70 | 77 / 108 | 65 / 73 |
+| 256 bytes | 68 / 90 | 66 / 84 | 78 / 111 | 72 / 77 |
+| 1400 bytes | 96 / 190 | 89 / 113 | 99 / 130 | 94 / 100 |
+| 18 bytes, 16 groups | 68 / 162 | 60 / 72 | 78 / 105 | 64 / 71 |
+| 18 bytes, 256 groups | 129 / 268 | 61 / 76 | 138 / 205 | 65 / 80 |
+| 18 bytes, 1024 groups (IPv6: 1023) | 273 / 467 | 62 / 100 | 298 / 508 | 66 / 100 |
+| Dropping one that nobody joined, 1 group | 38 / 49 | 39 / 41 | 50 / 64 | 43 / 46 |
+| Dropping, 1024 groups (IPv6: 1023) | 440 / 535 | 44 / 56 | 482 / 636 | 48 / 61 |
+| Unicast, 18 bytes | 73 / 100 | 53 / 68 | 68 / 117 | 56 / 71 |
+
+| One way, million/s | smoltcp IPv4 | ours IPv4 | smoltcp IPv6 | ours IPv6 |
+|---|---|---|---|---|
+| 18 bytes, 1 group | 9.9 | 18.0 | 8.6 | 17.0 |
+| 64 bytes | 8.8 | 17.5 | 8.2 | 16.9 |
+| 256 bytes | 8.5 | 14.0 | 7.4 | 13.0 |
+| 1400 bytes | 3.1 | 4.5 | 3.9 | 5.5 |
+| 18 bytes, 256 groups | 6.2 | 18.1 | 5.4 | 17.4 |
+| 18 bytes, 1024 groups (IPv6: 1023) | 3.2 | 18.0 | 2.8 | 17.2 |
+
+smoltcp looks through a list of groups, and we have a hash table. With one group we lead by 2 to 12 ns in the median, which for some rows is little more than the noise.
+**Receiving from a group takes 7 to 8 ns longer than our own unicast**, so M8's "no slower than unicast" isn't met. Part of the work is more: a group's
+members are looked through, and each datagram is stored with its time.
+
+Unicast doesn't pay for it. `compare/whole` and `compare/ethernet` against the commit before, 15 runs each in turns: round trips differ by
+-0.7 to +2.2%, and packet rates are 2.5 and 3.5% higher, all of which is noise. The bulk rates vary more from run to run than they differ. Unicast through `multicast::Station` takes 1 ns
+longer than through `link`'s for IPv4, and 4 ns for IPv6.
+
+**Can the contracts be fooled?** A script broke the code and tried to prove it again. It tells "refused", "accepted" and "didn't run" apart, and was checked with a change that does nothing and one that does harm.
+
+| Changes | Tried | Accepted |
+|---|---|---|
+| A result that does nothing, or a wrong constant, at once | 168 | 1 |
+| The same behind a condition that the prover knows nothing of | 168 | 1 |
+| A call or an assignment left out | 120 | 0 |
+| Bugs by hand | 57 | 1 |
+
+What was accepted: `mix` could give 0 for every group (counted twice), and with an old router a general question could use its whole time for the first step, and not half. Both
+change only how evenly answers are spread, and never whether they are in time, and both are refused by now. For 66 of the calls left out and 20 of the bugs by hand, the prover only said that an answer in `proofs/` didn't fit any more.
+Of those 20, `tools/compare.sh test` finds 9, and for the other 11 we found the line of the contract that forbids it. For the 66 we didn't look one by one.
+
+The setting without old modes came later, with 22 more bugs by hand: the setting is ignored, always or for one version, time or random number; a question
+or an answer turns it on again; only one IP version follows it; old questions are ignored, or answered too often or too late. None is accepted, and
+the contract itself forbids each. Receiving isn't slower than before it: 59 against 60 ns over IPv4, and 64 against 64 over IPv6.
+
+**A security review** then broke `setup` and the constructors in seven ways that the contracts accepted: a stack that never answers, or that has no room, still passed. It also
+found that one packet from the internet could switch the mode for minutes, that under many old questions high slots and all of IPv6 were never told, that a change could be repeated after 1 us,
+and that a full table refused a new group for up to a second after a leave. All of it is fixed as said above, first in the contracts. 49 bugs by hand
+against the new clauses, the seven among them, gave: 26 refused, and for 23 an answer in `proofs/` didn't fit any more. For 22 of these the contract has
+a line that forbids it. The other is a cap of 65 members in place of 64, which no proved caller can meet, and which a test finds.
+`tools/compare.sh test` has the attacks as tests now (`compare/stack/src/groups/attacks.rs`).
+
+**Changing groups,** median of 20,001 changes on the same machine, each with a clock read of about 20 ns in it. In the table's first rows every slot that `Sizes` asked for is in use:
+
+| Slots asked for, groups that we are in | `join` | `leave` | `leave`, `join` and the frame that tells both |
+|---|---|---|---|
+| 1, 1 | 63 ns | 48 ns | 0.24 us |
+| 256, 256 | 155 ns | 52 ns | 0.86 us |
+| 1024, 1024 | 420 ns | 64 ns | 3.3 us |
+| 2048, 1 | 82 ns | 67 ns | 2.9 us |
+| 2048, 256 | 192 ns | 74 ns | 3.4 us |
+| 2048, 1024 | 444 ns | 86 ns | 4.7 us |
+
+A `join` looks for a free slot from the first on, and a report looks at all slots, so don't ask for many more than you need. How long the router or
+switch then takes to send the new group is up to it.

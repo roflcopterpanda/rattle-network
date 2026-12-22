@@ -1,13 +1,13 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 
-# Checks examples/host on a TAP device against Linux's own stack. It needs root, ping, ip, curl, nc and python3, and
+# Checks examples/host on a TAP device against Linux's own stack, and then runs tools/multicast.py. It needs root, ping, ip, curl, nc and python3, and
 # works in network namespaces of its own, so it changes nothing outside.
 # Usage: tools/interop.sh [bulk], where bulk times instead of checking.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 if [ -z "${INTEROP:-}" ]; then
-  bazel build //examples/host || exit 1
+  bazel build //examples/host //examples/groups || exit 1
   if [ "${1:-}" = bulk ]; then
     (cd compare/stack && cargo build --release --features tap --bin tap) || exit 1
   fi
@@ -353,4 +353,5 @@ check "gateway: our ping to behind it" answered $FAR4 1000
 sleep 1
 check "gateway: we get a file of 10 MB from behind it" fetch $FAR4 8000 file "$DIR/www/file"
 check "gateway: nobody at the address" no_host 10.2.0.77
+tools/multicast.py || FAILED=1
 exit $FAILED

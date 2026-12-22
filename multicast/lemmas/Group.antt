@@ -1,0 +1,363 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.multicast.specs.Address use is_silent
+from Rattle.multicast.specs.Group use
+    Clash, Clears, Differs, Fits, Has, IsAny, IsIdle, IsTold, FindsSocket, Knows, Leaves, Left, Lists, Meet, Notes, SameButReports, SameReports, SameSetup, Sound, ToldInTurn,
+    change_of, member, merged, never, no_member
+from Rattle.multicast.specs.Group.ToldInTurn use done, step
+from Rattle.multicast.types use group-Change as Change, group-Group as Group, group-Member as Member
+from Rattle.multicast.types.group-Change use Source, Whole
+from Rattle.net.specs.Lemmas.Lists use item-is
+from RattleGenerated.Prelude use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, set
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub member-at : (g : Group) (i : ℕ) (items : List Member) (x : Member) → items ≡ g.members → get_elem? items i ≡ some x → member g i ≡ x
+member-at g i items x same is = item-is g.members i no_member x (subst (λ l. get_elem? l i ≡ some x) same is)
+
+pub same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+-- One more is counted.
+pub up-to : (n : ℕ) (P : ℕ → Type 0) → ((k : ℕ) → k < n → P k) → P n → (k : ℕ) → k < n + 1 → P k
+up-to n P before here k lt = elim (let e : (k < n) ⊎ (k ≡ n) = omega in e) [ | inl less ↦ before k less | inr is ↦ subst P (sym is) here ]
+
+meet-self : (a : Option ℕ) → Meet a a
+meet-self none = tt
+meet-self (some a) = refl
+
+pub meet-sym : (a b : Option ℕ) → Meet a b → Meet b a
+meet-sym none none m = tt
+meet-sym none (some b) m = tt
+meet-sym (some a) none m = tt
+meet-sym (some a) (some b) m = sym m
+
+pub clash-self : (a b : Member) → a ≡ b → Clash a b
+clash-self a b is = subst (Clash a) is record { socket = refl; source = meet-self a.source }
+
+pub clash-sym : (a b : Member) → Clash a b → Clash b a
+clash-sym a b c = record { socket = sym c.socket; source = meet-sym a.source b.source c.source }
+
+-- ---- One more member
+
+pub added-old : (l : List Member) (n k : ℕ) (m : Member) → k < n → get_or (set l n m) k no_member ≡ get_or l k no_member
+added-old l n k m lt = get_or-set-ne l n k m no_member (λ same. omega (same, lt))
+
+pub added-new : (l : List Member) (n : ℕ) (m : Member) → n < length l → get_or (set l n m) n no_member ≡ m
+added-new l n m lt = get_or-set_same l n m no_member lt
+
+mod _ (old new : Group) (m : Member) (room : old.count < length old.members) (members : new.members ≡ set old.members old.count m)
+    (count : new.count ≡ old.count + 1) where
+  before : (k : ℕ) → k < old.count → member new k ≡ member old k
+  before k lt = ap (λ l. get_or l k no_member) members ∙ added-old old.members old.count k m lt
+
+  last : member new old.count ≡ m
+  last = ap (λ l. get_or l old.count no_member) members ∙ added-new old.members old.count m room
+
+  split : (k : ℕ) → k < new.count → (k < old.count) ⊎ (k ≡ old.count)
+  split k lt = omega (lt, count)
+
+  pub add-has : (x : Member) → Has new x ↔ (Has old x ⊎ (x ≡ m))
+  add-has x =
+    ( (λ h. elim (split h.at h.inside) [
+        | inl lt ↦ inl record { at = h.at; inside = lt; is = sym (before h.at lt) ∙ h.is }
+        | inr is ↦ inr (sym h.is ∙ ap (member new) is ∙ last)
+      ])
+    , elim [
+        | inl h ↦ record { at = h.at; inside = omega (h.inside, count); is = before h.at h.inside ∙ h.is }
+        | inr is ↦ record { at = old.count; inside = omega count; is = last ∙ sym is }
+      ] )
+
+  pub add-each : (P : Member → Type 0) → ((k : ℕ) → k < old.count → P (member old k)) → P m → (k : ℕ) → k < new.count → P (member new k)
+  add-each P each here k lt = elim (split k lt) [
+      | inl less ↦ subst P (sym (before k less)) (each k less)
+      | inr is ↦ subst P (sym (ap (member new) is ∙ last)) here
+    ]
+
+  pub add-apart : ((i j : ℕ) → i < j → j < old.count → ¬ Clash (member old i) (member old j))
+      → ((k : ℕ) → k < old.count → ¬ Clash (member old k) m)
+      → (i j : ℕ) → i < j → j < new.count → ¬ Clash (member new i) (member new j)
+  add-apart apart none_there i j less lt clash = elim (split j lt) [
+      | inl low ↦ apart i j less low (subst (λ a. Clash a (member old j)) (before i (omega (less, low))) (subst (Clash (member new i)) (before j low) clash))
+      | inr is ↦
+          let i_low : i < old.count = omega (less, is) in
+          none_there i i_low (subst (λ a. Clash a m) (before i i_low) (subst (Clash (member new i)) (ap (member new) is ∙ last) clash))
+    ]
+
+-- ---- One less: the last takes its place
+
+mod _ (old new : Group) (i : ℕ) (inside : i < old.count) (short : old.count ≤ length old.members)
+    (members : new.members ≡ set old.members i (member old (old.count - 1))) (count : new.count ≡ old.count - 1) where
+  hole : member new i ≡ member old (old.count - 1)
+  hole = ap (λ l. get_or l i no_member) members ∙ get_or-set_same old.members i (member old (old.count - 1)) no_member (omega (inside, short))
+
+  other : (k : ℕ) → k ≢ i → member new k ≡ member old k
+  other k ne = ap (λ l. get_or l k no_member) members ∙ get_or-set-ne old.members i k (member old (old.count - 1)) no_member (λ same. ne (sym same))
+
+  -- Where what is at `k` now was before.
+  abbrev from : ℕ → ℕ → Type 0
+  from k j = (j < old.count) × (j ≢ i) × (member new k ≡ member old j) × ((k ≡ j) ⊎ ((k ≡ i) × (j ≡ old.count - 1)))
+
+  was : (k : ℕ) → k < new.count → (j : ℕ) × from k j
+  was k lt = elim (same_or_not k i) [
+      | inl is ↦ (old.count - 1, (omega (inside), (λ same. omega (same, is, lt, count)), ap (member new) is ∙ hole, inr (is, refl)))
+      | inr ne ↦ (k, (omega (lt, count), ne, other k ne, inl refl))
+    ]
+
+  pub remove-apart : ((a b : ℕ) → a < b → b < old.count → ¬ Clash (member old a) (member old b))
+      → (a b : ℕ) → a < b → b < new.count → ¬ Clash (member new a) (member new b)
+  remove-apart apart a b less lt clash =
+    let (p, (p_in, p_ne, p_is, p_way)) = was a (omega (less, lt)) in
+    let (q, (q_in, q_ne, q_is, q_way)) = was b lt in
+    let there : Clash (member old p) (member old q) = subst (λ x. Clash x (member old q)) p_is (subst (Clash (member new a)) q_is clash) in
+    let sides : (p < q) ⊎ (q < p) = elim p_way [
+        | inl is ↦ elim q_way [ | inl is2 ↦ inl (omega (less, is, is2)) | inr is2 ↦ inl (omega (less, is, is2.0, is2.1, lt, count)) ]
+        | inr is ↦ elim q_way [ | inl is2 ↦ inr (omega (less, is.0, is.1, is2, lt, count)) | inr is2 ↦ absurd (omega (less, is.0, is2.0)) ]
+      ] in
+    elim sides [ | inl low ↦ apart p q low q_in there | inr low ↦ apart q p low p_in (clash-sym (member old p) (member old q) there) ]
+
+  pub remove-each : (P : Member → Type 0) → ((k : ℕ) → k < old.count → P (member old k)) → (k : ℕ) → k < new.count → P (member new k)
+  remove-each P each k lt = let (j, (j_in, _, is, _)) = was k lt in subst P (sym is) (each j j_in)
+
+  pub remove-has : ((a b : ℕ) → a < b → b < old.count → ¬ Clash (member old a) (member old b))
+      → (x : Member) → Has new x ↔ (Has old x × (x ≢ member old i))
+  remove-has apart x =
+    ( (λ h.
+        let (j, (j_in, j_ne, is, _)) = was h.at h.inside in
+        ( record { at = j; inside = j_in; is = sym is ∙ h.is }
+        , λ same.
+            let both : member old j ≡ member old i = sym is ∙ h.is ∙ same in
+            elim (let e : (j < i) ⊎ (i < j) = grind in e) [
+              | inl low ↦ apart j i low inside (clash-self (member old j) (member old i) both)
+              | inr low ↦ apart i j low j_in (clash-self (member old i) (member old j) (sym both))
+            ] ))
+    , λ (h, ne).
+        let not_i : h.at ≢ i = λ same. ne (sym h.is ∙ ap (member old) same) in
+        elim (let e : (h.at < new.count) ⊎ (h.at ≡ old.count - 1) = (let lt = h.inside in omega (lt, count)) in e) [
+          | inl low ↦ record { at = h.at; inside = low; is = other h.at not_i ∙ h.is }
+          | inr is ↦ record { at = i; inside = (let lt = h.inside in grind only (is, lt, count, not_i, inside)); is = hole ∙ ap (member old) (sym is) ∙ h.is }
+        ] )
+
+-- ---- What the interface wants, before and after
+
+-- Two states of a group between which only one member comes.
+abbrev More : (old new : Group) → Member → Type 0
+More old new m = (x : Member) → Has new x ↔ (Has old x ⊎ (x ≡ m))
+
+any-of : (g : Group) (m : Member) → Has g m → m.source ≡ none → IsAny g
+any-of g m h is = record { socket = m.socket; has = subst (Has g) (λ i. record { socket = m.socket; source = is i }) h }
+
+lists-of : (g : Group) (m : Member) (s : ℕ) → Has g m → m.source ≡ some s → Lists g s
+lists-of g m s h is = record { socket = m.socket; has = subst (Has g) (λ i. record { socket = m.socket; source = is i }) h }
+
+not-both : (s : ℕ) → {A : Type 0} → none ≡ some s → A
+not-both s is = absurd (grind only is)
+
+source-same : (s t : ℕ) → some s ≡ some t → s ≡ t
+source-same s t is = grind_qf only is
+
+pub join-known : (old new : Group) (m : Member) → ((x : Member) → Has new x ↔ (Has old x ⊎ (x ≡ m))) → Knows old m.source → Differs old new none
+join-known old new m has knows = by m.source refl knows
+  where
+    keep : (x : Member) → Has old x → Has new x
+    keep x h = (has x).1 (inl h)
+    any-keep : IsAny old → IsAny new
+    any-keep a = record { socket = a.socket; has = keep record { socket = a.socket; source = none } a.has }
+    lists-keep : (t : ℕ) → Lists old t → Lists new t
+    lists-keep t l = record { socket = l.socket; has = keep record { socket = l.socket; source = some t } l.has }
+    by : (source : Option ℕ) → m.source ≡ source → Knows old source → Differs old new none
+    by none is any = ((any-keep, λ _. any), λ not_so. absurd (not_so any))
+    by (some s) is known =
+      ( (any-keep, λ a. elim ((has record { socket = a.socket; source = none }).0 a.has) [
+          | inl h ↦ record { socket = a.socket; has = h }
+          | inr same ↦ not-both s (ap (λ x. x.source) same ∙ is) ])
+      , λ not_so t. (lists-keep t, λ l. elim ((has record { socket = l.socket; source = some t }).0 l.has) [
+          | inl h ↦ record { socket = l.socket; has = h }
+          | inr same ↦ elim known [
+              | inl any ↦ absurd (not_so any)
+              | inr there ↦ subst (Lists old) (sym (source-same t s (ap (λ x. x.source) same ∙ is))) there
+            ] ]) )
+
+pub join-new : (old new : Group) (m : Member) → ((x : Member) → Has new x ↔ (Has old x ⊎ (x ≡ m))) → ¬ Knows old m.source
+    → Differs old new (some (change_of m.source))
+join-new old new m has unknown = by m.source refl unknown
+  where
+    there : Has new m
+    there = (has m).1 (inr refl)
+    by : (source : Option ℕ) → m.source ≡ source → ¬ Knows old source → Differs old new (some (change_of source))
+    by none is not_so = inr (not_so, any-of new m there is)
+    by (some s) is not_so =
+      ( (λ a. not_so (inl a))
+      , (λ a. elim ((has record { socket = a.socket; source = none }).0 a.has) [
+          | inl h ↦ not_so (inl record { socket = a.socket; has = h })
+          | inr same ↦ not-both s (ap (λ x. x.source) same ∙ is) ])
+      , inr ((λ l. not_so (inr l)), lists-of new m s there is)
+      , λ t ne.
+        ( (λ l. record { socket = l.socket; has = (has record { socket = l.socket; source = some t }).1 (inl l.has) })
+        , (λ l. elim ((has record { socket = l.socket; source = some t }).0 l.has) [
+            | inl h ↦ record { socket = l.socket; has = h }
+            | inr same ↦ absurd (ne (source-same t s (ap (λ x. x.source) same ∙ is))) ]) ) )
+
+pub leave-known : (old new : Group) (m : Member) → ((x : Member) → Has new x ↔ (Has old x × (x ≢ m))) → Knows new m.source → Differs old new none
+leave-known old new m has knows = by m.source refl knows
+  where
+    any-back : IsAny new → IsAny old
+    any-back a = record { socket = a.socket; has = ((has record { socket = a.socket; source = none }).0 a.has).0 }
+    lists-back : (t : ℕ) → Lists new t → Lists old t
+    lists-back t l = record { socket = l.socket; has = ((has record { socket = l.socket; source = some t }).0 l.has).0 }
+    by : (source : Option ℕ) → m.source ≡ source → Knows new source → Differs old new none
+    by none is any = (((λ _. any), any-back), λ not_so. absurd (not_so (any-back any)))
+    by (some s) is known =
+      ( ((λ a. record { socket = a.socket; has = (has record { socket = a.socket; source = none }).1
+            (a.has, λ same. not-both s (ap (λ x. x.source) same ∙ is)) }), any-back)
+      , λ not_so t. ((λ l. elim (same_or_not t s) [
+            | inl same ↦ elim known [ | inl any ↦ absurd (not_so (any-back any)) | inr there ↦ subst (Lists new) (sym same) there ]
+            | inr ne ↦ record { socket = l.socket; has = (has record { socket = l.socket; source = some t }).1
+                (l.has, λ same. ne (source-same t s (ap (λ x. x.source) same ∙ is))) }
+          ]), lists-back t) )
+
+pub leave-gone : (old new : Group) (m : Member) → Has old m → ((x : Member) → Has new x ↔ (Has old x × (x ≢ m))) → ¬ Knows new m.source
+    → Differs old new (some (change_of m.source))
+leave-gone old new m was has unknown = by m.source refl unknown
+  where
+    any-back : IsAny new → IsAny old
+    any-back a = record { socket = a.socket; has = ((has record { socket = a.socket; source = none }).0 a.has).0 }
+    by : (source : Option ℕ) → m.source ≡ source → ¬ Knows new source → Differs old new (some (change_of source))
+    by none is not_so = inl (any-of old m was is, not_so)
+    by (some s) is not_so =
+      let none_any : ¬ IsAny old = λ a. not_so (inl record { socket = a.socket; has = (has record { socket = a.socket; source = none }).1
+            (a.has, λ same. not-both s (ap (λ x. x.source) same ∙ is)) }) in
+      ( none_any
+      , (λ a. not_so (inl a))
+      , inl (lists-of old m s was is, λ l. not_so (inr l))
+      , λ t ne.
+        ( (λ l. record { socket = l.socket; has = (has record { socket = l.socket; source = some t }).1
+              (l.has, λ same. ne (source-same t s (ap (λ x. x.source) same ∙ is))) })
+        , (λ l. record { socket = l.socket; has = ((has record { socket = l.socket; source = some t }).0 l.has).0 }) ) )
+
+-- ---- Telling it
+
+-- What a group with the same members has, wants and doesn't want is the same.
+pub same-has : (a b : Group) → SameButReports a b → (x : Member) → Has a x → Has b x
+same-has a b s x h = record
+  { at = h.at
+  ; inside = let lt = h.inside in rw s.members.1 lt
+  ; is = ap (λ l. get_or l h.at no_member) s.members.0 ∙ h.is
+  }
+
+pub same-back : (a b : Group) → SameButReports a b → (x : Member) → Has b x → Has a x
+same-back a b s x h = record
+  { at = h.at
+  ; inside = let lt = h.inside in subst (λ n. h.at < n) s.members.1 lt
+  ; is = ap (λ l. get_or l h.at no_member) (sym s.members.0) ∙ h.is
+  }
+
+same-any : (a b : Group) → SameButReports a b → IsAny a ↔ IsAny b
+same-any a b s = ( (λ x. record { socket = x.socket; has = same-has a b s record { socket = x.socket; source = none } x.has })
+                 , (λ x. record { socket = x.socket; has = same-back a b s record { socket = x.socket; source = none } x.has }) )
+
+same-lists : (a b : Group) → SameButReports a b → (t : ℕ) → Lists a t ↔ Lists b t
+same-lists a b s t = ( (λ x. record { socket = x.socket; has = same-has a b s record { socket = x.socket; source = some t } x.has })
+                     , (λ x. record { socket = x.socket; has = same-back a b s record { socket = x.socket; source = some t } x.has }) )
+
+differs-same : (old a b : Group) (c : Change) → SameButReports a b → Differs old a (some c) → Differs old b (some c)
+differs-same old a b Whole s d = elim d [
+    | inl (was, not_now) ↦ inl (was, λ x. not_now ((same-any a b s).1 x))
+    | inr (was_not, is) ↦ inr (was_not, (same-any a b s).0 is)
+  ]
+differs-same old a b (Source t) s (was_not, not_now, one, others) =
+  ( was_not
+  , (λ x. not_now ((same-any a b s).1 x))
+  , elim one [
+      | inl (was, gone) ↦ inl (was, λ x. gone ((same-lists a b s t).1 x))
+      | inr (was_none, is) ↦ inr (was_none, (same-lists a b s t).0 is)
+    ]
+  , λ u ne. ((λ x. (same-lists a b s u).0 ((others u ne).0 x)), (λ x. (others u ne).1 ((same-lists a b s u).1 x))) )
+
+-- A change of the members that is told.
+pub record Noted (old mid new : Group) (now : ℕ) : Type 0 where
+  pub same : SameSetup old new
+  pub told : IsTold old new now
+  pub answers : new.answer_at ≡ mid.answer_at
+  pub count : new.count ≡ mid.count
+  pub has : (x : Member) → Has new x ↔ Has mid x
+
+pub noted : (old mid new : Group) (now : ℕ) (change : Change) → SameSetup old mid → SameReports old mid → Notes mid new now change
+    → Differs old mid (some change) → Noted old mid new now
+noted old mid new now change setup reports notes differs = record
+  { same = record
+      { setup = (notes.same.setup.0 ∙ setup.setup.0, notes.same.setup.1 ∙ setup.setup.1, ap length notes.same.members.0 ∙ setup.setup.2)
+      ; answer_from = notes.same.answers.1 ∙ setup.answer_from }
+  ; told = record
+      { what = some change
+      ; differs = differs-same old mid new change notes.same differs
+      ; tells =
+          ( (λ silent. let r = notes.silent (ap is_silent address ∙ silent) in
+              record { change = (r.change.0 ∙ reports.change.0, r.change.1 ∙ reports.change.1, r.change.2 ∙ reports.change.2) })
+          , (λ loud. let t = notes.told (ap is_silent address ∙ loud) in
+              record
+                { first = λ zero. t.first (reports.change.1 ∙ zero)
+                ; more = λ some_left. subst (λ c. merged c change new.change) reports.change.0 (t.more (λ zero. some_left (sym reports.change.1 ∙ zero)))
+                ; twice = t.twice
+                ; at_once = t.at_once }) )
+      }
+  ; answers = notes.same.answers.0
+  ; count = notes.same.members.1
+  ; has = λ x. (same-back mid new notes.same x, same-has mid new notes.same x)
+  }
+  where
+    address : mid.address ≡ old.address
+    address = setup.setup.1
+
+-- ---- Leaving one after the other
+
+pub record Clearing (old new : Group) (now socket : ℕ) : Type 0 where
+  pub sound : Sound new
+  pub same : SameSetup old new
+  pub fewer : (x : Member) → Has new x → Has old x
+  pub stay : (x : Member) → Has old x → x.socket ≢ socket → Has new x
+  pub told : ToldInTurn now old new
+  pub idle : IsIdle old → new ≡ old
+  pub answers : (new.answer_at ≡ old.answer_at) ⊎ ((new.count ≡ 0) × (new.answer_at ≡ never))
+
+pub clearing-start : (g : Group) (now socket : ℕ) → Sound g → Clearing g g now socket
+clearing-start g now socket sound = record
+  { sound = sound; same = record { setup = (refl, refl, refl); answer_from = refl }; fewer = λ x h. h; stay = λ x h _. h; told = done g; idle = λ _. refl; answers = inl refl }
+
+pub clearing-more : (old mid new : Group) (now socket : ℕ) (m : Member) → Clearing old mid now socket → Sound new → m.socket ≡ socket
+    → Leaves mid new now m → Clearing old new now socket
+clearing-more old mid new now socket m c sound is l = record
+  { sound = sound
+  ; same = record
+      { setup = (l.same.setup.0 ∙ c.same.setup.0, l.same.setup.1 ∙ c.same.setup.1, l.same.setup.2 ∙ c.same.setup.2)
+      ; answer_from = l.same.answer_from ∙ c.same.answer_from }
+  ; fewer = λ x h. c.fewer x ((l.has x).0 h).0
+  ; stay = λ x h ne. (l.has x).1 (c.stay x h ne, λ same. ne (ap (λ m. m.socket) same ∙ is))
+  ; told = step old mid new c.told l.told
+  ; idle = λ idle. let h = c.fewer m l.was in let lt = h.inside in absurd (omega (lt, idle.nobody))
+  ; answers = elim l.answers [
+      | inl (_, kept) ↦ elim c.answers [ | inl was ↦ inl (kept ∙ was) | inr (nobody, _) ↦ (let lt = l.was.inside in absurd (omega (lt, nobody))) ]
+      | inr gone ↦ inr gone
+    ]
+  }
+
+pub cleared : (old new : Group) (now socket : ℕ) → Clearing old new now socket → ((x : Member) → Has new x → x.socket ≢ socket)
+    → Clears old new now socket
+cleared old new now socket c gone = record
+  { same = c.same
+  ; has = λ x. ((λ h. (c.fewer x h, gone x h)), (λ (h, ne). c.stay x h ne))
+  ; told = c.told
+  ; idle = c.idle
+  ; answers = c.answers
+  }
+
+pub leaves-one : (old new : Group) (now : ℕ) (m : Member) (r : Bool) → Left old new now m r → Has old m → Leaves old new now m
+leaves-one old new now m true l h = l
+leaves-one old new now m false (_, none_there) h = absurd (none_there h)
+
+pub finds-one : (g : Group) (socket : ℕ) (r : Option Member) (m : Member) → r ≡ some m → FindsSocket g socket r → Has g m × (m.socket ≡ socket)
+finds-one g socket r m is f = subst (FindsSocket g socket) is f

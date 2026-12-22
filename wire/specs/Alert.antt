@@ -1,0 +1,96 @@
+-- SPDX-License-Identifier: MIT
+
+-- The headers around IGMP and MLD.
+--
+-- "Every IGMP message described in this document is sent with an IP Time to Live of 1, IP Precedence of Internetwork
+-- Control (e.g., Type of Service 0xc0), and carries an IP Router Alert option" (RFC 9776, 4). MLD's are sent with "an IPv6
+-- Hop Limit of 1, and an IPv6 Router Alert option in a Hop-by-Hop Options header" (RFC 9777, 5).
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.wire.specs.Checksum use checksum
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use ipv6-Header
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+use Rattle.wire.specs.Ipv6 as ipv6
+
+-- ---- Reading
+
+-- An IPv4 option is one byte, if that is 0 for the end or 1 for nothing. Any other has its length in the next byte, which
+-- counts both (RFC 791, 3.1). The Router Alert is "10010100 00000100" and two more bytes (RFC 2113, 2.1).
+--
+-- `walk4 steps rest` looks at `steps` options at most, and each takes a byte or more.
+abbrev pub size4 : List ℕ → ℕ
+size4 rest = cond (eqb (u8_at rest 0) 1) 1 (u8_at rest 1)
+
+abbrev pub is_whole4 : List ℕ → Bool
+is_whole4 rest = eqb (u8_at rest 0) 1 || (leb 2 (length rest) && leb 2 (u8_at rest 1) && leb (u8_at rest 1) (length rest))
+
+abbrev pub walk4 : (steps at : ℕ) → List ℕ → Bool
+walk4 zero at options = false
+walk4 (suc steps) at options =
+    let rest = drop at options in
+    cond (ltb 0 (length rest) && cond (eqb (u8_at rest 0) 0) false true && is_whole4 rest)
+      (cond (eqb (u8_at rest 0) 148) (eqb (u8_at rest 1) 4) (walk4 steps (at + size4 rest) options))
+      false
+
+abbrev pub is_in4 : List ℕ → Bool
+is_in4 options = walk4 (length options) 0 options
+
+-- An IPv6 option is one byte, if that is 0. Any other has its length in the next byte, which counts neither (RFC 8200,
+-- 4.2). The Router Alert is 5, 2, and then two bytes that are 0 if the "datagram contains a Multicast Listener Discovery
+-- message" (RFC 2711, 2.1).
+abbrev pub size6 : List ℕ → ℕ
+size6 rest = cond (eqb (u8_at rest 0) 0) 1 (u8_at rest 1 + 2)
+
+abbrev pub is_whole6 : List ℕ → Bool
+is_whole6 rest = eqb (u8_at rest 0) 0 || (leb 2 (length rest) && leb (u8_at rest 1 + 2) (length rest))
+
+abbrev pub walk6 : (steps at : ℕ) → List ℕ → Bool
+walk6 zero at options = false
+walk6 (suc steps) at options =
+    let rest = drop at options in
+    cond (ltb 0 (length rest) && is_whole6 rest)
+      (cond (eqb (u8_at rest 0) 5) (eqb (u8_at rest 1) 2 && eqb (u8_at rest 2) 0 && eqb (u8_at rest 3) 0)
+        (walk6 steps (at + size6 rest) options))
+      false
+
+abbrev pub is_in6 : List ℕ → Bool
+is_in6 options = walk6 (length options) 0 options
+
+-- The hop-by-hop header has the number of what follows, 58 for ICMPv6, then its length "in 8-octet units, not including
+-- the first 8 octets", and then its options (RFC 8200, 4.3).
+abbrev pub size : List ℕ → ℕ
+size payload = (u8_at payload 1 + 1) * 8
+
+abbrev pub message6 : List ℕ → Option ℕ
+message6 payload =
+    cond (leb 8 (length payload) && eqb (u8_at payload 0) 58 && leb (size payload) (length payload)
+        && is_in6 (drop 2 (take (size payload) payload)))
+      (some (size payload)) none
+
+-- ---- Writing
+
+-- A header of 24 bytes, with the option at the end. Nobody may split the packet.
+abbrev pub before_checksum : (len : ℕ) → List ℕ
+before_checksum len = [ 70, 192, (24 + len) / 256, (24 + len) % 256, 0, 0, 64, 0, 1, 2 ]
+
+abbrev pub after_checksum : (source destination : ℕ) → List ℕ
+after_checksum s d = [
+  s / 16777216, s / 65536 % 256, s / 256 % 256, s % 256, d / 16777216, d / 65536 % 256, d / 256 % 256, d % 256, 148, 4, 0, 0 ]
+
+abbrev pub header_checksum : (source destination len : ℕ) → ℕ
+header_checksum s d len = checksum (before_checksum len ++ 0 ∷ 0 ∷ after_checksum s d)
+
+abbrev pub encode4 : (source destination len : ℕ) → List ℕ
+encode4 s d len = before_checksum len ++ header_checksum s d len / 256 ∷ header_checksum s d len % 256 ∷ after_checksum s d
+
+-- The hop-by-hop header has the Router Alert, and two bytes that mean nothing (RFC 8200, 4.2).
+abbrev pub encode6 : (source destination : List ℕ) → (len : ℕ) → List ℕ
+encode6 s d len =
+    ipv6.encode record {
+      traffic_class = 0; flow_label = 0; payload_len = 8 + len; next_header = 0; hop_limit = 1; source = s; destination = d }
+    ++ [ 58, 0, 5, 2, 0, 0, 1, 0 ]

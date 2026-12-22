@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MIT
+
+//! One group on this interface: which sockets are in it, for which sources, and what is still to be told about it.
+
+use crate::address::{is_silent, is_v6, number};
+use wire::pseudo::Address;
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Group as spec };
+
+/// How often a change is told, since a report can get lost (RFC 9776, 8.1).
+pub const ROBUSTNESS: u8 = 2;
+/// The longest time until it is told again, in microseconds (RFC 9776, 8.11).
+pub const AGAIN: u64 = 1_000_000;
+/// The shortest time between two answers about the same.
+pub const PAUSE: u64 = 100_000;
+pub const NEVER: u64 = 18446744073709551615;
+
+/// A socket that is in a group: for one source, or for any.
+#[derive(Clone, Copy)]
+pub struct Member {
+    pub socket: u32,
+    pub source: Option<u128>,
+}
+
+/// What a report of a change is about.
+#[derive(Clone, Copy)]
+pub enum Change {
+    /// We want all sources now, or not all any more, or more than one source is new or gone.
+    Whole,
+    Source(u128),
+}
+
+#[derive(Drop)]
+pub struct Group {
+    /// Whether the table has it. It stays there when nobody is in it any more, until another group needs the slot.
+    pub is_used: bool,
+    pub address: Address,
+    /// The first `count` are in the group.
+    pub members: Vec<Member>,
+    pub count: usize,
+    pub change: Change,
+    /// How often the change is still to be told.
+    pub left: u8,
+    /// When it is told next.
+    pub change_at: u64,
+    /// When a query is answered.
+    pub answer_at: u64,
+    /// No answer to a query about this group goes out before that.
+    pub answer_from: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum JoinError {
+    /// It isn't the address of a group.
+    NoGroup,
+    /// The group is only for those who name their sources (RFC 4604, 2.1).
+    NeedsSource,
+    /// The source isn't one host's address, or of the other IP version.
+    BadSource,
+    /// The socket is in the group for this source, or for any. Or it is there for some, and wants any now.
+    IsMember,
+    /// The group has no room for another member.
+    ManyMembers,
+    /// Somebody is in the group of every slot. A group that all sockets have left never keeps another one out: its slot can
+    /// be taken at once, also before `transmit` has told that it was left. `setup::LEFT` says what may be lost by that.
+    ManyGroups,
+}
+
+#[inline(always)]
+fn is_same(a: &Option<u128>, b: &Option<u128>) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => *x == *y,
+        _ => false,
+    }
+}
+
+/// Whether a datagram that came for one of them would come for the other too.
+#[inline(always)]
+fn clashes(a: &Member, b: &Member) -> bool
+    ensures { result ≡ true ↔ spec.Clash a.now b.now }
+{
+    a.socket == b.socket && match (&a.source, &b.source) {
+        (Some(x), Some(y)) => *x == *y,
+        _ => true,
+    }
+}
+
+/// Whether a member wants what comes from a source.
+#[inline(always)]
+pub fn admits(member: &Member, source: u128) -> bool
+    ensures { result ≡ true ↔ spec.Admits member.now source }
+{
+    match member.source {
+        None => true,
+        Some(other) => other == source,
+    }
+}
+
+fn change_of(source: &Option<u128>) -> Change
+    ensures { result ≡ spec.change_of source.now }
+{
+    match source {
+        None => Change::Whole,
+        Some(source) => Change::Source(*source),
+    }
+}
+
+impl Group {
+    /// A slot for a group with up to `members.len()` members. What they are at first means nothing.
+    pub fn new(members: Vec<Member>) -> Group
+        ensures sound { spec.Sound result }
+        ensures value { (result.is_used ≡ false) × spec.IsIdle result × (result.address ≡ spec.no_address) × (result.members ≡ members) }
+        ensures pause { result.answer_from ≡ 0 }
+    {
+        Group {
+            is_used: false, address: Address::V4(0), members, count: 0, change: Change::Whole, left: 0, change_at: NEVER,
+            answer_at: NEVER, answer_from: 0,
+        }
+    }
+
+    /// Makes an idle slot that of another group.
+    pub fn open(&mut self, address: &Address)
+        requires { spec.Sound self.old × spec.IsIdle self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Opens self.old self.new address.now }
+    {
+        self.is_used = true;
+        self.address = *address;
+    }
+
+    /// Whether nobody is in it, and nothing is left to tell.
+    pub fn is_idle(&self) -> bool
+        ensures { result ≡ true ↔ spec.IsIdle self.now }
+    {
+        self.count == 0 && self.left == 0
+    }
+
+    /// What is lost if the slot is taken for another group: nothing, the repeat of the report that we left, or both reports.
+    /// It is 3 if somebody is in the group, and then it can't be taken.
+    pub fn loss(&self) -> u8
+        ensures { result ≡ spec.loss self.now }
+    {
+        if self.count == 0 { self.left } else { 3 }
+    }
+
+    /// Which member it is, or `count` if it is none.
+    pub fn find(&self, member: &Member) -> usize
+        requires { spec.Sound self.now }
+        ensures { spec.Finds self.now member.now result }
+    {
+        let mut i = 0;
+        while i < self.count {
+            let it = &self.members[i];
+            if it.socket == member.socket && is_same(&it.source, &member.source) {
+                return i;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// Whether some member wants all sources.
+    pub fn is_any(&self) -> bool
+        requires { spec.Sound self.now }
+        ensures { result ≡ true ↔ spec.IsAny self.now }
+    {
+        let mut i = 0;
+        while i < self.count {
+            if self.members[i].source.is_none() {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether some member names this source.
+    pub fn lists(&self, source: u128) -> bool
+        requires { spec.Sound self.now }
+        ensures { result ≡ true ↔ spec.Lists self.now source }
+    {
+        let mut i = 0;
+        while i < self.count {
+            if let Some(other) = self.members[i].source {
+                if other == source {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether the interface gets already what a member with this source wants.
+    pub fn knows(&self, source: &Option<u128>) -> bool
+        requires { spec.Sound self.now }
+        ensures { result ≡ true ↔ spec.Knows self.now source.now }
+    {
+        if self.is_any() {
+            return true;
+        }
+        match source {
+            None => false,
+            Some(source) => self.lists(*source),
+        }
+    }
+
+    fn has_clash(&self, member: &Member) -> bool
+        requires { spec.Sound self.now }
+        ensures { result ≡ true ↔ spec.HasClash self.now member.now }
+    {
+        let mut i = 0;
+        while i < self.count {
+            if clashes(&self.members[i], member) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Something has changed, which is to be told at once.
+    fn note(&mut self, now: u64, change: Change)
+        requires sound { spec.Sound self.old }
+        requires fits { spec.SmallChange (spec.is_v6 self.old) change }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Notes self.old self.new now change }
+    {
+        if is_silent(&self.address) {
+            return;
+        }
+        if self.left != 0 {
+            self.change = match (self.change, change) {
+                (Change::Source(a), Change::Source(b)) => if a == b { change } else { Change::Whole },
+                _ => Change::Whole,
+            };
+        } else {
+            self.change = change;
+        }
+        self.left = ROBUSTNESS;
+        self.change_at = now;
+    }
+
+    /// Lets a socket in.
+    pub fn join(&mut self, now: u64, member: &Member) -> Result<(), JoinError>
+        requires sound { spec.Sound self.old }
+        requires fits { spec.Fits (spec.is_v6 self.old) member.now }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Joined self.old self.new now member.now result }
+    {
+        if self.has_clash(member) {
+            return Err(JoinError::IsMember);
+        }
+        if self.count == self.members.len() {
+            return Err(JoinError::ManyMembers);
+        }
+        let is_known = self.knows(&member.source);
+        self.add(member);
+        if !is_known {
+            self.note(now, change_of(&member.source));
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, member: &Member)
+        requires sound { spec.Sound self.old }
+        requires new { ¬ spec.HasClash self.old member.now }
+        requires room { self.old.count < length self.old.members }
+        requires fits { spec.Fits (spec.is_v6 self.old) member.now }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Adds self.old self.new member.now }
+    {
+        self.members[self.count] = *member;
+        self.count += 1;
+    }
+
+    /// Takes a member out, if it is one.
+    pub fn leave(&mut self, now: u64, member: &Member) -> bool
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Left self.old self.new now member.now result }
+    {
+        let i = self.find(member);
+        if i == self.count {
+            return false;
+        }
+        self.remove(i);
+        let is_known = self.knows(&member.source);
+        if !is_known {
+            self.note(now, change_of(&member.source));
+        }
+        true
+    }
+
+    fn remove(&mut self, i: usize)
+        requires sound { spec.Sound self.old }
+        requires inside { i < self.old.count }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Removes self.old self.new (spec.member self.old i) }
+    {
+        let last = self.count - 1;
+        self.members[i] = self.members[last];
+        self.count = last;
+        if last == 0 {
+            self.answer_at = NEVER;
+        }
+    }
+
+    fn first_of(&self, socket: u32) -> Option<Member>
+        requires { spec.Sound self.now }
+        ensures { spec.FindsSocket self.now socket result }
+    {
+        let mut i = 0;
+        while i < self.count {
+            let it = self.members[i];
+            if it.socket == socket {
+                return Some(it);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Takes a socket out, for all sources.
+    pub fn clear(&mut self, now: u64, socket: u32)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Clears self.old self.new now socket }
+    {
+        while let Some(member) = self.first_of(socket) {
+            self.leave(now, &member);
+        }
+    }
+}

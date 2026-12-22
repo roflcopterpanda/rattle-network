@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.multicast.specs.Address use is_v6
+from Rattle.multicast.specs.Group use IsAny, Lists, SmallSource, Sound, member
+from Rattle.multicast.specs.Report use
+    AllSmall, Among, EachOnce, IsChangeDue, IsList, Names, Record, Says, Writes, encode, front, source_bytes, sources_bytes
+from Rattle.multicast.specs.Report.Says use allows, blocks, is_any, is_some, to_any, to_some
+from Rattle.multicast.types use group-Change as Change, group-Group as Group, group-Member as Member
+from Rattle.multicast.types.group-Change use Source, Whole
+from Rattle.net.specs.Lemmas.Lists use item-is
+from Rattle.wire.specs.Lemmas.Ipv6 use take-front
+from Rattle.wire.types use pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4, V6
+from RattleGenerated.Prelude use inl, inr, ⊤, ◌↔◌, ◌≢◌, ◌⊎◌
+from native.List use drop, get_elem?, length, length-append, length-take, length-take_of_le, take
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bytes, one after the other
+
+-- `part` is written behind the first `at` bytes.
+pub put-text : (old new part tail : List ℕ) (at : ℕ) → at ≤ length old → new ≡ take at old ++ (part ++ tail)
+    → take (at + length part) new ≡ take at old ++ part
+put-text old new part tail at fits is =
+  ap (take (at + length part)) (is ∙ sym (append_assoc (take at old) part tail))
+  ∙ take-front (take at old ++ part) tail (at + length part) (length-append (take at old) part ∙ ap (λ n. n + length part) (length-take_of_le at old fits))
+
+pub bytes-more : (six : Bool) (l : List ℕ) (s : ℕ) → sources_bytes six (l ++ [ s ]) ≡ sources_bytes six l ++ source_bytes six s
+bytes-more six [] s = grind
+bytes-more six (x ∷ l) s = ap (λ t. source_bytes six x ++ t) (bytes-more six l s) ∙ sym (append_assoc (source_bytes six x) (sources_bytes six l) (source_bytes six s))
+
+head-small : (x s : ℕ) → some x ≡ some s → x < 2 ^ 32 → s < 2 ^ 32
+head-small x s is lt = let same : x ≡ s = grind_qf only is in subst (λ n. n < 2 ^ 32) same lt
+
+pub small-at : (l : List ℕ) (i s : ℕ) → AllSmall l → get_elem? l i ≡ some s → s < 2 ^ 32
+small-at [] i s all is = absurd (grind only is)
+small-at (x ∷ l) zero s all is = head-small x s is all.0
+small-at (x ∷ l) (suc i) s all is = small-at l i s all.1 is
+
+-- ---- Lists of sources
+
+pub among-more : (l : List ℕ) (x s : ℕ) → Among s (l ++ [ x ]) ↔ (Among s l ⊎ (s ≡ x))
+among-more [] x s = ( (λ a. elim a [ | inl is ↦ inr is | inr no_more ↦ inl no_more ]), (λ a. elim a [ | inl no_more ↦ inr no_more | inr is ↦ inl is ]) )
+among-more (y ∷ l) x s =
+  ( (λ a. elim a [ | inl is ↦ inl (inl is) | inr rest ↦ elim ((among-more l x s).0 rest) [ | inl there ↦ inl (inr there) | inr is ↦ inr is ] ])
+  , (λ a. elim a [
+      | inl there ↦ elim there [ | inl is ↦ inl is | inr rest ↦ inr ((among-more l x s).1 (inl rest)) ]
+      | inr is ↦ inr ((among-more l x s).1 (inr is)) ]) )
+
+pub once-more : (l : List ℕ) (x : ℕ) → EachOnce l → ¬ Among x l → EachOnce (l ++ [ x ])
+once-more [] x once new = ((λ a. a), tt)
+once-more (y ∷ l) x once new =
+  ( (λ a. elim ((among-more l x y).0 a) [ | inl there ↦ once.0 there | inr is ↦ new (inl (sym is)) ])
+  , once-more l x once.1 (λ a. new (inr a)) )
+
+some-same : (a b : ℕ) → some a ≡ some b → a ≡ b
+some-same a b is = grind_qf only is
+
+names-up : (g : Group) (i s : ℕ) → Names g i s → Names g (i + 1) s
+names-up g i s n = record { at = n.at; inside = (let lt = n.inside in omega lt); is = n.is }
+
+names-split : (g : Group) (i s : ℕ) → Names g (i + 1) s → Names g i s ⊎ ((member g i).source ≡ some s)
+names-split g i s n = let lt = n.inside in elim (let e : (n.at < i) ⊎ (n.at ≡ i) = omega lt in e) [
+    | inl low ↦ inl record { at = n.at; inside = low; is = n.is }
+    | inr same ↦ inr (subst (λ k. (member g k).source ≡ some s) same n.is)
+  ]
+
+pub list-start : (g : Group) (l : List ℕ) → IsList g 0 (take 0 l)
+list-start g l = record { all = λ s. ((λ a. absurd a), (λ n. let lt = n.inside in absurd (omega lt))); once = tt }
+
+-- A member without a source, or with one that is in the list.
+pub list-same : (g : Group) (i : ℕ) (l : List ℕ) → IsList g i l → ((s : ℕ) → (member g i).source ≡ some s → Names g i s) → IsList g (i + 1) l
+list-same g i l is known = record
+  { all = λ s. ((λ a. names-up g i s ((is.all s).0 a)), (λ n. elim (names-split g i s n) [ | inl before ↦ (is.all s).1 before | inr here ↦ (is.all s).1 (known s here) ]))
+  ; once = is.once }
+
+pub list-more : (g : Group) (i : ℕ) (l : List ℕ) (x : ℕ) → IsList g i l → (member g i).source ≡ some x → ¬ Names g i x → IsList g (i + 1) (l ++ [ x ])
+list-more g i l x is here new = record
+  { all = λ s.
+      ( (λ a. elim ((among-more l x s).0 a) [
+          | inl there ↦ names-up g i s ((is.all s).0 there)
+          | inr same ↦ record { at = i; inside = omega; is = here ∙ ap some (sym same) } ])
+      , (λ n. (among-more l x s).1 (elim (names-split g i s n) [
+          | inl before ↦ inl ((is.all s).1 before)
+          | inr this ↦ inr (some-same s x (sym this ∙ here)) ])) )
+  ; once = once-more l x is.once (λ a. new ((is.all x).0 a)) }
+
+pub list-small : (g : Group) (l : List ℕ) → Sound g → is_v6 g.address ≡ false → ((s : ℕ) → Among s l → Names g g.count s) → AllSmall l
+list-small g [] sound four all = tt
+list-small g (x ∷ l) sound four all =
+  let n = all x (inl refl) in
+  ( (let fits = sound.fits n.at n.inside in small (member g n.at).source four fits n.is)
+  , list-small g l sound four (λ s a. all s (inr a)) )
+  where
+    small : (source : Option ℕ) → is_v6 g.address ≡ false → SmallSource (is_v6 g.address) source → source ≡ some x → x < 2 ^ 32
+    small source four fits is = subst (λ o. SmallSource false o) is (subst (λ b. SmallSource b source) four fits)
+
+-- ---- The record
+
+pub says-source : (g : Group) (now s kind : ℕ) (wanted : Bool) → IsChangeDue g now → g.change ≡ Source s → (wanted ≡ true ↔ (IsAny g ⊎ Lists g s))
+    → ((wanted ≡ true) × (kind ≡ 5)) ⊎ ((wanted ≡ false) × (kind ≡ 6)) → Says g now kind [ s ]
+says-source g now s kind wanted due change is way = elim way [
+    | inl (is_so, five) ↦ rw five (allows s due change (is.0 is_so))
+    | inr (refused, six) ↦ rw six (blocks s due change (λ w. absurd (grind only (is.1 w, refused))))
+  ]
+
+pub written : (g : Group) (now : ℕ) (before after : List ℕ) (at end kind : ℕ) (sources : List ℕ) → Says g now kind sources → length sources ≤ 64
+    → end ≡ at + length (encode record { kind = kind; address = g.address; sources = sources })
+    → take end after ≡ take at before ++ encode record { kind = kind; address = g.address; sources = sources } → Writes g now before after at end
+written g now before after at end kind sources says short size text = record
+  { what = record { kind = kind; address = g.address; sources = sources }; address = refl; says = says; end_is = size; text = text; short = short }
+
+pub source-size : (six : Bool) (s : ℕ) → length (source_bytes six s) ≤ 16
+source-size true s = grind
+source-size false s = grind
+
+pub short-take : (l : List ℕ) (n : ℕ) → n ≤ 64 → length (take n l) ≤ 64
+short-take l n lt = grind (length-take n l)

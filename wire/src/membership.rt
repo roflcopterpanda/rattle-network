@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT
+
+//! The messages of IGMP (RFC 9776, and RFC 2236 and 1112 before it) and of MLD (RFC 9777, and RFC 2710 before it).
+//!
+//! They begin as ICMP's do, so `icmp::emit` writes what is not here: a report of the newest version is that of `REPORT4` or
+//! `REPORT6` with the number of its records as `second`, and then the records.
+
+use crate::icmp;
+use crate::pseudo::{Address, Addresses};
+
+ghost { from native.List use length };
+ghost { use Rattle.wire.specs.Membership as spec };
+
+/// The kinds of IGMP's messages.
+pub const QUERY4: u8 = 17;
+pub const OLDEST_REPORT4: u8 = 18;
+pub const OLD_REPORT4: u8 = 22;
+pub const LEAVE4: u8 = 23;
+pub const REPORT4: u8 = 34;
+
+/// The kinds of MLD's, which are ICMPv6's.
+pub const QUERY6: u8 = 130;
+pub const OLD_REPORT6: u8 = 131;
+pub const DONE6: u8 = 132;
+pub const REPORT6: u8 = 143;
+
+/// The kinds of a report's records (RFC 9776, 4.2.13, and RFC 9777, 5.2.12).
+pub const IS_IN: u8 = 1;
+pub const IS_EX: u8 = 2;
+pub const TO_IN: u8 = 3;
+pub const TO_EX: u8 = 4;
+pub const ALLOW: u8 = 5;
+pub const BLOCK: u8 = 6;
+
+/// What a router asks.
+#[derive(Clone, Copy)]
+pub struct Query {
+    /// IGMP's version. MLDv1 is as IGMPv2 here, and MLDv2 as IGMPv3.
+    pub version: u8,
+    /// The longest time to the answer, in milliseconds.
+    pub wait: u32,
+    /// The group that it is about, or else all.
+    pub group: Option<Address>,
+    /// How many sources it asks about. With none, it asks about the group.
+    pub sources: usize,
+}
+
+/// 2 ^ (exponent + 3), for up to 7.
+#[inline(always)]
+fn power(exponent: u32) -> u32
+    requires { exponent < 8 }
+    ensures { result ≡ 2 ^ (exponent + 3) }
+{
+    let powers = [8, 16, 32, 64, 128, 256, 512, 1024];
+    powers[exponent as usize]
+}
+
+/// IGMPv3's longest time, in tenths of a second.
+fn wait4(code: u8) -> u32
+    ensures value { result ≡ spec.wait4 code }
+    ensures small { result ≤ 31744 }
+{
+    if code < 128 {
+        return code as u32;
+    }
+    (code as u32 % 16 + 16) * power(code as u32 / 16 % 8)
+}
+
+/// MLDv2's longest time, in milliseconds.
+fn wait6(code: u16) -> u32
+    ensures value { result ≡ spec.wait6 code }
+    ensures small { result ≤ 8387584 }
+{
+    if code < 32768 {
+        return code as u32;
+    }
+    (code as u32 % 4096 + 4096) * power(code as u32 / 4096 % 8)
+}
+
+fn query4(header: &icmp::Header, message: &[u8]) -> Option<Query>
+    requires { 8 ≤ length message.now }
+    ensures value { result ≡ spec.query4 header.now message.now }
+{
+    if header.kind != QUERY4 {
+        return None;
+    }
+    let number = header.first as u32 * 65536 + header.second as u32;
+    let group = if number == 0 { None } else { Some(Address::V4(number)) };
+    if message.len() == 8 {
+        if header.code == 0 {
+            return Some(Query { version: 1, wait: 10000, group, sources: 0 });
+        }
+        return Some(Query { version: 2, wait: header.code as u32 * 100, group, sources: 0 });
+    }
+    if message.len() < 12 {
+        return None;
+    }
+    let sources = message[10] as usize * 256 + message[11] as usize;
+    if 12 + 4 * sources > message.len() {
+        return None;
+    }
+    Some(Query { version: 3, wait: wait4(header.code) * 100, group, sources })
+}
+
+fn query6(header: &icmp::Header, message: &[u8]) -> Option<Query>
+    requires { 8 ≤ length message.now }
+    ensures value { result ≡ spec.query6 header.now message.now }
+{
+    if header.kind != QUERY6 {
+        return None;
+    }
+    let (address, _) = message[8..].split_first_chunk::<16>()?;
+    let group = if u128::from_be_bytes(*address) == 0 { None } else { Some(Address::V6(*address)) };
+    if message.len() == 24 {
+        return Some(Query { version: 2, wait: header.first as u32, group, sources: 0 });
+    }
+    if message.len() < 28 {
+        return None;
+    }
+    let sources = message[26] as usize * 256 + message[27] as usize;
+    if 28 + 16 * sources > message.len() {
+        return None;
+    }
+    Some(Query { version: 3, wait: wait6(header.first), group, sources })
+}
+
+/// Reads the query that is an IP packet's whole payload, or what follows the hop-by-hop options.
+pub fn parse(addresses: &Addresses, message: &[u8]) -> Option<Query>
+    ensures value { result ≡ spec.decode addresses.now message.now }
+    ensures inside { (q : types.membership-Query) → result ≡ Some q → 0 < q.sources → spec.first addresses.now + spec.width addresses.now * q.sources ≤ length message.now }
+{
+    let header = icmp::parse(addresses, message)?;
+    match addresses {
+        Addresses::V4(_, _) => query4(&header, message),
+        Addresses::V6(_, _) => query6(&header, message),
+    }
+}
+
+/// The front of a record about an IPv4 group. The sources follow, `count` of them.
+#[inline(always)]
+pub fn record4(kind: u8, group: u32, count: u16) -> [u8; 8]
+    ensures { result ≡ spec.record4 kind group count }
+{
+    let [n0, n1] = count.to_be_bytes();
+    let [g0, g1, g2, g3] = group.to_be_bytes();
+    [kind, 0, n0, n1, g0, g1, g2, g3]
+}
+
+#[inline(always)]
+pub fn record6(kind: u8, group: &[u8; 16], count: u16) -> [u8; 20]
+    ensures { result ≡ spec.record6 kind group.now count }
+{
+    let [n0, n1] = count.to_be_bytes();
+    let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15] = *group;
+    [kind, 0, n0, n1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15]
+}

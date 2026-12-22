@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+
+//! What a group's address says.
+
+use wire::pseudo::Address;
+
+ghost { use Rattle.multicast.specs.Address as spec };
+
+/// The address as a number. Groups and sources are only compared with others of the same IP version.
+#[inline(always)]
+pub fn number(address: &Address) -> u128
+    ensures value { result ≡ spec.number address.now }
+    ensures small { spec.is_v6 address.now ≡ false → result < 2 ^ 32 }
+{
+    match address {
+        Address::V4(a) => *a as u128,
+        Address::V6(a) => u128::from_be_bytes(*a),
+    }
+}
+
+#[inline(always)]
+pub fn is_v6(address: &Address) -> bool
+    ensures { result ≡ spec.is_v6 address.now }
+{
+    match address {
+        Address::V4(_) => false,
+        Address::V6(_) => true,
+    }
+}
+
+/// 224/4, or ff00::/8.
+#[inline(always)]
+pub fn is_group(address: &Address) -> bool
+    ensures { result ≡ spec.is_group address.now }
+{
+    match address {
+        Address::V4(a) => *a / 268435456 == 14,
+        Address::V6(a) => a[0] == 255,
+    }
+}
+
+/// Whether nobody is told that we are in a group.
+pub fn is_silent(address: &Address) -> bool
+    ensures { result ≡ spec.is_silent address.now }
+{
+    match address {
+        Address::V4(a) => *a == 3758096385,
+        Address::V6(a) => a[1] % 16 < 2 || u128::from_be_bytes(*a) == 338963523518870617245727861364146307073,
+    }
+}
+
+/// Whether a group is only for those who name their sources.
+pub fn is_ssm(address: &Address) -> bool
+    ensures { result ≡ spec.is_ssm address.now }
+{
+    match address {
+        Address::V4(a) => *a / 16777216 == 232,
+        Address::V6(a) => a[0] == 255 && a[1] / 16 == 3 && a[2] == 0 && a[3] == 0,
+    }
+}
+
+/// The Ethernet address that frames for a group go to.
+#[inline(always)]
+pub fn mac(group: &Address) -> [u8; 6]
+    ensures { result ≡ spec.mac group.now }
+{
+    match group {
+        Address::V4(a) => {
+            let [_, b, c, d] = a.to_be_bytes();
+            [1, 0, 94, b % 128, c, d]
+        }
+        Address::V6(a) => [51, 51, a[12], a[13], a[14], a[15]],
+    }
+}

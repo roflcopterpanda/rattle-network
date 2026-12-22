@@ -1,0 +1,53 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Message ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.multicast.crate.needs use message-finish-returns-goal
+from Rattle.multicast.specs.Lemmas.Message use finished
+from Rattle.multicast.specs.Message use front, ip
+from Rattle.wire.specs.Alert use encode4, encode6
+from Rattle.wire.specs.Icmp use encode
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
+from RattleGenerated.Prelude use inl, inr
+from native.List use drop, drop-take, length, length-drop, length-take_of_le, take
+from std.List use List, ◌++◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub message-finish-returns {𝓁} : message-finish-returns-goal {𝓁}
+message-finish-returns known =
+  let old = known.args.out.old in
+  let a = known.args.addresses.now in
+  let h = known.args.header.now in
+  let start = known.front-start.result in
+  let first = known.front-start.ensures.value in
+  let (low, high, _) = known.requires in
+  let body : List ℕ = drop (front a) (take known.args.end old) in
+  let text : known.index-body.result.now ≡ body =
+      known.index-body.ensures.value ∙ ap (λ t. take (known.args.end - start) t) known.split_at_mut-before.ensures.rest
+      ∙ sym (drop-take start known.args.end old) ∙ ap (λ n. drop n (take known.args.end old)) first in
+  let written = known.emit.ensures.value known.index-body.result.now (Bytes-each known.index-body.result.now known.index-body.range-items)
+      (sym known.len.ensures.value) (sym known.sum-sum.ensures.value) in
+  let head : known.borrow-copy_from_slice.new ≡ encode a h body = known.copy_from_slice.ensures.value ∙ written ∙ ap (encode a h) text in
+  let len : known.len-3.result ≡ 8 + length body = known.len-3.is ∙ ap (λ n. 8 + n) (known.len-2.ensures.value ∙ ap length text) in
+  let (front_is, ip_is) : (known.split_at_mut-before.result.0.new ≡ known.split_at_mut-ip.result.0.new ++ known.borrow-copy_from_slice.new)
+      × (known.split_at_mut-ip.result.0.new ≡ ip a (8 + length body)) = elim known.match-addresses.branch [
+      | inl way ↦ (way.end-before ∙ known.split_at_mut-ip.ensures.writes_back ∙ ap (λ y. known.split_at_mut-ip.result.0.new ++ y) way.end-head
+          , way.end-ip ∙ way.copy_from_slice-in-V4.ensures.value ∙ way.emit4.ensures.value
+            ∙ ap (encode4 way.in-V4.field-0 way.in-V4.field-1) len ∙ sym (ap (λ a. ip a (8 + length body)) way.in-V4.is))
+      | inr way ↦ (way.end-before ∙ known.split_at_mut-ip.ensures.writes_back ∙ ap (λ y. known.split_at_mut-ip.result.0.new ++ y) way.end-head
+          , way.end-ip ∙ way.copy_from_slice-in-V6.ensures.value ∙ way.emit6.ensures.value
+            ∙ ap (encode6 way.in-V6.field-0 way.in-V6.field-1) len ∙ sym (ap (λ a. ip a (8 + length body)) way.in-V6.is))
+    ] in
+  let packet : known.split_at_mut-before.result.0.new ≡ ip a (8 + length body) ++ encode a h body = front_is ∙ ap₂ (λ x y. x ++ y) ip_is head in
+  let rest : known.split_at_mut-before.result.1.new ≡ drop start old = elim known.match-addresses.branch [
+      | inl way ↦ way.end-rest ∙ known.split_at_mut-before.ensures.rest
+      | inr way ↦ way.end-rest ∙ known.split_at_mut-before.ensures.rest
+    ] in
+  let size : length (ip a (8 + length body) ++ encode a h body) ≡ start =
+      ap length (sym packet) ∙ known.split_at_mut-before.range-field-0-last_length ∙ ap length known.split_at_mut-before.ensures.front
+      ∙ length-take_of_le start old (omega (first, low, high)) in
+  finished known.args.out.new old (ip a (8 + length body)) (encode a h body) start known.args.end
+      (known.end-out ∙ known.split_at_mut-before.ensures.writes_back ∙ ap₂ (λ x y. x ++ y) packet rest) size (omega (first, low))
+    ∙ ap (λ n. ip a (8 + length body) ++ (encode a h body ++ drop n (take known.args.end old))) first
