@@ -34,7 +34,7 @@ from Rattle.multicast.specs.Station.Transmits use first_groups, first_link, then
 from Rattle.multicast.types use
     groups-Groups as Groups, look-Asked as Asked, look-Seen as Seen, querier-Querier as Querier, station-Got as Got, station-Station as Station
 from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other, Unjoined
-from Rattle.multicast.types.station-Got use Group, Link, Part
+from Rattle.multicast.types.station-Got use Group, Joined, Link, Part
 from Rattle.net.types use packet-Opened as Opened, routes-Routes as Routes
 from Rattle.wire.types use pseudo-Address as Address
 from RattleGenerated.Prelude use inl, inr, ⊤, ◌≢◌, ◌⊎◌
@@ -245,14 +245,15 @@ station-receives old new now time random frame result r n = by (is_ours frame) r
     is b e = all-same old.groups b e n
     joins : (result : Got) → Joins old new now time (drop 14 frame) result → TalksNew new.groups
     joins (Link got) x = absurd x
-    joins (Group seen) (inl (e, _, _)) = is new.groups (ap (λ s. s.groups) e)
-    joins (Group seen) (inr (_, start, end, _, _, hear, _)) =
+    joins (Group seen) (e, _, _) = is new.groups (ap (λ s. s.groups) e)
+    joins (Joined start end seen) (_, _, _, hear, _) =
       receives old.groups new.groups now time old.link.host.ip.routes (drop start (take end new.parts.whole)) seen hear n
     joins Part (_, _, _, _, _, e, _) = is new.groups e
     leaves : (x : FromOthers old new now time random frame result) (result : Got)
         → Leaves (with_link old x.link) new now time (drop 14 frame) x.got result → TalksNew new.groups
     leaves x (Link got) (e, _, _) = is new.groups (ap (λ s. s.groups) e)
     leaves x (Group seen) (_, hear, _) = receives old.groups new.groups now time x.link.host.ip.routes (drop 14 frame) seen hear n
+    leaves x (Joined start end seen) y = absurd y
     leaves x Part y = absurd y
     left : (x : FromOthers old new now time random frame result) (b : Bool) → is_left x.got ≡ b → 14 ≤ length frame → TalksNew new.groups
     left x false k _ = is new.groups (ap (λ s. s.groups) (x.used k).0)

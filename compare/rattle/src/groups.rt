@@ -128,12 +128,17 @@ pub unsafe extern "C" fn rattle_groups_take(it: *mut Station, socket: usize, fro
     }
 }
 
-/// Where a frame's datagram lies, as `receive` says: `start` and `end`, or false if it was none.
+/// Where a frame's datagram lies, as `receive` says: `start` and `end` in the packet, and 0, or those in `parts.whole`,
+/// and 1 if it was joined from fragments. False if it was none.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rattle_groups_place(it: *mut Station, now: u64, start: *const u8, len: usize, place: *mut [usize; 2]) -> bool {
+pub unsafe extern "C" fn rattle_groups_place(it: *mut Station, now: u64, start: *const u8, len: usize, place: *mut [usize; 3]) -> bool {
     match unsafe { (*it).receive(now, now, 7, from_raw_parts(start, len)) } {
         Got::Group(Seen::Data(it)) => {
-            unsafe { *place = [it.start, it.end] };
+            unsafe { *place = [it.start, it.end, 0] };
+            true
+        }
+        Got::Joined { start, seen: Seen::Data(it), .. } => {
+            unsafe { *place = [start + it.start, start + it.end, 1] };
             true
         }
         _ => false,

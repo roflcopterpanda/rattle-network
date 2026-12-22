@@ -34,9 +34,12 @@ pub struct Station {
 #[derive(Clone, Copy)]
 pub enum Got {
     Link(station::Got),
-    /// It went to a group, or it was a question about groups. If the datagram came in fragments, its bytes are in
-    /// `parts.whole` until the next frame.
+    /// It went to a group, or it was a question about groups. Places in it count from the start of the packet, which
+    /// comes after the 14 bytes of the frame's header.
     Group(Seen),
+    /// The last fragment of a datagram came, and this is about the packet that all of them make. It is in `parts.whole`
+    /// from `start` to `end` until the next frame, and isn't in this one. Places in `seen` count from `start`.
+    Joined { start: usize, end: usize, seen: Seen },
     /// It is a part of a datagram that somebody here wants, and the rest hasn't come, or it was of no use.
     Part,
 }
@@ -172,7 +175,8 @@ impl Station {
         match self.parts.receive(now, &it, packet) {
             reassembly::Heard::Whole { start, end } => {
                 let whole = &self.parts.whole[start..end];
-                Got::Group(self.groups.receive(now, time, random, &self.link.host.ip.routes, whole))
+                let seen = self.groups.receive(now, time, random, &self.link.host.ip.routes, whole);
+                Got::Joined { start, end, seen }
             }
             _ => Got::Part,
         }

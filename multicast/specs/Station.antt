@@ -6,6 +6,7 @@
 -- * A frame that isn't for a group does to `link` what it does without multicast (`Receives`). Only if `link` has no use
 --   for the packet in it do the groups look at it (`Leaves`).
 -- * A fragment takes room only if a socket is in its group for its source (`Joins`, by `IsKept`).
+-- * Who gets a datagram that was put together is told so, and where it lies (`Joined`).
 -- * The two take turns to send, and neither waits while the other has nothing (`Transmits`).
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
@@ -31,7 +32,7 @@ from Rattle.multicast.specs.Interface use Is, at
 from Rattle.multicast.specs.Look use source
 from Rattle.multicast.types use groups-Groups as Groups, look-Seen as Seen, station-Got as Got, station-Station as Station
 from Rattle.multicast.types.look-Seen use Other
-from Rattle.multicast.types.station-Got use Group, Link, Part
+from Rattle.multicast.types.station-Got use Group, Joined, Link, Part
 from Rattle.net.specs.Key use IsUnicast, destination
 from Rattle.net.types.interface-Received use Foreign, Other as Unknown
 from Rattle.wire.specs.Ipv4 use u8_at
@@ -111,11 +112,12 @@ pub record SameButGroups (old new : Station) : Type 0 where
 
 abbrev pub Joins : (old new : Station) (now time : ℕ) (packet : List ℕ) → Got → Type 0
 Joins old new now time packet (Link got) = ⊥
--- It isn't a fragment that anybody wants. Or it was the last one, and then it is as if the whole packet had come.
-Joins old new now time packet (Group seen) =
-    ((new ≡ old) × (seen ≡ Other) × ((p : Piece) → ¬ IsKept old.groups packet p))
-    ⊎ ((p : Piece) × (start end : ℕ) × IsKept old.groups packet p × Hears old.parts new.parts now p (text packet p) (Whole start end)
-      × Hear old new.groups now time (drop start (take end new.parts.whole)) seen × SameButGroups old new)
+-- It isn't a fragment that anybody wants.
+Joins old new now time packet (Group seen) = (new ≡ old) × (seen ≡ Other) × ((p : Piece) → ¬ IsKept old.groups packet p)
+-- It was the last one, and then it is as if the packet that lies there had come.
+Joins old new now time packet (Joined start end seen) =
+    (p : Piece) × IsKept old.groups packet p × Hears old.parts new.parts now p (text packet p) (Whole start end)
+      × Hear old new.groups now time (drop start (take end new.parts.whole)) seen × SameButGroups old new
 Joins old new now time packet Part =
     (p : Piece) × (heard : Heard) × IsKept old.groups packet p × Hears old.parts new.parts now p (text packet p) heard
       × ((start end : ℕ) → heard ≢ Whole start end) × (new.groups ≡ old.groups) × SameButGroups old new
@@ -129,6 +131,7 @@ pub record SameButHeard (old new : Station) : Type 0 where
 abbrev pub Leaves : (old new : Station) (now time : ℕ) (packet : List ℕ) (left : LinkGot) → Got → Type 0
 Leaves old new now time packet left (Link got) = (new ≡ old) × (got ≡ left) × Hear old old.groups now time packet Other
 Leaves old new now time packet left (Group seen) = (seen ≢ Other) × Hear old new.groups now time packet seen × SameButHeard old new
+Leaves old new now time packet left (Joined start end seen) = ⊥
 Leaves old new now time packet left Part = ⊥
 
 abbrev pub with_link : Station → LinkStation → Station
