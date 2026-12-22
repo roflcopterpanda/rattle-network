@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Proofs of concept of the security review of December 2026, against our own stack in memory. Each says what an attacker
-//! gets. `cargo run --release --features frames -- attacks` prints a line for each, and none is part of the tests.
+//! What strangers can't do to us. The security review of December 2026 did each of these to the stack of then, whose proofs
+//! had no word against it. The tests are in `RULES`, and `cargo run --release --features frames -- strangers` prints what
+//! has no limit yet.
 
 use super::*;
 
@@ -29,8 +30,8 @@ fn connect(host: &mut Host, now: u64, to: &[u8], port: u16) -> usize {
     unsafe { (host.calls.connect)(host.it, now, to.as_ptr(), 4, port, 80, 7) }
 }
 
-/// Off path. One segment without an ACK, somewhere before RCV.NXT, moves TS.Recent, and the peer's own segments are old
-/// from then on (CVE-2005-0356).
+/// One segment without an ACK, somewhere before RCV.NXT, moved TS.Recent, and the peer's own segments were old from then on
+/// (CVE-2005-0356).
 fn paws(calls: Calls, bad: Option<u8>) -> (String, u32) {
     let peer = [10, 0, 0, 2];
     let mut host = listening(calls, 4);
@@ -56,6 +57,17 @@ fn paws(calls: Calls, bad: Option<u8>) -> (String, u32) {
     }
     (String::from_utf8(got).unwrap(), host.state(0))
 }
+
+/// PAWS (RFC 7323, 5.3) says that a segment is rejected first, and only then may its timestamp be recorded.
+fn test_dropped_leaves_nothing(calls: Calls) {
+    for flags in [None, Some(0), Some(ACK), Some(ACK | FIN), Some(FIN), Some(SYN), Some(SYN | ACK), Some(RST), Some(RST | ACK)] {
+        assert_eq!(paws(calls, flags), ("two".into(), 2), "after a forged segment with the flags {flags:?}");
+    }
+}
+
+pub const RULES: &[(&str, fn(Calls))] = &[
+    ("a segment that is dropped leaves nothing behind", test_dropped_leaves_nothing),
+];
 
 /// Off path. As many SYNs from invented addresses as there are places, once, and we can't connect to anybody any more.
 fn no_connect(calls: Calls, user_timeout: u64) -> Vec<(u64, bool)> {
@@ -264,9 +276,6 @@ pub fn run() {
     if let Some(which) = std::env::args().nth(2) {
         return careless(calls, &which);
     }
-    println!("PAWS: without the attack (delivered, state)      {:?}", paws(calls, None));
-    println!("PAWS: after one forged segment without ACK       {:?}", paws(calls, Some(0)));
-    println!("PAWS: after one forged segment with a wrong ACK  {:?}", paws(calls, Some(ACK)));
     println!("64 forged SYNs, (minutes later, we can connect), no user timeout: {:?}", no_connect(calls, 0));
     println!("the same with a user timeout of 60 s:                             {:?}", no_connect(calls, 60_000_000));
     println!("SYN-ACKs to one forged address in a day: {}", syn_acks(calls));

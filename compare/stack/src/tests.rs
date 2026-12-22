@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::transmute;
 
-#[path = "attacks.rs"]
-pub mod attacks;
+#[path = "strangers.rs"]
+pub mod strangers;
 
 pub struct Random(pub u64);
 
@@ -1286,6 +1286,6 @@ fn rules(calls: Calls) {
         ("the table stays fast", test_table_stays_fast),
     ];
     let failed: Vec<&str> =
-        all.iter().filter(|(_, run)| std::panic::catch_unwind(|| run(calls)).is_err()).map(|(name, _)| *name).collect();
-    assert!(failed.is_empty(), "{} of {} rules are broken: {failed:#?}", failed.len(), all.len());
+        all.iter().chain(strangers::RULES).filter(|(_, run)| std::panic::catch_unwind(|| run(calls)).is_err()).map(|(name, _)| *name).collect();
+    assert!(failed.is_empty(), "{} of {} rules are broken: {failed:#?}", failed.len(), all.len() + strangers::RULES.len());
 }

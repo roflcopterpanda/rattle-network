@@ -13,8 +13,8 @@ use smoltcp::wire::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::transmute;
 
-#[path = "attacks_link.rs"]
-pub mod attacks_link;
+#[path = "strangers_link.rs"]
+pub mod strangers_link;
 
 type Mac = [u8; 6];
 const OURS: Mac = [2, 0, 0, 0, 0, 1];

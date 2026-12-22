@@ -503,6 +503,12 @@ impl Endpoint {
         requires config { spec.IsConfig config.now }
         requires short { len ≤ 65535 }
         ensures same { (self.new.timer ≡ self.old.timer) × (self.old.connection.state ≢ types.state-State.SynSent → (self.new.stamps ≡ self.old.stamps) × (self.new.congestion ≡ self.old.congestion)) }
+        ensures runs { self.old.connection.state ≢ types.state-State.SynSent → result.peer_closed ≡ false → self.new.receive ≡ self.old.receive }
+        ensures rest { self.old.connection.state ≢ types.state-State.SynSent → (self.new.edge ≡ self.old.edge) × (self.new.resend ≡ self.old.resend) }
+        ensures early {
+            self.old.connection.state ≡ types.state-State.SynSent → self.new.connection.state ≡ types.state-State.SynSent
+            → result.peer_closed ≡ false → parts.KeepsBuffers self.old self.new
+        }
         ensures place { self.old.connection.state ≢ types.state-State.SynSent → (self.new.receive.start ≡ self.old.receive.start) × (self.new.receive.len ≡ self.old.receive.len) }
         ensures prepares { (incoming outgoing : ℕ) → parts.Prepares config.now incoming outgoing self.old self.new header.now len result }
     {
@@ -550,13 +556,14 @@ impl Endpoint {
     }
 
     /// TS.Recent, by RFC 7323, 4.3: from a segment that spans Last.ACK.sent. This may be the last segment again, since
-    /// our ACK for it was lost. If its timestamp weren't echoed, the peer would measure a far too long round trip.
+    /// our ACK for it was lost. If its timestamp weren't echoed, the peer would measure a far too long round trip. But a
+    /// segment that we drop leaves nothing behind.
     #[inline(always)]
     fn remember(&mut self, now: u64, header: &Header, out: &Outcome)
         ensures same { parts.Keeps self.old self.new × (self.new.timer ≡ self.old.timer) × (self.new.resend ≡ self.old.resend) }
-        ensures stamps { self.new.stamps ≡ spec.taken self.old.stamps now header.now out.now.reply }
+        ensures stamps { self.new.stamps ≡ spec.taken self.old.stamps now header.now out.now }
     {
-        if header.rst || matches!(out.reply, Reply::Challenge) {
+        if !(out.heard || matches!(out.reply, Reply::Ack)) {
             return;
         }
         if let Some(options) = &header.options
@@ -652,14 +659,16 @@ impl Endpoint {
     fn repeated(&mut self, header: &Header, out: &Outcome)
         requires { congestion_spec.Sound self.old.congestion × parts.HasTcb self.old.connection }
         ensures repeats { parts.Repeats self.old self.new }
+        ensures dropped { out.now.heard ≡ false → self.new ≡ self.old }
         ensures third {
-            header.now.ack ≡ true → header.now.acknowledgment ≡ self.old.connection.unacked
+            out.now.heard ≡ true → header.now.ack ≡ true → header.now.acknowledgment ≡ self.old.connection.unacked
             → header.now.syn ≡ false → header.now.fin ≡ false → header.now.rst ≡ false → out.now.reply ≡ types.state-Reply.NoReply
             → self.old.connection.syn_acked ≡ true → self.old.congestion.phase ≡ types.congestion-Phase.Open
             → self.old.congestion.duplicates ≡ 2 → self.new.resend ≡ true
         }
     {
-        if header.ack
+        if out.heard
+            && header.ack
             && header.acknowledgment == self.connection.unacked
             && !(header.syn || header.fin || header.rst)
             && matches!(out.reply, Reply::NoReply)
@@ -679,6 +688,11 @@ impl Endpoint {
         ensures same { parts.Keeps self.old self.new × (self.new.stamps ≡ self.old.stamps) × (self.new.resend ≡ self.old.resend) }
         ensures timer { timer_spec.Sound config.now.timers self.new.timer }
         ensures replies { spec.Replies config.now now self.old.timer self.new out.now }
+        ensures lasts {
+            out.now.heard ≡ false → out.now.time_wait ≡ false
+            → timer_spec.SameRtt self.old.timer self.new.timer × timer_spec.SameTiming self.old.timer self.new.timer
+              × (self.new.timer.probe_delay ≡ self.old.timer.probe_delay) × (self.new.timer.sent_at ≡ self.old.timer.sent_at)
+        }
         ensures flies {
             self.old.timer.wait ≡ types.timer-Wait.Flight → out.now.time_wait ≡ false
             → (self.new.timer.at ≡ self.old.timer.at) × (self.new.timer.timeout ≡ self.old.timer.timeout)

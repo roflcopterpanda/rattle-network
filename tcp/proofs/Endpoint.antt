@@ -56,10 +56,10 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-arrives_unread-returns-clause-arrives-goal,
     endpoint-window-returns-goal, endpoint-impl-Endpoint-offer-returns-clause-news-goal
 from Rattle.tcp.specs.State use is_time_wait
-from Rattle.tcp.specs.Endpoint use Answers, Arrived, GrowsWell, HasStamps, Hastens, Urges, is_outdated, remembered
+from Rattle.tcp.specs.Endpoint use Answers, Arrived, GrowsWell, HasStamps, Hastens, Lasts, Urges, is_credible, is_outdated, remembered
 from Rattle.tcp.specs.Lemmas.Endpoint use
     no-news, restarted, with_timer, answered-sound, Case, Counts, Forgotten, keeps-it, keeps-it-off, remembers-it, Keeps, Learnt, Prepares, Settles, counts-connection, counts-same, arrives, counts-timer, drops-old, goes_on, heard_again,
-    keeps-both, silent, may-count, may-take, some-injective, neither, opens_maybe, replied, prepares, progressed, settles,
+    keeps-both, KeepsBuffers, decide-new, silent, duplicate-heard, unmoved, may-count, may-take, some-injective, neither, opens_maybe, replied, prepares, progressed, settles,
     settles-none, some-case
 from Rattle.tcp.specs.Lemmas.Endpoint use learned-on, IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
 from Rattle.tcp.specs.Lemmas.Endpoint use arrives-same
@@ -67,7 +67,7 @@ from Rattle.tcp.specs.Lemmas.Receive use holds-same, placed
 from Rattle.tcp.specs.Receive use HoldsSame
 from Rattle.wire.specs.Checksum use ones_add, ones_sum
 from native.Bool use eqb
-from Rattle.tcp.specs.Timer use never
+from Rattle.tcp.specs.Timer use SameRtt, SameTiming, SameWait, never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.specs.Endpoint use is_due, is_refusal, is_pending, spend, waits_for, Accepts, IsReset, is_following, same
 use Rattle.tcp.types as types
@@ -842,14 +842,14 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
     ] in
   let w' = known.args.self.new in
   let small : (x.stamps.acked < 4294967296) × (h.sequence < 4294967296) = (rw same_x.0 known.ranges-returned-self.self-stamps-acked, known.ranges.header-sequence) in
-  let stamps : y.stamps ≡ remembered x.stamps now h (length text) out.reply = elim known.after-if-is_on-2.branch [
+  let stamps : y.stamps ≡ remembered x.stamps now h (length text) out = elim known.after-if-is_on-2.branch [
       | inl way ↦ rw way.self-is (way.remember.ensures.stamps ∙ rw same_z.0
-          (remembers-it x.stamps now h (length text) way.wrapping_sub.result out.reply (rw same_z.0 at way.if-is_on-2.is)
+          (remembers-it x.stamps now h (length text) way.wrapping_sub.result out (rw same_z.0 at way.if-is_on-2.is)
             (rw same_z.0 at way.wrapping_sub.ensures.low_bits) way.wrapping_sub.range
             (rw len at way.if-wrapping_sub-len.is) small.0 small.1))
       | inr way ↦ rw way.self-is (same_z.0 ∙ elim way.not-then-is_on-2.branch [
-          | inl is ↦ keeps-it-off x.stamps now h (length text) out.reply (rw same_z.0 at is.if-is_on-2.is)
-          | inr is ↦ keeps-it x.stamps now h (length text) is.wrapping_sub.result out.reply
+          | inl is ↦ keeps-it-off x.stamps now h (length text) out (rw same_z.0 at is.if-is_on-2.is)
+          | inr is ↦ keeps-it x.stamps now h (length text) is.wrapping_sub.result out
               (rw same_z.0 at is.wrapping_sub.ensures.low_bits) is.wrapping_sub.range (rw len at is.if-wrapping_sub-len.is) small.0 small.1
         ])
     ] in
@@ -864,13 +864,17 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
         | inr way ↦ rw way.self-is refl
       ] in
     took ∙ (known.heeds-out.ensures.same.1 old).1 in
+  let state-of : b.connection.state ≢ SynSent → t.state ≢ SynSent = λ old. grind only (was.is.state, passes.0, old) in
   let hastens : b.connection.state ≢ SynSent → Hastens b w' h (length text) out = λ old. record {
     third = λ is phase twice. 
       let none_new : count ≡ 0 = omega (known.wrapping_sub-count.ensures.low_bits, known.wrapping_sub-count.range, ap (λ d. d.unacked) conn, is.same.0) in
       resend ∙ elim known.if-count-ne0.branch [
         | inl way ↦ absurd (way.if-count-ne0.is none_new)
         | inr way ↦ rw way.self-is (elim way.after-if-len-eq0.branch [
-            | inl other ↦ rw other.self-is (other.repeated.ensures.third is.plain.0 (is.same.1 ∙ ap (λ d. d.unacked) conn) is.plain.1 is.plain.2
+            | inl other ↦ rw other.self-is (other.repeated.ensures.third
+                (let there = settled (record { tcb = t; sound = rw passes.0 was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) in
+                  duplicate-heard t (segment h (length text) seq ack) there.arrived out there.step (state-of old) is.plain.0 is.plain.1 is.plain.3 is.plain.5)
+                is.plain.0 (is.same.1 ∙ ap (λ d. d.unacked) conn) is.plain.1 is.plain.2
                 is.plain.3 is.plain.5 (sym (ap (λ d. d.syn_acked) conn) ∙ is.busy.0) (ap (λ g. g.phase) (congestion old) ∙ phase)
                 (ap (λ g. g.duplicates) (congestion old) ∙ twice))
             | inr other ↦ elim other.not-then-len-eq0.branch [
@@ -894,7 +898,48 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
         | inr way ↦ absurd (omega (way.if-count-ne0.is, same_n, some_))
       ];
   } in
+  let dropped : is_credible out ≡ false → out.closed ≡ false → Lasts b w' = λ drop lives.
+    let there = prepared (record { tcb = t; sound = rw passes.0 was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) in
+    let still = unmoved t (segment h (length text) seq ack) there.0 out there.1 drop lives in
+    let d = known.borrow-heeds.new in
+    let x_is : x ≡ d = elim known.if-keep-ne0.branch [ inl way ↦ absurd (way.if-keep-ne0.is still.3) | inr way ↦ way.self-is ] in
+    let none_new : count ≡ 0 = silent c incoming outgoing b x ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable count
+      (record { tcb = t; sound = rw passes.0 was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) settled
+      known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range still.4 in
+    let z_is : z ≡ x = elim known.if-count-ne0.branch [
+        | inl way ↦ absurd (way.if-count-ne0.is none_new)
+        | inr way ↦ way.self-is ∙ elim way.after-if-len-eq0.branch [
+            | inl other ↦ other.self-is ∙ other.repeated.ensures.dropped still.4
+            | inr other ↦ other.self-is
+          ]
+      ] in
+    let y_is : y.stamps ≡ z.stamps = elim known.after-if-is_on-2.branch [
+        | inl way ↦ rw way.self-is (way.remember.ensures.stamps ∙ grind only (drop))
+        | inr way ↦ rw way.self-is refl
+      ] in
+    let kept : KeepsBuffers b d = elim (decide-new b.connection.state) [
+        | inl new ↦ known.heeds-out.ensures.early new (grind only (there.2.heeds.is.state, still.0, was.is.state, passes.0, new)) still.1
+        | inr old ↦
+          let same = known.heeds-out.ensures.same.1 old in
+          ((there.2.heeds.send, known.heeds-out.ensures.runs old still.1), same.1, same.0, (known.heeds-out.ensures.rest old).0, (known.heeds-out.ensures.rest old).1)
+      ] in
+    let all = known.answers.ensures in
+    let lasts = all.lasts still.4 still.2 in
+    let waits_y : SameWait y.timer w'.timer × SameRtt y.timer w'.timer × SameTiming y.timer w'.timer
+        × (w'.timer.probe_delay ≡ y.timer.probe_delay) × (w'.timer.sent_at ≡ y.timer.sent_at) =
+      (all.replies.unheard still.4 still.2, lasts.0, lasts.1, lasts.2, lasts.3) in
+    let m_is : y.timer ≡ b.timer = remembers.1 ∙ ap (λ e. e.timer) z_is ∙ ap (λ e. e.timer) x_is ∙ known.heeds-out.ensures.same.0 in
+    record {
+      buffers = (all.same.0.1.0 ∙ remembers.0.1.0 ∙ ap (λ e. e.send) (z_is ∙ x_is) ∙ kept.0.0,
+        all.same.0.1.1 ∙ remembers.0.1.1 ∙ ap (λ e. e.receive) (z_is ∙ x_is) ∙ kept.0.1,
+        all.same.0.4 ∙ remembers.0.4 ∙ ap (λ e. e.edge) (z_is ∙ x_is) ∙ kept.3);
+      congestion = (all.same.0.2 ∙ remembers.0.2 ∙ ap (λ e. e.congestion) (z_is ∙ x_is) ∙ kept.1,
+        resend ∙ ap (λ e. e.resend) (z_is ∙ x_is) ∙ kept.4);
+      stamps = all.same.1 ∙ y_is ∙ ap (λ e. e.stamps) (z_is ∙ x_is) ∙ kept.2;
+      waits = rw m_is at waits_y;
+    } in
   let answers : Answers c now b known.args.self.new h (length text) out = record {
+    dropped = dropped;
     replies = replied c now y.timer b.timer known.args.self.new out known.answers.ensures.replies
       (grind only (remembers.1, same_z, same_x, known.heeds-out.ensures.same))
       (grind only (remembers.1, same_z, same_x, known.heeds-out.ensures.same))
@@ -914,7 +959,7 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
       let kept = known.answers.ensures.flies (grind only (remembers.1, same_z, flies_x)) no_wait in
       grind only (remembers.1, at_z, kept);
     stamps = λ old. known.answers.ensures.same.1 ∙ stamps
-      ∙ ap (λ s. remembered s now h (length text) out.reply) (same_x.0 ∙ (known.heeds-out.ensures.same.1 old).0);
+      ∙ ap (λ s. remembered s now h (length text) out) (same_x.0 ∙ (known.heeds-out.ensures.same.1 old).0);
     hastens = hastens;
   } in
   let w = known.args.self.new in

@@ -18,7 +18,7 @@ from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
-from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameWait, after, latest, max_timeout, never, opening_end, wait_of
+from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameRtt, SameTiming, SameWait, after, latest, max_timeout, never, opening_end, wait_of
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
     Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, Idle, LastAck, Later, Linger, NoReply, Nothing,
@@ -142,6 +142,21 @@ is_challenge SynAck = false
 is_challenge (Reset sequence) = false
 is_challenge (ResetAck acknowledgment) = false
 
+abbrev pub is_ack : Reply → Bool
+is_ack NoReply = false
+is_ack types.state-Reply.Syn = false
+is_ack Later = false
+is_ack Ack = true
+is_ack Challenge = false
+is_ack SynAck = false
+is_ack (Reset sequence) = false
+is_ack (ResetAck acknowledgment) = false
+
+-- Whether a segment has a good ACK, as the peer's have. It is one that passes the checks ("heard"), or one that is wholly
+-- before RCV.NXT and came again since our ACK for it was lost.
+abbrev pub is_credible : Outcome → Bool
+is_credible out = out.heard || is_ack out.reply
+
 abbrev pub is_syn_sent : State → Bool
 is_syn_sent SynSent = true
 is_syn_sent SynReceived = false
@@ -171,13 +186,17 @@ abbrev pub taken_from : Stamps → (now : ℕ) → Option (ℕ × ℕ) → Stamp
 taken_from s now none = s
 taken_from s now (some (value, echo)) = with_recent s now value
 
-abbrev pub taken : Stamps → (now : ℕ) → Header → Reply → Stamps
-taken s now h reply = cond (h.rst || is_challenge reply) s (elim h.options [ none ↦ s | some o ↦ taken_from s now o.timestamps ])
+-- "R2) If the segment is outside the window, reject it (normal TCP processing). R3) If an arriving segment satisfies
+-- SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent (see Section 4.3), then record its timestamp in TS.Recent" (RFC 7323,
+-- 5.3). So a segment that we drop is forgotten, whichever check drops it. Otherwise one forged segment with a late
+-- timestamp would have PAWS drop all that the peer sends from then on.
+abbrev pub taken : Stamps → (now : ℕ) → Header → Outcome → Stamps
+taken s now h out = cond (is_credible out) (elim h.options [ none ↦ s | some o ↦ taken_from s now o.timestamps ]) s
 
 -- RFC 7323, 4.3: TS.Recent is the timestamp of a segment that spans Last.ACK.sent, and stays with any other.
-abbrev pub remembered : Stamps → (now : ℕ) → Header → (len : ℕ) → Reply → Stamps
-remembered s now h len reply =
-    cond (s.is_on && cond (ltb len ((s.acked + 4294967296 - h.sequence) % 4294967296)) false true) (taken s now h reply) s
+abbrev pub remembered : Stamps → (now : ℕ) → Header → (len : ℕ) → Outcome → Stamps
+remembered s now h len out =
+    cond (s.is_on && cond (ltb len ((s.acked + 4294967296 - h.sequence) % 4294967296)) false true) (taken s now h out) s
 
 -- RFC 7323, 3.2: "Once TSopt has been successfully negotiated, that is both <SYN> and <SYN,ACK> contain TSopt, the TSopt
 -- MUST be sent in every non-<RST> segment". The SYN's value is the first TS.Recent.
@@ -194,6 +213,16 @@ with_acked s acked = record { is_on = s.is_on; base = s.base; recent = s.recent;
 -- The least shift with which a header can tell of `size` bytes (RFC 7323, 2.2 and 2.3).
 abbrev pub IsScaleFor : (size scale : ℕ) → Type 0
 IsScaleFor size scale = (scale ≤ 14) × ((scale < 14) → size / 2 ^ scale ≤ 65535) × ((less : ℕ) → less < scale → 65535 < size / 2 ^ less)
+
+-- What a segment that we drop leaves alone, which is all but the reply: `answer`, when an ACK is due, and when we may ask
+-- again. It may be anyone's, so nothing may stay of it. The state machine itself doesn't move (`Step`, `Advances`).
+pub record Lasts (e e' : Endpoint) : Type 0 where
+  pub buffers : (e'.send ≡ e.send) × (e'.receive ≡ e.receive) × (e'.edge ≡ e.edge)
+  pub congestion : (e'.congestion ≡ e.congestion) × (e'.resend ≡ e.resend)
+  pub stamps : e'.stamps ≡ e.stamps
+  -- Not how long to wait, nor for what, nor when to give up or to ask whether the peer is there.
+  pub waits : SameWait e.timer e'.timer × SameRtt e.timer e'.timer × SameTiming e.timer e'.timer
+      × (e'.timer.probe_delay ≡ e.timer.probe_delay) × (e'.timer.sent_at ≡ e.timer.sent_at)
 
 -- What the state machine wants sent is noted, for `next`. `m` are the timers from before.
 pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Outcome) : Type 0 where
@@ -233,7 +262,8 @@ pub record Hastens (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : 
 
 pub record Answers (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   pub replies : Replies c now e.timer e' out
-  pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h len out.reply
+  pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h len out
+  pub dropped : is_credible out ≡ false → out.closed ≡ false → Lasts e e'
   pub hastens : e.connection.state ≢ SynSent → Hastens e e' h len out
   -- RFC 6298, 5.3: "when an ACK is received that acknowledges new data, restart the retransmission timer so that it will
   -- expire after RTO seconds (for the current value of RTO)".
@@ -249,8 +279,7 @@ pub record Drops (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
   pub silent : has_times h ≡ false → e' ≡ e
   pub limit : now < e.timer.challenge_at → e' ≡ e
   pub asks : has_times h ≡ true → e.timer.challenge_at ≤ now → e'.timer.ack_at ≤ now
-  -- It may be anyone's, so nothing else is put off.
-  pub waits : SameWait e.timer e'.timer
+  pub lasts : Lasts e e'
 
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
 -- segment before that.

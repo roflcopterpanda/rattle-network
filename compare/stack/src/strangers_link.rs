@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Proofs of concept of the security review of December 2026 that need Ethernet, ICMP or fragments. See `attacks.rs`.
+//! What strangers can't do to us with Ethernet, ICMP or fragments. See `strangers.rs`.
 
 use super::*;
 use crate::fragments::fragment;
