@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MIT
+
+//! One host with everything that an `Interface` can do, for the tests in `compare/stack`.
+
+use ::net::datagrams::{Arrival, BindError, SendError};
+use ::net::interface::{Interface, Received};
+use ::net::key::Seed;
+use ::net::setup::{Sizes, interface};
+use ::net::streams::Event;
+use ::tcp::endpoint::Config;
+use ::tcp::state::State;
+use ::tcp::timer::Settings;
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use wire::pseudo::{Address, Addresses};
+
+fn config(mss: usize) -> Config {
+    let timers = Settings { min_timeout: 200_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout: None, keep_alive: None };
+    Config { timers, mss: (mss % 65536) as u16, usual_mss: 536, timestamps: true, is_congestion_on: true, nagle: true }
+}
+
+fn seed(n: u64) -> Seed {
+    Seed { words: [n, 2, 3, 0xd6e8feb86659fd93, 0xa0761d6478bd642f, 0xe7037ed1a0b428db], last: 0x8ebc6af09c88c6e3589965cc75374cc3 }
+}
+
+/// An address of 4 or of 16 bytes.
+unsafe fn address(start: *const u8, len: usize) -> Address {
+    let bytes = unsafe { from_raw_parts(start, len) };
+    if len == 4 {
+        Address::V4(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    } else {
+        let mut all = [0; 16];
+        all.copy_from_slice(bytes);
+        Address::V6(all)
+    }
+}
+
+/// `own` is our address. The sizes are UDP's sockets, the datagrams in each queue and their bytes, and TCP's
+/// connections, their buffers and the listeners.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_open(own: *const u8, own_len: usize, mtu: usize, sizes: *const [usize; 6]) -> *mut Interface {
+    let [sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners] = unsafe { *sizes };
+    let (own4, own6) = match unsafe { address(own, own_len) } {
+        Address::V4(own) => (Some(own), None),
+        Address::V6(own) => (None, Some(own)),
+    };
+    let sizes = Sizes { sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners };
+    let seeds = [seed(5), seed(6), seed(7)];
+    Box::leak(Box::new(interface(mtu, own4, own6, config(mtu - 40), config(mtu - 60), seeds, &sizes)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_close(host: *mut Interface) {
+    drop(unsafe { Box::from_raw(host) });
+}
+
+/// 0 to 7 if no socket is concerned, and else its index above a number for what happened to it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_receive(host: *mut Interface, now: u64, random: u64, start: *const u8, len: usize) -> usize {
+    match unsafe { (*host).receive(now, random, from_raw_parts(start, len)) } {
+        Received::Broken => 0,
+        Received::Foreign => 1,
+        Received::Other => 2,
+        Received::Udp(Arrival::Broken) => 3,
+        Received::Udp(Arrival::Unowned) => 4,
+        Received::Tcp(Event::Broken) => 5,
+        Received::Tcp(Event::Unowned) => 6,
+        Received::Tcp(Event::Full) => 7,
+        Received::Udp(Arrival::Taken(i)) => 0x10000 + i,
+        Received::Udp(Arrival::Dropped(i)) => 0x20000 + i,
+        Received::Tcp(Event::Changed(i)) => 0x30000 + i,
+        Received::Tcp(Event::Began(i)) => 0x40000 + i,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_transmit(host: *mut Interface, now: u64, out: *mut u8, len: usize) -> usize {
+    match unsafe { (*host).transmit(now, from_raw_parts_mut(out, len)) } {
+        Some(len) => len,
+        None => usize::MAX,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_deadline(host: *const Interface) -> u64 {
+    unsafe { (*host).deadline() }
+}
+
+fn bound(result: Result<(), BindError>) -> u32 {
+    match result {
+        Ok(()) => 0,
+        Err(BindError::NoPort) => 1,
+        Err(BindError::IsBound) => 2,
+        Err(BindError::InUse) => 3,
+        Err(BindError::Full) => 4,
+    }
+}
+
+/// `local` is null for any address.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_bind(host: *mut Interface, i: usize, local: *const u8, len: usize, port: u16) -> u32 {
+    unsafe {
+        let local = if len == 0 { None } else { Some(address(local, len)) };
+        bound((*host).datagrams.bind(i, local, port))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_unbind(host: *mut Interface, i: usize) {
+    unsafe { (*host).datagrams.close(i) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_send(
+    host: *mut Interface, i: usize, to: *const u8, to_len: usize, port: u16, start: *const u8, len: usize, in_place: bool,
+) -> u32 {
+    let result = unsafe {
+        let to = address(to, to_len);
+        let text = from_raw_parts(start, len);
+        if in_place {
+            (*host).send_with(i, &to, port, len).map(|room| room.copy_from_slice(text))
+        } else {
+            (*host).send(i, &to, port, text)
+        }
+    };
+    match result {
+        Ok(()) => 0,
+        Err(SendError::NotBound) => 1,
+        Err(SendError::NoAddress) => 2,
+        Err(SendError::NoPort) => 3,
+        Err(SendError::TooLong) => 4,
+        Err(SendError::Full) => 5,
+    }
+}
+
+/// The next datagram's length, or `usize::MAX`. `path` gets the source, the destination and both ports.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_take(
+    host: *mut Interface, i: usize, keep: bool, out: *mut u8, len: usize, path: *mut [u8; 36],
+) -> usize {
+    unsafe {
+        let next = if keep { (*host).datagrams.peek(i) } else { (*host).datagrams.receive(i) };
+        let Some((from, text)) = next else {
+            return usize::MAX;
+        };
+        let mut all = [0; 36];
+        match from.addresses {
+            Addresses::V4(source, destination) => {
+                all[..4].copy_from_slice(&source.to_be_bytes());
+                all[16..20].copy_from_slice(&destination.to_be_bytes());
+            }
+            Addresses::V6(source, destination) => {
+                all[..16].copy_from_slice(&source);
+                all[16..32].copy_from_slice(&destination);
+            }
+        }
+        all[32..34].copy_from_slice(&from.source_port.to_be_bytes());
+        all[34..].copy_from_slice(&from.destination_port.to_be_bytes());
+        *path = all;
+        if text.len() <= len {
+            from_raw_parts_mut(out, text.len()).copy_from_slice(text);
+        }
+        text.len()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_hops(host: *mut Interface, i: usize, limit: u8) {
+    unsafe { (*host).datagrams.set_hop_limit(i, limit) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_dropped(host: *const Interface, i: usize) -> u64 {
+    unsafe { (*host).datagrams.sockets[i].dropped }
+}
+
+/// A free port for UDP, or for TCP to a peer, or 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_port(host: *const Interface, peer: *const u8, peer_len: usize, remote_port: u16, random: u64) -> u16 {
+    unsafe {
+        let port = if peer_len == 0 {
+            (*host).datagrams.free_port(&None, random)
+        } else {
+            let addresses = match (address(peer, peer_len), (*host).own4, (*host).own6) {
+                (Address::V4(peer), Some(own), _) => Addresses::V4(own, peer),
+                (Address::V6(peer), _, Some(own)) => Addresses::V6(own, peer),
+                _ => return 0,
+            };
+            (*host).streams.free_port(&addresses, remote_port, random)
+        };
+        port.unwrap_or(0)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_listen(host: *mut Interface, i: usize, local: *const u8, len: usize, port: u16) -> u32 {
+    unsafe {
+        let local = if len == 0 { None } else { Some(address(local, len)) };
+        bound((*host).streams.listen(i, local, port))
+    }
+}
+
+/// The new connection, or `usize::MAX`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_connect(
+    host: *mut Interface, now: u64, to: *const u8, to_len: usize, port: u16, remote_port: u16, random: u64,
+) -> usize {
+    match unsafe { (*host).connect(now, &address(to, to_len), port, remote_port, random) } {
+        Ok(i) => i,
+        Err(_) => usize::MAX,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_write(host: *mut Interface, i: usize, start: *const u8, len: usize) -> usize {
+    unsafe { (*host).streams.write(i, from_raw_parts(start, len)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_read(host: *mut Interface, i: usize, out: *mut u8, len: usize) -> usize {
+    unsafe { (*host).streams.read(i, from_raw_parts_mut(out, len)) }
+}
+
+/// Closes, aborts or releases a connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_end(host: *mut Interface, i: usize, how: u32) -> bool {
+    let streams = unsafe { &mut (*host).streams };
+    if how == 0 {
+        streams.close(i);
+        true
+    } else if how == 1 {
+        streams.abort(i);
+        true
+    } else {
+        streams.release(i)
+    }
+}
+
+/// 99 if it isn't in use.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_host_state(host: *const Interface, i: usize) -> u32 {
+    let it = unsafe { &(*host).streams.connections[i] };
+    if !it.is_used {
+        return 99;
+    }
+    match it.end.connection.state {
+        State::SynSent => 0,
+        State::SynReceived => 1,
+        State::Established => 2,
+        State::FinWait1 => 3,
+        State::FinWait2 => 4,
+        State::CloseWait => 5,
+        State::Closing => 6,
+        State::LastAck => 7,
+        State::TimeWait => 8,
+        State::Closed => 9,
+    }
+}

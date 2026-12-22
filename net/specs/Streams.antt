@@ -157,8 +157,8 @@ reply_to h len = refusal_of (refusal h.ack h.rst h.syn h.fin h.sequence h.acknow
 pub record Refuses (s s' : Streams) (a : Addresses) (h : Header) (len : ℕ) : Type 0 where
   pub setup : SameSetup s s'
   pub connections : s'.connections ≡ s.connections
-  pub refusal : (ListensTo s a h.destination_port none × (s'.refusal ≡ refused a h (reply_to h len) s.refusal))
-    ⊎ ((l : ℕ) × ListensTo s a h.destination_port (some l) × (r : Option Segment) × (s'.refusal ≡ refused a h r s.refusal))
+  pub refusal : (((h.ack ≡ true) ⊎ ListensTo s a h.destination_port none) × (s'.refusal ≡ refused a h (reply_to h len) s.refusal))
+    ⊎ ((h.ack ≡ false) × (l : ℕ) × ListensTo s a h.destination_port (some l) × (r : Option Segment) × (s'.refusal ≡ refused a h r s.refusal))
 
 abbrev pub iss_of : (random : ℕ) → ℕ
 iss_of random = random % 4294967296
@@ -178,7 +178,7 @@ Arrived s s' now random a bytes Unowned =
     × Refuses s s' a h (length bytes - h.header_len)
 Arrived s s' now random a bytes Full =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
-    × SameSetup s s' × (s'.connections ≡ s.connections)
+    × (h.ack ≡ false) × SameSetup s s' × (s'.connections ≡ s.connections)
 
 -- ---- Going out
 
@@ -258,7 +258,7 @@ Unknown s s' random a h len (Began i) = (l : ℕ) × ListensTo s a h.destination
     × Begun s s' i (swapped a) h.destination_port h.source_port
         (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) h (Ok e))
 Unknown s s' random a h len Unowned = Refuses s s' a h len
-Unknown s s' random a h len Full = SameSetup s s' × (s'.connections ≡ s.connections)
+Unknown s s' random a h len Full = (h.ack ≡ false) × SameSetup s s' × (s'.connections ≡ s.connections)
 
 -- Everybody keeps the place in line, and some may be behind them.
 pub record Wakes (now : ℕ) (s s' : Streams) : Type 0 where

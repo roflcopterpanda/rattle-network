@@ -66,7 +66,7 @@ from Rattle.net.crate.needs use
     streams-impl-Streams-unknown-begin-requires-clause-free-goal,
     streams-impl-Streams-unknown-in_bounds-value-goal,
     streams-impl-Streams-unknown-returns-clause-done-goal,
-    streams-impl-Streams-unknown-returns-then-is_none-clause-done-goal,
+    streams-impl-Streams-unknown-returns-then-is_unwanted-clause-done-goal,
     streams-impl-Streams-unlisten-returns-clause-done-goal,
     streams-impl-Streams-unlisten-returns-clause-sound-goal,
     streams-impl-Streams-wake_up-loop-i-preserved-goal,
@@ -700,18 +700,22 @@ streams-impl-Streams-unknown-begin-requires-clause-free known =
   (c, here, free, rw (ap (config_for old) known.swapped.ensures.value ∙ family-swapped old.config4 old.config6 known.args.addresses.now)
     (accepts-well (config_for old known.args.addresses.now) c iss known.args.header.now known.in-Ok.field-0 omega known.ranges.header-sequence (sound.each i c here).sizes.1 accepts))
 
-pub streams-impl-Streams-unknown-returns-then-is_none-clause-done {𝓁} : streams-impl-Streams-unknown-returns-then-is_none-clause-done-goal {𝓁}
-streams-impl-Streams-unknown-returns-then-is_none-clause-done known =
+pub streams-impl-Streams-unknown-returns-then-is_unwanted-clause-done {𝓁} : streams-impl-Streams-unknown-returns-then-is_unwanted-clause-done-goal {𝓁}
+streams-impl-Streams-unknown-returns-then-is_unwanted-clause-done known =
   let old = known.args.self.old in
   let a = known.args.addresses.now in
   let h = known.args.header.now in
-  let refused_is = known.refuse-then-is_none.ensures.value in
+  let refused_is = known.refuse-then-is_unwanted.ensures.value in
   let owns = known.owner.ensures.value (length old.listeners) (listeners_of old) known.requires.sound.listening in
   record
     { setup = rw refused_is (refusing-setup old (refused a h known.refusal.result old.refusal))
     ; connections = ap (λ s. s.connections) refused_is
-    ; refusal = inl (subst (λ o. ListensTo old a h.destination_port o) (is-nobody known.owner.result (sym known.is_none.ensures.value ∙ known.if-is_none.is))
-          (rw (sym known.destination.ensures.value) owns),
+    ; refusal = inl (elim known.after-if-ack-2.branch [
+            | inl way ↦ inl way.if-ack.is
+            | inr way ↦ inr (subst (λ o. ListensTo old a h.destination_port o)
+                (is-nobody known.owner.result (sym known.is_none-is_unwanted.ensures.value ∙ way.if-is_unwanted.is))
+                (rw (sym known.destination.ensures.value) owns))
+          ],
         ap (λ s. s.refusal) refused_is ∙ ap (λ r. refused a h r old.refusal) (known.refusal.ensures.value ∙ ap refusal_of known.refuse.ensures.value))
     }
 
@@ -727,7 +731,7 @@ streams-impl-Streams-unknown-returns-clause-done known =
   let new = known.args.self.new in
   let a = known.args.addresses.now in
   let h = known.args.header.now in
-  let (l, some_owner) = is-owner known.owner.result (sym known.is_none.ensures.value ∙ known.if-is_none.is) in
+  let (l, some_owner) = is-owner known.owner.result (sym known.is_none-is_unwanted.ensures.value ∙ known.if-is_unwanted.is) in
   let owns : ListensTo old a h.destination_port (some l) = subst (λ o. ListensTo old a h.destination_port o) some_owner
       (rw (sym known.destination.ensures.value) (known.owner.ensures.value (length old.listeners) (listeners_of old) sound.listening)) in
   elim known.match-accept.branch [
@@ -736,7 +740,7 @@ streams-impl-Streams-unknown-returns-clause-done known =
         rw way.value-is record
           { setup = rw refused_is (refusing-setup old (refused a h way.in-Err.field-0 old.refusal))
           ; connections = ap (λ s. s.connections) refused_is
-          ; refusal = inr (l, owns, way.in-Err.field-0, ap (λ s. s.refusal) refused_is)
+          ; refusal = inr (known.if-ack.is, l, owns, way.in-Err.field-0, ap (λ s. s.refusal) refused_is)
           }
     | inr way ↦ elim way.if-begin.branch [
         | inl it ↦
@@ -749,7 +753,7 @@ streams-impl-Streams-unknown-returns-clause-done known =
                 (λ incoming e. Accepts (config_for old a) incoming iss h (Ok e)) here has_begun accepts)))
         | inr it ↦
             let same = way.begin.ensures.full it.if-begin.is in
-            rw way.value-is (rw it.value-is (rw same (nothing-new old), ap (λ s. s.connections) same))
+            rw way.value-is (rw it.value-is (known.if-ack.is, rw same (nothing-new old), ap (λ s. s.connections) same))
       ]
   ]
 

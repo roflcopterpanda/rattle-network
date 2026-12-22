@@ -745,14 +745,17 @@ unknown-is old mid new now random a h bytes len Unowned same reads none_for len_
     { setup = both-setups old mid new same.setup r.setup
     ; connections = r.connections ∙ same.connections
     ; refusal = elim r.refusal [
-        | inl (nobody_listens, is) ↦ inl (listens old mid a h.destination_port none same.setup nobody_listens,
+        | inl (why, is) ↦ inl (elim why [
+              | inl acks ↦ inl acks
+              | inr nobody_listens ↦ inr (listens old mid a h.destination_port none same.setup nobody_listens)
+            ],
             is ∙ ap₂ (λ n r. refused a h (reply_to h n) r) len_is same.refusal)
-        | inr (l, listening, s, is) ↦ inr (l, listens old mid a h.destination_port (some l) same.setup listening, s,
+        | inr (no_ack, l, listening, s, is) ↦ inr (no_ack, l, listens old mid a h.destination_port (some l) same.setup listening, s,
             is ∙ ap (refused a h s) same.refusal)
       ]
     })
-unknown-is old mid new now random a h bytes len Full same reads none_for len_is (setup, connections) =
-  (h, reads, none_for, both-setups old mid new same.setup setup, connections ∙ same.connections)
+unknown-is old mid new now random a h bytes len Full same reads none_for len_is (no_ack, setup, connections) =
+  (h, reads, none_for, no_ack, both-setups old mid new same.setup setup, connections ∙ same.connections)
 
 pub count-few : (n : ℕ) (r : Ready) → Ready-is-sound n r → r.count ≤ 1073741824
 count-few n r sound = omega (sound.count, trues-le r.is_in, sound.flags, sound.size)

@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: MIT
+
+//! Tests of our whole stack against smoltcp's, packet by packet and over a network that loses, repeats, reorders and
+//! spoils packets. The scenarios of `buffers` and `sockets` are those of smoltcp's own tests in `storage/packet_buffer.rs`
+//! and `socket/udp.rs` (0BSD), with what each expects.
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::{tcp, udp};
+use smoltcp::storage::{PacketBuffer, PacketMetadata};
+use smoltcp::time::{Duration, Instant};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::mem::transmute;
+
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len).map(|_| self.next() as u8).collect()
+    }
+}
+
+// ---- Our side
+
+type Raw = *mut c_void;
+
+#[derive(Clone, Copy)]
+struct Calls {
+    open: unsafe extern "C" fn(*const u8, usize, usize, *const [usize; 6]) -> Raw,
+    close: unsafe extern "C" fn(Raw),
+    receive: unsafe extern "C" fn(Raw, u64, u64, *const u8, usize) -> usize,
+    transmit: unsafe extern "C" fn(Raw, u64, *mut u8, usize) -> usize,
+    deadline: unsafe extern "C" fn(Raw) -> u64,
+    bind: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16) -> u32,
+    unbind: unsafe extern "C" fn(Raw, usize),
+    send: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16, *const u8, usize, bool) -> u32,
+    take: unsafe extern "C" fn(Raw, usize, bool, *mut u8, usize, *mut [u8; 36]) -> usize,
+    hops: unsafe extern "C" fn(Raw, usize, u8),
+    dropped: unsafe extern "C" fn(Raw, usize) -> u64,
+    port: unsafe extern "C" fn(Raw, *const u8, usize, u16, u64) -> u16,
+    listen: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16) -> u32,
+    connect: unsafe extern "C" fn(Raw, u64, *const u8, usize, u16, u16, u64) -> usize,
+    write: unsafe extern "C" fn(Raw, usize, *const u8, usize) -> usize,
+    read: unsafe extern "C" fn(Raw, usize, *mut u8, usize) -> usize,
+    end: unsafe extern "C" fn(Raw, usize, u32) -> bool,
+    state: unsafe extern "C" fn(Raw, usize) -> u32,
+}
+
+unsafe extern "C" {
+    fn dlopen(path: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+impl Calls {
+    fn load() -> Calls {
+        let path = CString::new(std::env::var("RATTLE_SO").expect("RATTLE_SO names our library")).unwrap();
+        let library = unsafe { dlopen(path.as_ptr(), 2) };
+        assert!(!library.is_null(), "RATTLE_SO can't be loaded");
+        let find = |name: &str| {
+            let function = unsafe { dlsym(library, CString::new(format!("rattle_host_{name}")).unwrap().as_ptr()) };
+            assert!(!function.is_null(), "no {name}");
+            function
+        };
+        unsafe {
+            Calls {
+                open: transmute(find("open")),
+                close: transmute(find("close")),
+                receive: transmute(find("receive")),
+                transmit: transmute(find("transmit")),
+                deadline: transmute(find("deadline")),
+                bind: transmute(find("bind")),
+                unbind: transmute(find("unbind")),
+                send: transmute(find("send")),
+                take: transmute(find("take")),
+                hops: transmute(find("hops")),
+                dropped: transmute(find("dropped")),
+                port: transmute(find("port")),
+                listen: transmute(find("listen")),
+                connect: transmute(find("connect")),
+                write: transmute(find("write")),
+                read: transmute(find("read")),
+                end: transmute(find("end")),
+                state: transmute(find("state")),
+            }
+        }
+    }
+}
+
+const NONE: usize = usize::MAX;
+const TAKEN: usize = 0x10000;
+const DROPPED: usize = 0x20000;
+const BEGAN: usize = 0x40000;
+
+struct Host {
+    calls: Calls,
+    it: Raw,
+    mtu: usize,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe { (self.calls.close)(self.it) }
+    }
+}
+
+/// The sizes are UDP's sockets, the datagrams in each queue and their bytes, and TCP's connections, their buffers and
+/// the listeners.
+impl Host {
+    fn new(calls: Calls, own: &[u8], mtu: usize, sizes: [usize; 6]) -> Host {
+        Host { calls, it: unsafe { (calls.open)(own.as_ptr(), own.len(), mtu, &sizes) }, mtu }
+    }
+    fn receive(&mut self, now: u64, random: u64, packet: &[u8]) -> usize {
+        // Exactly as long as the packet, so that a read past its end would be past the allocation's.
+        let packet = packet.to_vec().into_boxed_slice();
+        unsafe { (self.calls.receive)(self.it, now, random, packet.as_ptr(), packet.len()) }
+    }
+    fn transmit(&mut self, now: u64) -> Option<Vec<u8>> {
+        let mut out = vec![0xee; self.mtu];
+        let len = unsafe { (self.calls.transmit)(self.it, now, out.as_mut_ptr(), out.len()) };
+        if len == NONE {
+            return None;
+        }
+        out.truncate(len);
+        Some(out)
+    }
+    fn bind(&mut self, i: usize, local: &[u8], port: u16) -> u32 {
+        unsafe { (self.calls.bind)(self.it, i, local.as_ptr(), local.len(), port) }
+    }
+    fn send(&mut self, i: usize, to: &[u8], port: u16, text: &[u8], in_place: bool) -> u32 {
+        unsafe { (self.calls.send)(self.it, i, to.as_ptr(), to.len(), port, text.as_ptr(), text.len(), in_place) }
+    }
+    fn next(&mut self, i: usize, keep: bool) -> Option<([u8; 36], Vec<u8>)> {
+        let (mut path, mut out) = ([0; 36], vec![0; 65536]);
+        let len = unsafe { (self.calls.take)(self.it, i, keep, out.as_mut_ptr(), out.len(), &mut path) };
+        if len == NONE {
+            return None;
+        }
+        out.truncate(len);
+        Some((path, out))
+    }
+    fn take(&mut self, i: usize) -> Option<Vec<u8>> {
+        self.next(i, false).map(|(_, text)| text)
+    }
+    fn dropped(&self, i: usize) -> u64 {
+        unsafe { (self.calls.dropped)(self.it, i) }
+    }
+    fn state(&self, i: usize) -> u32 {
+        unsafe { (self.calls.state)(self.it, i) }
+    }
+}
+
+// ---- Packets by hand
+
+fn sum(parts: &[&[u8]]) -> u16 {
+    let all = parts.concat();
+    let total: u64 = all.chunks(2).map(|c| u64::from(c[0]) * 256 + c.get(1).map_or(0, |&b| u64::from(b))).sum();
+    let mut total = total;
+    while total > 65535 {
+        total = total % 65536 + total / 65536;
+    }
+    total as u16
+}
+
+fn address(v6: bool, n: u8) -> Vec<u8> {
+    if v6 { [&[0xfd][..], &[0; 14], &[n]].concat() } else { vec![10, 0, 0, n] }
+}
+
+fn ip(from: &[u8], to: &[u8], protocol: u8, options: &[u8], payload: &[u8]) -> Vec<u8> {
+    if from.len() == 16 {
+        let mut head = vec![0x60, 0, 0, 0, (payload.len() >> 8) as u8, payload.len() as u8, protocol, 64];
+        head.extend(from);
+        head.extend(to);
+        return [&head, payload].concat();
+    }
+    let len = 20 + options.len() + payload.len();
+    let mut head = vec![0x45 + options.len() as u8 / 4, 0, (len >> 8) as u8, len as u8, 0, 0, 0, 0, 64, protocol, 0, 0];
+    head.extend(from);
+    head.extend(to);
+    head.extend(options);
+    fix_ip(&mut head);
+    [&head, payload].concat()
+}
+
+fn fix_ip(packet: &mut [u8]) {
+    let len = usize::from(packet[0] % 16) * 4;
+    packet[10..12].fill(0);
+    let sum = 65535 - sum(&[&packet[..len]]);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+}
+
+/// `at` is where the checksum goes.
+fn sealed(from: &[u8], to: &[u8], protocol: u8, mut bytes: Vec<u8>, at: usize) -> Vec<u8> {
+    let len = (bytes.len() as u32).to_be_bytes();
+    let mut value = 65535 - sum(&[from, to, &len, &[0, 0, 0, protocol], &bytes]);
+    if value == 0 && protocol == 17 {
+        value = 65535;
+    }
+    bytes[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    bytes
+}
+
+fn datagram(from: &[u8], from_port: u16, to: &[u8], port: u16, text: &[u8]) -> Vec<u8> {
+    let len = 8 + text.len() as u16;
+    let head = [from_port, port, len, 0].map(u16::to_be_bytes).concat();
+    ip(from, to, 17, &[], &sealed(from, to, 17, [&head, text].concat(), 6))
+}
+
+fn segment(from: &[u8], from_port: u16, to: &[u8], port: u16, numbers: [u32; 2], flags: u8, text: &[u8]) -> Vec<u8> {
+    let mut head = [from_port, port].map(u16::to_be_bytes).concat();
+    head.extend(numbers.map(u32::to_be_bytes).concat());
+    head.extend([0x50, flags, 0x10, 0, 0, 0, 0, 0]);
+    ip(from, to, 6, &[], &sealed(from, to, 6, [&head, text].concat(), 16))
+}
+
+/// The payload of an IP packet without options.
+fn inside(packet: &[u8]) -> &[u8] {
+    &packet[if packet[0] / 16 == 4 { 20 } else { 40 }..]
+}
+
+// ---- smoltcp's side
+
+#[derive(Default)]
+struct Queues {
+    incoming: VecDeque<Vec<u8>>,
+    outgoing: VecDeque<Vec<u8>>,
+    mtu: usize,
+}
+
+struct Rx(Vec<u8>);
+struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl RxToken for Rx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, read: F) -> R {
+        read(&self.0)
+    }
+}
+
+impl TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, write: F) -> R {
+        let mut packet = vec![0; len];
+        let result = write(&mut packet);
+        self.0.push_back(packet);
+        result
+    }
+}
+
+impl Device for Queues {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = Tx<'a>;
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
+        Some((Rx(self.incoming.pop_front()?), Tx(&mut self.outgoing)))
+    }
+    fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
+        Some(Tx(&mut self.outgoing))
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = self.mtu;
+        caps
+    }
+}
+
+struct Other {
+    device: Queues,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    udp: Vec<SocketHandle>,
+    tcp: Vec<SocketHandle>,
+    /// The socket of each stream, by the client's port.
+    streams: HashMap<u16, usize>,
+}
+
+fn to_ip(bytes: &[u8]) -> IpAddress {
+    match <[u8; 4]>::try_from(bytes) {
+        Ok(v4) => IpAddress::Ipv4(v4.into()),
+        Err(_) => IpAddress::Ipv6(<[u8; 16]>::try_from(bytes).unwrap().into()),
+    }
+}
+
+impl Other {
+    fn new(own: &[u8], mtu: usize, [sockets, datagrams, datagram_bytes, connections, stream_bytes, _]: [usize; 6]) -> Other {
+        let mut device = Queues { mtu, ..Queues::default() };
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, Instant::ZERO);
+        iface.update_ip_addrs(|all| all.push(IpCidr::new(to_ip(own), if own.len() == 16 { 64 } else { 24 })).unwrap());
+        let mut set = SocketSet::new(vec![]);
+        let udp = (0..sockets)
+            .map(|_| {
+                let [rx, tx] = [0, 0].map(|_| udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; datagrams], vec![0; datagram_bytes]));
+                set.add(udp::Socket::new(rx, tx))
+            })
+            .collect();
+        let tcp = (0..connections)
+            .map(|_| {
+                let [rx, tx] = [0, 0].map(|_| tcp::SocketBuffer::new(vec![0; stream_bytes]));
+                set.add(tcp::Socket::new(rx, tx))
+            })
+            .collect();
+        Other { streams: HashMap::new(), device, iface, sockets: set, udp, tcp }
+    }
+    fn udp(&mut self, i: usize) -> &mut udp::Socket<'static> {
+        self.sockets.get_mut(self.udp[i])
+    }
+    fn tcp(&mut self, i: usize) -> &mut tcp::Socket<'static> {
+        self.sockets.get_mut(self.tcp[i])
+    }
+    fn poll(&mut self, now: u64) {
+        self.iface.poll(Instant::from_micros(now as i64), &mut self.device, &mut self.sockets);
+    }
+}
+
+// ---- Scenarios
+
+const LOCAL: u16 = 53;
+const REMOTE: u16 = 49500;
+
+/// One queue of a UDP socket, for incoming or for outgoing datagrams.
+struct Queue {
+    host: Host,
+    is_incoming: bool,
+    v6: bool,
+}
+
+impl Queue {
+    fn new(calls: Calls, v6: bool, is_incoming: bool, entries: usize, bytes: usize) -> Queue {
+        let mut host = Host::new(calls, &address(v6, 1), 1500, [1, entries, bytes, 0, 1, 0]);
+        assert_eq!(host.bind(0, &[], LOCAL), 0);
+        Queue { host, is_incoming, v6 }
+    }
+    fn put(&mut self, text: &[u8]) -> bool {
+        let (us, peer) = (address(self.v6, 1), address(self.v6, 2));
+        if self.is_incoming {
+            let before = self.host.dropped(0);
+            let result = self.host.receive(0, 0, &datagram(&peer, REMOTE, &us, LOCAL, text));
+            assert!(result == TAKEN || result == DROPPED);
+            assert_eq!(self.host.dropped(0) - before, u64::from(result == DROPPED));
+            result == TAKEN
+        } else {
+            let result = self.host.send(0, &peer, REMOTE, text, text.len() % 2 == 1);
+            assert!(result == 0 || result == 5, "{result}");
+            result == 0
+        }
+    }
+    fn peek(&mut self) -> Option<Vec<u8>> {
+        assert!(self.is_incoming);
+        self.host.next(0, true).map(|(_, text)| text)
+    }
+    fn get(&mut self) -> Option<Vec<u8>> {
+        if self.is_incoming { self.host.take(0) } else { self.host.transmit(0).map(|packet| inside(&packet)[8..].to_vec()) }
+    }
+}
+
+fn buffers(calls: Calls) {
+    for (v6, is_incoming) in [(false, false), (false, true), (true, false), (true, true)] {
+        let buffer = || Queue::new(calls, v6, is_incoming, 4, 16);
+        // test_simple and test_peek
+        let mut q = buffer();
+        assert!(q.put(b"abcdef"));
+        assert!(!q.put(&[1; 16]));
+        if is_incoming {
+            assert_eq!(q.peek().unwrap(), b"abcdef");
+        }
+        assert_eq!(q.get().unwrap(), b"abcdef");
+        assert_eq!(q.get(), None);
+        // test_padding and test_dequeue_with
+        let mut q = buffer();
+        assert!(q.put(&[1; 6]) && q.put(&[2; 8]));
+        assert_eq!(q.get().unwrap(), [1; 6]);
+        assert!(q.put(b"abcd"));
+        assert_eq!(q.get().unwrap(), [2; 8]);
+        assert_eq!(q.get().unwrap(), b"abcd");
+        assert_eq!(q.get(), None);
+        // test_padding_with_large_payload
+        let mut q = buffer();
+        assert!(q.put(&[1; 12]) && q.get().is_some() && q.put(b"abcdefghijkl"));
+        assert_eq!(q.get().unwrap(), b"abcdefghijkl");
+        // test_metadata_full_empty
+        let mut q = buffer();
+        assert!((0..4).all(|_| q.put(&[3])) && !q.put(&[3]));
+        // test_window_too_small and test_contiguous_window_too_small
+        for len in [16, 8] {
+            let mut q = buffer();
+            assert!(q.put(&[1; 4]) && q.put(&[2; 8]) && q.get().is_some());
+            assert!(!q.put(&vec![3; len]));
+            assert_eq!(q.get().unwrap(), [2; 8]);
+            assert_eq!(q.get(), None);
+        }
+        // test_contiguous_window_wrap and test_enqueue_with_infallible_contiguous_window_wrap
+        let mut q = buffer();
+        assert!(q.put(&[1; 15]) && q.get().is_some() && q.put(&[2; 16]));
+        assert_eq!(q.get().unwrap(), [2; 16]);
+        // test_capacity_too_small
+        assert!(!buffer().put(&[1; 32]));
+        // test_contig_window_prioritized
+        let mut q = buffer();
+        assert!(q.put(&[1; 4]) && q.get().is_some() && q.put(&[2; 5]));
+        // test_enqueue_fallible_full_metadata_fn_not_called. Smoltcp needs an entry for the gap at the end, and ours
+        // doesn't. So this one goes in, and must come out whole after the others.
+        let mut q = buffer();
+        assert!(q.put(&[1; 12]) && q.put(&[2]) && q.put(&[3]) && q.put(&[4]) && q.get().unwrap().len() == 12);
+        assert!(q.put(&[5; 5]));
+        assert!(!q.put(&[6]));
+        assert_eq!([q.get(), q.get(), q.get(), q.get()].map(Option::unwrap), [vec![2], vec![3], vec![4], vec![5; 5]]);
+        assert_eq!(q.get(), None);
+        // clear, by closing the socket
+        let mut q = buffer();
+        assert!(q.put(b"abcdef"));
+        unsafe { (calls.unbind)(q.host.it, 0) };
+        assert_eq!(q.host.take(0), None);
+        assert_eq!(q.host.bind(0, &[], LOCAL), 0);
+    }
+}
+
+fn sockets(calls: Calls) {
+    for v6 in [false, true] {
+        let (us, peer, other) = (address(v6, 1), address(v6, 2), address(v6, 3));
+        let new = |packets: usize| Host::new(calls, &us, 1500, [3, packets, 16 * packets, 0, 1, 0]);
+        // test_bind_unaddressable, test_bind_twice and test_closing, and two sockets with one address and port
+        let mut host = new(1);
+        assert_eq!(host.bind(0, &[], 0), 1);
+        assert_eq!(host.bind(0, &[], 1), 0);
+        assert_eq!(host.bind(0, &[], 2), 2);
+        assert_eq!(host.bind(1, &[], 1), 3);
+        assert_eq!(host.bind(1, &us, 1), 0);
+        assert_eq!(host.bind(2, &us, 1), 3);
+        unsafe { (calls.unbind)(host.it, 0) };
+        assert_eq!(host.bind(2, &[], 1), 0);
+        // test_send_unaddressable
+        let mut host = new(1);
+        assert_eq!(host.send(0, &peer, REMOTE, b"abcdef", false), 1);
+        assert_eq!(host.bind(0, &[], LOCAL), 0);
+        assert_eq!(host.send(0, &vec![0; us.len()], REMOTE, b"abcdef", false), 2);
+        assert_eq!(host.send(0, &address(!v6, 2), REMOTE, b"abcdef", false), 2);
+        assert_eq!(host.send(0, &peer, 0, b"abcdef", false), 3);
+        assert_eq!(host.send(0, &peer, REMOTE, b"abcdef", false), 0);
+        // test_send_dispatch, test_send_with_source and test_set_hop_limit, whose packets we write out
+        for in_place in [false, true] {
+            let mut host = new(1);
+            assert_eq!(host.bind(0, &us, LOCAL), 0);
+            assert_eq!(host.transmit(0), None);
+            assert_eq!(host.send(0, &peer, REMOTE, b"abcdef", in_place), 0);
+            assert_eq!(host.send(0, &peer, REMOTE, b"123456", in_place), 5);
+            let expected = datagram(&us, LOCAL, &peer, REMOTE, b"abcdef");
+            let mut sent = host.transmit(0).unwrap();
+            if !v6 {
+                // We say that routers may not fragment it.
+                sent[6] = 0;
+                fix_ip(&mut sent);
+            }
+            assert_eq!(sent, expected);
+            assert_eq!(host.transmit(0), None);
+            unsafe { (calls.hops)(host.it, 0, 0x2a) };
+            assert_eq!(host.send(0, &peer, REMOTE, b"123456", in_place), 0);
+            assert_eq!(host.transmit(0).unwrap()[if v6 { 7 } else { 8 }], 0x2a);
+        }
+        // test_recv_process and test_peek_process
+        let mut host = new(1);
+        assert_eq!(host.bind(0, &[], LOCAL), 0);
+        assert_eq!(host.next(0, true), None);
+        let packet = datagram(&peer, REMOTE, &us, LOCAL, b"abcdef");
+        assert_eq!(host.receive(0, 0, &packet), TAKEN);
+        assert_eq!(host.receive(0, 0, &packet), DROPPED);
+        assert_eq!(host.dropped(0), 1);
+        let mut path = [0; 36];
+        path[..us.len()].copy_from_slice(&peer);
+        path[16..16 + us.len()].copy_from_slice(&us);
+        path[32..].copy_from_slice(&[REMOTE, LOCAL].map(u16::to_be_bytes).concat());
+        assert_eq!(host.next(0, true), Some((path, b"abcdef".to_vec())));
+        assert_eq!(host.next(0, false), Some((path, b"abcdef".to_vec())));
+        assert_eq!(host.next(0, false), None);
+        // test_doesnt_accept_wrong_port and test_doesnt_accept_wrong_ip
+        assert_eq!(host.receive(0, 0, &datagram(&peer, REMOTE, &us, LOCAL + 1, b"abcdef")), 4);
+        assert_eq!(host.receive(0, 0, &datagram(&peer, REMOTE, &other, LOCAL, b"abcdef")), 1);
+        // test_send_large_packet
+        let mut host = new(4);
+        assert_eq!(host.bind(0, &us, LOCAL), 0);
+        assert_eq!(host.send(0, &peer, REMOTE, &[7; 65], false), 5);
+        assert_eq!(host.send(0, &peer, REMOTE, &[7; 64], false), 0);
+        // What no packet could take isn't sent in parts.
+        let mut host = Host::new(calls, &us, 1500, [1, 4, 9000, 0, 1, 0]);
+        assert_eq!(host.bind(0, &us, LOCAL), 0);
+        let most = 1500 - 8 - if v6 { 40 } else { 20 };
+        assert_eq!(host.send(0, &peer, REMOTE, &vec![7; most + 1], false), 4);
+        assert_eq!(host.send(0, &peer, REMOTE, &vec![7; most], false), 0);
+        assert_eq!(host.transmit(0).unwrap().len(), 1500);
+        // test_process_empty_payload
+        let mut host = Host::new(calls, &us, 1500, [1, 1, 0, 0, 1, 0]);
+        assert_eq!(host.bind(0, &[], LOCAL), 0);
+        assert_eq!(host.receive(0, 0, &datagram(&peer, REMOTE, &us, LOCAL, &[])), TAKEN);
+        assert_eq!(host.take(0).unwrap(), []);
+        assert_eq!(host.send(0, &peer, REMOTE, &[], true), 0);
+        assert_eq!(host.transmit(0).unwrap().len(), most_header(v6));
+        // The socket with our address goes before the one for any.
+        let mut host = new(1);
+        assert_eq!((host.bind(0, &[], LOCAL), host.bind(1, &us, LOCAL)), (0, 0));
+        assert_eq!(host.receive(0, 0, &packet), TAKEN + 1);
+        unsafe { (calls.unbind)(host.it, 1) };
+        assert_eq!(host.receive(0, 0, &packet), TAKEN);
+        // Ports by chance: each is free, and they run out only when all are taken.
+        let mut random = Random(1);
+        let mut host = Host::new(calls, &us, 1500, [3000, 1, 0, 0, 1, 0]);
+        let mut all = HashSet::new();
+        for i in 0..3000 {
+            let port = unsafe { (calls.port)(host.it, std::ptr::null(), 0, 0, random.next()) };
+            assert!(port >= 49152 && all.insert(port));
+            assert_eq!(host.bind(i, &[], port), 0);
+        }
+    }
+}
+
+fn most_header(v6: bool) -> usize {
+    if v6 { 48 } else { 28 }
+}
+
+/// Random puts and gets against a plain list, and against smoltcp's buffer as long as both have the same in them.
+fn random_buffers(calls: Calls) {
+    let mut random = Random(2);
+    let (mut same, mut better, mut worse) = (0, 0, 0);
+    for round in 0..600 {
+        let (entries, bytes) = (1 + random.below(8), 1 + random.below(64));
+        let mut ours = Queue::new(calls, round % 2 == 0, round % 4 < 2, entries, bytes);
+        let mut model = VecDeque::new();
+        let mut theirs = Some(PacketBuffer::new(vec![PacketMetadata::EMPTY; entries], vec![0u8; bytes]));
+        let mut had_empty = false;
+        for _ in 0..200 {
+            had_empty &= !model.is_empty();
+            if random.below(2) == 0 {
+                let most = if random.below(4) == 0 { bytes + 4 } else { bytes / 3 + 1 };
+                let len = random.below(1 + most);
+                let text = random.bytes(len);
+                let is_in = ours.put(&text);
+                if is_in {
+                    model.push_back(text.clone());
+                } else {
+                    assert!(model.len() == entries || len > 0 && model.iter().map(Vec::len).sum::<usize>() + len > bytes / 2 || len > bytes);
+                }
+                if let Some(it) = &mut theirs {
+                    let is_in_theirs = it.enqueue(len, ()).map(|room| room.copy_from_slice(&text)).is_ok();
+                    // An empty datagram that waits keeps its place with us, where smoltcp starts anew at the front. So
+                    // the two may differ until everything has been taken.
+                    had_empty |= is_in && len == 0;
+                    assert!(is_in || !is_in_theirs || had_empty, "smoltcp takes {len} bytes and we don't");
+                    if is_in != is_in_theirs {
+                        if is_in { better += 1 } else { worse += 1 }
+                        theirs = None;
+                    } else {
+                        same += 1;
+                    }
+                }
+            } else {
+                let expected = model.pop_front();
+                assert_eq!(ours.get(), expected);
+                if let Some(it) = &mut theirs {
+                    assert_eq!(it.dequeue().ok().map(|(_, text)| text.to_vec()), expected);
+                }
+            }
+        }
+    }
+    println!("random buffers: as smoltcp {same} times, {better} times we took one that it didn't, and {worse} times it did");
+}
+
+/// What a socket would get, for right and wrong packets.
+fn random_packets(calls: Calls) {
+    let mut random = Random(3);
+    let mut counts = HashMap::<usize, usize>::new();
+    for v6 in [false, true] {
+        let us = address(v6, 1);
+        let sizes = [40, 64, 65536, 2, 4096, 0];
+        let mut ours = Host::new(calls, &us, 1500, sizes);
+        let mut theirs = Other::new(&us, 1500, sizes);
+        let port = |i: usize| 1000 + 7 * i as u16;
+        for i in 0..40 {
+            assert_eq!(ours.bind(i, if i % 2 == 0 { &us } else { &[] }, port(i)), 0);
+            theirs.udp(i).bind(port(i)).unwrap();
+        }
+        for round in 0..60_000u64 {
+            let from = address(v6, 2 + random.below(3) as u8);
+            let to = if random.below(12) == 0 { address(v6, 9) } else { us.clone() };
+            let port = if random.below(8) == 0 { random.next() as u16 } else { port(random.below(40)) };
+            let most = [20, 1400][random.below(2)];
+            let len = random.below(most);
+            let text = random.bytes(len);
+            let from_port = 1 + random.below(65535) as u16;
+            let mut packet = datagram(&from, from_port, &to, port, &text);
+            let kind = random.below(12);
+            if kind == 0 {
+                let flags = random.below(64) as u8;
+                packet = segment(&from, from_port, &to, port, [random.next() as u32, random.next() as u32], flags, &text);
+            } else if kind == 1 {
+                packet = ip(&from, &to, 200, &[], &text);
+            } else if kind == 2 && !v6 {
+                packet = ip(&from, &to, 17, &[1; 8], &packet[20..].to_vec());
+            } else if kind == 3 && !v6 {
+                // A fragment, the first or a later one.
+                let at = random.below(2) as u8;
+                packet[6] = if at == 0 { 0x20 } else { 0 };
+                packet[7] = at;
+                fix_ip(&mut packet);
+            } else if kind == 4 {
+                // Without a checksum, which IPv4 allows.
+                let at = packet.len() - text.len() - 2;
+                packet[at..at + 2].fill(0);
+                if v6 {
+                    // IPv6 forbids it (RFC 8200, 8.1), but smoltcp takes it.
+                    assert_eq!(ours.receive(round, 0, &packet), if to == us { 3 } else { 1 });
+                    continue;
+                }
+            } else if kind == 5 {
+                let at = random.below(packet.len());
+                // Neither side reads the traffic class, the flow label, the hop limit or the identification.
+                if v6 && (at == 0 || at == 1 || at == 2 || at == 3 || at == 7) || !v6 && at == 0 {
+                    continue;
+                }
+                packet[at] ^= 1 << random.below(8);
+            } else if kind == 6 {
+                packet.truncate(random.below(packet.len()));
+            } else if kind == 7 {
+                packet.extend(random.bytes(1 + len % 9));
+            }
+            let result = ours.receive(round, random.next(), &packet);
+            *counts.entry(if result >= TAKEN { TAKEN } else { result }).or_default() += 1;
+            theirs.device.incoming.push_back(packet.clone());
+            theirs.poll(round);
+            for i in 0..40 {
+                if result == TAKEN + i || theirs.udp(i).can_recv() {
+                    let expected = theirs.udp(i).recv().map(|(text, from)| (text.to_vec(), from.endpoint.port)).ok();
+                    let got = ours.next(i, false).map(|(path, text)| (text, u16::from_be_bytes([path[32], path[33]])));
+                    assert_eq!(got, expected, "socket {i}, {packet:02x?}");
+                }
+            }
+            // It answers with an ICMP message where we say that nobody has the packet, and with a RST where we do.
+            let answer = theirs.device.outgoing.pop_front();
+            let own = ours.transmit(round);
+            assert_eq!(ours.transmit(round), None);
+            let protocol = answer.as_ref().map(|a| a[if v6 { 6 } else { 9 }]);
+            match protocol {
+                Some(6) => {
+                    let (own, answer) = (own.unwrap(), answer.unwrap());
+                    let (a, b) = (inside(&own), inside(&answer));
+                    let cause = inside(&packet);
+                    if cause[13] & 0x12 == 0 {
+                        // Without an ACK, a RST names what it is for (RFC 9293, 3.10.7.1). smoltcp's doesn't.
+                        let end = u32::from_be_bytes(cause[4..8].try_into().unwrap())
+                            .wrapping_add(text.len() as u32 + u32::from(cause[13] & 1));
+                        assert_eq!((&a[4..8], &a[8..12], a[13]), (&[0; 4][..], &end.to_be_bytes()[..], 0x14), "{packet:02x?}");
+                    } else {
+                        // The ports, the sequence and acknowledgment numbers, and the flags.
+                        assert_eq!((&a[..12], a[13]), (&b[..12], b[13]), "{packet:02x?}");
+                    }
+                }
+                Some(_) => assert!(own.is_none() && (result == 4 || result == 2), "{result}, {packet:02x?}"),
+                // A segment with both SYN and FIN is no packet for smoltcp, and to us it is one that nobody waits for.
+                None if result == 6 && inside(&packet)[13] & 7 == 3 => assert!(own.is_some()),
+                None => assert!(own.is_none() && result != 4, "{result}, {own:02x?}, {packet:02x?}"),
+            }
+        }
+    }
+    println!("random packets: {counts:?} by result, with {TAKEN} for a socket's");
+}
+
+// ---- Over a bad network
+
+trait End {
+    fn deliver(&mut self, now: u64, random: u64, packet: &[u8]);
+    fn poll(&mut self, now: u64) -> Vec<Vec<u8>>;
+    fn deadline(&mut self, now: u64) -> u64;
+    fn send(&mut self, i: usize, to: &[u8], port: u16, text: &[u8]) -> bool;
+    fn take(&mut self, i: usize) -> Option<(u16, Vec<u8>)>;
+    fn connect(&mut self, now: u64, i: usize, to: &[u8], port: u16, random: u64);
+    /// Which socket has this stream, by the client's port, if one has.
+    fn stream(&mut self, n: usize) -> Option<usize>;
+    fn write(&mut self, i: usize, text: &[u8]) -> usize;
+    fn read(&mut self, i: usize) -> Vec<u8>;
+    fn close(&mut self, i: usize);
+    /// Whether the peer has closed, and all is read.
+    fn has_ended(&mut self, i: usize) -> bool;
+    fn is_over(&mut self, i: usize) -> bool;
+    /// Closing before this drops what was written (RFC 9293, 3.10.4).
+    fn is_open(&mut self, i: usize) -> bool;
+    fn describe(&mut self, i: usize) -> String;
+}
+
+struct Ours {
+    host: Host,
+    streams: HashMap<u16, usize>,
+}
+
+const FIRST: u16 = 40000;
+
+impl End for Ours {
+    fn deliver(&mut self, now: u64, random: u64, packet: &[u8]) {
+        let result = self.host.receive(now, random, packet);
+        if result >= BEGAN {
+            let port = inside(packet);
+            self.streams.insert(u16::from_be_bytes([port[0], port[1]]), result - BEGAN);
+        }
+    }
+    fn poll(&mut self, now: u64) -> Vec<Vec<u8>> {
+        let mut all = vec![];
+        while let Some(packet) = self.host.transmit(now) {
+            all.push(packet);
+        }
+        all
+    }
+    fn deadline(&mut self, _: u64) -> u64 {
+        unsafe { (self.host.calls.deadline)(self.host.it) }
+    }
+    fn send(&mut self, i: usize, to: &[u8], port: u16, text: &[u8]) -> bool {
+        self.host.send(i, to, port, text, text.len() % 2 == 0) == 0
+    }
+    fn take(&mut self, i: usize) -> Option<(u16, Vec<u8>)> {
+        self.host.next(i, false).map(|(path, text)| (u16::from_be_bytes([path[32], path[33]]), text))
+    }
+    fn connect(&mut self, now: u64, i: usize, to: &[u8], port: u16, random: u64) {
+        let local = FIRST + i as u16;
+        let got = unsafe { (self.host.calls.connect)(self.host.it, now, to.as_ptr(), to.len(), local, port, random) };
+        assert!(got != NONE);
+        self.streams.insert(local, got);
+    }
+    fn stream(&mut self, n: usize) -> Option<usize> {
+        self.streams.get(&(FIRST + n as u16)).copied().filter(|&i| self.host.state(i) != 99)
+    }
+    fn write(&mut self, i: usize, text: &[u8]) -> usize {
+        unsafe { (self.host.calls.write)(self.host.it, i, text.as_ptr(), text.len()) }
+    }
+    fn read(&mut self, i: usize) -> Vec<u8> {
+        let mut out = vec![0; 5000];
+        let len = unsafe { (self.host.calls.read)(self.host.it, i, out.as_mut_ptr(), out.len()) };
+        out.truncate(len);
+        out
+    }
+    fn close(&mut self, i: usize) {
+        unsafe { (self.host.calls.end)(self.host.it, i, 0) };
+    }
+    fn has_ended(&mut self, i: usize) -> bool {
+        self.host.state(i) >= 5
+    }
+    fn is_over(&mut self, i: usize) -> bool {
+        self.host.state(i) >= 8
+    }
+    fn is_open(&mut self, i: usize) -> bool {
+        self.host.state(i) >= 2
+    }
+    fn describe(&mut self, i: usize) -> String {
+        format!("our state {}", self.host.state(i))
+    }
+}
+
+impl End for Other {
+    fn deliver(&mut self, now: u64, _: u64, packet: &[u8]) {
+        self.device.incoming.push_back(packet.to_vec());
+        Other::poll(self, now);
+    }
+    fn poll(&mut self, now: u64) -> Vec<Vec<u8>> {
+        Other::poll(self, now);
+        self.device.outgoing.drain(..).collect()
+    }
+    fn deadline(&mut self, now: u64) -> u64 {
+        let wait = self.iface.poll_delay(Instant::from_micros(now as i64), &self.sockets);
+        wait.map_or(u64::MAX, |wait| now + wait.total_micros())
+    }
+    fn send(&mut self, i: usize, to: &[u8], port: u16, text: &[u8]) -> bool {
+        self.udp(i).send_slice(text, (to_ip(to), port)).is_ok()
+    }
+    fn take(&mut self, i: usize) -> Option<(u16, Vec<u8>)> {
+        self.udp(i).recv().ok().map(|(text, from)| (from.endpoint.port, text.to_vec()))
+    }
+    fn connect(&mut self, _: u64, i: usize, to: &[u8], port: u16, _: u64) {
+        let socket: &mut tcp::Socket = self.sockets.get_mut(self.tcp[i]);
+        socket.connect(self.iface.context(), (to_ip(to), port), FIRST + i as u16).unwrap();
+    }
+    fn stream(&mut self, n: usize) -> Option<usize> {
+        // A closed socket has no ports, though there may be bytes to read.
+        let port = FIRST + n as u16;
+        if !self.streams.contains_key(&port)
+            && let Some(i) = (0..self.tcp.len()).find(|&i| {
+                let socket = self.tcp(i);
+                socket.local_endpoint().is_some_and(|e| e.port == port) || socket.remote_endpoint().is_some_and(|e| e.port == port)
+            })
+        {
+            self.streams.insert(port, i);
+        }
+        self.streams.get(&port).copied()
+    }
+    fn write(&mut self, i: usize, text: &[u8]) -> usize {
+        if self.tcp(i).can_send() { self.tcp(i).send_slice(text).unwrap() } else { 0 }
+    }
+    fn read(&mut self, i: usize) -> Vec<u8> {
+        let mut out = vec![0; 5000];
+        let len = if self.tcp(i).can_recv() { self.tcp(i).recv_slice(&mut out).unwrap() } else { 0 };
+        out.truncate(len);
+        out
+    }
+    fn close(&mut self, i: usize) {
+        self.tcp(i).close();
+    }
+    fn has_ended(&mut self, i: usize) -> bool {
+        use tcp::State::*;
+        matches!(self.tcp(i).state(), CloseWait | Closing | LastAck | TimeWait | Closed) && !self.tcp(i).can_recv()
+    }
+    fn is_over(&mut self, i: usize) -> bool {
+        matches!(self.tcp(i).state(), tcp::State::TimeWait | tcp::State::Closed)
+    }
+    fn is_open(&mut self, i: usize) -> bool {
+        self.tcp(i).may_send()
+    }
+    fn describe(&mut self, i: usize) -> String {
+        format!("smoltcp's state {}", self.tcp(i).state())
+    }
+}
+
+const STREAMS: usize = 6;
+const SOCKETS: usize = 5;
+const SIZES: [usize; 6] = [SOCKETS, 16, 9000, STREAMS, 7000, 1];
+
+/// Streams both ways and datagrams at once. `kinds` says which side is ours.
+fn network(calls: Calls, v6: bool, kinds: [bool; 2], seed: u64) -> [usize; 4] {
+    let mut random = Random(seed);
+    let mtu = [1280, 1500, 4000][random.below(3)];
+    let own = [address(v6, 1), address(v6, 2)];
+    let mut ends: Vec<Box<dyn End>> = vec![];
+    for side in 0..2 {
+        if kinds[side] {
+            let mut host = Host::new(calls, &own[side], mtu, SIZES);
+            for i in 0..SOCKETS {
+                assert_eq!(host.bind(i, &[], 1000 + i as u16), 0);
+            }
+            assert!(side == 0 || unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) } == 0);
+            ends.push(Box::new(Ours { host, streams: HashMap::new() }));
+        } else {
+            let mut other = Other::new(&own[side], mtu, SIZES);
+            (0..SOCKETS).for_each(|i| other.udp(i).bind(1000 + i as u16).unwrap());
+            for i in 0..STREAMS {
+                let socket = other.tcp(i);
+                socket.set_timeout(None);
+                socket.set_ack_delay(Some(Duration::from_millis(10)));
+                // A stale zero window makes smoltcp's timer for retransmission one for probes, and the next window stops
+                // that while data is in flight. The answers to these get it out of there, as duplicate acknowledgments.
+                socket.set_keep_alive(Some(Duration::from_secs(5)));
+                if side == 1 {
+                    socket.listen(80).unwrap();
+                }
+            }
+            ends.push(Box::new(other));
+        }
+    }
+    let (loss, spoil) = (random.below(20), random.below(10));
+    let texts: [Vec<Vec<u8>>; 2] = [0, 1].map(|_| {
+        (0..STREAMS)
+            .map(|_| {
+                let len = random.below(60_000);
+                random.bytes(len)
+            })
+            .collect()
+    });
+    let mut written = [[0; STREAMS]; 2];
+    let mut got: [Vec<Vec<u8>>; 2] = [vec![vec![]; STREAMS], vec![vec![]; STREAMS]];
+    let mut is_closed = [[false; STREAMS]; 2];
+    let mut has_ended = [[false; STREAMS]; 2];
+    let mut now = 1u64;
+    for i in 0..STREAMS {
+        let start = random.next();
+        ends[0].connect(now, i, &own[1], 80, start);
+    }
+    // When a packet arrives, to which side, and how often each datagram may come.
+    let mut flying: Vec<(u64, usize, Vec<u8>)> = vec![];
+    let mut sent: HashMap<Vec<u8>, usize> = HashMap::new();
+    let (mut packets, mut datagrams, mut arrived) = (0, 0, 0);
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        if steps > 200_000 {
+            let states: Vec<_> = (0..2 * STREAMS)
+                .map(|k| ends[k % 2].stream(k / 2).map(|i| ends[k % 2].describe(i)))
+                .collect();
+            panic!("stuck at {now}: {states:?} {has_ended:?} {is_closed:?} {written:?}, {datagrams}, seed {seed}, {kinds:?}");
+        }
+        for side in 0..2 {
+            // The applications
+            for n in 0..STREAMS {
+                let Some(i) = ends[side].stream(n) else { continue };
+                if random.below(3) == 0 {
+                    let text = &texts[side][n][written[side][n]..];
+                    let count = text.len().min(random.below(3000));
+                    written[side][n] += ends[side].write(i, &text[..count]);
+                    if written[side][n] == texts[side][n].len() && !is_closed[side][n] && ends[side].is_open(i) {
+                        ends[side].close(i);
+                        is_closed[side][n] = true;
+                    }
+                }
+                if random.below(3) == 0 {
+                    let text = ends[side].read(i);
+                    got[side][n].extend(&text);
+                    assert!(texts[1 - side][n].starts_with(&got[side][n]), "stream {n} of {side}, seed {seed}, {kinds:?}");
+                    if text.is_empty() && ends[side].has_ended(i) {
+                        has_ended[side][n] = true;
+                        // The other side has said that this is all.
+                        assert!(
+                            got[side][n].len() == texts[1 - side][n].len(),
+                            "stream {n} of {side} ends after {} of {} bytes, seed {seed}, {kinds:?}, {}, at {now}, {loss} {spoil} {written:?} {is_closed:?}",
+                            got[side][n].len(),
+                            texts[1 - side][n].len(),
+                            ends[side].describe(i),
+                        );
+                    }
+                }
+            }
+            if datagrams < 300 && random.below(4) == 0 {
+                let (i, to) = (random.below(SOCKETS), random.below(SOCKETS));
+                let len = random.below(1200);
+                let mut text = vec![side as u8, i as u8, to as u8, (datagrams >> 8) as u8, datagrams as u8];
+                text.extend(random.bytes(len));
+                if ends[side].send(i, &own[1 - side], 1000 + to as u16, &text) {
+                    datagrams += 1;
+                    sent.insert(text, 0);
+                }
+            }
+            for i in 0..SOCKETS {
+                if random.below(3) == 0
+                    && let Some((port, text)) = ends[side].take(i)
+                {
+                    arrived += 1;
+                    let left = sent.get_mut(&text).expect("a datagram that nobody sent");
+                    assert!(*left > 0, "a datagram came twice, seed {seed}");
+                    *left -= 1;
+                    assert_eq!((text[0], port, text[2]), (1 - side as u8, 1000 + u16::from(text[1]), i as u8));
+                }
+            }
+            // The network
+            for mut packet in ends[side].poll(now) {
+                packets += 1;
+                assert!(packet.len() <= mtu);
+                let is_udp = packet[if v6 { 6 } else { 9 }] == 17;
+                let text = if is_udp { inside(&packet)[8..].to_vec() } else { vec![] };
+                if random.below(100) < loss {
+                    continue;
+                }
+                let copies = 1 + usize::from(random.below(20) == 0);
+                if random.below(100) < spoil {
+                    let bit = random.below(8 * packet.len());
+                    packet[bit / 8] ^= 1 << (bit % 8);
+                    // It may be only its hop limit that is another now, so one more may come.
+                }
+                for _ in 0..copies {
+                    if is_udp {
+                        *sent.get_mut(&text).unwrap() += 1;
+                    }
+                    flying.push((now + 1000 + random.below(20_000) as u64, 1 - side, packet.clone()));
+                }
+            }
+        }
+        let all_ended = has_ended.iter().flatten().all(|&x| x) && is_closed.iter().flatten().all(|&x| x);
+        let is_over = |ends: &mut Vec<Box<dyn End>>| {
+            (0..STREAMS).all(|n| (0..2).all(|side| ends[side].stream(n).is_none_or(|i| ends[side].is_over(i))))
+        };
+        if all_ended && datagrams >= 300 && is_over(&mut ends) {
+            break;
+        }
+        // On to the next packet or timer, or a little for the applications.
+        let next = flying.iter().map(|f| f.0).min().unwrap_or(u64::MAX);
+        let timers = ends[0].deadline(now).min(ends[1].deadline(now));
+        now = next.min(timers).min(now + 5000).max(now + 1);
+        while let Some(k) = (0..flying.len()).filter(|&k| flying[k].0 <= now).min_by_key(|&k| flying[k].0) {
+            let (_, side, packet) = flying.swap_remove(k);
+            let start = random.next();
+            ends[side].deliver(now, start, &packet);
+        }
+    }
+    let bytes = got.iter().flatten().map(Vec::len).sum();
+    [packets, bytes, datagrams, arrived]
+}
+
+pub fn run() {
+    let calls = Calls::load();
+    buffers(calls);
+    println!("smoltcp's scenarios for packet buffers pass");
+    sockets(calls);
+    println!("smoltcp's scenarios for UDP sockets pass");
+    random_buffers(calls);
+    random_packets(calls);
+    for (kinds, name) in [([true, true], "ours with ours"), ([true, false], "our client with smoltcp"), ([false, true], "smoltcp's client with ours")] {
+        let mut totals = [0; 4];
+        for seed in 0..60 {
+            let counts = network(calls, seed % 2 == 1, kinds, seed);
+            (0..4).for_each(|k| totals[k] += counts[k]);
+        }
+        let [packets, bytes, datagrams, arrived] = totals;
+        println!("bad network, {name}: 60 runs, {packets} packets, {bytes} bytes in streams, {arrived} arrivals of {datagrams} datagrams");
+    }
+}

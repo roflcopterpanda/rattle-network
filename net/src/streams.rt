@@ -280,7 +280,9 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Unknown self.old self.new random addresses.now header.now len result }
     {
-        if owners::owner(&self.listening, &owners::destination(addresses), header.destination_port).is_none() {
+        // A listener has no use for an ACK either (RFC 9293, 3.10.7.2), and its sender hears so even if we are full.
+        let is_unwanted = owners::owner(&self.listening, &owners::destination(addresses), header.destination_port).is_none();
+        if header.ack || is_unwanted {
             self.refuse(addresses, header, endpoint::refusal(state::refuse(header, len)));
             return Event::Unowned;
         }

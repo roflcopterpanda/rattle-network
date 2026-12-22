@@ -21,3 +21,7 @@ if [ "${1:-}" = stack ]; then
   exec cargo run --release -- "${@:2}"
 fi
 cargo run --release -- "$@"
+if [ "${1:-}" = test ]; then
+  cd stack
+  cargo run --release -- test
+fi
