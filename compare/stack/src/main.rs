@@ -494,7 +494,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("attacks") {
         tests::attacks::run();
         #[cfg(feature = "frames")]
-        frames::attacks_link::run();
+        if std::env::args().nth(2).is_none() {
+            frames::attacks_link::run();
+        }
         return;
     }
     #[cfg(feature = "frames")]

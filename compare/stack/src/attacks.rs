@@ -213,8 +213,57 @@ fn connects_in_flood(calls: Calls, trip: u64, rate: u64) -> bool {
     false
 }
 
+/// Off path. While we connect, one SYN with the server's address and any sequence number ends the attempt.
+fn simultaneous(calls: Calls, is_attacked: bool) -> (u32, u32) {
+    let (server, us) = ([10, 0, 0, 2], [10, 0, 0, 3]);
+    let mut other = Host::new(calls, &server, 1500, [1, 4, 4096, 4, 4096, 1]);
+    assert_eq!(unsafe { (calls.listen)(other.it, 0, std::ptr::null(), 0, 80) }, 0);
+    let mut host = Host::new(calls, &us, 1500, [1, 4, 4096, 4, 4096, 1]);
+    let i = connect(&mut host, 1, &server, 50_000);
+    let mut now = 1;
+    for round in 0..300 {
+        for packet in drain(&mut host, now) {
+            other.receive(now, 99, &packet);
+        }
+        if round == 0 && is_attacked {
+            host.receive(now, 77, &segment(&server, 80, &us, 50_000, [0x1234_5678, 0], SYN, b""));
+        }
+        for packet in drain(&mut other, now) {
+            host.receive(now, 77, &packet);
+        }
+        now += 100_000;
+    }
+    (host.state(i), other.state(0))
+}
+
+/// What an unproved caller gets that breaks a `requires`: each in a process of its own, since it may crash.
+fn careless(calls: Calls, which: &str) {
+    let mut host = listening(calls, 4);
+    let mut out = vec![0xeeu8; 1 << 20];
+    let got = match which {
+        "write-index" => unsafe { (calls.write)(host.it, 1_000_000, b"text".as_ptr(), 4) },
+        "write-near" => unsafe { (calls.write)(host.it, 5, b"text".as_ptr(), 4) },
+        "read-near" => unsafe { (calls.read)(host.it, 5, out.as_mut_ptr(), 4096) },
+        "short-out" => {
+            connect(&mut host, 1, &[10, 0, 0, 2], 50_000);
+            unsafe { (calls.transmit)(host.it, 1, out.as_mut_ptr(), 10) }
+        }
+        "late-now" => {
+            connect(&mut host, 1, &[10, 0, 0, 2], 50_000);
+            let len = unsafe { (calls.transmit)(host.it, u64::MAX - 5, out.as_mut_ptr(), 1500) };
+            println!("deadline {}", unsafe { (calls.deadline)(host.it) });
+            len
+        }
+        _ => panic!(),
+    };
+    println!("{which}: gives {got}, bytes changed behind the first 10: {}", out[10..].iter().filter(|&&b| b != 0xee).count());
+}
+
 pub fn run() {
     let calls = Calls::load();
+    if let Some(which) = std::env::args().nth(2) {
+        return careless(calls, &which);
+    }
     println!("PAWS: without the attack (delivered, state)      {:?}", paws(calls, None));
     println!("PAWS: after one forged segment without ACK       {:?}", paws(calls, Some(0)));
     println!("PAWS: after one forged segment with a wrong ACK  {:?}", paws(calls, Some(ACK)));
@@ -224,6 +273,7 @@ pub fn run() {
     let (open, states, ms) = time_wait(calls);
     println!("a client opens and ends {open} connections in {} ms, then all are in state {:?} and others are refused for {ms} ms", open / 10, states.iter().collect::<HashSet<_>>());
     println!("ports of the peer's connection that a stranger finds: {:?} (it is 50123)", finds_port(calls));
+    println!("30 s after a connect (our state, the server's): {:?}, and with one forged SYN: {:?}", simultaneous(calls, false), simultaneous(calls, true));
     for (trip, rate) in [(50_000, 500), (50_000, 1200), (50_000, 1400), (50_000, 5000)] {
         println!("a client {trip} us away, in a flood of {rate} SYNs a second: connected in 50 tries: {}", connects_in_flood(calls, trip, rate));
     }
