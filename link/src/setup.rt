@@ -35,6 +35,7 @@ pub struct Sizes {
 fn queue(sizes: &Sizes) -> Queue
     requires { setup_spec.Fit sizes.now }
     ensures { room_spec.IsNewQueue result }
+    ensures sizes { (length result.entries ≡ sizes.now.messages) × (length result.bytes ≡ sizes.now.message_bytes) }
 {
     Queue::new(vec![no_entry(); sizes.messages], vec![0; sizes.message_bytes])
 }
@@ -46,7 +47,8 @@ fn neighbors(count: usize) -> Neighbors
 }
 
 fn waiting(mtu: usize, count: usize) -> Waiting
-    ensures { length result.slots ≡ count }
+    ensures count { length result.slots ≡ count }
+    ensures room { setup_spec.AllNew mtu result.slots }
 {
     let mut slots = Vec::new();
     for _ in 0..count {
@@ -61,6 +63,7 @@ pub fn host(ip: Interface, sizes: &Sizes) -> Host
     requires sizes { setup_spec.Fit sizes.now }
     ensures sound { host_spec.Sound result }
     ensures ip { result.ip ≡ ip }
+    ensures sizes { (length result.control.queue.entries ≡ sizes.now.messages) × (length result.control.queue.bytes ≡ sizes.now.message_bytes) }
 {
     let control = Control::new(ip.mtu, queue(sizes));
     Host::new(ip, control)
@@ -73,6 +76,10 @@ pub fn station(ip: Interface, mac: [u8; 6], sizes: &Sizes) -> Station
     ensures sound { station_spec.Sound result }
     ensures same { (result.host.ip ≡ ip) × (result.mac ≡ mac) }
     ensures sizes { (length result.neighbors.all ≡ sizes.now.neighbors) × (length result.waiting.slots ≡ sizes.now.waiting) }
+    ensures room { setup_spec.AllNew result.host.ip.mtu result.waiting.slots }
+    ensures messages { length result.host.control.queue.entries ≡ sizes.now.messages }
+    ensures message_bytes { length result.host.control.queue.bytes ≡ sizes.now.message_bytes }
+    ensures answers { (length result.answers.entries ≡ sizes.now.messages) × (length result.answers.bytes ≡ sizes.now.message_bytes) }
 {
     let waiting = waiting(ip.mtu, sizes.waiting);
     Station::new(host(ip, sizes), mac, neighbors(sizes.neighbors), waiting, queue(sizes))

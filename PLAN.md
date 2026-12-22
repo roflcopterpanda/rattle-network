@@ -19,8 +19,10 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `tcp/`: `endpoint`, the step that joins it all | Proved, up to two endpoints and a lossy network between them. Tested in smoltcp's scenarios, and against itself and smoltcp over a simulated network |
 | `udp/`: queues of whole datagrams, and the socket | Proved, and tested in smoltcp's scenarios and by random operations next to its queue |
 | `net/`: the interface over raw IPv4 and IPv6 packets, with UDP sockets, TCP connections and listeners, and the hash table that finds them | Proved, and tested by random packets given to it and smoltcp, and by streams and datagrams at once over a simulated bad network, with itself and with smoltcp |
-| Ethernet, ARP, neighbor discovery, ICMP, routes, IP fragments, drivers | Not started |
-| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Round trips and packet rates are well ahead for whole stacks over IP packets in memory (section 8), and so is bulk TCP at MTU 1500, by best times. At MTU 9000 and 65535 with buffers of 1 MiB both wait for memory and are level within the noise. Ours is a proved program there. A network card or a TAP device is still to come |
+| `link/`: Ethernet, ARP, neighbor discovery, ICMP and ICMPv6, and `net`'s routes and several addresses | Proved, and tested by random frames given to it and smoltcp, in smoltcp's scenarios, and with smoltcp over a simulated bad Ethernet |
+| `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
+| IP fragments | Not started |
+| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Round trips and packet rates are well ahead for whole stacks over IP packets in memory (section 8), and so is bulk TCP at MTU 1500, by best times. At MTU 9000 and 65535 with buffers of 1 MiB both wait for memory and are level within the noise. Ours is a proved program there. Over Ethernet in memory and over TAP see section 9 |
 
 ## 1. What Rattle gives us, and what it doesn't
 
@@ -31,7 +33,7 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
 | Rattle only targets x86-64 Linux user processes. | The stack runs as a Linux user process on a TAP device or raw packet socket. That is fine for a network library. |
 | `#![total]` code is proved to terminate and never panic, but it cannot do IO. | The design is **sans-IO**: a total, pure core, plus a thin IO driver that is not total. |
 | Proofs are about MIR. The backend theorem carries them to the executable **only without foreign code**. | The verified core and its drivers stay pure Rattle. The C export layer is a separate, unverified binary. |
-| `os::linux` already wraps `socket`, `bind`, `sendto`, `recvfrom`, `ioctl`, `epoll_*` and `poll`. It **lacks `mmap` and `io_uring`.** | TAP and `AF_PACKET` work today. Kernel-bypass fast paths (AF_XDP, `PACKET_MMAP`) need `mmap`, which means either a foreign-function axiom or adding the wrapper to Rattle's generated syscall table. |
+| `os::linux` already wraps `socket`, `bind`, `sendto`, `recvfrom`, `ioctl`, `epoll_*` and `poll`. It **lacks `mmap` and `io_uring`.** Its `ioctl` knows only a few fixed requests, and not the one that attaches to a TAP device. | TAP works today, with a descriptor that another program has opened (`tools/tap.py`). So should `AF_PACKET`. Kernel-bypass fast paths (AF_XDP, `PACKET_MMAP`) need `mmap`, which means either a foreign-function axiom or adding the wrapper to Rattle's generated syscall table. |
 | `Simd<T, N>` lanes need no proofs, and `asm fn` is verified against its contract. | SIMD by hand is there if we need it. The checksum didn't: at O3 its plain loop is as fast as our SIMD version was. |
 | The `zlib` example proves an optimised implementation equal to a ~500-line reference twin. | We use the same pattern: **a reference spec, then a fast implementation proved equal to it**. |
 | There is no package manager, the build uses Bazel, and Anthropic publishes no compiler binary. | Anyone can bootstrap it from upstream's source. For convenience, our fork's CI does so (4 h on a standard GitHub runner) and publishes the result. We need nothing else from the fork. |
@@ -87,9 +89,9 @@ Each milestone ends with green proofs **and** green interop tests.
 |---|---|---|
 | **M0** | Toolchain and repo: pinned Rattle, Bazel module, CI, a "hello" crate proved and run, a TAP test harness using Linux network namespaces | `bazel test //...` passes in CI |
 | **M1** (part done, see Status) | `wire/`: Ethernet II, ARP, IPv4 (options parsed but not acted on), IPv6 (the fixed header; extension headers not walked), ICMP and ICMPv6 echo, neighbor discovery (RFC 4861), UDP, the TCP header and options (MSS, window scale, SACK-permitted, timestamps), checksum | P1–P3 proved. Round-trips over a pcap corpus pass. Fuzzed differentially against smoltcp's parsers. |
-| **M2** | `net/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
-| **M2b** | Routes, a default gateway and several addresses per interface | Our stack reaches a host behind a router. Proved: the longest matching route is taken |
-| **M3** (done, but for a driver; before M2) | UDP sockets, the interface over IP packets, and finding the socket | P8 proved. A UDP echo server answers `nc -u`, once there is a TAP driver |
+| **M2** (done, but IPv6 with Linux isn't tested) | `link/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
+| **M2b** (done) | Routes, a default gateway and several addresses per interface | Our stack reaches a host behind a router. Proved: the longest matching route is taken |
+| **M3** (done, before M2) | UDP sockets, the interface over IP packets, and finding the socket | P8 proved. A UDP echo server answers `nc -u` |
 | **M4** (started before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
 | **M4b** | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200). Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any. Until then, the interface drops fragments | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
@@ -103,9 +105,11 @@ Each milestone ends with green proofs **and** green interop tests.
 |---|---|
 | TCP and UDP over IPv4 and IPv6, window scaling, delayed ACKs, Nagle, keep-alive, probes, Reno | Proved |
 | CUBIC | M6 |
-| Ethernet, ARP with a cache, neighbor discovery, echo replies, ICMP errors | M2 |
+| Ethernet, ARP with a cache, neighbor discovery, echo replies, "port unreachable", an echo client | Proved |
+| ICMP errors for an unknown protocol or option | Not yet. RFC 1122 (3.2.2.1) and RFC 8200 (4) want them |
+| Duplicate address detection, unsolicited neighbor advertisements, router discovery | M8, with SLAAC |
 | IP fragments | M4b |
-| Routes and a default gateway, several addresses | M2b: needed to leave the local network |
+| Routes and a default gateway, several addresses | Proved |
 | DHCPv4, DNS, IPv6 autoconfiguration (SLAAC) | M8: needed for a host that configures itself |
 | ICMP and raw sockets, multicast (IGMP, MLD), mDNS, IPv6 extension headers | M8 |
 | IEEE 802.15.4, 6LoWPAN, RPL (low-power radio), IPsec headers | Not planned |
@@ -122,7 +126,8 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
    Linux hosts) through the specs and the code, and check both accept and decode identically.
 3. **Interop in Linux network namespaces:** one namespace holds our stack on a TAP device, the other
    the real Linux stack. We run `ping`, `nc`, `curl`, `iperf3` and `wrk`, with `tc netem` for loss, reorder,
-   duplication and delay.
+   duplication and delay. (Done but for `wrk`, as `tools/interop.sh`. Our machine's kernel has no `netem`, so
+   `tools/tap.py` loses, repeats and delays the frames.)
 4. **packetdrill (GPL-2, run as an external tool only):** scripted TCP edge cases, using scripts we write ourselves.
 5. **Differential fuzzing against smoltcp (0BSD):** feed both the same frames and compare the parse results and responses.
 6. **Benchmarks:** `tools/compare.sh` times each layer against smoltcp, and `compare/stack` times smoltcp's whole
@@ -235,7 +240,9 @@ room, and nothing is allocated after that.
 
 **What is accepted.** A packet has to be whole, with a right IPv4 header checksum, a total length that fits (bytes after
 it are ignored, as Ethernet pads short frames), and our own address as its destination. The source
-of TCP and UDP has to be another host's: unicast, and neither ours nor a net's broadcast address. Fragments are dropped until M4b, and so are broadcast and multicast until M8. An IPv6 extension header is a
+of TCP and UDP has to be another host's: unicast, and neither ours nor a net's broadcast address.
+Fragments are dropped until M4b, and so is multicast until M8. Of what goes to an IPv4 broadcast
+address, only datagrams are taken. An IPv6 extension header is a
 protocol that nobody here speaks. `receive` says what came of it:
 
 | `Received` | Meaning | For whom it is there |
@@ -330,3 +337,130 @@ rounds, 22 December 2026, on a shared machine whose rounds differ by up to 2x:
 The medians of bulk TCP move most: in an earlier run the first row was 34.5 / 22.7 against 53.5 / 40.1, and MTU 65535
 was 24.8 / 21.0 against 23.5 / 20.0.
 At the two largest MTUs every byte comes from memory, as the packets on their way are more than the cache holds.
+
+## 9. Design: Ethernet, ICMP and routes (M2, M2b)
+
+**The parts.** `Interface` (section 8) holds the `Routes`. `link::host::Host` puts ICMP around it, and works alone with
+raw IP packets. `link::station::Station` puts Ethernet around a `Host`. Both have the interface's three calls:
+`receive`, `transmit` and `deadline`. `link::setup::station` makes one with all of its room, and nothing is allocated
+after that. An application calls `host.ip` for its sockets and `host.ping` for an echo request, whose answer is what
+`receive` gives (`Pong`).
+
+| Module | Does |
+|---|---|
+| `wire::{ethernet, arp, icmp, ndp}` | The formats: RFC 894 and 2464, 826, 792 and 4443, 4861 |
+| `net::routes` | Our addresses with their nets, the routes, whose turn it is as a next hop, and which address of ours a packet leaves from |
+| `link::control` | A queue of ICMP messages that wait to go out, and how many errors may go out in a second |
+| `link::host` | Which ICMP we answer, and turns between it and the sockets |
+| `link::neighbors` | Whose Ethernet address belongs to which IP address, for both versions in one table |
+| `link::waiting` | Packets whose next hop has no Ethernet address yet |
+| `link::station` | Which frames we take, what we answer and ask, and where each packet goes |
+
+**What is proved.** By the contracts of these functions, for every input and with no axioms:
+
+- Each `parse` gives what its spec decodes and refuses the rest, and each `emit` writes what its spec encodes.
+- The route that is taken has the longest prefix of those that match, where our own nets count too.
+- A packet goes out only to the Ethernet address that the table has, at that time, for its own next hop, or to all
+  stations if its destination is a broadcast address of ours. Else it isn't sent. A packet that waited goes out whole.
+- An address is used for a minute at most after we were told it, and the table never grows.
+- We ask for an address at most once a second for each slot of the table, and up to three times. A call that finds nobody
+  to ask leaves `deadline` in the future.
+- An answer to ARP or to a solicitation counts only within 3 seconds of our own question for that very address, and
+  one that does is never ignored. A question that somebody sends us never changes an address that is still right.
+- Somebody whom we want to reach always gets a slot, so nobody can fill the table for good.
+- ARP and neighbor discovery change nothing but this table and the queue of answers: not the sockets, nor the routes.
+- An echo reply has the bytes, the identifier and the number of its request. A right request from somebody whom we may
+  answer always gets one, but if the queue is full or the reply is too long for the link.
+- An error goes out only for a datagram to an address of ours, from a source that is one host and not ours. So there is
+  none about broadcasts, groups, fragments or ICMP messages. At most 100 go out, and then none until a second after the first.
+  One that is due and has room is always queued.
+- ICMP and the sockets take turns, and so do our answers to ARP and all the rest: after one of them the others are asked.
+- A frame changes nothing, and is called `Foreign`, only if it isn't Ethernet or is for none of the host, ARP and neighbor
+  discovery, each of which has one condition in `Station.antt`. One that is for the host always reaches it.
+- An answer to ARP or a solicitation is lost only if its queue has no room. An address that we are told in a question to us
+  is taken, unless it is no station's, we have a right one, or no slot is free.
+- Whom we want to reach is asked for at once if we don't know him, and in the last 15 seconds of his minute if we do.
+- A packet that waits takes an empty slot, or if there is none, that of the oldest for its own hop, or if there is none
+  either, that of the oldest of all (RFC 1122, 2.3.2.2).
+- `transmit` gives nothing only if there is nothing, or after 16 steps that sent no frame. `deadline` is 0 only if an
+  answer, an ICMP message or a released packet waits, or if `net`'s own is 0.
+- If packets wait whose next hops are known, `transmit` sends the oldest of these, and never one that waited for 4 seconds.
+- All that `net` proves about UDP and TCP holds, as its own calls and invariants are used and not changed.
+
+**What isn't proved.** These are tested, or only meant so:
+
+- That repeated calls of `transmit` at one time come to an end. It does at most 16 steps a call. Our tests ask until
+  nothing is left, and would fail if it went on.
+- Which of several slots is taken where more than one would be right: of the neighbors with the lowest rank, of the free
+  slots, of the empty ones, of those that are due to be asked, and of packets that are equally old. It is the first.
+- That `wake` isn't too early. Then `transmit` would look for somebody to ask, find nobody and set it right.
+- That `net`'s own deadline is 0 only for a reason. Its specification allows 0 always, and `Host` and `Station` pass it on.
+- That a peer finds us, or we him, over a network that loses frames: there is no theorem over two stations and
+  Ethernet, as `tcp` has over a lossy network.
+- What Linux does with the calls of `drivers/tap`: that `read` and `write` move whole frames, the clock, and `getrandom`.
+
+**Numbers.** The same as in section 8, with a `Station` on each side and `Medium::Ethernet` for smoltcp
+(`tools/compare.sh ethernet`), best / median of 11 rounds, 22 December 2026:
+
+| IPv4, Ethernet | smoltcp | ours |
+|---|---|---|
+| TCP, MTU 1500, 64 KiB buffers | 42.1 / 40.3 Gbit/s | 51.3 / 44.5 Gbit/s |
+| TCP, MTU 1500, 1 MiB | 32.0 / 30.8 | 40.9 / 39.5 |
+| TCP, MTU 9000, 1 MiB | 31.7 / 21.9 | 32.4 / 25.2 |
+| TCP, MTU 65535, 1 MiB | 25.0 / 23.1 | 27.5 / 22.4 |
+| TCP round trip, 64 bytes | 362 / 573 ns | 260 / 506 ns |
+| UDP round trip, 18 bytes | 259 / 261 ns | 157 / 163 ns |
+| UDP one way, 18 bytes | 8.2 / 8.1 M/s | 16.4 / 15.8 M/s |
+| UDP one way, 1024 bytes | 5.0 / 4.9 M/s | 7.5 / 7.1 M/s |
+| 256 connections: TCP, MTU 1500, 16 KiB | 13.2 / 8.5 Gbit/s | 28.8 / 15.3 Gbit/s |
+| 256 connections: TCP round trip, 64 bytes | 14.2 / 18.1 µs | 0.31 / 0.64 µs |
+
+IPv6 is alike. At MTU 9000 and 65535 both wait for memory, and which is ahead changes from run to run.
+
+With Linux over TAP (`tools/interop.sh bulk`), at MTU 1500, without offloads and in turns, the median of 5 rounds:
+
+| | smoltcp | ours |
+|---|---|---|
+| We send | 6.2 Gbit/s | 7.3 Gbit/s |
+| Linux sends | 7.2 | 7.9 |
+| TCP round trip, 64 bytes | 48 µs | 51 µs |
+
+There every frame costs a system call, and these take most of the time. The rounds differ by up to 1.5x, so of this
+table only the first row says something, and the round trips are mostly Linux waking up processes.
+
+**What we believe.** ARP and neighbor discovery have no protection, so the question is only when to listen.
+- We take the answer to our own question, with neighbor discovery only if it is marked as solicited. Without its
+  override flag it doesn't change an address that is still right.
+- Who asks for us is taken at his word if he is on a net of ours, we have no right address for him and a slot is
+  free. This saves a question before our answer. He can lie, and so can any station that sees our questions.
+- Nothing else counts: neither gratuitous ARP nor unsolicited advertisements. So we may use an old address for up to 45
+  seconds after a neighbor has got a new one, until we ask again in the last 15 seconds of the minute.
+- ARP is answered to a neighbor, and to who has no address yet and looks whether ours is free (RFC 5227). A solicitation
+  is answered to anybody on the link with a hop limit of 255, and to all nodes if he has no address.
+
+**Packets that wait.** There is a small table of them, of which each keeps its place for 4 seconds. Nobody else
+waits: `transmit` goes on with the next socket. TCP's segments wait like all others, and TCP repeats those that are dropped.
+
+**ICMP.** We answer echo requests that come to one of our addresses. "Port unreachable" quotes as much as 576 bytes allow
+over IPv4 and 1280 over IPv6. An error that we receive about a packet of ours goes to the application (`Report`) and changes
+nothing. RFC 5927 shows how forged ones can close or slow down connections. That includes "packet too big": a path with a smaller
+MTU than ours isn't found, so lower the MTU by hand there until M6 does it safely.
+
+**Where we had to choose.**
+- A frame to all stations with a packet to one address is dropped (RFC 1122, 3.3.6), and so is one to any group but the
+  solicited-node ones, which only neighbor discovery uses.
+- We don't look whether somebody else has our address already, and don't tell anybody that we came. Both are for M8.
+- A packet that no route leads to is dropped and counted (`lost`). So a datagram is lost and a connection times out,
+  and `send` and `connect` only refuse if we have no address of the version.
+- The source address is the one whose net has the next hop, by RFC 6724's rules for the scope and the longest prefix,
+  but whole prefixes only. Its other rules are about things that we don't have.
+- The old form of a broadcast address, with zeros for the host, is an address like others.
+- Short frames aren't padded to 60 bytes. Linux and network cards do that.
+- Packets to our own addresses go out to the network. There is no loopback.
+
+**Differences from smoltcp 0.14.0** that random frames show: smoltcp answers ARP and echo requests from or to a directed broadcast
+address, takes frames to any group, and says that it doesn't know a protocol or an option. It learns from any ARP packet
+that is sent to it, and has one second between any two questions, where we have it for each address.
+
+**The driver.** `drivers/tap` reads and writes one frame a call, and waits with `ppoll` until the station's `deadline`.
+Rattle's library can't attach to a TAP device, so `tools/tap.py` does and passes the descriptor.

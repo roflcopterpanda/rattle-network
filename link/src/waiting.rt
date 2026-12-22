@@ -32,7 +32,9 @@ pub struct Released {
 
 impl Slot {
     /// A free slot for packets of up to this many bytes.
-    pub fn new(mtu: usize) -> Slot {
+    pub fn new(mtu: usize) -> Slot
+        ensures { (result.len ≡ 0) × (length result.bytes ≡ mtu) }
+    {
         Slot { hop: NOBODY.hop, len: 0, until: 0, bytes: vec![0; mtu] }
     }
 }
@@ -47,8 +49,7 @@ impl Waiting {
     /// Where a new packet goes: a free slot, or else the oldest one of the same hop, or else the oldest of all. So the
     /// latest packet for a hop is kept (RFC 1122, 2.3.2.2), and one hop can't take the slots of others.
     fn place(&self, now: u64, hop: &Hop) -> Option<usize>
-        ensures some { (i : ℕ) → result ≡ Some i → i < length self.now.slots }
-        ensures none { result ≡ None → length self.now.slots ≡ 0 }
+        ensures { spec.IsPlace self.now now hop.now result }
     {
         let mut oldest: Option<usize> = None;
         let mut least = 18446744073709551615;
