@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT
+
+//! A station with groups, for the tests in `compare/stack/src/groups.rs`. It is 10.0.0.1 and fe80::1, and its link
+//! 10.0.0.1/24 and fd00::1/64.
+
+use crate::host::{address, config, seed};
+use ::link::setup::{Sizes as LinkSizes, station as link_station};
+use ::net::routes::Routes;
+use ::net::setup::{Sizes, interface};
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use multicast::group::JoinError;
+use multicast::look::source;
+use multicast::setup::{Sizes as GroupSizes, station};
+use multicast::station::Station;
+use wire::pseudo::{Address, Addresses};
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_open(groups: usize, members: usize, sockets: usize, random: u64) -> *mut Station {
+    let sizes = Sizes { sockets: 1, datagrams: 4, datagram_bytes: 4096, connections: 1, stream_bytes: 4096, listeners: 1 };
+    let mut routes = Routes::new(4, 4);
+    routes.add_own(&Address::V4(167772161), 24);
+    routes.add_own(&Address::V6([253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 64);
+    let ip = interface(1500, routes, config(1460), config(1440), [seed(5), seed(6), seed(7)], &sizes);
+    let sizes = LinkSizes {
+        neighbors: 4, waiting: 4, messages: 4, message_bytes: 65536, parts: 4, part_bytes: 65535, long: 16, long_bytes: 262144,
+    };
+    let link = link_station(ip, [2, 0, 0, 0, 0, 1], &sizes, [11, 12, 13, 14]);
+    let sizes = GroupSizes {
+        groups, members, sockets, datagrams: 64, bytes: 1 << 17, outgoing: 16, outgoing_bytes: 1 << 15, parts: 4, part_bytes: 65535,
+    };
+    let own6 = [254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    Box::leak(Box::new(station(link, 167772161, own6, seed(random), &sizes)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_close(it: *mut Station) {
+    drop(unsafe { Box::from_raw(it) });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_bind(it: *mut Station, socket: usize, port: u16) -> bool {
+    unsafe { (*it).groups.bind(socket, port) }
+}
+
+/// 0, or 1 and more for the errors in their order. Without a source `source_len` is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_join(
+    it: *mut Station, now: u64, socket: usize, group: *const u8, len: usize, source: *const u8, source_len: usize,
+) -> u32 {
+    let source = if source_len == 0 { None } else { Some(unsafe { address(source, source_len) }) };
+    match unsafe { (*it).groups.join(now, socket, &address(group, len), &source) } {
+        Ok(()) => 0,
+        Err(JoinError::NoGroup) => 1,
+        Err(JoinError::NeedsSource) => 2,
+        Err(JoinError::BadSource) => 3,
+        Err(JoinError::IsMember) => 4,
+        Err(JoinError::ManyMembers) => 5,
+        Err(JoinError::ManyGroups) => 6,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_leave(
+    it: *mut Station, now: u64, socket: usize, group: *const u8, len: usize, source: *const u8, source_len: usize,
+) -> bool {
+    let source = if source_len == 0 { None } else { Some(unsafe { address(source, source_len) }) };
+    unsafe { (*it).groups.leave(now, socket, &address(group, len), &source) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_drop(it: *mut Station, now: u64, socket: usize) {
+    unsafe { (*it).groups.close(now, socket) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_receive(it: *mut Station, now: u64, random: u64, start: *const u8, len: usize) {
+    unsafe { (*it).receive(now, now, random, from_raw_parts(start, len)) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_transmit(it: *mut Station, now: u64, random: u64, out: *mut u8, len: usize) -> usize {
+    match unsafe { (*it).transmit(now, random, from_raw_parts_mut(out, len)) } {
+        Some(len) => len,
+        None => usize::MAX,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_deadline(it: *const Station) -> u64 {
+    unsafe { (*it).deadline() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_send(
+    it: *mut Station, now: u64, socket: usize, from: *const u8, to: *const u8, len: usize, port: u16, text: *const u8, text_len: usize,
+) -> bool {
+    let addresses = match unsafe { (address(from, len), address(to, len)) } {
+        (Address::V4(from), Address::V4(to)) => Addresses::V4(from, to),
+        (Address::V6(from), Address::V6(to)) => Addresses::V6(from, to),
+        _ => return false,
+    };
+    unsafe { (*it).groups.send(now, socket, &addresses, port, from_raw_parts(text, text_len)).is_ok() }
+}
+
+/// Takes a datagram whole, and writes its source.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_groups_take(it: *mut Station, socket: usize, from: *mut [u8; 16], out: *mut u8, len: usize) -> usize {
+    match unsafe { (*it).groups.take(socket) } {
+        Some((path, _, text)) => {
+            let mut all = [0; 16];
+            match source(&path.addresses) {
+                Address::V4(it) => all[..4].copy_from_slice(&it.to_be_bytes()),
+                Address::V6(it) => all = it,
+            }
+            unsafe {
+                *from = all;
+                from_raw_parts_mut(out, len)[..text.len()].copy_from_slice(text);
+            }
+            text.len()
+        }
+        None => usize::MAX,
+    }
+}

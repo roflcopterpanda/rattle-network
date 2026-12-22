@@ -33,4 +33,5 @@ if [ "${1:-}" = test ]; then
   cargo run --release -- test
   cargo run --release --features frames -- frames
   cargo run --release --features frames -- fragments
+  cargo run --release --features groups --bin multicast -- test
 fi

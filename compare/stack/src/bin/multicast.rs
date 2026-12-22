@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 //! smoltcp's times for what `../../../multicast` does, and both side by side, each in a process of its own and in turns.
-//! `tools/compare.sh multicast` runs it. RATTLE_GROUPS names our program.
+//! `tools/compare.sh multicast` runs it. RATTLE_GROUPS names our program. With `test` it runs the tests in
+//! `../groups.rs` instead.
+
+#[path = "../groups.rs"]
+mod groups;
 
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -154,6 +158,7 @@ fn pass(from: &mut Host, to: &mut Host) {
 fn one(kind: &str, v6: bool, len: usize, count: usize) -> [u64; 2] {
     let (mut client, mut server) = (Host::new(v6, 1), Host::new(v6, 2));
     server.join(v6, count);
+    client.join(v6, 0); // It reports a group of its own over IPv6.
     let mut bytes = vec![7; len];
     if kind == "flow" {
         let mut all: Vec<u64> = (0..21)
@@ -229,6 +234,9 @@ fn main() {
         let n = |i: usize| args[i].parse::<usize>().unwrap();
         let [a, b] = one(&args[1], n(2) == 6, n(3), n(4));
         return println!("{a} {b}");
+    }
+    if args.first().is_some_and(|it| it == "test") {
+        return groups::run();
     }
     let part = args.first().map_or("", |it| it);
     let ours = std::env::var("RATTLE_GROUPS").expect("RATTLE_GROUPS names our program");
