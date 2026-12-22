@@ -424,18 +424,27 @@ fn test_opening() {
     p.put(syn());
     p.expect("A", L, R, b"");
     p.quiet();
-    // [connect_timeout, listen_timeout]
-    let mut p = Play::new([1000 * MS, 10 * MS, 10_000 * MS, 5_000 * MS, NEVER, 1460, 536, 0, 0, 1], 64, 64, true);
-    let mut sent = 0;
-    while p.end.state() != Closed {
-        while p.maybe().is_some() {
-            sent += 1;
-        }
-        if p.end.state() != Closed {
-            p.alarm();
+    // [connect_timeout, listen_timeout]: a handshake has 3 minutes, as RFC 9293, MUST-23, wants it, and more only if the
+    // user timeout is longer. In smoltcp it has the user timeout, or no end.
+    for connects in [true, false] {
+        for (user_timeout, sent, end) in [(5_000, 8, 180_000), (NEVER, 8, 180_000), (200_000, 9, 200_000)] {
+            let timeout = if user_timeout == NEVER { NEVER } else { user_timeout * MS };
+            let mut p = Play::new([1000 * MS, 10 * MS, 10_000 * MS, timeout, NEVER, 1460, 536, 0, 0, 1], 64, 64, connects);
+            if !connects {
+                p.put(syn());
+            }
+            let mut syns = 0;
+            while p.end.state() != Closed {
+                while let Some(s) = p.maybe() {
+                    syns += s.flags.contains('S') as usize;
+                }
+                if p.end.state() != Closed {
+                    p.alarm();
+                }
+            }
+            assert_eq!((syns, p.now), (sent, end * MS), "{connects} {user_timeout}");
         }
     }
-    assert_eq!((sent, p.now), (3, 5_000 * MS));
 }
 
 fn test_text() {
@@ -853,6 +862,31 @@ struct Plan {
     mtu: usize,
     rings: [usize; 4],
     settings: Settings,
+    /// Whether an application sometimes doesn't read for many seconds.
+    is_lazy: bool,
+    /// Whether someone who knows the addresses and ports sends segments of their own, and old ones again.
+    is_attacked: bool,
+}
+
+/// What an attacker who sees nothing can send: any numbers and flags, with addresses, ports and checksums that are right.
+fn forged(packet: &[u8], is_v6: bool, random: &mut Random) -> Vec<u8> {
+    let mut packet = packet.to_vec();
+    let (at, pair) = if is_v6 {
+        let ip = Ipv6Packet::new_unchecked(&packet[..]);
+        (40, (IpAddress::Ipv6(ip.src_addr()), IpAddress::Ipv6(ip.dst_addr())))
+    } else {
+        let ip = Ipv4Packet::new_unchecked(&packet[..]);
+        (20, (IpAddress::Ipv4(ip.src_addr()), IpAddress::Ipv4(ip.dst_addr())))
+    };
+    let segment = &mut packet[at..];
+    segment[4..8].copy_from_slice(&(random.next() as u32).to_be_bytes());
+    if random.below(2) == 0 {
+        segment[8..12].copy_from_slice(&(random.next() as u32).to_be_bytes());
+    }
+    segment[13] = random.next() as u8 & 0x3f;
+    segment[14..16].copy_from_slice(&(random.next() as u16).to_be_bytes());
+    TcpPacket::new_unchecked(segment).fill_checksum(&pair.0, &pair.1);
+    packet
 }
 
 impl Peer {
@@ -864,6 +898,8 @@ impl Peer {
         if is_ours {
             let mut settings = plan.settings;
             settings[5] = (plan.mtu - if plan.is_v6 { 60 } else { 40 }) as u64;
+            // RFC 9293, MUST-15 and MUST-16: what the peer takes if it says nothing.
+            settings[6] = if plan.is_v6 { 1220 } else { 536 };
             let calls = Calls::load();
             return Peer::Ours(Box::new(if is_client {
                 End::connect(calls, settings, incoming, outgoing, plan.is_v6, pair, iss, 0)
@@ -992,11 +1028,11 @@ impl Peer {
                 }
             }
     }
-    /// Whether this is ours, with a window for the peer and nothing in flight.
-    fn is_innocent(&self) -> bool {
+    /// Whether this is ours, with a window for the peer and nothing in flight, and thus no timer but for keep-alive.
+    fn is_innocent(&self, now: u64) -> bool {
         matches!(self, Peer::Ours(end) if {
             let [deadline, _, unacked, next, expected, _, waiting, .., edge, _] = end.look();
-            deadline == NEVER && unacked == next && waiting == 0 && edge != expected
+            deadline > now + 100 * MS && unacked == next && waiting == 0 && edge != expected
         })
     }
     fn describe(&mut self) -> String {
@@ -1025,6 +1061,9 @@ fn talk(ours: [bool; 2], plan: &Plan, weather: Weather, total: [usize; 2], rando
     // When it arrives, for the order the other way round, at which side, and the packet.
     let mut network: BinaryHeap<(std::cmp::Reverse<(u64, u64)>, usize, Vec<u8>)> = BinaryHeap::new();
     let (mut now, mut packets, mut steps) = (0u64, 0u64, 0);
+    let mut asleep = [0u64; 2];
+    let mut seen: Vec<(usize, Vec<u8>)> = vec![];
+    let pause = if plan.is_lazy { 5 * MS } else { 200 };
     loop {
         steps += 1;
         if steps > 3_000_000 || now > 20_000_000 * MS {
@@ -1054,9 +1093,16 @@ fn talk(ours: [bool; 2], plan: &Plan, weather: Weather, total: [usize; 2], rando
                     let arrival = now + 500 + random.below(weather.jitter + 1) as u64;
                     network.push((std::cmp::Reverse((arrival, packets)), 1 - side, packet));
                 }
+                if plan.is_attacked {
+                    seen.push((1 - side, packet));
+                }
             }
             // Sometimes the application is slow.
-            if random.below(4) != 0 {
+            // smoltcp loses what isn't read before TIME-WAIT ends.
+            if plan.is_lazy && ours[side] && asleep[side] <= now && random.below(100) == 0 {
+                asleep[side] = now + random.below(20_000) as u64 * MS;
+            }
+            if asleep[side] <= now && random.below(4) != 0 {
                 let bytes = peers[side].read(1 + random.below(20_000));
                 got[side].extend(bytes);
                 assert!(texts[1 - side].starts_with(&got[side]), "wrong bytes");
@@ -1068,18 +1114,23 @@ fn talk(ours: [bool; 2], plan: &Plan, weather: Weather, total: [usize; 2], rando
                 acted = true;
             }
         }
+        if !seen.is_empty() && peers.iter_mut().all(|p| p.is_connected()) && random.below(3) == 0 {
+            let (side, packet) = &seen[random.below(seen.len())];
+            let packet = if random.below(4) == 0 { packet.clone() } else { forged(packet, plan.is_v6, random) };
+            network.push((std::cmp::Reverse((now + 1, packets)), *side, packet));
+        }
         if closed == [true, true] && peers.iter_mut().all(|p| p.is_done()) && got[0].len() == total[1] && got[1].len() == total[0] {
             return Some(packets as usize);
         }
         for side in 0..2 {
-            if network.is_empty() && !acted && peers[side].is_stalled(now) && peers[1 - side].is_innocent() {
+            if network.is_empty() && !acted && peers[side].is_stalled(now) && peers[1 - side].is_innocent(now) {
                 return None;
             }
         }
         let reading = got[0].len() < total[1] || got[1].len() < total[0];
         let next = [
             peers[0].deadline(now), peers[1].deadline(now), network.peek().map_or(NEVER, |(at, ..)| at.0.0),
-            if acted || reading || closed != [true, true] { now + 200 } else { NEVER },
+            if acted || reading || closed != [true, true] { now + pause } else { NEVER },
         ];
         now = next.into_iter().min().unwrap().max(now + 1);
         assert!(now != NEVER, "nothing would ever happen: {} {}", peers[0].describe(), peers[1].describe());
@@ -1102,16 +1153,21 @@ fn test_network() {
         let (mut runs, mut packets, mut stalls) = (0, 0, 0);
         for weather in bad {
             for round in 0..24 {
-                let sizes = [64, 1000, 4096, 65535, 65536, 200_000];
+                let is_ours = ours == [true, true];
+                let sizes = if is_ours { [1, 64, 1000, 65536, 200_000, 1 << 24] } else { [64, 1000, 4096, 65535, 65536, 200_000] };
+                let is_attacked = is_ours && round % 3 == 0;
                 let plan = Plan {
                     is_v6: round % 2 == 1,
                     mtu: [1280, 1500, 9000, 65535][random.below(4)],
-                    rings: [0; 4].map(|_| sizes[random.below(6)]),
-                    settings: [200 * MS, 10 * MS, 1000 * MS, NEVER, NEVER, 0, 536, (round / 2 % 2) as u64, (round / 4 % 2) as u64,
-                        (round / 8 % 2) as u64],
+                    // A guess for a window of 16 MiB is too often right.
+                    rings: [0; 4].map(|_| sizes[random.below(if is_attacked { 5 } else { 6 })]),
+                    settings: [200 * MS, 10 * MS, 1000 * MS, [NEVER, 300_000 * MS][round / 3 % 2], [NEVER, 1000 * MS][round / 5 % 2], 0,
+                        0, (round / 2 % 2) as u64, (round / 4 % 2) as u64, (round / 8 % 2) as u64],
+                    is_lazy: round % 5 == 4,
+                    is_attacked,
                 };
                 let smallest = *plan.rings.iter().min().unwrap();
-                let most = if smallest < 1000 { 3_000 } else { 100_000 };
+                let most = if smallest == 1 { 100 } else if smallest < 1000 { 3_000 } else { 100_000 };
                 let total = [random.below(most), random.below(most)];
                 runs += 1;
                 match talk(ours, &plan, weather, total, &mut random) {
@@ -1121,6 +1177,7 @@ fn test_network() {
             }
         }
         println!("connections, {name}: {runs} runs, {packets} packets, {stalls} stalls of smoltcp");
+        assert!(stalls * 20 <= runs, "too many stalls to be smoltcp's bug alone");
     }
 }
 
@@ -1132,10 +1189,20 @@ pub fn test() {
     test_closing();
     test_timestamps();
     println!("connections: smoltcp's scenarios pass");
+    test_acks_of_a_small_ring();
+    test_acks_of_a_large_ring();
+    test_both_windows_shut();
+    test_reset_with_text_at_zero_window();
+    test_junk_is_not_heard();
+    test_old_timestamps();
+    test_time_wait_restarts();
+    test_close_before_established();
+    test_silly_window_of_the_peer();
+    test_timeout_closes();
     test_network();
 }
 
-// ---- Bugs that a review found. Each of these fails until its bug is fixed.
+// ---- What RFC 9293 and others ask for where smoltcp has no test
 
 /// How many segments there are to send at once, up to 1000.
 fn count_next(p: &mut Play) -> usize {
@@ -1143,7 +1210,7 @@ fn count_next(p: &mut Play) -> usize {
 }
 
 /// `next` has to come to an end, since the caller calls it until it gives `None`.
-fn finding_endless_ack_small_ring() {
+fn test_acks_of_a_small_ring() {
     let mut p = Play::open_with(PLAIN, 1, 64, syn());
     p.put(seg("PA", R, L, 256, b"x"));
     let sent = count_next(&mut p);
@@ -1151,7 +1218,7 @@ fn finding_endless_ack_small_ring() {
 }
 
 /// The unit of the window, 2^11, is more than the MSS here.
-fn finding_endless_ack_large_ring() {
+fn test_acks_of_a_large_ring() {
     let mut p = Play::new(PLAIN, 1 << 26, 64, false);
     p.put(Seg { scale: Some(0), ..syn() });
     p.get();
@@ -1171,7 +1238,7 @@ fn finding_endless_ack_large_ring() {
 
 /// RFC 9293, 3.10.7.4: "If the RCV.WND is zero, no segments will be acceptable, but special allowance should be made to
 /// accept valid ACKs". Our probe moves SND.NXT, so that all later ACKs of the prober are behind the window.
-fn finding_zero_windows_block_the_other_direction() {
+fn test_both_windows_shut() {
     let calls = Calls::load();
     let mut a = End::connect(calls, PLAIN, 64, 64, false, PAIR, LOCAL, 0);
     let mut b = End::listen(calls, PLAIN, 64, 256, false, [PAIR[1], PAIR[0]], REMOTE);
@@ -1212,7 +1279,7 @@ fn finding_zero_windows_block_the_other_direction() {
 
 /// RFC 9293, 3.4: "A TCP receiver MUST process the RST and URG fields of all incoming segments, even when the receive
 /// window is zero (MUST-66)", and a RST may have text (SHLD-2).
-fn finding_reset_with_text_at_zero_window() {
+fn test_reset_with_text_at_zero_window() {
     let mut p = Play::open_with(PLAIN, 6, 64, syn());
     p.put(seg("PA", R, L, 256, b"abcdef"));
     p.alarm();
@@ -1222,7 +1289,7 @@ fn finding_reset_with_text_at_zero_window() {
 }
 
 /// The timers say that they hear of acceptable segments. Anyone can send others.
-fn finding_junk_keeps_a_dead_connection() {
+fn test_junk_is_not_heard() {
     let mut settings = PLAIN;
     (settings[3], settings[4]) = (4000 * MS, 2000 * MS);
     let mut p = Play::open_with(settings, 64, 64, syn());
@@ -1235,7 +1302,7 @@ fn finding_junk_keeps_a_dead_connection() {
 }
 
 /// RFC 7323, 5.3: R2 rejects a segment outside of the window before R3 records its timestamp.
-fn finding_old_segment_poisons_timestamps() {
+fn test_old_timestamps() {
     let mut settings = PLAIN;
     settings[7] = 1;
     let timed = |s: Seg, value| Seg { times: Some((value, 0)), ..s };
@@ -1253,7 +1320,7 @@ fn finding_old_segment_poisons_timestamps() {
 }
 
 /// RFC 9293, 3.10.7.4 restarts the timeout for "a retransmission of the remote FIN", which has a certain number.
-fn finding_any_fin_prolongs_time_wait() {
+fn test_time_wait_restarts() {
     let mut p = Play::open();
     p.end.close();
     p.expect("FA", L, R, b"");
@@ -1269,7 +1336,7 @@ fn finding_any_fin_prolongs_time_wait() {
 
 /// RFC 9293, 3.10.7.4: in SYN-RECEIVED, an ACK that isn't SND.UNA < SEG.ACK =< SND.NXT gets a RST. A `close` before that
 /// must not make a guess of our initial number good enough.
-fn finding_close_lets_a_blind_peer_in() {
+fn test_close_before_established() {
     let mut p = Play::new(PLAIN, 64, 64, false);
     p.put(Seg { window: 65535, ..syn() });
     p.expect("SA", LOCAL, R, b"");
@@ -1280,7 +1347,7 @@ fn finding_close_lets_a_blind_peer_in() {
 
 /// RFC 9293, 3.8.6.2.1, MUST-38: with D > U and U less than half of the largest window, text waits for the override
 /// timeout.
-fn finding_silly_window_sender() {
+fn test_silly_window_of_the_peer() {
     let mut p = Play::open();
     p.end.write(&[7; 60]);
     p.expect("PA", L, R, &[7; 60]);
@@ -1290,36 +1357,20 @@ fn finding_silly_window_sender() {
     assert_eq!(tiny.map(|s| s.text.len()), None, "one byte of ten goes out at once, for a window of one of 256");
 }
 
-/// RFC 9293, MUST-12 and MUST-20: the application hears of the end of a connection.
-fn finding_silent_timeouts() {
+/// RFC 9293, MUST-20 and 3.8.3: the user timeout ends a connection within `next`, with a RST, and nothing comes after that.
+/// The caller sees the state, and `net` tells the application why it ended.
+fn test_timeout_closes() {
     let mut settings = PLAIN;
     settings[3] = 4000 * MS;
     let mut p = Play::open_with(settings, 64, 64, syn());
     p.end.write(b"abc");
+    let mut last = String::new();
     while p.end.state() != Closed {
-        count_next(&mut p);
-        if p.end.state() != Closed {
-            p.alarm();
+        match p.maybe() {
+            Some(s) => last = s.flags,
+            None => _ = p.alarm(),
         }
     }
-    p.put(seg("A", R, L, 256, b""));
-    assert_eq!(p.end.notices[3], 1, "no notice says that the connection is closed");
-}
-
-/// Runs all of them, and then fails if any did.
-pub fn findings() {
-    let all: [(&str, fn()); 10] = [
-        ("an endless ACK with a ring of one byte", finding_endless_ack_small_ring),
-        ("an endless ACK with a ring of 64 MiB", finding_endless_ack_large_ring),
-        ("a zero window stops the other direction", finding_zero_windows_block_the_other_direction),
-        ("a RST with text at a zero window", finding_reset_with_text_at_zero_window),
-        ("junk keeps a dead connection", finding_junk_keeps_a_dead_connection),
-        ("an old segment poisons TS.Recent", finding_old_segment_poisons_timestamps),
-        ("any FIN prolongs TIME-WAIT", finding_any_fin_prolongs_time_wait),
-        ("close in SYN-RECEIVED lets a blind peer in", finding_close_lets_a_blind_peer_in),
-        ("a sender's silly window", finding_silly_window_sender),
-        ("a timeout without a notice", finding_silent_timeouts),
-    ];
-    let failed: Vec<&str> = all.iter().filter(|(_, run)| std::panic::catch_unwind(run).is_err()).map(|(name, _)| *name).collect();
-    assert!(failed.is_empty(), "{} of {} findings: {failed:#?}", failed.len(), all.len());
+    assert_eq!((last.as_str(), p.now, p.end.deadline()), ("R", 4000 * MS, NEVER));
+    p.quiet();
 }

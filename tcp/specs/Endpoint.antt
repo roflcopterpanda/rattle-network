@@ -11,22 +11,23 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Seq use min
+from Rattle.tcp.specs.Congestion use is_loss, is_repeating, limit
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
 from Rattle.tcp.specs.Receive use Holds as HoldsReceived, Sound as IsSoundReceive, Within
 from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
-    Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
+    Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
-from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameWait, after, latest, never
+from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameWait, after, latest, max_timeout, never, opening, wait_of
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
-    Ack, Challenge, Idle, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, LastAck, Later, Linger, NoReply, Open, Recovery, Refusal, Reset,
-    ResetAck, SynAck, SynReceived, SynSent, TimeWait,
-    endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
-    endpoint-Stamps as Stamps, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State
+    Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, Idle, LastAck, Later, Linger, NoReply, Nothing,
+    Open, Recovery, Refusal, Reset, ResetAck, Shut, Small, SynAck, SynReceived, SynSent, TimeWait,
+    endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
+    endpoint-Stamps as Stamps, congestion-Congestion as Congestion, timer-Wait as Wait, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State
 use Rattle.tcp.types as types
 from Rattle.wire.types use tcp-Header as Header, tcp-Options as Options
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from native.List use get_or, length
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List
@@ -72,6 +73,10 @@ is_following Closed = false
 abbrev pub text_at : Tcb → ℕ
 text_at t = t.una + one (eqb t.una t.iss) - one (t.fin_sent && eqb t.una t.nxt)
 
+-- What may have been lost is in flight. Nothing new is sent before all of that was sent again.
+abbrev pub IsBehind : (g : Congestion) → (flight : ℕ) → Type 0
+IsBehind g flight = (g.phase ≢ Open → g.recover ≤ flight) × (is_repeating g ≡ true → g.recover ≡ flight)
+
 pub record Sound (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb) : Type 0 where
   pub is : Is e.connection t
   pub send : IsSoundSend outgoing e.send
@@ -87,8 +92,7 @@ pub record Sound (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb)
   pub waiting : Within t.rcv_wnd e.receive.runs
   pub congestion : IsSoundCongestion e.congestion
   pub mss : e.congestion.mss + 12 * one t.terms.timestamps ≤ c.mss
-  -- What may have been lost is in flight.
-  pub recover : e.congestion.phase ≢ Open → e.congestion.recover ≤ t.nxt - t.una
+  pub recover : IsBehind e.congestion (t.nxt - t.una)
   pub opening : t.una ≡ t.iss → e.congestion.phase ≡ Open
   pub timer : IsSoundTimer c.timers e.timer
   pub stamps : e.stamps.is_on ≡ true → t.terms.timestamps ≡ true
@@ -305,9 +309,11 @@ pub record Says (old new : Endpoint) (t : Tcb) (s : Segment) : Type 0 where
   pub fin : s.fin ≡ true → (t.fin_sent ≡ true) × (t.una < t.nxt) × (s.offset + s.count ≡ new.send.sent)
   -- All of it is in the peer's window, but for the one byte or the FIN of a zero-window probe.
   pub in_window : 0 < s.count + one s.fin → s.offset + s.count + one s.fin ≤ max t.wnd 1
-  -- Without text, the peer has nothing to take: it is SND.NXT, or just before SND.UNA for keep-alive.
+  -- Without text, the peer has nothing to take: it is SND.NXT, or just before SND.UNA for keep-alive. If the peer has
+  -- taken back a part of its window, or we have probed one of 0, SND.NXT is behind that. There a peer drops what isn't
+  -- acceptable (3.10.7.4), and with it our ACK, so the segment stays inside.
   pub empty : s.count + one s.fin ≡ 0
-    → (s.control.sequence ≡ t.nxt % 4294967296) ⊎ ((s.control.sequence + 1) % 4294967296 ≡ t.una % 4294967296)
+    → (s.control.sequence ≡ min t.nxt (t.una + t.wnd) % 4294967296) ⊎ ((s.control.sequence + 1) % 4294967296 ≡ t.una % 4294967296)
 
 -- The SYN or the SYN-ACK, at the first position of our stream.
 pub record Opens (t : Tcb) (s : Segment) : Type 0 where
@@ -389,7 +395,139 @@ GrowsWell c incoming edge d window =
     promised_of edge d + 2 ^ d.terms.receive_scale ≤ window * 2 ^ d.terms.receive_scale
     → min (incoming / 2) c.mss ≤ d.receive_window - promised_of edge d
 
--- What has to go out does.
+-- ---- What has to go out does
+
+-- SND.NXT - SND.UNA, and whether the FIN has yet to be sent.
+abbrev pub flight_of : Connection → ℕ
+flight_of d = (d.next + 4294967296 - d.unacked) % 4294967296
+
+abbrev pub has_fin : Connection → Bool
+has_fin d = may_send_fin d.state && cond d.fin_sent false true
+
+-- What an endpoint has to wait for, by `Needs`.
+abbrev pub waits_for : Endpoint → Wait
+waits_for e =
+    wait_of (is_time_wait e.connection.state) (cond (eqb e.connection.unacked e.connection.next) false true)
+      (cond (eqb e.send.len e.send.sent) (has_fin e.connection) true) (e.connection.syn_acked && eqb e.connection.send_window 0)
+
+abbrev pub is_closed_state : State → Bool
+is_closed_state SynSent = false
+is_closed_state SynReceived = false
+is_closed_state Established = false
+is_closed_state FinWait1 = false
+is_closed_state FinWait2 = false
+is_closed_state CloseWait = false
+is_closed_state Closing = false
+is_closed_state LastAck = false
+is_closed_state TimeWait = false
+is_closed_state Closed = true
+
+abbrev pub is_refusal : Answer → Bool
+is_refusal Nothing = false
+is_refusal types.endpoint-Answer.Syn = false
+is_refusal (Refusal reply) = true
+
+abbrev pub is_pending : Answer → Bool
+is_pending Nothing = false
+is_pending types.endpoint-Answer.Syn = true
+is_pending (Refusal reply) = true
+
+-- The endpoint waits for `w`, and for nothing else.
+pub record Awaits (e : Endpoint) (w : Wait) : Type 0 where
+  pub lives : (e.connection.state ≢ Closed) × (is_refusal e.answer ≡ false)
+  pub waits : (e.timer.wait ≡ w) × (waits_for e ≡ w)
+
+-- When a timer expires, that does what the timer is for.
+pub record Minds (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+  -- RFC 9293, 3.8.3, MUST-20 (c): "When the number of transmissions of the same segment reaches a threshold R2 greater
+  -- than R1, close the connection."
+  pub gives_up : (w : Wait) → Awaits e w → e.timer.give_up_at ≤ now → e'.connection.state ≡ Closed
+  -- 3.10.8: "If the time-wait timeout expires on a connection, delete the TCB, enter the CLOSED state".
+  pub over : Awaits e Linger → e.timer.at ≤ now → e'.connection.state ≡ Closed
+  -- 3.8.6.1, MUST-36: "the sending TCP peer must regularly transmit at least one octet of new data (if available), or
+  -- retransmit to the receiving TCP peer".
+  pub probes : Awaits e Shut → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (s : Segment) × (result ≡ some s) × (s.offset ≡ 0) × (0 < s.count + one s.fin)
+      × (e'.timer.at ≡ now + min (2 * e.timer.probe_delay) max_timeout)
+  -- 3.8.4: "a probe segment designed to elicit a response from the TCP peer. Such a segment generally contains
+  -- SEG.SEQ = SND.NXT-1".
+  pub asks : Awaits e Idle → e.connection.syn_acked ≡ true → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (s : Segment) × (result ≡ some s) × (s.count ≡ 0) × (s.fin ≡ false)
+      × ((s.control.sequence + 1) % 4294967296 ≡ e.connection.unacked % 4294967296)
+      × (e'.timer.at ≡ after now c.timers.keep_alive)
+  -- 3.8.6.2.1, rule (4): "or if the override timeout occurs".
+  pub overrides : Awaits e Small → e.connection.syn_acked ≡ true → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (s : Segment) × (result ≡ some s) × (s.offset ≡ 0) × (0 < s.count + one s.fin)
+  -- RFC 6298, 5.5 and 5.6, for what `Urges` sends again: "The host MUST set RTO <- RTO * 2", and restart the timer with that.
+  pub backs_off : Awaits e Flight → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (e'.timer.timeout ≡ min (2 * e.timer.timeout) max_timeout) × (e'.timer.at ≡ now + e'.timer.timeout)
+  -- What is sent again early gets a whole RTO from then on (RFC 6298, 5).
+  pub rearms : Awaits e Flight → e.resend ≡ true → e.connection.syn_acked ≡ true → now < e.timer.at → now < e.timer.give_up_at
+    → (e'.timer.timeout ≡ e.timer.timeout) × (e'.timer.at ≡ now + e'.timer.timeout)
+
+-- How far from SND.UNA on anything may be sent: the least of SND.WND and cwnd.
+abbrev pub reach : Endpoint → ℕ
+reach e = limit e.congestion e.connection.send_window
+
+-- `e` has nothing more to send now: what waits is not in the reach, or it would be a silly segment. RFC 9293, 3.8.6.2.1:
+-- "Send data: (1) if a maximum-sized segment can be sent, [..] (2) or if the data is pushed and all queued data can be
+-- sent now, [..] (3) or if at least a fraction Fs of the maximum window can be sent, i.e., if:
+-- [SND.NXT = SND.UNA and] min(D,U) >= Fs * Max(SND.WND)", with Fs = 1/2. The part in brackets is Nagle's algorithm.
+pub record HasSent (c : Config) (e : Endpoint) : Type 0 where
+  pub whole : e.send.sent + e.congestion.mss ≤ e.send.len → reach e < flight_of e.connection + e.congestion.mss
+  pub rest : (flight_of e.connection ≡ 0) ⊎ (c.nagle ≡ false) → e.send.sent < e.send.len
+    → e.send.len ≤ e.send.sent + e.congestion.mss → reach e < flight_of e.connection + (e.send.len - e.send.sent)
+  pub half : e.send.sent < e.send.len → e.connection.max_send_window / 2 ≤ min (e.send.len - e.send.sent) e.congestion.mss
+    → reach e < flight_of e.connection + max 1 (e.connection.max_send_window / 2)
+  -- "a FIN [..] is sent as soon as possible" (3.10.4), behind all text.
+  pub fin : has_fin e.connection ≡ true → e.send.len ≤ e.send.sent + e.congestion.mss
+    → reach e ≤ flight_of e.connection + (e.send.len - e.send.sent)
+
+-- The same for what was lost. It goes out in full segments, but for the last.
+abbrev pub HasRepeated : Endpoint → Type 0
+HasRepeated e = reach e < e.congestion.again + max 1 (min (e.send.sent - e.congestion.again) e.congestion.mss)
+
+-- What a header can say of `room` free bytes.
+abbrev pub sayable : (room scale : ℕ) → ℕ
+sayable room scale = min (room / 2 ^ scale) 65535 * 2 ^ scale
+
+-- Whether the peer has to hear of new room: it knows of little, and a header can say much more. RFC 9293, 3.8.6.2.2, has
+-- the window grow only by "the smaller of one half the receive buffer space" and "the maximum segment size".
+abbrev pub is_news : Config → (incoming edge : ℕ) → Connection → Bool
+is_news c incoming edge d =
+    is_receiving d.state && (leb (promised_of edge d) (incoming / 2)
+      && leb (promised_of edge d + max 1 (min (incoming / 2) c.mss)) (sayable d.receive_window d.terms.receive_scale))
+
+-- `next` has nothing for `now`, and `e` is what it leaves.
+pub record IsDone (c : Config) (now incoming : ℕ) (e : Endpoint) : Type 0 where
+  pub refusal : is_refusal e.answer ≡ false
+  -- Every deadline is still to come. So the caller can wait for the next one, and won't find it again.
+  pub waits : e.connection.state ≢ Closed → (now < e.timer.at) × (now < e.timer.give_up_at) × (now < e.timer.ack_at)
+  pub sent : e.connection.state ≢ Closed → e.connection.syn_acked ≡ true → is_repeating e.congestion ≡ false → HasSent c e
+  pub repeated : e.connection.state ≢ Closed → e.connection.syn_acked ≡ true → is_repeating e.congestion ≡ true → HasRepeated e
+  pub news : is_news c incoming e.edge e.connection ≡ false
+  -- What waits with nothing in flight has a timer that will send it.
+  pub awaits : e.connection.state ≢ Closed → e.timer.wait ≡ waits_for e
+
+-- A bound for how many segments `next` still has for `now`, however the timers are. Each makes it less.
+abbrev pub is_due : Timer → (now : ℕ) → Bool
+is_due m now = leb m.at now || leb m.give_up_at now
+
+abbrev pub unsent : Endpoint → ℕ
+unsent e = e.send.len - e.send.sent + one (has_fin e.connection)
+
+abbrev pub unrepeated : Congestion → ℕ
+unrepeated g = cond (is_loss g.phase) (g.recover - g.again) 0
+
+abbrev pub spend : Endpoint → ℕ
+spend e = one e.resend + unrepeated e.congestion + unsent e
+
+abbrev pub work : Config → (now incoming : ℕ) → Endpoint → ℕ
+work c now incoming e =
+    cond (is_closed_state e.connection.state) (one (is_refusal e.answer))
+      (1 + one (is_pending e.answer) + spend e + cond (is_due e.timer now) (flight_of e.connection + 2) 0
+        + one (leb e.timer.ack_at now) + one (is_news c incoming e.edge e.connection))
+
 -- RFC 7323, 3.2 and 4.3: a segment without a SYN echoes TS.Recent, and its ACK is the new Last.ACK.sent.
 pub record HasStamps (now : ℕ) (old new : Stamps) (s : Segment) : Type 0 where
   pub on : is_some s.timestamps ≡ old.is_on
@@ -416,11 +554,13 @@ pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : O
     → now < e.timer.at → now < e.timer.give_up_at
     → (s : Segment) × (result ≡ some s) × (s.offset ≡ 0) × (0 < s.count + one s.fin)
   pub options : (s : Segment) → result ≡ some s → s.control.syn ≡ true → HasOptions c e.connection s
-  -- RFC 9293, 3.7.4 and 3.8.6.2.1: new text waits while some is in flight, unless it fills a segment or half of the
-  -- largest window so far, or the FIN is behind it. A probe of a window of 0 is another matter.
-  pub small : c.nagle ≡ true → 0 < e.connection.send_window → (s : Segment) → result ≡ some s
+  -- RFC 9293, 3.7.4 and 3.8.6.2.1: new text waits, unless it fills a segment or half of the largest window so far, or it
+  -- is all that there is, with nothing in flight or without Nagle's algorithm, or the FIN is behind it, or it has waited
+  -- for the override timeout. A probe of a window of 0 is another matter.
+  pub small : 0 < e.connection.send_window → (s : Segment) → result ≡ some s
     → e.send.sent < e'.send.sent → s.fin ≡ false
-    → (s.count ≡ e.congestion.mss) ⊎ (s.offset ≡ 0) ⊎ (e.connection.max_send_window / 2 ≤ s.count)
+    → (s.count ≡ e.congestion.mss) ⊎ (e.connection.max_send_window / 2 ≤ s.count)
+      ⊎ (((s.offset ≡ 0) ⊎ (c.nagle ≡ false)) × (e'.send.sent ≡ e'.send.len)) ⊎ ((e.timer.wait ≡ Small) × (e.timer.at ≤ now))
   pub idle : result ≡ none → (e'.send ≡ e.send) × (e'.stamps ≡ e.stamps) × (e'.edge ≡ e.edge)
   pub stamps : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasStamps now e.stamps e'.stamps s
   pub grows : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → GrowsWell c incoming e.edge e'.connection s.window
@@ -480,6 +620,13 @@ pub record Begins (c : Config) (incoming : ℕ) (e : Endpoint) (t : Tcb) : Type 
   -- Our stream starts behind the SYN, and the peer's behind its own.
   pub ours : (stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (ring : List ℕ) → Follows stream t.rcv e ring t
+
+-- A handshake has 3 minutes (MUST-23) or the user timeout, if that is longer, and then the endpoint gives up. So no peer
+-- can leave us with a half-open connection for ever.
+abbrev pub HasPatience : Config → (now : ℕ) → Endpoint → Type 0
+HasPatience c now e =
+    (now + opening ≤ e.timer.give_up_at)
+      × (e.timer.give_up_at ≤ now + max opening (elim c.timers.user_timeout [ none ↦ 0 | some delay ↦ delay ]))
 
 -- OPEN.
 abbrev pub Connects : Config → (incoming iss : ℕ) → Endpoint → Type 0

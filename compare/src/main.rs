@@ -280,7 +280,6 @@ fn main() {
         endpoint::test();
         state::test();
         timer::test();
-        endpoint::findings();
     }
     if what.as_deref() != Some("test") {
         bench();

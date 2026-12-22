@@ -689,6 +689,8 @@ trait End {
     fn is_over(&mut self, i: usize) -> bool;
     /// Closing before this drops what was written (RFC 9293, 3.10.4).
     fn is_open(&mut self, i: usize) -> bool;
+    /// How many bytes a smoltcp has that the peer has not acknowledged.
+    fn holds(&mut self, i: usize) -> usize;
     fn describe(&mut self, i: usize) -> String;
 }
 
@@ -753,6 +755,9 @@ impl End for Ours {
     fn is_open(&mut self, i: usize) -> bool {
         self.host.state(i) >= 2
     }
+    fn holds(&mut self, _: usize) -> usize {
+        0
+    }
     fn describe(&mut self, i: usize) -> String {
         format!("our state {}", self.host.state(i))
     }
@@ -816,6 +821,9 @@ impl End for Other {
     fn is_open(&mut self, i: usize) -> bool {
         self.tcp(i).may_send()
     }
+    fn holds(&mut self, i: usize) -> usize {
+        self.tcp(i).send_queue()
+    }
     fn describe(&mut self, i: usize) -> String {
         format!("smoltcp's state {}", self.tcp(i).state())
     }
@@ -826,7 +834,9 @@ const SOCKETS: usize = 5;
 const SIZES: [usize; 6] = [SOCKETS, 16, 9000, STREAMS, 7000, 1];
 
 /// Streams both ways and datagrams at once. `kinds` says which side is ours.
-fn network(calls: Calls, v6: bool, kinds: [bool; 2], seed: u64) -> [usize; 4] {
+///
+/// It gives `None` if a smoltcp keeps text and never sends it again: its timer for retransmission is lost (see below).
+fn network(calls: Calls, v6: bool, kinds: [bool; 2], seed: u64) -> Option<[usize; 4]> {
     let mut random = Random(seed);
     let mtu = [1280, 1500, 4000][random.below(3)];
     let own = [address(v6, 1), address(v6, 2)];
@@ -882,6 +892,15 @@ fn network(calls: Calls, v6: bool, kinds: [bool; 2], seed: u64) -> [usize; 4] {
     loop {
         steps += 1;
         if steps > 200_000 {
+            // Our side has nothing left to send, and has said again and again what it waits for.
+            let is_theirs = kinds != [true, true] && (0..STREAMS).all(|n| {
+                let (us, them) = if kinds[0] { (0, 1) } else { (1, 0) };
+                let left = [us, them].map(|side| texts[1 - side][n].len() - got[side][n].len());
+                has_ended[us][n] || left[1] == 0 && ends[them].stream(n).is_some_and(|i| ends[them].holds(i) >= left[0].max(1))
+            });
+            if is_theirs {
+                return None;
+            }
             let states: Vec<_> = (0..2 * STREAMS)
                 .map(|k| ends[k % 2].stream(k / 2).map(|i| ends[k % 2].describe(i)))
                 .collect();
@@ -979,7 +998,7 @@ fn network(calls: Calls, v6: bool, kinds: [bool; 2], seed: u64) -> [usize; 4] {
         }
     }
     let bytes = got.iter().flatten().map(Vec::len).sum();
-    [packets, bytes, datagrams, arrived]
+    Some([packets, bytes, datagrams, arrived])
 }
 
 pub fn run() {
@@ -992,12 +1011,19 @@ pub fn run() {
     random_packets(calls);
     for (kinds, name) in [([true, true], "ours with ours"), ([true, false], "our client with smoltcp"), ([false, true], "smoltcp's client with ours")] {
         let mut totals = [0; 4];
+        let mut stalls = 0;
         for seed in 0..60 {
-            let counts = network(calls, seed % 2 == 1, kinds, seed);
-            (0..4).for_each(|k| totals[k] += counts[k]);
+            match network(calls, seed % 2 == 1, kinds, seed) {
+                Some(counts) => (0..4).for_each(|k| totals[k] += counts[k]),
+                None => stalls += 1,
+            }
         }
+        assert!(stalls <= 3, "{stalls} stalls are too many to be smoltcp's bug alone");
         let [packets, bytes, datagrams, arrived] = totals;
-        println!("bad network, {name}: 60 runs, {packets} packets, {bytes} bytes in streams, {arrived} arrivals of {datagrams} datagrams");
+        println!(
+            "bad network, {name}: 60 runs, {stalls} stalls of smoltcp, {packets} packets, {bytes} bytes in streams, {arrived} \
+             arrivals of {datagrams} datagrams"
+        );
     }
     findings(calls);
 }

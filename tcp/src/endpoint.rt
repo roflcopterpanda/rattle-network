@@ -227,9 +227,10 @@ impl Endpoint {
         requires soon { now < timer_spec.latest }
         requires tcb { parts.HasTcb connection }
         ensures { parts.StartsWith config.now connection iss result }
+        ensures ends { spec.HasPatience config.now now result }
     {
         let mut timer = Timer::new(&config.timers);
-        timer.start(now, &config.timers, Wait::Flight);
+        timer.open(now, &config.timers);
         Endpoint {
             connection,
             send: Send::new(iss.wrapping_add(1)),
@@ -250,6 +251,7 @@ impl Endpoint {
         requires soon { now < timer_spec.latest }
         requires size { spec.IsSize incoming }
         ensures { spec.Connects config.now incoming iss result }
+        ensures ends { spec.HasPatience config.now now result }
     {
         let size = incoming as u32;
         Endpoint::start(config, now, Connection::open(iss, size, offer(config, size)), iss, base)
@@ -263,6 +265,7 @@ impl Endpoint {
         requires soon { now < timer_spec.latest }
         requires size { spec.IsSize incoming }
         ensures { spec.Accepts config.now incoming iss header.now result }
+        ensures ends { (e : types.endpoint-Endpoint) → result ≡ Ok e → spec.HasPatience config.now now e }
     {
         let size = incoming as u32;
         match state::listen(size, offer(config, size), iss, header, len) {
@@ -279,6 +282,7 @@ impl Endpoint {
     #[inline(always)]
     fn flight(&self) -> u32
         ensures { (t : state_spec.Tcb) → state_spec.Is self.now.connection t → result ≡ t.nxt - t.una }
+        ensures numbers { result ≡ spec.flight_of self.now.connection }
     {
         self.connection.next.wrapping_sub(self.connection.unacked)
     }
@@ -635,13 +639,12 @@ impl Endpoint {
         }
         ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
-        ensures acks {
-            result ≡ None → self.new.connection.state ≢ types.state-State.Closed → self.new.connection.state ≢ types.state-State.SynSent
-            → now < self.new.timer.ack_at
-        }
+        ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures done { result ≡ None → spec.IsDone config.now now incoming self.new }
+        ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.work config.now now incoming self.new < spec.work config.now now incoming self.old }
     {
         if self.is_usual(now) {
-            if let Some((offset, count, fin)) = self.fresh(config, now) {
+            if let Some((offset, count, fin)) = self.fresh(config, now, false) {
                 let sequence = self.connection.unacked.wrapping_add(offset);
                 return Some(self.segment(config, now, incoming, sequence, offset, count, fin));
             }
@@ -653,19 +656,37 @@ impl Endpoint {
         }
         self.settle(config, now);
         if matches!(self.connection.state, State::SynSent) {
+            // There is nothing to acknowledge yet.
+            self.timer.ack_sent();
             return None;
         }
         if self.timer.ack_at <= now || self.has_news(config, incoming) {
-            return Some(self.segment(config, now, incoming, self.connection.next, 0, 0, false));
+            let sequence = self.inside();
+            return Some(self.segment(config, now, incoming, sequence, 0, 0, false));
         }
         None
+    }
+
+    /// SND.NXT, or the end of the peer's window if that is before it.
+    #[inline(always)]
+    fn inside(&self) -> u32
+        ensures {
+            (t : state_spec.Tcb) → state_spec.Is self.now.connection t
+            → result ≡ congestion_spec.min t.nxt (t.una + t.wnd) % 4294967296
+        }
+    {
+        let window = self.connection.send_window;
+        if self.flight() <= window { self.connection.next } else { self.connection.unacked.wrapping_add(window) }
     }
 
     /// Whether there can only be new text, a FIN or an ACK to send.
     #[inline(always)]
     fn is_usual(&self, now: u64) -> bool
         ensures usual { result ≡ true → parts.IsUsual self.now }
-        ensures calm { result ≡ true → (self.now.answer ≡ types.endpoint-Answer.Nothing) × (self.now.resend ≡ false) × (now < self.now.timer.at) }
+        ensures calm {
+            result ≡ true → (self.now.answer ≡ types.endpoint-Answer.Nothing) × (self.now.resend ≡ false) × (now < self.now.timer.at)
+              × (now < self.now.timer.give_up_at)
+        }
     {
         matches!(self.answer, Answer::Nothing)
             && self.connection.syn_acked
@@ -687,17 +708,28 @@ impl Endpoint {
         }
         ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
+        ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures rests { result ≡ None → parts.HasRested config.now now self.old self.new }
+        ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.work config.now now incoming self.new < spec.work config.now now incoming self.old }
     {
         if let Answer::Refusal(reply) = self.answer {
             self.answer = Answer::Nothing;
-            return refusal(reply);
+            let refusal = refusal(reply);
+            if refusal.is_some() {
+                return refusal;
+            }
         }
         if self.is_closed() {
             return None;
         }
         self.settle(config, now);
+        let mut is_forced = false;
         match self.timer.due(now) {
             Due::NotYet | Due::SendAck => {}
+            Due::Override => {
+                self.timer.start(now, &config.timers, Wait::Small);
+                is_forced = true;
+            }
             Due::GiveUp => return refusal(self.connection.abort()),
             Due::Close => {
                 self.connection.time_wait_over();
@@ -719,7 +751,7 @@ impl Endpoint {
             return self.syn(config, now);
         }
         self.answer = Answer::Nothing;
-        let (offset, count, fin) = self.lost(config, now)?;
+        let (offset, count, fin) = self.lost(config, now, is_forced)?;
         let sequence = self.connection.unacked.wrapping_add(offset);
         Some(self.segment(config, now, incoming, sequence, offset, count, fin))
     }
@@ -734,14 +766,21 @@ impl Endpoint {
         ensures syn { self.old.connection.syn_acked ≡ false → self.new.answer ≡ types.endpoint-Answer.Syn }
         ensures sides { (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
         ensures lost { self.old.connection.syn_acked ≡ true → parts.IsLost self.new }
+        ensures backs_off {
+            (self.new.timer.timeout ≡ timer_spec.min (2 * self.old.timer.timeout) timer_spec.max_timeout)
+              × (self.new.timer.at ≡ now + self.new.timer.timeout) × (self.new.timer.give_up_at ≡ self.old.timer.give_up_at)
+              × (self.new.timer.ack_at ≡ self.old.timer.ack_at) × (now < self.new.timer.at)
+        }
+        ensures costs { self.old.connection.syn_acked ≡ true → spec.spend self.new ≤ spec.flight_of self.old.connection + spec.unsent self.old }
+        ensures costs_syn { self.old.connection.syn_acked ≡ false → spec.spend self.new ≤ spec.spend self.old }
     {
         let is_syn = !self.connection.syn_acked;
+        self.resend = false;
         if is_syn {
             self.congestion.syn_resent();
             self.answer = Answer::Syn;
         } else {
             self.congestion.timed_out(self.flight());
-            self.resend = false;
         }
         self.timer.resent(now, &config.timers, is_syn);
     }
@@ -753,6 +792,7 @@ impl Endpoint {
         ensures syn { self.old.answer ≡ types.endpoint-Answer.Syn → (s : types.endpoint-Segment) × (result ≡ Some s) × (s.control.syn ≡ true) }
         ensures options { (s : types.endpoint-Segment) → result ≡ Some s → (s.control.syn ≡ true) × spec.HasOptions config.now self.old.connection s }
         ensures same { (self.new.send ≡ self.old.send) × (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
+        ensures asks { parts.Asks self.old self.new result }
     {
         if !matches!(self.answer, Answer::Syn) {
             return None;
@@ -795,7 +835,12 @@ impl Endpoint {
         requires busy { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.IsBusy self.old t }
         ensures picks { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some (0, result.0, result.1)) }
         ensures len { self.new.send.len ≡ self.old.send.len }
+        ensures some { 0 < result.0 + state_spec.one result.1 }
         ensures sides { (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
+        ensures spends {
+            (spec.spend self.new ≤ spec.spend self.old) × (self.new.timer ≡ self.old.timer) × (self.new.answer ≡ self.old.answer)
+              × (self.new.connection.state ≡ self.old.connection.state)
+        }
     {
         if self.send.sent != 0 {
             return (1, false);
@@ -816,14 +861,24 @@ impl Endpoint {
     }
 
     /// What to send again now, or new text once that is done.
-    fn lost(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)>
+    fn lost(&mut self, config: &Config, now: u64, is_forced: bool) -> Option<(u32, u32, bool)>
+        requires config { spec.IsConfig config.now }
         requires soon { now < timer_spec.latest }
         requires sound { (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
         requires open { (self.old.connection.syn_acked ≡ true) × (self.old.connection.state ≢ types.state-State.Closed) }
         ensures picks { parts.Pick config.now self.old self.new result }
-        ensures careful { parts.IsCareful config.now.nagle self.old self.new result }
+        ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
+        ensures spends { parts.Spends now self.old self.new result }
+        ensures sent { result ≡ None → congestion_spec.is_repeating self.new.congestion ≡ false → spec.HasSent config.now self.new }
+        ensures repeated { result ≡ None → congestion_spec.is_repeating self.new.congestion ≡ true → spec.HasRepeated self.new }
         ensures early {
             self.old.resend ≡ true → self.old.connection.unacked ≢ self.old.connection.next → 0 < self.old.connection.send_window
+            → (count : ℕ) × (fin : Bool) × (result ≡ Some (0, count, fin)) × (0 < count + state_spec.one fin)
+              × (self.old.timer.wait ≡ types.timer-Wait.Flight → self.new.timer.at ≡ now + self.old.timer.timeout)
+        }
+        ensures forced {
+            is_forced ≡ true → self.old.connection.unacked ≡ self.old.connection.next → 0 < self.old.connection.send_window
+            → 0 < spec.unsent self.old
             → (count : ℕ) × (fin : Bool) × (result ≡ Some (0, count, fin)) × (0 < count + state_spec.one fin)
         }
         ensures again {
@@ -845,7 +900,7 @@ impl Endpoint {
         }
         let place = self.congestion.place(flight);
         if place == flight {
-            return self.fresh(config, now);
+            return self.fresh(config, now, is_forced);
         }
         let room = self.congestion.room(flight, window);
         let left = self.send.sent - place;
@@ -860,13 +915,25 @@ impl Endpoint {
     }
 
     /// New text or the FIN, if it is time for either: where it starts, how many bytes, and whether the FIN is behind it.
+    /// It is time for any text if `is_forced`.
     #[inline(always)]
-    fn fresh(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)>
+    fn fresh(&mut self, config: &Config, now: u64, is_forced: bool) -> Option<(u32, u32, bool)>
         requires sound { (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
         requires open { (self.old.connection.syn_acked ≡ true) × (self.old.connection.state ≢ types.state-State.Closed) }
         requires new { parts.IsNew self.old.congestion }
         ensures picks { parts.Pick config.now self.old self.new result }
-        ensures careful { parts.IsCareful config.now.nagle self.old self.new result }
+        ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
+        ensures spends { parts.Spends now self.old self.new result }
+        ensures sent { result ≡ None → spec.HasSent config.now self.new }
+        ensures still {
+            (self.new.congestion.phase ≡ self.old.congestion.phase) × (self.new.congestion.recover ≡ self.old.congestion.recover)
+              × (self.new.congestion.again ≡ self.old.congestion.again)
+        }
+        ensures forced {
+            is_forced ≡ true → self.old.connection.unacked ≡ self.old.connection.next → 0 < self.old.connection.send_window
+            → 0 < spec.unsent self.old
+            → (count : ℕ) × (fin : Bool) × (result ≡ Some (0, count, fin)) × (0 < count + state_spec.one fin)
+        }
     {
         let available = self.send.len - self.send.sent;
         let fin_waits = self.has_closed() && !self.connection.fin_sent;
@@ -885,7 +952,9 @@ impl Endpoint {
         let is_worth_it = fin
             || count == mss
             || count != 0
-                && (flight == 0 || !config.nagle && count == available || count >= self.connection.max_send_window / 2);
+                && ((flight == 0 || !config.nagle) && count == available
+                    || count >= self.connection.max_send_window / 2
+                    || is_forced);
         if !is_worth_it {
             return None;
         }
@@ -905,6 +974,8 @@ impl Endpoint {
         ensures cuts { parts.Cuts self.old self.new sequence offset count fin result }
         ensures stamps { spec.HasStamps now self.old.stamps self.new.stamps result }
         ensures grows { spec.GrowsWell config.now incoming self.old.edge self.new.connection result.window }
+        ensures news { spec.is_news config.now incoming self.new.edge self.new.connection ≡ false }
+        ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) }
         requires config { spec.IsConfig config.now }
     {
         let expected = self.connection.expected;
@@ -941,6 +1012,8 @@ impl Endpoint {
         requires size { incoming ≤ 1073741824 }
         ensures same { parts.KeepsAll self.old self.new }
         ensures offers { parts.OffersWindow self.old self.new result }
+        ensures news { spec.is_news config.now incoming self.new.edge self.new.connection ≡ false }
+        ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) }
         ensures grows { spec.GrowsWell config.now incoming self.old.edge self.old.connection result }
     {
         let promised = self.promised();
@@ -954,17 +1027,25 @@ impl Endpoint {
         window
     }
 
-    /// Whether to tell the peer of new room: it has little left, and much more is free.
+    /// Whether to tell the peer of new room: it has little left, and much more is free. What counts is what the header can
+    /// say of it. Otherwise the same window would be sent again and again.
     #[inline(always)]
     fn has_news(&self, config: &Config, incoming: usize) -> bool
         requires tcb { parts.HasTcb self.now.connection }
         requires size { incoming ≤ 1073741824 }
+        ensures { result ≡ spec.is_news config.now incoming self.now.edge self.now.connection }
     {
         let promised = self.promised();
         let half = (incoming / 2) as u32;
+        let step = min(half, config.mss as u32);
+        let step = if step == 0 { 1 } else { step };
         promised <= half
-            && self.connection.receive_window - promised >= min(half, config.mss as u32)
+            && self.connection.receive_window - promised >= step
             && matches!(self.connection.state, State::Established | State::FinWait1 | State::FinWait2)
+            && {
+                let scale = self.connection.terms.receive_scale as u32 % 16;
+                min(self.connection.receive_window >> scale, 65535) << scale >= promised + step
+            }
     }
 
     /// Sets the timers for what is in flight or waits now.
@@ -977,6 +1058,8 @@ impl Endpoint {
         ensures timer { timer_spec.Sound config.now.timers self.new.timer }
         ensures rests { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.Waits self.new t }
         ensures waits { timer_spec.WaitsFor config.now.timers self.old.timer now self.new.timer.wait self.new.timer }
+        ensures wait { self.new.timer.wait ≡ spec.waits_for self.old }
+        ensures due { spec.is_due self.old.timer now ≡ false → spec.is_due self.new.timer now ≡ false }
         ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) × (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
     {
         let is_waiting = self.send.len != self.send.sent || self.has_closed() && !self.connection.fin_sent;

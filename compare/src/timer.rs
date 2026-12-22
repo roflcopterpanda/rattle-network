@@ -40,11 +40,13 @@ const PROBE: u64 = 3;
 const KEEP_ALIVE: u64 = 4;
 const CLOSE: u64 = 5;
 const SEND_ACK: u64 = 6;
+const OVERRIDE: u64 = 7;
 
 const IDLE: u64 = 0;
 const FLIGHT: u64 = 1;
 const SHUT: u64 = 2;
 const LINGER: u64 = 3;
+const SMALL: u64 = 4;
 
 const OPEN: u64 = 0;
 const GUARDED: u64 = 1;
@@ -257,12 +259,19 @@ fn probes() {
     // is waited for in general.
     let mut t = Both::new(USUAL, false, 1024);
     for (facts, wait) in [
-        ([false, false, false, false], IDLE), ([false, false, true, false], IDLE), ([false, false, true, true], SHUT),
+        ([false, false, false, false], IDLE), ([false, false, true, false], SMALL), ([false, false, true, true], SHUT),
         ([false, false, false, true], IDLE), ([false, true, false, false], FLIGHT), ([false, true, true, false], FLIGHT),
         ([false, true, false, true], SHUT), ([true, false, false, true], LINGER), ([true, true, true, true], LINGER),
     ] {
         assert_eq!(t.needed(facts[0], facts[1], facts[2], facts[3]), wait);
     }
+    // Text that waits for a better segment waits for 200 ms, and that starts over only with another cause to wait.
+    let mut t = Both::new(USUAL, false, 1024);
+    t.wait_for(0, SMALL);
+    t.wait_for(150 * MS, SMALL);
+    assert_eq!((t.due(200 * MS - 1), t.due(200 * MS)), (NOT_YET, OVERRIDE));
+    t.wait_for(200 * MS, FLIGHT);
+    assert_eq!(t.deadline(), 1200 * MS);
     // [zero_window_probe_backoff_nack_reply] and [zero_window_probe_backoff_no_reply]
     for replies in [true, false] {
         let mut t = Both::new(USUAL, false, 1024);

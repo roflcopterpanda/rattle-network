@@ -6,10 +6,10 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use ◌≢◌, ⊤, ◌⊎◌
 from Rattle.tcp.types use
-    Close, Flight, GiveUp, Idle, KeepAlive, Linger, NotYet, Probe, Resend, SendAck, Shut,
+    Close, Flight, GiveUp, Idle, KeepAlive, Linger, NotYet, Override, Probe, Resend, SendAck, Shut, Small,
     timer-Due as Due, timer-Estimate as Estimate, timer-Settings as Settings, timer-Timer as Timer, timer-Wait as Wait
 from native.Bool use ltb
-from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -42,6 +42,7 @@ pub record IsAllowed (s : Settings) : Type 0 where
   pub min_timeout : (0 < s.min_timeout) × (s.min_timeout ≤ max_timeout)
   -- RFC 9293, 3.8.6.3: "an ACK should not be excessively delayed; in particular, the delay MUST be less than 0.5 seconds".
   pub ack_delay : s.ack_delay < 500000
+  pub time_wait : 0 < s.time_wait
   pub user_timeout : IsShort s.user_timeout
   pub keep_alive : IsShort s.keep_alive
 
@@ -83,6 +84,7 @@ abbrev pub Runs : Settings → Wait → (at : ℕ) → Type 0
 Runs s Idle at = (at ≡ never) ⊎ IsRunning at
 Runs s Flight at = IsRunning at
 Runs s Shut at = IsRunning at
+Runs s Small at = IsRunning at
 Runs s Linger at = IsRunning at
 
 pub record Sound (s : Settings) (t : Timer) : Type 0 where
@@ -114,12 +116,19 @@ SameRest old new = (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old
 -- ---- The events
 
 -- P9: something has to be waited for while anything is in flight, or while something waits for a window. RFC 9293, 3.8.6.1,
--- has a sender probe a window of 0. The rest is for the retransmission timer.
+-- has a sender probe a window of 0. The rest is for the retransmission timer. Text that waits with nothing in flight has
+-- no other event that would send it, so 3.8.6.2.1 has the override timeout for it: "avoid a deadlock".
 pub record Needs (lingering in_flight waiting shut : Bool) (w : Wait) : Type 0 where
   pub linger : lingering ≡ true → w ≡ Linger
   pub probe : lingering ≡ false → shut ≡ true → in_flight || waiting ≡ true → w ≡ Shut
   pub flight : lingering ≡ false → shut ≡ false → in_flight ≡ true → w ≡ Flight
-  pub idle : lingering ≡ false → in_flight ≡ false → (waiting ≡ true → shut ≡ false) → w ≡ Idle
+  pub small : lingering ≡ false → in_flight ≡ false → waiting ≡ true → shut ≡ false → w ≡ Small
+  pub idle : lingering ≡ false → in_flight ≡ false → waiting ≡ false → w ≡ Idle
+
+-- The same as a function.
+abbrev pub wait_of : (lingering in_flight waiting shut : Bool) → Wait
+wait_of lingering in_flight waiting shut =
+    cond lingering Linger (cond (shut && (in_flight || waiting)) Shut (cond in_flight Flight (cond waiting Small Idle)))
 
 pub record Starts (s : Settings) (t : Timer) : Type 0 where
   pub sound : Sound s t
@@ -128,12 +137,22 @@ pub record Starts (s : Settings) (t : Timer) : Type 0 where
   pub timeout : t.timeout ≡ max s.min_timeout 1000000
   pub fresh : (t.is_timing ≡ false) × (t.estimate.is_measured ≡ false) × (t.syn_resent ≡ false)
 
+-- RFC 9293, 3.8.6.2.1: "The override timeout should be in the range 0.1 - 1.0 seconds."
+abbrev pub override : ℕ
+override = 200000
+
+-- 3.8.3, MUST-23: "R2 for a SYN segment MUST be set large enough to provide retransmission of the segment for at least 3
+-- minutes."
+abbrev pub opening : ℕ
+opening = 180000000
+
 -- When what we wait for has to come, if the wait starts now. RFC 6298, 5.1: "start it running so that it will expire
 -- after RTO seconds". RFC 9293, 3.8.6.1: "the first zero-window probe when a zero window has existed for the RTO".
 abbrev pub deadline_of : Settings → (now timeout : ℕ) → Wait → ℕ
 deadline_of s now timeout Idle = after now s.keep_alive
 deadline_of s now timeout Flight = now + timeout
 deadline_of s now timeout Shut = now + timeout
+deadline_of s now timeout Small = now + override
 deadline_of s now timeout Linger = now + s.time_wait
 
 -- Only where the peer owes us an answer is there a time to give up.
@@ -141,6 +160,7 @@ abbrev pub give_up_of : Settings → (now : ℕ) → Wait → ℕ
 give_up_of s now Idle = never
 give_up_of s now Flight = after now s.user_timeout
 give_up_of s now Shut = after now s.user_timeout
+give_up_of s now Small = never
 give_up_of s now Linger = never
 
 pub record StartsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : Timer) : Type 0 where
@@ -151,6 +171,15 @@ pub record StartsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : 
   pub probe_delay : new.wait ≡ Shut → new.probe_delay ≡ old.timeout
   pub same : SameRtt old new × SameTiming old new × SameAck old new × (new.sent_at ≡ old.sent_at)
       × (new.challenge_at ≡ old.challenge_at)
+
+-- A handshake always comes to an end, so that nobody can leave us with half-open connections for ever.
+pub record OpensFor (s : Settings) (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
+  pub sound : Sound s new
+  pub wait : new.wait ≡ Flight
+  pub at : new.at ≡ now + old.timeout
+  pub long : now + opening ≤ new.give_up_at
+  pub short : new.give_up_at ≤ now + max opening (elim s.user_timeout [ none ↦ 0 | some delay ↦ delay ])
+  pub rest : (new.ack_at ≡ old.ack_at) × (new.challenge_at ≡ old.challenge_at) × (new.is_timing ≡ old.is_timing)
 
 -- A timer that is running for the same reason goes on, so that nothing can put a deadline off for ever.
 pub record WaitsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : Timer) : Type 0 where
@@ -292,6 +321,7 @@ abbrev pub due_of : Wait → Due
 due_of Idle = KeepAlive
 due_of Flight = Resend
 due_of Shut = Probe
+due_of Small = Override
 due_of Linger = Close
 
 -- Nothing is due only before every deadline, and otherwise what is due has one that has passed.
@@ -302,4 +332,5 @@ IsDue t now SendAck = (t.ack_at ≤ now) × (now < t.at) × (now < t.give_up_at)
 IsDue t now KeepAlive = (t.at ≤ now) × (due_of t.wait ≡ KeepAlive) × (now < t.give_up_at)
 IsDue t now Resend = (t.at ≤ now) × (due_of t.wait ≡ Resend) × (now < t.give_up_at)
 IsDue t now Probe = (t.at ≤ now) × (due_of t.wait ≡ Probe) × (now < t.give_up_at)
+IsDue t now Override = (t.at ≤ now) × (due_of t.wait ≡ Override) × (now < t.give_up_at)
 IsDue t now Close = (t.at ≤ now) × (due_of t.wait ≡ Close) × (now < t.give_up_at)

@@ -227,7 +227,11 @@ impl Congestion {
     /// How much may be sent from `place` on, where `peer` is SND.WND.
     #[inline(always)]
     pub fn room(&self, flight: u32, peer: u32) -> u32
-        ensures { spec.Allows self.now flight peer result }
+        ensures allows { spec.Allows self.now flight peer result }
+        ensures value {
+            result ≡ cond (spec.is_repeating self.now)
+              (spec.min (spec.limit self.now peer - self.now.again) (self.now.recover - self.now.again)) (spec.limit self.now peer - flight)
+        }
     {
         let limit = if self.is_on && self.window < peer { self.window } else { peer };
         if matches!(self.phase, Phase::Loss) && self.again < self.recover {
