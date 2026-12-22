@@ -1,0 +1,383 @@
+-- SPDX-License-Identifier: MIT
+
+-- Lemmas on the ranges of the scoreboard.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tcp.specs.Scoreboard use Adds, Has, IsBefore, IsHole, IsLost, IsLostEdge, IsUntil, Moves, Sound, bytes_above, max, min, none, overlap, pieces_above, range, within
+from Rattle.tcp.types use scoreboard-Range as Range, scoreboard-Scoreboard as Scoreboard
+from native.Bool use ltb
+from native.List use drop, drop-eq-get_or-cons, get_elem?, get_elem?-eq-get_or, get_or, length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub moved : (count : ℕ) → Range → Range
+moved count r = record { from = r.from - count; to = r.to - count }
+
+abbrev pub total : (used : ℕ) → List Range → ℕ
+total zero _ = 0
+total (suc used) [] = 0
+total (suc used) (r ∷ ranges) = (r.to - r.from) + total used ranges
+
+pub range-is : (ranges : List Range) (k : ℕ) (r : Range) → k < length ranges → get_elem? ranges k ≡ some r → get_or ranges k none ≡ r
+range-is ranges k r lt is = grind_qf only (is, get_elem?-eq-get_or ranges none lt)
+
+whole : (used : ℕ) (r : Range) (ranges : List Range)
+    → total (suc used - 0) (drop 0 (r ∷ ranges)) ≡ (r.to - r.from) + total (used - 0) (drop 0 ranges)
+whole used r ranges =
+  let e : suc used - 0 ≡ suc used = omega in
+  let e' : used - 0 ≡ used = omega in
+  rw (e, e') refl
+
+less : (used k : ℕ) (ranges : List Range) → total (suc used - suc k) (drop k ranges) ≡ total (used - k) (drop k ranges)
+less used k ranges = ap (λ m. total m (drop k ranges)) {x = suc used - suc k} {y = used - k} omega
+
+-- At most what lies above `n` is counted if every range before the `k`th starts at `n` or before.
+pub above-most : (used : ℕ) (ranges : List Range) (n k : ℕ) → used ≤ length ranges → k ≤ used
+    → ((j : ℕ) → j < k → (get_or ranges j none).from ≤ n)
+    → (pieces_above used ranges n ≤ used - k) × (bytes_above used ranges n ≤ total (used - k) (drop k ranges))
+above-most zero ranges n zero fits le before = (omega, omega)
+above-most zero ranges n (suc k) fits le before = absurd (omega le)
+above-most (suc used) [] n k fits le before = absurd (omega fits)
+above-most (suc used) (r ∷ ranges) n zero fits le before =
+  let more = above-most used ranges n zero (omega fits) omega (λ j none. absurd (omega none)) in
+  let step : cond {A = ℕ} (ltb n r.from) 1 0 ≤ 1 = grind_qf in
+  let bytes : cond (ltb n r.from) (r.to - r.from) 0 ≤ r.to - r.from = grind_qf in
+  (omega only (more.0, step), omega only (more.1, bytes, whole used r ranges))
+above-most (suc used) (r ∷ ranges) n (suc k) fits le before =
+  let more = above-most used ranges n k (omega fits) (omega le) (λ j lt. before (suc j) (omega lt)) in
+  let first : r.from ≤ n = before zero omega in
+  let e : cond {A = ℕ} (ltb n r.from) 1 0 ≡ 0 = grind_qf only (first) in
+  let e' : cond (ltb n r.from) (r.to - r.from) 0 ≡ 0 = grind_qf only (first) in
+  (omega only (more.0, e), omega only (more.1, e', less used k ranges))
+
+-- And at least that if every range from the `k`th on starts beyond `n`.
+pub above-least : (used : ℕ) (ranges : List Range) (n k : ℕ) → used ≤ length ranges → k ≤ used
+    → ((j : ℕ) → k ≤ j → j < used → n < (get_or ranges j none).from)
+    → (used - k ≤ pieces_above used ranges n) × (total (used - k) (drop k ranges) ≤ bytes_above used ranges n)
+above-least zero ranges n zero fits le behind = (omega, omega)
+above-least zero ranges n (suc k) fits le behind = absurd (omega le)
+above-least (suc used) [] n k fits le behind = absurd (omega fits)
+above-least (suc used) (r ∷ ranges) n zero fits le behind =
+  let more = above-least used ranges n zero (omega fits) omega (λ j _ lt. behind (suc j) omega (omega lt)) in
+  let first : n < r.from = behind zero omega omega in
+  let e : cond {A = ℕ} (ltb n r.from) 1 0 ≡ 1 = grind_qf only (first) in
+  let e' : cond (ltb n r.from) (r.to - r.from) 0 ≡ r.to - r.from = grind_qf only (first) in
+  (omega only (more.0, e), omega only (more.1, e', whole used r ranges))
+above-least (suc used) (r ∷ ranges) n (suc k) fits le behind =
+  let more = above-least used ranges n k (omega fits) (omega le) (λ j from lt. behind (suc j) (omega from) (omega lt)) in
+  (omega only (more.0), omega only (more.1, less used k ranges))
+
+pub total-next : (used : ℕ) (ranges : List Range) (k : ℕ) → used ≤ length ranges → k < used
+    → total (used - k) (drop k ranges) ≡ (get_or ranges k none).to - (get_or ranges k none).from + total (used - (k + 1)) (drop (k + 1) ranges)
+total-next used ranges k fits lt =
+  let e : used - k ≡ suc (used - (k + 1)) = omega in
+  let d : drop k ranges ≡ get_or ranges k none ∷ drop (k + 1) ranges = drop-eq-get_or-cons ranges k none (omega (fits, lt)) ∙ ap (λ m. get_or ranges k none ∷ drop m ranges) {x = suc k} {y = k + 1} omega in
+  rw (e, d) refl
+
+pub within-next : (used : ℕ) (ranges : List Range) (k from to : ℕ) → used ≤ length ranges → k < used
+    → within (used - k) (drop k ranges) from to ≡ overlap (get_or ranges k none) from to + within (used - (k + 1)) (drop (k + 1) ranges) from to
+within-next used ranges k from to fits lt =
+  let e : used - k ≡ suc (used - (k + 1)) = omega in
+  let d : drop k ranges ≡ get_or ranges k none ∷ drop (k + 1) ranges = drop-eq-get_or-cons ranges k none (omega (fits, lt)) ∙ ap (λ m. get_or ranges k none ∷ drop m ranges) {x = suc k} {y = k + 1} omega in
+  rw (e, d) refl
+
+-- ---- The ranges are in order
+
+pub ascends : (flight : ℕ) (b : Scoreboard) → Sound flight b → (j k : ℕ) → j ≤ k → k < b.used
+    → ((range b j).from ≤ (range b k).from) × ((range b j).to ≤ (range b k).to)
+ascends flight b sound j k le lt = elim (cases) [
+    | inl is ↦ rw is (omega, omega)
+    | inr before ↦
+        let gap = sound.apart j k before lt in
+        let one = sound.some j (omega (before, lt)) in
+        let other = sound.some k lt in
+        (omega only (gap, one.1), omega only (gap, other.1))
+  ]
+  where
+    cases : (j ≡ k) ⊎ (j < k)
+    cases = omega
+
+pub last-or : (k j : ℕ) → k < j + 1 → (k < j) ⊎ (k ≡ j)
+last-or k j below = omega
+
+pub before-is : (flight : ℕ) (b : Scoreboard) (from k : ℕ) → Sound flight b → k ≤ b.used
+    → ((j : ℕ) → j < k → (range b j).to < from) → (k < b.used → from ≤ (range b k).to) → IsBefore b from k
+before-is flight b from k sound le below here =
+  (le, below, λ j ge lt. omega only (here (omega (ge, lt)), (ascends flight b sound k j ge lt).1))
+
+pub until-is : (flight : ℕ) (b : Scoreboard) (to k : ℕ) → Sound flight b → k ≤ b.used
+    → ((j : ℕ) → j < k → (range b j).from ≤ to) → (k < b.used → to < (range b k).from) → IsUntil b to k
+until-is flight b to k sound le below here =
+  (le, below, λ j ge lt. omega only (here (omega (ge, lt)), (ascends flight b sound k j ge lt).0))
+
+-- What `lost` returns when it has gone down to `k`.
+pub lost-at : (flight : ℕ) (b : Scoreboard) (mss k : ℕ) → Sound flight b → length b.ranges ≡ 16 → k < b.used
+    → (3 ≤ b.used - k) ⊎ (2 * mss < total (b.used - k) (drop k b.ranges))
+    → b.used < k + 1 + 3 → total (b.used - (k + 1)) (drop (k + 1) b.ranges) ≤ 2 * mss
+    → IsLostEdge b mss (range b k).from
+lost-at flight b mss k sound size lt enough few less =
+  let fits : b.used ≤ length b.ranges = omega (sound.few, size) in
+  ( λ n below.
+      let least = above-least b.used b.ranges n k fits (omega lt)
+        (λ j ge lt. omega only (below, (ascends flight b sound k j ge lt).0)) in
+      elim enough [ inl three ↦ inl (omega only (three, least.0)) | inr bytes ↦ inr (omega only (bytes, least.1)) ]
+  , λ n lacks above is-lost.
+      let beyond : (range b k).to ≤ n = elim (cases n) [ inl inside ↦ absurd (lacks (k, lt, above, inside)) | inr done ↦ done ] in
+      let most = above-most b.used b.ranges n (k + 1) fits (omega lt)
+        (λ j le. omega only (beyond, (ascends flight b sound j k (omega le) lt).0, (sound.some k lt).1)) in
+      elim is-lost [ inl three ↦ omega only (three, most.0, few) | inr bytes ↦ omega only (bytes, most.1, less) ]
+  , λ other sound'. omega only ((sound'.some k lt).1, (sound'.some k lt).2) )
+  where
+    cases : (n : ℕ) → (n < (range b k).to) ⊎ ((range b k).to ≤ n)
+    cases n = omega
+
+pub lost-none : (flight : ℕ) (b : Scoreboard) (mss : ℕ) → Sound flight b → length b.ranges ≡ 16
+    → b.used < 3 → total (b.used - 0) (drop 0 b.ranges) ≤ 2 * mss → IsLostEdge b mss 0
+lost-none flight b mss sound size few less =
+  let fits : b.used ≤ length b.ranges = omega (sound.few, size) in
+  ( λ n none. absurd (omega none)
+  , λ n lacks above is-lost.
+      let most = above-most b.used b.ranges n 0 fits omega (λ j none. absurd (omega none)) in
+      elim is-lost [ inl three ↦ omega only (three, most.0, few) | inr bytes ↦ omega only (bytes, most.1, less) ]
+  , λ other sound'. omega )
+
+-- ---- `acknowledged`
+
+pub moves : (old new : Scoreboard) (count gone : ℕ) (flight : ℕ) → Sound flight old → IsUntil old count gone → new.used ≡ old.used - gone
+    → ((m : ℕ) → m < 16 → m + gone < old.used → range new m ≡ moved count (range old (m + gone)))
+    → Moves old new count
+moves old new count gone flight sound until used here = record
+  { sound = λ flight sound. record
+      { few = omega (used, sound.few)
+      ; some = λ k lt.
+          let lt' : k + gone < old.used = omega (lt, used) in
+          let there = sound.some (k + gone) lt' in
+          let after = until.2 (k + gone) omega lt' in
+          rw (here k (omega (lt', sound.few)) lt') (omega (after), omega (there, after), omega there)
+      ; apart = λ j k before lt.
+          let lt' : k + gone < old.used = omega (lt, used) in
+          let after = until.2 (j + gone) omega (omega (lt', before)) in
+          rw (here k (omega (lt', sound.few)) lt', here j (omega (lt', before, sound.few)) (omega (lt', before)))
+            (omega (sound.apart (j + gone) (k + gone) (omega before) lt', after, sound.some (j + gone) (omega (lt', before))))
+      }
+  ; marks = λ n.
+      ( λ has.
+          let k = has.0 in
+          let lt' : k + gone < old.used = omega (has.1, used) in
+          let after = until.2 (k + gone) omega lt' in
+          let is = here k (omega (lt', sound.few)) lt' in
+          let low = rw is at has.2 in
+          let high = rw is at has.3 in
+          (k + gone, lt', after, omega (low, after), omega (high, after))
+      , λ has.
+          let k = has.0 in
+          let late : gone ≤ k = elim (split k) [ inl early ↦ absurd (omega (until.1 k early, has.2)) | inr late ↦ late ] in
+          let e : k - gone + gone ≡ k = omega late in
+          let is : range new (k - gone) ≡ moved count (range old k) =
+            here (k - gone) (omega (has.1, sound.few)) (omega (has.1, late)) ∙ ap (λ k. moved count (range old k)) e in
+          (k - gone, omega (has.1, late, used), rw is (omega has.3), rw is (omega (has.4))) )
+  }
+  where
+    split : (k : ℕ) → (k < gone) ⊎ (gone ≤ k)
+    split k = omega
+
+-- ---- `add`
+
+-- `r` takes the place of the ranges from `first` to before `end`.
+pub record Splices (old new : Scoreboard) (first end : ℕ) (r : Range) : Type 0 where
+  pub used : new.used ≡ old.used + first + 1 - end
+  pub here : range new first ≡ r
+  pub before : (m : ℕ) → m < first → range new m ≡ range old m
+  pub after : (m : ℕ) → first < m → m < 16 → range new m ≡ range old (m + end - first - 1)
+
+pub place-of : (k first : ℕ) → (k < first) ⊎ ((k ≡ first) ⊎ (first < k))
+place-of k first = omega
+
+-- The positions behind `first` come from `end` on.
+abbrev pub source : (first end m : ℕ) → ℕ
+source first end m = m + end - first - 1
+
+pub adds-sound : (old new : Scoreboard) (from to first end : ℕ) (r : Range) (flight : ℕ)
+    → Splices old new first end r → first ≤ end → end ≤ old.used → old.used + first + 1 ≤ 16 + end
+    → IsBefore old from first → IsUntil old to end → 0 < from → from < to → to ≤ flight
+    → r.from ≤ from → to ≤ r.to
+    → (r.from ≡ from) ⊎ ((first < end) × (r.from ≡ (range old first).from))
+    → (r.to ≡ to) ⊎ ((first < end) × (r.to ≡ (range old (end - 1)).to))
+    → Sound flight old → Sound flight new
+adds-sound old new from to first end r flight splice le fits few before until low order high r-low r-high is-from is-to sound = record
+  { few = omega (splice.used, few)
+  ; some = λ k lt. elim (place-of k first) [
+      | inl earlier ↦ rw (splice.before k earlier) (sound.some k (omega (earlier, le, fits)))
+      | inr (inl is) ↦ rw (is, splice.here) (positive, omega (r-low, r-high, order), top)
+      | inr (inr later) ↦ rw (splice.after k later (omega (lt, splice.used, few))) (sound.some (source first end k) (omega (lt, later, splice.used, le)))
+    ]
+  ; apart = λ j k ahead lt. elim (place-of k first) [
+      | inl k-early ↦ rw (splice.before k k-early, splice.before j (omega (k-early, ahead))) (sound.apart j k ahead (omega (k-early, le, fits)))
+      | inr (inl k-is) ↦
+          let j-early : j < first = omega (ahead, k-is) in
+          rw (k-is, splice.here, splice.before j j-early) (elim is-from [
+            | inl is ↦ rw is (before.1 j j-early)
+            | inr is ↦ rw is.1 (sound.apart j first j-early (omega (is.0, fits)))
+          ])
+      | inr (inr k-late) ↦
+          let there : source first end k < old.used = omega (lt, k-late, splice.used, le) in
+          let k-is = splice.after k k-late (omega (lt, splice.used, few)) in
+          elim (place-of j first) [
+            | inl j-early ↦ rw (k-is, splice.before j j-early) (sound.apart j (source first end k) (omega (j-early, k-late, le)) there)
+            | inr (inl j-is) ↦ rw (k-is, j-is, splice.here) (elim is-to [
+                | inl is ↦ rw is (until.2 (source first end k) (omega (k-late)) there)
+                | inr is ↦ rw is.1 (sound.apart (end - 1) (source first end k) (omega (is.0, k-late)) there)
+              ])
+            | inr (inr j-late) ↦ rw (k-is, splice.after j j-late (omega (ahead, lt, splice.used, few)))
+                (sound.apart (source first end j) (source first end k) (omega (j-late, k-late, ahead)) there)
+          ]
+    ]
+  }
+  where
+    positive : 0 < r.from
+    positive = elim is-from [ inl is ↦ omega (is, low) | inr is ↦ omega (is.1, (sound.some first (omega (is.0, fits))).0) ]
+    top : r.to ≤ flight
+    top = elim is-to [ inl is ↦ omega (is, high) | inr is ↦ omega (is.1, (sound.some (end - 1) (omega (is.0, fits))).2) ]
+
+pub adds : (old new : Scoreboard) (from to first end : ℕ) (r : Range) (flight : ℕ)
+    → Splices old new first end r → first ≤ end → end ≤ old.used → old.used + first + 1 ≤ 16 + end
+    → IsBefore old from first → IsUntil old to end → 0 < from → from < to → Sound flight old
+    → r.from ≤ from → to ≤ r.to
+    → (r.from ≡ from) ⊎ ((first < end) × (r.from ≡ (range old first).from))
+    → (r.to ≡ to) ⊎ ((first < end) × (r.to ≡ (range old (end - 1)).to))
+    → ((first < end) → r.from ≤ (range old first).from) → ((first < end) → (range old (end - 1)).to ≤ r.to)
+    → ((first < end) → (from < (range old first).from) ⊎ ((range old first).to < to))
+    → Adds old new from to true
+adds old new from to first end r flight splice le fits few before until low order sound r-low r-high is-from is-to first-low last-high extra = record
+  { sound = λ flight high sound. adds-sound old new from to first end r flight splice le fits few before until low order high r-low r-high is-from is-to sound
+  ; marks = λ _ n. (there n, back n)
+  ; brings = λ _. elim (which) [
+      | inl none ↦ (from, omega, order, λ has. elim (place-of has.0 first) [
+          | inl early ↦ omega (before.1 has.0 early, has.3)
+          | inr late ↦
+              let from-first : first ≤ has.0 = elim late [ inl is ↦ omega is | inr lt ↦ omega lt ] in
+              omega (until.2 has.0 (omega (from-first, none)) has.1, has.2, order)
+        ])
+      | inr any ↦ elim (extra any) [
+          | inl lower ↦ (from, omega, order, λ has. elim (place-of has.0 first) [
+              | inl early ↦ omega (before.1 has.0 early, has.3)
+              | inr late ↦
+                  let from-first : first ≤ has.0 = elim late [ inl is ↦ omega is | inr lt ↦ omega lt ] in
+                  omega ((ascends flight old sound first has.0 from-first has.1).0, has.2, lower)
+            ])
+          | inr higher ↦
+              let touch : from ≤ (range old first).to = before.2 first omega (omega (any, fits)) in
+              ((range old first).to, touch, higher, λ has. elim (place-of has.0 first) [
+                | inl early ↦ omega ((ascends flight old sound has.0 first (omega early) (omega (any, fits))).1, has.3)
+                | inr (inl is) ↦ let high = rw is at has.3 in omega high
+                | inr (inr late) ↦ omega (sound.apart first has.0 late has.1, has.2)
+              ])
+        ]
+    ]
+  ; same = λ no. absurd (grind_qf only (no))
+  ; idle = λ no. absurd (grind_qf only (no))
+  }
+  where
+    which : (end ≤ first) ⊎ (first < end)
+    which = omega
+    there : (n : ℕ) → Has new n → Has old n ⊎ ((from ≤ n) × (n < to))
+    there n has = elim (place-of has.0 first) [
+      | inl early ↦ inl (has.0, omega (early, le, fits), rw (splice.before has.0 early) at has.2, rw (splice.before has.0 early) at has.3)
+      | inr (inl is) ↦
+          let low' : r.from ≤ n = rw (is, splice.here) at has.2 in
+          let high' : n < r.to = rw (is, splice.here) at has.3 in
+          joined n low' high'
+      | inr (inr late) ↦
+          let same = splice.after has.0 late (omega (has.1, splice.used, few)) in
+          inl (source first end has.0, omega (has.1, splice.used, late, le), rw same at has.2, rw same at has.3)
+    ]
+      where
+        cases : (n : ℕ) → (n < from) ⊎ (((from ≤ n) × (n < to)) ⊎ (to ≤ n))
+        cases n = omega
+        joined : (n : ℕ) → r.from ≤ n → n < r.to → Has old n ⊎ ((from ≤ n) × (n < to))
+        joined n low' high' = elim (cases n) [
+          | inl under ↦ elim is-from [
+              | inl is ↦ absurd (omega (is, low', under))
+              | inr is ↦ inl (first, omega (is.0, fits), omega (is.1, low'), omega (before.2 first omega (omega (is.0, fits)), under))
+            ]
+          | inr (inl inside) ↦ inr inside
+          | inr (inr over) ↦ elim is-to [
+              | inl is ↦ absurd (omega (is, high', over))
+              | inr is ↦ inl (end - 1, omega (is.0, fits), omega (until.1 (end - 1) (omega (is.0)), over), omega (is.1, high'))
+            ]
+        ]
+    wide : (n : ℕ) → r.from ≤ n → n < r.to → Has new n
+    wide n low' high' = (first, omega (splice.used, fits), rw splice.here low', rw splice.here high')
+    back : (n : ℕ) → Has old n ⊎ ((from ≤ n) × (n < to)) → Has new n
+    back n (inr inside) = wide n (omega (inside, r-low)) (omega (inside, r-high))
+    back n (inl has) = elim (place-of has.0 first) [
+      | inl early ↦ (has.0, omega (early, splice.used, fits), rw (splice.before has.0 early) has.2, rw (splice.before has.0 early) has.3)
+      | inr late ↦
+          let from-first : first ≤ has.0 = elim late [ inl is ↦ omega is | inr lt ↦ omega lt ] in
+          elim (side has.0) [
+            | inl inside ↦
+                let any : first < end = omega (from-first, inside) in
+                wide n (omega (first-low any, (ascends flight old sound first has.0 from-first has.1).0, has.2))
+                  (omega (last-high any, (ascends flight old sound has.0 (end - 1) (omega inside) (omega (any, fits))).1, has.3))
+            | inr behind ↦
+                let m = has.0 + first + 1 - end in
+                let later : first < m = omega (behind) in
+                let lt : m < new.used = omega (has.1, splice.used, behind) in
+                let e : source first end m ≡ has.0 = omega (behind) in
+                let same = splice.after m later (omega (lt, splice.used, few)) in
+                (m, lt, rw (same, e) has.2, rw (same, e) has.3)
+          ]
+    ]
+      where
+        side : (k : ℕ) → (k < end) ⊎ (end ≤ k)
+        side k = omega
+
+pub adds-none : (old : Scoreboard) (from to : ℕ)
+    → ((n : ℕ) → from ≤ n → n < to → Has old n)
+      ⊎ ((old.used ≡ 16) × ((k : ℕ) → k < 16 → ((range old k).to < from) ⊎ (to < (range old k).from)))
+    → Adds old old from to false
+adds-none old from to idle = record
+  { sound = λ flight high sound. sound
+  ; marks = λ yes. absurd (grind_qf only (yes))
+  ; brings = λ yes. absurd (grind_qf only (yes))
+  ; same = λ _. refl
+  ; idle = λ _. idle
+  }
+
+-- ---- `hole`
+
+pub hole-at : (flight : ℕ) (b : Scoreboard) (from limit at k : ℕ) → Sound flight b → k < b.used → from ≤ limit → from ≤ at
+    → ((n : ℕ) → from ≤ n → n < at → Has b n) → ((j : ℕ) → j < k → (range b j).to ≤ at) → at < (range b k).from
+    → IsHole b from limit (min at limit) (min (range b k).from limit)
+hole-at flight b from limit at k sound lt order low has done here = record
+  { order = (grind_qf, grind_qf, grind_qf)
+  ; skipped = λ n ge below. has n ge (grind_qf)
+  ; lacks = λ n ge below has. elim (place-of has.0 k) [
+      | inl early ↦ grind_qf (done has.0 early, has.3)
+      | inr late ↦
+          let from-k : k ≤ has.0 = elim late [ inl is ↦ omega is | inr lt ↦ omega lt ] in
+          grind_qf ((ascends flight b sound k has.0 from-k has.1).0, has.2)
+    ]
+  ; whole = elim (split) [
+      | inl near ↦ inr (k, lt, grind_qf, grind_qf (sound.some k lt))
+      | inr far ↦ inl grind_qf
+    ]
+  ; some = λ lt. grind_qf
+  }
+  where
+    split : ((range b k).from < limit) ⊎ (limit ≤ (range b k).from)
+    split = omega
+
+pub hole-last : (b : Scoreboard) (from limit at : ℕ) → from ≤ limit → from ≤ at
+    → ((n : ℕ) → from ≤ n → n < at → Has b n) → ((j : ℕ) → j < b.used → (range b j).to ≤ at)
+    → IsHole b from limit (min at limit) limit
+hole-last b from limit at order low has done = record
+  { order = (grind_qf, grind_qf, omega)
+  ; skipped = λ n ge below. has n ge (grind_qf)
+  ; lacks = λ n ge below has. grind_qf (done has.0 has.1, has.3)
+  ; whole = inl refl
+  ; some = λ lt. lt
+  }

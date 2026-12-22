@@ -11,9 +11,10 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Seq use min
-from Rattle.tcp.specs.Congestion use is_loss, is_repeating, limit
+from Rattle.tcp.specs.Blocks use Reports, most_in
+from Rattle.tcp.specs.Congestion use Acknowledges, IsWithin, Selects, is_repeating, limit
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
-from Rattle.tcp.specs.Receive use Holds as HoldsReceived, Sound as IsSoundReceive, Within
+from Rattle.tcp.specs.Receive use IsCovered, Holds as HoldsReceived, Sound as IsSoundReceive, Within
 from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
@@ -24,11 +25,11 @@ from Rattle.tcp.types use
     Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, Idle, LastAck, Later, Linger, NoReply, Nothing,
     Open, Recovery, Refusal, Reset, ResetAck, Shut, Small, SynAck, SynReceived, SynSent, TimeWait,
     endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
-    endpoint-Stamps as Stamps, congestion-Congestion as Congestion, timer-Wait as Wait, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State
+    endpoint-Stamps as Stamps, congestion-Congestion as Congestion, timer-Wait as Wait, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State, receive-Run as Run
 use Rattle.tcp.types as types
 from Rattle.wire.types use tcp-Header as Header, tcp-Options as Options
 from native.Bool use eqb, leb, ltb
-from native.List use get_or, length
+from native.List use get_or, length, replicate
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Option use Option, none, some
@@ -73,9 +74,9 @@ is_following Closed = false
 abbrev pub text_at : Tcb → ℕ
 text_at t = t.una + one (eqb t.una t.iss) - one (t.fin_sent && eqb t.una t.nxt)
 
--- What may have been lost is in flight. Nothing new is sent before all of that was sent again.
+-- What may have been lost is in flight, and so is what the peer has beyond SND.UNA.
 abbrev pub IsBehind : (g : Congestion) → (flight : ℕ) → Type 0
-IsBehind g flight = (g.phase ≢ Open → g.recover ≤ flight) × (is_repeating g ≡ true → g.recover ≡ flight)
+IsBehind g flight = IsWithin g flight
 
 pub record Sound (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb) : Type 0 where
   pub is : Is e.connection t
@@ -92,6 +93,8 @@ pub record Sound (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb)
   pub waiting : Within t.rcv_wnd e.receive.runs
   pub congestion : IsSoundCongestion e.congestion
   pub mss : e.congestion.mss + 12 * one t.terms.timestamps ≤ c.mss
+  -- RFC 2018, 2: the option "MUST NOT be sent on non-SYN segments" unless the peer has permitted it.
+  pub sack : e.congestion.is_sack ≡ t.terms.sack
   pub recover : IsBehind e.congestion (t.nxt - t.una)
   pub opening : t.una ≡ t.iss → e.congestion.phase ≡ Open
   pub timer : IsSoundTimer c.timers e.timer
@@ -223,22 +226,81 @@ pub record IsDuplicate (e : Endpoint) (d : Connection) (h : Header) (len : ℕ) 
   pub busy : (d.syn_acked ≡ true) × (d.unacked ≢ d.next)
   pub same : (d.unacked ≡ e.connection.unacked) × (h.acknowledgment ≡ d.unacked) × (d.send_window ≡ e.connection.send_window)
 
+-- SND.NXT - SND.UNA
+abbrev pub flight_of : Connection → ℕ
+flight_of d = (d.next + 4294967296 - d.unacked) % 4294967296
+
+-- An ACK for SND.UNA with selective acknowledgments, in a segment that passed the checks. `d` is the connection after it.
+pub record IsSelective (d : Connection) (h : Header) (o : Options) (out : Outcome) : Type 0 where
+  pub has : (h.options ≡ some o) × (o.sack_blocks ≢ 0) × (h.ack ≡ true) × (h.syn ≡ false) × (h.rst ≡ false)
+  pub here : (out.heard ≡ true) × (d.syn_acked ≡ true) × (h.acknowledgment ≡ d.unacked)
+
+-- What an ACK of `count` sequence numbers makes of congestion control, before its selective acknowledgments.
+pub record IsAcked (now count flight : ℕ) (old new : Congestion) (resend : Bool) : Type 0 where
+  pub some : 0 < count → (rtt : ℕ) × Acknowledges old now rtt count flight new resend
+  -- Without SACK it may be a duplicate ACK.
+  pub none : count ≡ 0 → old.is_sack ≡ true → new ≡ old
+
 -- When to send the segment at SND.UNA again before its timer says so.
-pub record Hastens (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
+pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   -- RFC 5681, 3.2: with the third duplicate ACK.
-  pub third : IsDuplicate e e'.connection h len out → e.congestion.phase ≡ Open → e.congestion.duplicates ≡ 2 → e'.resend ≡ true
+  pub third : IsDuplicate e e'.connection h len out → e.congestion.is_sack ≡ false → e.congestion.phase ≡ Open → e.congestion.duplicates ≡ 2 → e'.resend ≡ true
   -- RFC 6582, 3.2: with an ACK of a part of what was in flight then.
   pub partial : (count : ℕ) → (count + e.connection.unacked) % 4294967296 ≡ e'.connection.unacked → 0 < count → count < 4294967296
-    → e.connection.syn_acked ≡ true → e.congestion.phase ≡ Recovery → count < e.congestion.recover → e'.resend ≡ true
+    → e.connection.syn_acked ≡ true → e.congestion.is_sack ≡ false → e.congestion.phase ≡ Recovery → count < e.congestion.recover → e'.resend ≡ true
+  -- RFC 6675, 5: by the selective acknowledgments, once `x` is what the ACK itself made of congestion control.
+  pub selective : e.connection.syn_acked ≡ true → (count : ℕ)
+    → (count + e.connection.unacked) % 4294967296 ≡ e'.connection.unacked → count < 4294967296
+    → (x : Congestion) × (early : Bool) × IsAcked now count (flight_of e'.connection) e.congestion x early
+      × (0 < count → early ≡ true → e'.resend ≡ true)
+      × ((o : Options) → e.congestion.is_sack ≡ true → IsSelective e'.connection h o out
+        → (resend : Bool)
+          × Selects x o.sack_edges o.sack_blocks e'.connection.unacked (flight_of e'.connection) e'.congestion resend
+          × (resend ≡ true → e'.resend ≡ true))
+      × (((o : Options) → e.congestion.is_sack ≡ true → IsSelective e'.connection h o out → ⊥) → e'.congestion ≡ x)
+
+-- Text at `sequence` came, which isn't what was expected next, and `runs` waited before it. RFC 2883, 4.1 and 4.2, tells of
+-- what came once more: all of it that is before RCV.NXT, or all of the segment if a run has it. What only in part lies in a
+-- run isn't told of.
+pub record IsRepeat (runs : List Run) (sequence len expected : ℕ) (result : Option (ℕ × ℕ)) : Type 0 where
+  pub behind : 2147483648 ≤ (sequence + 4294967296 - expected) % 4294967296
+    → result ≡ some (sequence, cond (ltb ((expected + 4294967296 - sequence) % 4294967296) len) expected ((sequence + len) % 4294967296))
+  pub beyond : (sequence + 4294967296 - expected) % 4294967296 < 2147483648
+    → IsCovered runs ((sequence + 4294967296 - expected) % 4294967296) len → result ≡ some (sequence, (sequence + len) % 4294967296)
+  pub other : (sequence + 4294967296 - expected) % 4294967296 < 2147483648
+    → (IsCovered runs ((sequence + 4294967296 - expected) % 4294967296) len → ⊥) → result ≡ none
+
+abbrev pub is_ack : Reply → Bool
+is_ack NoReply = false
+is_ack types.state-Reply.Syn = false
+is_ack Later = false
+is_ack Ack = true
+is_ack Challenge = false
+is_ack SynAck = false
+is_ack (Reset sequence) = false
+is_ack (ResetAck acknowledgment) = false
+
+-- What is wholly before RCV.NXT isn't acceptable, so it isn't "heard", but it is what comes twice most often.
+abbrev pub may_repeat : Outcome → Bool
+may_repeat out = out.heard || is_ack out.reply
+
+abbrev pub later : (new old : Option (ℕ × ℕ)) → Option (ℕ × ℕ)
+later new old = elim new [ none ↦ old | some told ↦ some told ]
 
 pub record Answers (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   pub replies : Replies c now e.timer e' out
   pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h len out.reply
-  pub hastens : e.connection.state ≢ SynSent → Hastens e e' h len out
+  pub hastens : e.connection.state ≢ SynSent → Hastens now e e' h len out
   -- RFC 6298, 5.3: "when an ACK is received that acknowledges new data, restart the retransmission timer so that it will
   -- expire after RTO seconds (for the current value of RTO)".
   pub restarts : e.connection.state ≢ SynSent → e'.connection.unacked ≢ e.connection.unacked → e.timer.wait ≡ Flight
     → out.time_wait ≡ false → e'.timer.at ≡ now + e'.timer.timeout
+  -- RFC 2883: text that came before is told of, once. An earlier one that waits still gives way.
+  pub repeats : e.connection.syn_acked ≡ true → e.congestion.is_sack ≡ true → may_repeat out ≡ true → out.peer_closed ≡ false → 0 < len
+    → h.sequence ≢ e.connection.expected
+    → (repeat : Option (ℕ × ℕ)) × IsRepeat e.receive.runs h.sequence len e.connection.expected repeat × (e'.repeat ≡ later repeat e.repeat)
+  pub usual : (e.connection.syn_acked ≡ false) ⊎ ((e.congestion.is_sack ≡ false) ⊎ ((may_repeat out ≡ false) ⊎ ((len ≡ 0) ⊎ (h.sequence ≡ e.connection.expected))))
+    → e'.repeat ≡ e.repeat
 
 abbrev pub has_times : Header → Bool
 has_times h = elim h.options [ none ↦ false | some o ↦ is_some o.timestamps ]
@@ -292,6 +354,7 @@ pub data Sending (t t' : Tcb) : Type 0 where
 -- A header's length, with the options that the segment has.
 abbrev pub header_len : Segment → ℕ
 header_len s = 20 + 4 * one (is_some s.mss) + 4 * one (is_some s.window_scale) + 12 * one (is_some s.timestamps)
+    + 4 * one s.sack_permitted + cond (eqb s.blocks 0) 0 (4 + 8 * s.blocks)
 
 -- A RST, for `refuse` or `abort` or from an endpoint that gives up.
 pub record IsReset (s : Segment) : Type 0 where
@@ -367,7 +430,8 @@ pub record IsCalm (now : ℕ) (e : Endpoint) : Type 0 where
   pub resend : e.resend ≡ false
   pub early : now < e.timer.at
   pub lives : now < e.timer.give_up_at
-  pub phase : e.congestion.phase ≢ types.congestion-Phase.Loss
+  -- Nothing that is lost has yet to go out again.
+  pub lost : e.congestion.hole ≤ e.congestion.again
   pub state : e.connection.state ≢ Closed
 
 pub record Nexts (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (result : Option Segment) (t t' : Tcb) : Type 0 where
@@ -375,8 +439,10 @@ pub record Nexts (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (resul
   pub does : Sending t t'
   pub ours : (stream : ℕ → ℕ) (out : List ℕ) → Speaks stream e out t → Speaks stream e' out t'
   pub theirs : e'.receive ≡ e.receive
-  -- A packet has room for it with its options. A SYN has 20 bytes of these, and no text.
-  pub fits : (s : Segment) → result ≡ some s → header_len s + s.count ≤ max (20 + c.mss) 40
+  -- A packet has room for it with its options. A SYN has 24 bytes of these, and no text.
+  pub fits : (s : Segment) → result ≡ some s → header_len s + s.count ≤ max (20 + c.mss) 44
+  -- A TCP header has room for its options too.
+  pub options : (s : Segment) → result ≡ some s → (header_len s ≤ 60) × (s.blocks ≤ 4)
   pub what : Follow e e' t' result
 
 -- The RST that a reply asks for.
@@ -389,11 +455,13 @@ refusal_of Challenge = none
 refusal_of SynAck = none
 refusal_of (Reset sequence) = some (record {
   control = record { sequence = sequence; acknowledgment = 0; syn = false; ack = false; rst = true };
-  fin = false; window = 0; mss = none; window_scale = none; timestamps = none; offset = 0; count = 0;
+  fin = false; window = 0; mss = none; window_scale = none; timestamps = none; sack_permitted = false; blocks = 0;
+  edges = replicate 8 0; offset = 0; count = 0;
 })
 refusal_of (ResetAck acknowledgment) = some (record {
   control = record { sequence = 0; acknowledgment = acknowledgment; syn = false; ack = true; rst = true };
-  fin = false; window = 0; mss = none; window_scale = none; timestamps = none; offset = 0; count = 0;
+  fin = false; window = 0; mss = none; window_scale = none; timestamps = none; sack_permitted = false; blocks = 0;
+  edges = replicate 8 0; offset = 0; count = 0;
 })
 
 -- Whether a SYN has the window scale. "This option MAY be sent in an initial <SYN> segment [..]. If a TCP receives a <SYN>
@@ -407,6 +475,9 @@ pub record HasOptions (c : Config) (d : Connection) (s : Segment) : Type 0 where
   pub mss : s.mss ≡ some c.mss
   pub scale : s.window_scale ≡ cond (scales d) (some d.terms.receive_scale) none
   pub timestamps : is_some s.timestamps ≡ d.terms.timestamps
+  -- RFC 2018, 2: the option "may be sent in a SYN by a TCP that has been extended to receive (and presumably process) the
+  -- SACK option once the connection has opened". A SYN-ACK has it if the SYN did, and we take part.
+  pub sack : (s.sack_permitted ≡ d.terms.sack) × (s.blocks ≡ 0)
 
 -- How much of the free room was offered before, where `edge` is the end of that.
 abbrev pub promised_of : (edge : ℕ) → Connection → ℕ
@@ -423,10 +494,7 @@ GrowsWell c incoming edge d window =
 
 -- ---- What has to go out does
 
--- SND.NXT - SND.UNA, and whether the FIN has yet to be sent.
-abbrev pub flight_of : Connection → ℕ
-flight_of d = (d.next + 4294967296 - d.unacked) % 4294967296
-
+-- Whether the FIN has yet to be sent.
 abbrev pub has_fin : Connection → Bool
 has_fin d = may_send_fin d.state && cond d.fin_sent false true
 
@@ -493,7 +561,7 @@ pub record Minds (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Seg
 
 -- How far from SND.UNA on anything may be sent: the least of SND.WND and cwnd.
 abbrev pub reach : Endpoint → ℕ
-reach e = limit e.congestion e.connection.send_window
+reach e = limit e.congestion (flight_of e.connection) e.connection.send_window
 
 -- `e` has nothing more to send now: what waits is not in the reach, or it would be a silly segment. RFC 9293, 3.8.6.2.1:
 -- "Send data: (1) if a maximum-sized segment can be sent, [..] (2) or if the data is pushed and all queued data can be
@@ -509,9 +577,9 @@ pub record HasSent (c : Config) (e : Endpoint) : Type 0 where
   pub fin : has_fin e.connection ≡ true → e.send.len ≤ e.send.sent + e.congestion.mss
     → reach e ≤ flight_of e.connection + (e.send.len - e.send.sent)
 
--- The same for what was lost. It goes out in full segments, but for the last.
+-- The same for what was lost. It goes out in full segments, but for the last before what the peer has.
 abbrev pub HasRepeated : Endpoint → Type 0
-HasRepeated e = reach e < e.congestion.again + max 1 (min (e.send.sent - e.congestion.again) e.congestion.mss)
+HasRepeated e = reach e < e.congestion.again + max 1 (min (min e.send.sent e.congestion.hole - e.congestion.again) e.congestion.mss)
 
 -- What a header can say of `room` free bytes.
 abbrev pub sayable : (room scale : ℕ) → ℕ
@@ -543,7 +611,7 @@ abbrev pub unsent : Endpoint → ℕ
 unsent e = e.send.len - e.send.sent + one (has_fin e.connection)
 
 abbrev pub unrepeated : Congestion → ℕ
-unrepeated g = cond (is_loss g.phase) (g.recover - g.again) 0
+unrepeated g = g.lost - g.again
 
 abbrev pub spend : Endpoint → ℕ
 spend e = one e.resend + unrepeated e.congestion + unsent e
@@ -562,6 +630,32 @@ pub record HasStamps (now : ℕ) (old new : Stamps) (s : Segment) : Type 0 where
     → (value ≡ (now / 1024 + old.base) % 4294967296) × (echoed ≡ old.recent)
   pub acked : new.acked ≡ s.control.acknowledgment
   pub same : (new.is_on ≡ old.is_on) × (new.base ≡ old.base) × (new.recent ≡ old.recent) × (new.recent_at ≡ old.recent_at)
+
+-- ---- Selective acknowledgments of our own
+
+-- Whether something came beyond a gap, or once more, and the peer has yet to hear of the latter.
+abbrev pub has_to_tell : Endpoint → Bool
+has_to_tell e = e.congestion.is_sack && (e.receive.has_runs || is_some e.repeat)
+
+-- As many blocks as there is room for, in 40 bytes of options and in what a packet takes, beside the timestamps.
+abbrev pub TellsRuns : Config → Endpoint → (blocks : ℕ) → (edges : List ℕ) → Type 0
+TellsRuns c e blocks edges =
+    Reports e.receive.runs e.receive.next e.repeat (most_in (min c.mss 40 - 12 * one e.stamps.is_on)) blocks edges
+
+-- RFC 2883, 4: "Each duplicate contiguous sequence of data received is reported in at most one D-SACK block."
+abbrev pub left_to_tell : (blocks : ℕ) → Option (ℕ × ℕ) → Option (ℕ × ℕ)
+left_to_tell blocks repeat = cond (eqb blocks 0) repeat none
+
+-- `e` is what sends the segment `s`, and `e'` what is left.
+pub record HasBlocks (c : Config) (e e' : Endpoint) (s : Segment) : Type 0 where
+  pub usual : s.sack_permitted ≡ false
+  pub silent : has_to_tell e ≡ false → s.blocks ≡ 0
+  -- Text goes without blocks, and the ACK that has them stays due. RFC 2018, 4: "the data receiver SHOULD include [them] in
+  -- all ACKs which do not ACK the highest sequence number in the data receiver's queue".
+  pub text : 0 < s.count + one s.fin → has_to_tell e ≡ true
+    → (s.blocks ≡ 0) × (e'.timer.ack_at ≡ e.timer.ack_at) × (e'.repeat ≡ e.repeat)
+  pub tells : s.count + one s.fin ≡ 0 → has_to_tell e ≡ true
+    → TellsRuns c e s.blocks s.edges × (e'.repeat ≡ left_to_tell s.blocks e.repeat)
 
 pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
   pub refuses : (reply : Reply) (s : Segment) → e.answer ≡ Refusal reply → refusal_of reply ≡ some s → result ≡ some s
@@ -589,6 +683,7 @@ pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : O
       ⊎ (((s.offset ≡ 0) ⊎ (c.nagle ≡ false)) × (e'.send.sent ≡ e'.send.len)) ⊎ ((e.timer.wait ≡ Small) × (e.timer.at ≤ now))
   pub idle : result ≡ none → (e'.send ≡ e.send) × (e'.stamps ≡ e.stamps) × (e'.edge ≡ e.edge)
   pub stamps : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasStamps now e.stamps e'.stamps s
+  pub blocks : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasBlocks c e e' s
   pub grows : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → GrowsWell c incoming e.edge e'.connection s.window
 
 -- ---- What the user does
@@ -681,4 +776,5 @@ pub record HeaderOf (s : Segment) (source_port destination_port : ℕ) (h : Head
   pub len : h.header_len ≡ header_len s
   pub options : (o : Options) → h.options ≡ some o
     → (o.mss ≡ s.mss) × (o.window_scale ≡ s.window_scale) × (o.timestamps ≡ s.timestamps)
+      × (o.sack_permitted ≡ s.sack_permitted) × (o.sack_blocks ≡ s.blocks) × (0 < s.blocks → o.sack_edges ≡ s.edges)
   pub has_options : is_some h.options ≡ true

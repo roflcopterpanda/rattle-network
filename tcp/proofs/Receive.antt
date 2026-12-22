@@ -5,25 +5,29 @@ mod Receive ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
 from Rattle.tcp.crate.needs use
+    receive-impl-Receive-covers-returns-then-len-len-clause-yes-goal, receive-impl-Receive-covers-runs-preserved-goal,
     receive-impl-Receive-consume-returns-goal, receive-impl-Receive-new-returns-goal,
     receive-impl-Receive-forget-returns-goal, receive-impl-Receive-read-returns-goal,
     receive-impl-Receive-store-returns-goal, receive-impl-Receive-store-prove-goal,
     receive-impl-Receive-store-returns-then-keep-eq0-goal, receive-impl-Receive-take-returns-goal,
     receive-impl-Receive-take-returns-then-at-ne0-goal,
+    receive-front-returns-goal, receive-front-shift-preserved-goal, receive-join-move-preserved-goal, receive-join-overflow_add-at-goal,
+    receive-join-overflow_add-end-goal, receive-join-overflow_sub-runs-goal, receive-join-reach-smaller-goal, receive-note-overflow_add-at-goal,
+    receive-note-overflow_add-at-then-from-at-goal, receive-note-overflow_add-to-goal,
     receive-join-reach-preserved-goal, receive-note-returns-goal, receive-note-runs-init-goal,
     receive-note-runs-preserved-goal
 from Rattle.tcp.specs.Lemmas.Receive use
     consumes, consumes-all, delivers, forgets, kept, part-fits, puts-early, puts-next, starts, stores-nothing, stores-part, there-already
 from Rattle.tcp.specs.Lemmas.Runs use
-    joins-none, noted, noting-apart, noting-free, noting-joined, noting-starts, reaching-joined, reaching-next, run-is
+    joins-none, moving-free, moving-moved, noted, noting-apart, noting-free, noting-joined, noting-starts, reaching-joined, reaching-next, run-is, run-other, run-same, used-freed
 from Rattle.tcp.specs.Receive use Joins, run
 from Rattle.tcp.specs.Ring use Written, wrap
 from Rattle.tcp.specs.Seq use min
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
-from native.List use drop, length, length-take_of_le
+from native.List use drop, length, length-set, length-take_of_le, set
 from std.Bool use false
 from std.List use ◌++◌
-from std.Path use ap, ◌∙◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 pub receive-impl-Receive-new-returns {𝓁} : receive-impl-Receive-new-returns-goal {𝓁}
 receive-impl-Receive-new-returns known = starts known.args.next
@@ -148,7 +152,7 @@ receive-note-runs-preserved known =
   let after = known.if-len-eq0 in
   elim after.branch [
     | inl way ↦
-        rw (way.runs-is, way.from-is, way.to-is, way.slot-is, known.k.is) (noting-free k lt known.runs.invariant)
+        rw (way.runs-is, way.from-is, way.to-is, way.slot-is, known.k.is) (noting-free k lt (rw here way.if-len-eq0.is) known.runs.invariant)
     | inr way ↦
         let busy : 0 < (run known.runs.runs k).len = rw here (omega way.if-len-eq0.is) in
         elim way.after-if-at-to.branch [
@@ -172,16 +176,117 @@ receive-note-runs-preserved known =
           | inr apart ↦
               rw (way.runs-is, way.from-is, way.to-is, way.slot-is, apart.runs-is, apart.from-is, apart.to-is,
                   apart.slot-is, known.k.is)
-                (noting-apart k lt busy known.runs.invariant)
+                (noting-apart k lt busy (rw here (elim apart.not-then-at-to.branch [ inl far ↦ inl far.if-at-to.is | inr far ↦ inr far.if-from-at.is ])) known.runs.invariant)
         ]
   ]
 
 pub receive-note-returns {𝓁} : receive-note-returns-goal {𝓁}
 receive-note-returns known =
-  let slot : known.runs.slot < 4 = omega (known.runs.invariant.place, known.if-slot-eq4.is) in
-  rw known.end-runs (noted omega slot known.runs.invariant)
+  let slot : known.runs.slot < 16 = omega (known.runs.invariant.place, known.if-slot-eq16.is) in
+  (noted omega slot known.runs-test.is known.runs.invariant known.front.ensures.value)
+
+pub receive-note-overflow_add-at {𝓁} : receive-note-overflow_add-at-goal {𝓁}
+receive-note-overflow_add-at known =
+  let k = known.runs.k in
+  let here : run known.runs.runs k ≡ known.element-runs.value = run-is known.runs.runs k known.element-runs.value omega known.element-runs.is in
+  let ends = (known.runs.invariant.within 1073741824 known.requires.room.0 known.requires.room.1).2 k known.runs-test.is in
+  omega (rw here at ends (omega known.if-len-eq0.is))
+
+pub receive-note-overflow_add-at-then-from-at {𝓁} : receive-note-overflow_add-at-then-from-at-goal {𝓁}
+receive-note-overflow_add-at-then-from-at known =
+  let k = known.runs.k in
+  let here : run known.runs.runs k ≡ known.element-runs.value = run-is known.runs.runs k known.element-runs.value omega known.element-runs.is in
+  let ends = (known.runs.invariant.within 1073741824 known.requires.room.0 known.requires.room.1).2 k known.runs-test.is in
+  omega (rw here at ends (omega known.if-len-eq0.is))
+
+pub receive-note-overflow_add-to {𝓁} : receive-note-overflow_add-to-goal {𝓁}
+receive-note-overflow_add-to known =
+  let k = known.runs.k in
+  let here : run known.runs.runs k ≡ known.element-runs.value = run-is known.runs.runs k known.element-runs.value omega known.element-runs.is in
+  let ends = (known.runs.invariant.within 1073741824 known.requires.room.0 known.requires.room.1).2 k known.runs-test.is in
+  omega (rw here at ends (omega known.if-len-eq0.is))
+
+pub receive-front-shift-preserved {𝓁} : receive-front-shift-preserved-goal {𝓁}
+receive-front-shift-preserved known =
+  let k = known.shift.k in
+  let r = known.element-runs.value in
+  let old = known.args.runs.old in
+  let was = known.shift.invariant in
+  let some : 0 < k = omega known.shift-test.is in
+  let here : run known.shift.runs (k - 1) ≡ r = run-is known.shift.runs (k - 1) r omega known.element-runs.is in
+  rw known.k.is
+    ( omega was.0
+    , length-set known.shift.runs k r ∙ was.1
+    , λ j above top. elim (place j k) [
+        | inl gt ↦ run-other known.shift.runs k j r (λ e. omega (e, gt)) ∙ was.2 j gt top
+        | inr le ↦
+            let e : k ≡ j = omega (above, le, some) in
+            subst (λ j. run (set known.shift.runs k r) j ≡ run old (j - 1)) e
+              (run-same known.shift.runs k r (omega (was.0, was.1, known.requires)) ∙ sym here ∙ was.3 (k - 1) omega)
+      ]
+    , λ j low. run-other known.shift.runs k j r (λ e. omega (e, low, some)) ∙ was.3 j (omega low)
+    , λ j high. run-other known.shift.runs k j r (λ e. omega (e, high, was.0)) ∙ was.4 j high )
+  where
+    place : (j k : ℕ) → (k < j) ⊎ (j ≤ k)
+    place j k = omega
+
+pub receive-front-returns {𝓁} : receive-front-returns-goal {𝓁}
+receive-front-returns known =
+  let was = known.shift.invariant in
+  let r = known.args.run in
+  let runs = known.shift.runs in
+  rw known.end-runs record
+    { size = length-set runs 0 r ∙ was.1 ∙ sym known.ranges.runs-length
+    ; first = run-same runs 0 r (omega was.1)
+    ; shifted = λ j some low. run-other runs 0 j r (λ e. omega (e, some)) ∙ was.2 j (omega (some, known.shift-test.is)) low
+    ; still = λ j high. run-other runs 0 j r (λ e. omega (e, high)) ∙ was.4 j high
+    }
 
 -- ---- `join`
+
+pub receive-join-overflow_add-at {𝓁} : receive-join-overflow_add-at-goal {𝓁}
+receive-join-overflow_add-at known =
+  let k = known.reach.k in
+  let here : run known.reach.runs k ≡ known.element-runs.value = run-is known.reach.runs k known.element-runs.value omega known.element-runs.is in
+  let ends = (known.reach.invariant.within 1073741824 known.requires.0 known.requires.1).1 k known.reach-test.is in
+  omega (rw here at ends (omega known.if-len-ne0.is))
+
+pub receive-join-overflow_add-end {𝓁} : receive-join-overflow_add-end-goal {𝓁}
+receive-join-overflow_add-end known =
+  let k = known.reach.k in
+  let here : run known.reach.runs k ≡ known.element-runs.value = run-is known.reach.runs k known.element-runs.value omega known.element-runs.is in
+  let ends = (known.reach.invariant.within 1073741824 known.requires.0 known.requires.1).1 k known.reach-test.is in
+  omega (rw here at ends (omega known.if-len-ne0.is))
+
+pub receive-join-reach-smaller {𝓁} : receive-join-reach-smaller-goal {𝓁}
+receive-join-reach-smaller known =
+  let k = known.reach.k in
+  let here : run known.reach.runs k ≡ known.element-runs.value = run-is known.reach.runs k known.element-runs.value omega known.element-runs.is in
+  elim known.after-if-len-ne0.branch [
+    | inl way ↦
+        let busy : 0 < (run known.reach.runs k).len = rw here (omega way.if-len-ne0.is) in
+        rw (way.runs-is, way.k-is) (omega (used-freed known.reach.runs k busy, known.reach-test.is))
+    | inr way ↦ rw (way.runs-is, way.k-is) (omega (way.k.is, known.reach-test.is))
+  ]
+
+pub receive-join-overflow_sub-runs {𝓁} : receive-join-overflow_sub-runs-goal {𝓁}
+receive-join-overflow_sub-runs known =
+  let j = known.move.j in
+  let here : run known.move.runs j ≡ known.element-runs.value = run-is known.move.runs j known.element-runs.value omega known.element-runs.is in
+  let same = known.move.invariant.still j known.move-test.is omega in
+  let far = known.reach.invariant.beyond j (omega (known.move-test.is, known.reach-test.is)) in
+  omega (rw here at (rw (sym same) at far) (omega known.if-len-ne0-2.is))
+
+pub receive-join-move-preserved {𝓁} : receive-join-move-preserved-goal {𝓁}
+receive-join-move-preserved known =
+  let j = known.move.j in
+  let here : run known.move.runs j ≡ known.element-runs.value = run-is known.move.runs j known.element-runs.value omega known.element-runs.is in
+  elim known.if-len-ne0-2.branch [
+    | inl way ↦
+        rw (way.runs-is, way.has_runs-is, known.j.is) (rw here at (moving-moved {j = j} known.move-test.is omega known.move.invariant))
+    | inr way ↦
+        rw (way.runs-is, way.has_runs-is, known.j.is) (moving-free known.move-test.is (rw here way.if-len-ne0-2.is) known.move.invariant)
+  ]
 
 pub receive-join-reach-preserved {𝓁} : receive-join-reach-preserved-goal {𝓁}
 receive-join-reach-preserved known =
@@ -210,3 +315,21 @@ receive-join-reach-preserved known =
         rw (way.runs-is, way.end-is, way.k-is, way.k.is)
           (reaching-next k lt (rw here apart) known.reach.invariant)
   ]
+
+pub receive-impl-Receive-covers-returns-then-len-len-clause-yes {𝓁} : receive-impl-Receive-covers-returns-then-len-len-clause-yes-goal {𝓁}
+receive-impl-Receive-covers-returns-then-len-len-clause-yes known = λ _.
+  let k = known.runs.k in
+  let here = run-is known.args.self.now.runs k known.element-self-runs.value (omega (known.ranges.self-runs-length, known.runs-test.is)) known.element-self-runs.is in
+  (k, known.runs-test.is, rw here known.if-at-at.is, rw here (omega (known.if-at-at.is, known.if-at-len.is, known.if-len-len.is)))
+
+pub receive-impl-Receive-covers-runs-preserved {𝓁} : receive-impl-Receive-covers-runs-preserved-goal {𝓁}
+receive-impl-Receive-covers-runs-preserved known =
+  let k = known.runs.k in
+  let here = run-is known.args.self.now.runs k known.element-self-runs.value (omega (known.ranges.self-runs-length, known.runs-test.is)) known.element-self-runs.is in
+  rw known.k.is (omega known.runs-test.is, λ j lt starts_ ends. elim (last j k lt) [
+    | inl before ↦ known.runs.invariant.1 j before starts_ ends
+    | inr is ↦ grind only (known.not-then-at-at.branch, rw (is, here) at starts_, rw (is, here) at ends)
+  ])
+  where
+    last : (j k : ℕ) → j < k + 1 → (j < k) ⊎ (j ≡ k)
+    last j k lt = omega lt

@@ -230,6 +230,20 @@ impl Connection {
         requires sound { send_spec.Sound (length self.now.outgoing) self.now.end.send }
         requires text { 0 < segment.now.count → segment.now.offset + segment.now.count ≤ self.now.end.send.len }
         requires len { spec.packet_len self.now.addresses segment.now ≤ 65535 }
+        requires options { (endpoint_spec.header_len segment.now ≤ 60) × (segment.now.blocks ≤ 4) }
+        requires room { spec.packet_len self.now.addresses segment.now ≤ length out.old }
+        ensures len { result ≡ spec.packet_len self.now.addresses segment.now }
+        ensures packet { spec.Packs self.now segment.now (take result out.new) }
+    {
+        if segment.blocks == 0 { self.write(segment, out) } else { self.write_rarely(*segment, out) }
+    }
+
+    #[inline(always)]
+    fn write(&self, segment: &Segment, out: &mut [u8]) -> usize
+        requires sound { send_spec.Sound (length self.now.outgoing) self.now.end.send }
+        requires text { 0 < segment.now.count → segment.now.offset + segment.now.count ≤ self.now.end.send.len }
+        requires len { spec.packet_len self.now.addresses segment.now ≤ 65535 }
+        requires options { (endpoint_spec.header_len segment.now ≤ 60) × (segment.now.blocks ≤ 4) }
         requires room { spec.packet_len self.now.addresses segment.now ≤ length out.old }
         ensures len { result ≡ spec.packet_len self.now.addresses segment.now }
         ensures packet { spec.Packs self.now segment.now (take result out.new) }
@@ -243,6 +257,20 @@ impl Connection {
         header::emit(rest, &self.addresses, &head, len, sum);
         packet::close(&self.addresses, packet::TCP, 64, at + len, front);
         ip + at + len
+    }
+
+    /// The same for one with selective acknowledgments. It comes by value, or every segment would have to be in memory.
+    #[inline(never)]
+    fn write_rarely(&self, segment: Segment, out: &mut [u8]) -> usize
+        requires sound { send_spec.Sound (length self.now.outgoing) self.now.end.send }
+        requires text { 0 < segment.count → segment.offset + segment.count ≤ self.now.end.send.len }
+        requires len { spec.packet_len self.now.addresses segment ≤ 65535 }
+        requires options { (endpoint_spec.header_len segment ≤ 60) × (segment.blocks ≤ 4) }
+        requires room { spec.packet_len self.now.addresses segment ≤ length out.old }
+        ensures len { result ≡ spec.packet_len self.now.addresses segment }
+        ensures packet { spec.Packs self.now segment (take result out.new) }
+    {
+        self.write(&segment, out)
     }
 }
 

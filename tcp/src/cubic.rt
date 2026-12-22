@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT
+
+//! How CUBIC grows the window in congestion avoidance (RFC 9438), in integers: bytes, and milliseconds for its curve.
+//!
+//! The RFC counts segments and seconds. With SMSS = `mss` bytes, its C = 0.4 is `mss` * 2 / 5 bytes per cubic second,
+//! which is `mss` bytes per 2500000000 cubic milliseconds. Whatever a division leaves over is kept for the next ACK.
+
+ghost { use Rattle.tcp.specs.Cubic as spec };
+
+#[derive(Clone, Copy)]
+pub struct Cubic {
+    /// W_max
+    pub highest: u32,
+    /// cwnd_prior
+    pub prior: u32,
+    /// Whether a stage of congestion avoidance has begun. The rest means nothing before.
+    pub is_growing: bool,
+    /// Whether the window was last reduced for a timeout.
+    pub is_flat: bool,
+    /// t_epoch
+    pub began_at: u64,
+    /// K, in milliseconds
+    pub delay: u32,
+    /// W_est
+    pub reno: u32,
+    /// What W_est has yet to grow by, in parts of 17 * cwnd.
+    pub reno_part: u64,
+    /// The same for cwnd, in parts of cwnd.
+    pub part: u32,
+}
+
+/// As in congestion.rt.
+const LARGEST: u32 = 1073725440;
+
+/// So many milliseconds after K, the curve is beyond every window, whatever SMSS is.
+const FAR: u64 = 1400000;
+
+/// The cube root, rounded down.
+fn root(x: u64) -> u64
+    requires { x < 9223372036854775808 }
+    ensures { spec.IsRoot x result }
+{
+    let mut root: u64 = 0;
+    let mut bits: u32 = 21;
+    'bits: while bits != 0 {
+        bits -= 1;
+        let more = root + (1 << bits);
+        if more * more * more <= x {
+            root = more;
+        }
+    }
+    root
+}
+
+/// How far the curve is from W_max, `away` milliseconds from K.
+#[inline(always)]
+fn rise(mss: u32, away: u64) -> u64
+    requires { (0 < mss) × (mss ≤ 65535) }
+    ensures { spec.IsRise mss away result }
+    ensures small { result ≤ 100000000000000 }
+{
+    let away = if away < FAR { away } else { FAR };
+    away * away * away / 25000 * mss as u64 / 100000
+}
+
+impl Cubic {
+    pub fn new() -> Cubic
+        ensures { spec.Starts result }
+    {
+        Cubic {
+            highest: 0,
+            prior: 0,
+            is_growing: false,
+            is_flat: false,
+            began_at: 0,
+            delay: 0,
+            reno: 0,
+            reno_part: 0,
+            part: 0,
+        }
+    }
+
+    /// The window is about to be reduced from `window`, since something was lost.
+    pub fn reduced(&mut self, window: u32)
+        requires sound { spec.Sound self.old }
+        requires some { window ≤ spec.largest_window }
+        ensures { spec.Reduces self.old self.new window }
+    {
+        // Fast convergence (4.7).
+        self.highest = if window < self.highest { (window as u64 * 17 / 20) as u32 } else { window };
+        self.prior = window;
+        self.is_growing = false;
+        self.is_flat = false;
+    }
+
+    /// The same for a timeout.
+    pub fn timed_out(&mut self, window: u32)
+        requires sound { spec.Sound self.old }
+        requires some { window ≤ spec.largest_window }
+        ensures { spec.TimesOut self.old self.new window }
+    {
+        self.prior = window;
+        self.is_growing = false;
+        self.is_flat = true;
+    }
+
+    /// Nothing was sent for a while. That time doesn't count, so another stage begins with the next ACK.
+    pub fn paused(&mut self)
+        requires { spec.Sound self.old }
+        ensures { spec.Pauses self.old self.new }
+    {
+        self.is_growing = false;
+    }
+
+    fn begin(&mut self, now: u64, window: u32, mss: u32)
+        requires sound { spec.Sound self.old }
+        requires some { (0 < mss) × (mss ≤ 65535) × (window ≤ spec.largest_window) }
+        ensures { spec.Begins self.old self.new now window mss }
+    {
+        if self.is_flat || self.highest <= window {
+            self.highest = window;
+            self.delay = 0;
+        } else {
+            self.delay = root((self.highest - window) as u64 * 2500000000 / mss as u64) as u32;
+        }
+        self.is_flat = false;
+        self.is_growing = true;
+        self.began_at = now;
+        self.reno = window;
+        self.reno_part = 0;
+        self.part = 0;
+    }
+
+    /// W_cubic, `time` milliseconds after the stage began.
+    #[inline(always)]
+    fn curve(&self, mss: u32, time: u64) -> u64
+        requires some { (0 < mss) × (mss ≤ 65535) }
+        requires sound { spec.Sound self.now }
+        ensures { spec.IsCurve mss self.now.highest self.now.delay time result }
+    {
+        let delay = self.delay as u64;
+        if delay <= time {
+            self.highest as u64 + rise(mss, time - delay)
+        } else {
+            (self.highest as u64).saturating_sub(rise(mss, delay - time))
+        }
+    }
+
+    /// The next window, when `count` more bytes are acknowledged in congestion avoidance. `rtt` is the smoothed round
+    /// trip, and all times are in microseconds.
+    #[inline(never)]
+    pub fn grow(&mut self, now: u64, rtt: u64, window: u32, count: u32, mss: u32) -> u32
+        requires sound { spec.Sound self.old }
+        requires some { (0 < mss) × (mss ≤ 65535) × (0 < window) × (window ≤ spec.largest_window) × (count ≤ 1073741824) }
+        requires soon { now + rtt < 18446744073709551616 }
+        ensures { spec.Grows self.old self.new now rtt window count mss result }
+    {
+        if !self.is_growing {
+            self.begin(now, window, mss);
+        }
+        let count = if count < window { count } else { window };
+        let room = window as u64;
+        // Figure 4, where alpha is 9 / 17, or 1 from cwnd_prior on.
+        let share = if self.reno < self.prior { 9 } else { 17 };
+        let part = self.reno_part + share * count as u64 * mss as u64;
+        let reno = self.reno as u64 + part / (17 * room);
+        self.reno_part = part % (17 * room);
+        self.reno = if reno < LARGEST as u64 { reno as u32 } else { LARGEST };
+        let time = now.saturating_sub(self.began_at);
+        if self.curve(mss, time / 1000) < self.reno as u64 {
+            return if self.reno < window { window } else { self.reno };
+        }
+        let target = self.curve(mss, (time + rtt) / 1000);
+        let most = room + room / 2;
+        let target = if target < most { target } else { most };
+        let part = self.part as u64 + target.saturating_sub(room) * count as u64;
+        let more = part / room;
+        self.part = (part % room) as u32;
+        if room + more < LARGEST as u64 { (room + more) as u32 } else { LARGEST }
+    }
+}

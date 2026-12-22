@@ -1,0 +1,127 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Congestion ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tcp.crate.needs use
+    congestion-impl-Congestion-selective-selected-requires-clause-sound-goal,
+    congestion-impl-Congestion-selective-add-requires-goal, congestion-impl-Congestion-selective-blocks-init-goal,
+    congestion-impl-Congestion-selective-blocks-preserved-goal,
+    congestion-impl-Congestion-progress-first-requires-goal, congestion-impl-Congestion-progress-seek-requires-goal,
+    congestion-impl-Congestion-selected-returns-goal, congestion-impl-Congestion-selected-returns-then-duplicates-ge2-goal
+from RattleGenerated.Prelude use inl, inr
+from Rattle.tcp.specs.Lemmas.Congestion use stays-empty, wider
+from Rattle.tcp.specs.Scoreboard use Marks, Valid, begins, edge_at, largest_flight, marks, min, skips
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List
+from std.Option use some
+from std.Path use refl, sym, ◌≡◌
+
+pub congestion-impl-Congestion-progress-first-requires {𝓁} : congestion-impl-Congestion-progress-first-requires-goal {𝓁}
+congestion-impl-Congestion-progress-first-requires known =
+  let board = wider (largest_flight - known.args.count) largest_flight known.borrow-acknowledged.new omega
+    (known.acknowledged.ensures.value.sound largest_flight known.requires.sound.board) in
+  grind_qf
+
+pub congestion-impl-Congestion-progress-seek-requires {𝓁} : congestion-impl-Congestion-progress-seek-requires-goal {𝓁}
+congestion-impl-Congestion-progress-seek-requires known =
+  let sound = known.requires.sound in
+  let moves = known.acknowledged.ensures.value in
+  let empty = stays-empty largest_flight known.args.count known.args.self.old.board known.borrow-acknowledged.new sound.board moves in
+  record
+    { mss = sound.mss
+    ; window = sound.window
+    ; threshold = sound.threshold
+    ; counted = sound.counted
+    ; duplicates = sound.duplicates
+    ; cubic = sound.cubic
+    ; board = wider (largest_flight - known.args.count) largest_flight known.borrow-acknowledged.new omega (moves.sound largest_flight sound.board)
+    ; recover = grind_qf
+    ; lost = grind_qf
+    ; calm = grind_qf
+    ; all = grind_qf
+    ; plain = λ off. (empty (sound.plain off).0, grind_qf)
+    }
+
+pub congestion-impl-Congestion-selected-returns {𝓁} : congestion-impl-Congestion-selected-returns-goal {𝓁}
+congestion-impl-Congestion-selected-returns known = (known.lost-edge.result, known.lost-edge.ensures.value, grind_qf)
+
+pub congestion-impl-Congestion-selected-returns-then-duplicates-ge2 {𝓁} : congestion-impl-Congestion-selected-returns-then-duplicates-ge2-goal {𝓁}
+congestion-impl-Congestion-selected-returns-then-duplicates-ge2 known = (known.lost-edge.result, known.lost-edge.ensures.value, grind_qf)
+
+-- ---- `selective`
+
+or-true : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or-true false b is = is
+or-true true b is = refl
+
+or-false : (a b : Bool) → b ≡ false → (a || b) ≡ a
+or-false false b is = is
+or-false true b is = refl
+
+edge : (edges : List ℕ) (k value : ℕ) → k < length edges → get_elem? edges k ≡ some value → get_or edges k 0 ≡ value
+edge edges k value lt is = grind_qf only (is, get_elem?-eq-get_or edges 0 lt)
+
+pub congestion-impl-Congestion-selective-blocks-init {𝓁} : congestion-impl-Congestion-selective-blocks-init-goal {𝓁}
+congestion-impl-Congestion-selective-blocks-init known = (omega, begins, λ n sound le. sound)
+
+pub congestion-impl-Congestion-selective-add-requires {𝓁} : congestion-impl-Congestion-selective-add-requires-goal {𝓁}
+congestion-impl-Congestion-selective-add-requires known =
+  (largest_flight, known.blocks.invariant.2 largest_flight known.requires.sound.holds.board known.requires.some,
+    omega known.if-from-ne0.is, known.if-from-to.is, omega (known.if-to-flight.is, known.requires.some))
+
+pub congestion-impl-Congestion-selective-blocks-preserved {𝓁} : congestion-impl-Congestion-selective-blocks-preserved-goal {𝓁}
+congestion-impl-Congestion-selective-blocks-preserved known =
+  let edges = known.args.edges in
+  let was = known.blocks.invariant in
+  let k = known.blocks.k in
+  let one = edge edges (2 * k) known.element-edges.value omega known.element-edges.is in
+  let two = edge edges (2 * k + 1) known.element-edges-2.value omega known.element-edges-2.is in
+  let from : edge_at edges known.args.unacked (2 * k) ≡ known.wrapping_sub-from.result = grind_qf in
+  let to : edge_at edges known.args.unacked (2 * k + 1) ≡ known.wrapping_sub-to.result = grind_qf in
+  let low : k + 1 ≤ min known.args.blocks 4 = grind_qf in
+  let news = known.blocks.news in
+  let bad : (Valid known.args.flight known.wrapping_sub-from.result known.wrapping_sub-to.result → ⊥)
+      → Marks edges known.args.unacked known.args.flight (k + 1) known.args.self.old.board known.blocks.self-board news =
+    λ invalid. skips was.1 (rw (from, to) invalid) in
+  elim known.after-if-from-ne0.branch [
+    | inl way ↦
+        let adds = way.add.ensures.value in
+        rw (known.k.is, way.self-board-is, way.news-is)
+          ( low
+          , rw (or-true news way.add.result way.if-add.is) at
+              (marks {more = way.add.result} was.1 (rw (from, to) (way.if-from-ne0.is, way.if-from-to.is, way.if-to-flight.is)) (rw (sym from, sym to) at adds))
+          , λ n sound le. adds.sound n (omega (way.if-to-flight.is, le)) (was.2 n sound le) )
+    | inr way ↦ rw (known.k.is, way.self-board-is, way.news-is) (elim way.not-then-from-ne0.branch [
+        | inl off ↦ rw off.self-board-is (low, bad (λ valid. valid.0 (grind_qf)), was.2)
+        | inr (inl off) ↦ rw off.self-board-is (low, bad (λ valid. omega (valid.1, off.if-from-to.is)), was.2)
+        | inr (inr (inl off)) ↦ rw off.self-board-is (low, bad (λ valid. omega (valid.2, off.if-to-flight.is)), was.2)
+        | inr (inr (inr none)) ↦
+            let adds = none.add.ensures.value in
+            rw none.self-board-is
+              ( low
+              , rw (or-false news none.add.result none.if-add.is) at
+                  (marks {more = none.add.result} was.1 (rw (from, to) (none.if-from-ne0.is, none.if-from-to.is, none.if-to-flight.is)) (rw (sym from, sym to) at adds))
+              , λ n sound le. adds.sound n (omega (none.if-to-flight.is, le)) (was.2 n sound le) )
+      ])
+  ]
+
+pub congestion-impl-Congestion-selective-selected-requires-clause-sound {𝓁} : congestion-impl-Congestion-selective-selected-requires-clause-sound-goal {𝓁}
+congestion-impl-Congestion-selective-selected-requires-clause-sound known =
+  let sound = known.requires.sound.holds in
+  record
+    { mss = sound.mss
+    ; window = sound.window
+    ; threshold = sound.threshold
+    ; counted = sound.counted
+    ; duplicates = sound.duplicates
+    ; cubic = sound.cubic
+    ; board = known.blocks.invariant.2 largest_flight sound.board known.requires.some
+    ; recover = sound.recover
+    ; lost = sound.lost
+    ; calm = sound.calm
+    ; all = sound.all
+    ; plain = λ off. absurd (grind_qf only (off, known.requires.sack))
+    }

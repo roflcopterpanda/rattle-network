@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from Rattle.tcp.specs.Scoreboard use Moves, Sound, largest_flight, range, within
+from Rattle.tcp.types use scoreboard-Scoreboard as Scoreboard
+from Rattle.tcp.types use congestion-Congestion as Congestion
+from Rattle.tcp.specs.Congestion use Acknowledges, IsWithin, Resends, Sound as IsSound, is_repeating
+from std.Bool use Bool, false
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub wider : (small large : ℕ) (b : Scoreboard) → small ≤ large → Sound small b → Sound large b
+wider small large b le sound = record
+  { few = sound.few
+  ; some = λ k lt. let is = sound.some k lt in (is.0, is.1, omega (is.2, le))
+  ; apart = sound.apart
+  }
+
+-- Nothing is among no ranges after an ACK either.
+pub stays-empty : (flight count : ℕ) (old new : Scoreboard) → Sound flight old → Moves old new count → old.used ≡ 0 → new.used ≡ 0
+stays-empty flight count old new sound moves none = elim (cases new.used) [
+    | inl is ↦ is
+    | inr any ↦
+        let some = (moves.sound flight sound).some 0 any in
+        let has = (moves.marks (range new 0).from).0 (0, any, omega, some.1) in
+        absurd (omega (has.1, none))
+  ]
+  where
+    cases : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+    cases n = omega
+
+pub still-none : {c : Congestion} {nxt una : ℕ} → IsSound c → c.recover ≤ nxt - una → nxt ≡ una → is_repeating c ≡ false
+still-none sound behind none = grind only (sound.hole, sound.holds.lost, behind, none)
+
+pub resends-keeps : (old new : Congestion) (count flight : ℕ) → Resends old count new → IsWithin old flight
+    → IsSound new × ((new.mss ≡ old.mss) × (new.is_sack ≡ old.is_sack)) × IsWithin new flight × (new.phase ≡ old.phase)
+resends-keeps old new count flight is behind =
+  (is.sound, (is.same.0.1, is.same.0.3), (rw is.same.2.3 behind.0, rw is.same.3 behind.1), is.same.2.0)
+
+none-within : (b : Scoreboard) (from to : ℕ) → b.used ≡ 0 → within b.used b.ranges from to ≡ 0
+none-within b from to none = rw none refl
+
+-- After a timeout nothing counts as being in the network.
+pub all-lost : (c : Congestion) (flight : ℕ) → IsSound c → c.again ≡ 0 → c.lost ≡ flight → c.board.used ≡ 0 → flight ≤ c.credit
+all-lost c flight sound again lost none =
+  omega (sound.credit, none-within c.board 0 largest_flight none, none-within c.board c.again c.lost none, again, lost)
+
+pub small-board : (b : Scoreboard) (flight : ℕ) → Sound flight b → flight ≤ 1 → b.used ≡ 0
+small-board b flight sound small = elim (cases b.used) [
+    | inl is ↦ is
+    | inr any ↦ absurd (omega (sound.some 0 any, small))
+  ]
+  where
+    cases : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+    cases n = omega
+
+pub empty-sound : (b : Scoreboard) (flight : ℕ) → b.used ≡ 0 → Sound flight b
+empty-sound b flight none = record {
+  few = omega none; some = λ k lt. absurd (omega (none, lt)); apart = λ j k _ lt. absurd (omega (none, lt))
+}
+
+pub acks-behind : (old new : Congestion) (now rtt count flight : ℕ) (resend : Bool) → Acknowledges old now rtt count flight new resend
+    → IsWithin old (flight + count) → IsWithin new flight
+acks-behind old new now rtt count flight resend is behind =
+  (omega (is.recover, behind.0), elim is.board [
+    | inl opened ↦ empty-sound new.board flight (ap (λ b. b.used) opened.2 ∙ opened.1)
+    | inr moves ↦ subst (λ n. Sound n new.board) omega (moves.sound (flight + count) behind.1)
+  ])

@@ -4,22 +4,126 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.tcp.crate.given use endpoint-scale_for-given, receive-join-given, receive-note-given
+from Rattle.tcp.crate.given use blocks-blocks-given, receive-impl-Receive-covers-given, congestion-impl-Congestion-selective-given, cubic-root-given, endpoint-scale_for-given, receive-join-given, receive-front-given, receive-note-given,
+    scoreboard-impl-Scoreboard-acknowledged-given, scoreboard-impl-Scoreboard-add-given, scoreboard-impl-Scoreboard-before-given,
+    scoreboard-impl-Scoreboard-count-given, scoreboard-impl-Scoreboard-hole-given, scoreboard-impl-Scoreboard-lost-given,
+    scoreboard-impl-Scoreboard-until-given
+from Rattle.tcp.specs.Cubic use cube
+from Rattle.tcp.specs.Scoreboard use Has, Marks, Sound as IsSoundBoard, largest_flight, min, none, range, within
+from Rattle.tcp.specs.Lemmas.Scoreboard use moved, total
+from native.Bool use ltb
+from native.List use drop, get_or, length, take
+from std.Bool use cond
+from std.Path use ◌≡◌
+from Rattle.tcp.specs.Receive use free, run
+from Rattle.tcp.specs.Blocks use Tells, first
 from Rattle.tcp.specs.Lemmas.Runs use Moving, Noting, Reaching, used
 
 abbrev pub receive-note {𝓁} : receive-note-given {𝓁, _}
 receive-note = record
   { runs = λ now. Noting now.args.runs.old now.runs.old now.at now.len now.from now.to now.slot now.k
-  ; runs-measure = λ now. 4 - now.k
+  ; runs-measure = λ now. 16 - now.k
   }
 
 abbrev pub receive-join {𝓁} : receive-join-given {𝓁, _}
 receive-join = record
   { reach = λ now. Reaching now.args.runs.old now.runs.old now.len now.end now.k
-  ; reach-measure = λ now. 5 * used now.runs + (4 - now.k)
+  ; reach-measure = λ now. 17 * used now.runs + (16 - now.k)
   ; move = λ now. Moving now.runs-initial.old now.runs.old now.end now.j now.has_runs
-  ; move-measure = λ now. 4 - now.j
+  ; move-measure = λ now. 16 - now.j
   }
 
 abbrev pub endpoint-scale_for {𝓁} : endpoint-scale_for-given {𝓁, _}
 endpoint-scale_for = record { scale = λ now. (now.scale ≤ 14) × ((less : ℕ) → less < now.scale → 65535 < now.size / 2 ^ less); scale-measure = λ now. 14 - now.scale }
+
+abbrev pub cubic-root {𝓁} : cubic-root-given {𝓁, _}
+cubic-root = record
+  { bits = λ now. (cube now.root ≤ now.x) × (now.x < cube (now.root + 2 ^ now.bits)) × (now.root + 2 ^ now.bits ≤ 2097152)
+      × (now.bits ≤ 21)
+  ; bits-measure = λ now. now.bits
+  }
+
+abbrev pub scoreboard-impl-Scoreboard-before {𝓁} : scoreboard-impl-Scoreboard-before-given {𝓁, _}
+scoreboard-impl-Scoreboard-before = record
+  { before = λ now. (now.k ≤ now.self.now.used) × ((j : ℕ) → j < now.k → (range now.self.now j).to < now.from)
+  ; before-measure = λ now. now.self.used - now.k
+  }
+
+abbrev pub scoreboard-impl-Scoreboard-until {𝓁} : scoreboard-impl-Scoreboard-until-given {𝓁, _}
+scoreboard-impl-Scoreboard-until = record
+  { until = λ now. (now.k ≤ now.self.now.used) × ((j : ℕ) → j < now.k → (range now.self.now j).from ≤ now.to)
+  ; until-measure = λ now. now.self.used - now.k
+  }
+
+abbrev pub scoreboard-impl-Scoreboard-count {𝓁} : scoreboard-impl-Scoreboard-count-given {𝓁, _}
+scoreboard-impl-Scoreboard-count = record
+  { count = λ now. (now.k ≤ now.self.now.used)
+      × (now.sum + within (now.self.now.used - now.k) (drop now.k now.self.now.ranges) now.from now.to
+        ≡ within now.self.now.used now.self.now.ranges now.from now.to)
+      × ((j : ℕ) → now.k ≤ j → j < now.self.now.used → now.sum ≤ (range now.self.now j).from) × (now.sum ≤ largest_flight)
+  ; count-measure = λ now. now.self.used - now.k
+  }
+
+abbrev pub scoreboard-impl-Scoreboard-hole {𝓁} : scoreboard-impl-Scoreboard-hole-given {𝓁, _}
+scoreboard-impl-Scoreboard-hole = record
+  { hole = λ now. (now.k ≤ now.self.now.used) × (now.from ≤ now.at)
+      × ((n : ℕ) → now.from ≤ n → n < now.at → Has now.self.now n)
+      × ((j : ℕ) → j < now.k → (range now.self.now j).to ≤ now.at)
+  ; hole-measure = λ now. now.self.used - now.k
+  }
+
+abbrev pub scoreboard-impl-Scoreboard-lost {𝓁} : scoreboard-impl-Scoreboard-lost-given {𝓁, _}
+scoreboard-impl-Scoreboard-lost = record
+  { above = λ now. (now.k ≤ now.self.now.used) × (now.self.now.used < now.k + 3) × (now.above ≤ 2 * now.mss)
+      × (now.above ≡ total (now.self.now.used - now.k) (drop now.k now.self.now.ranges))
+  ; above-measure = λ now. now.k
+  }
+
+abbrev pub scoreboard-impl-Scoreboard-acknowledged {𝓁} : scoreboard-impl-Scoreboard-acknowledged-given {𝓁, _}
+scoreboard-impl-Scoreboard-acknowledged = record
+  { move = λ now. (now.k ≤ 16) × (length now.self.old.ranges ≡ 16)
+      × ((m : ℕ) → m < now.k → m + now.gone < now.self.old.used
+        → get_or now.self.old.ranges m none ≡ moved now.count (get_or now.old (m + now.gone) none))
+  ; move-measure = λ now. 16 - now.k
+  }
+
+abbrev pub scoreboard-impl-Scoreboard-add {𝓁} : scoreboard-impl-Scoreboard-add-given {𝓁, _}
+scoreboard-impl-Scoreboard-add = record
+  { shift = λ now. (now.first < now.k) × (now.k ≤ 16) × (length now.self.old.ranges ≡ 16)
+      × ((m : ℕ) → m < now.first → get_or now.self.old.ranges m none ≡ get_or now.old m none)
+      × ((m : ℕ) → now.first < m → m < now.k
+        → get_or now.self.old.ranges m none ≡ get_or now.old (m + now.end - now.first - 1) none)
+  ; shift-measure = λ now. 16 - now.k
+  }
+
+abbrev pub receive-front {𝓁} : receive-front-given {𝓁, _}
+receive-front = record
+  { shift = λ now. (now.k ≤ now.slot) × (length now.runs.old ≡ 16)
+      × ((j : ℕ) → now.k < j → j ≤ now.slot → get_or now.runs.old j free ≡ get_or now.args.runs.old (j - 1) free)
+      × ((j : ℕ) → j ≤ now.k → get_or now.runs.old j free ≡ get_or now.args.runs.old j free)
+      × ((j : ℕ) → now.slot < j → get_or now.runs.old j free ≡ get_or now.args.runs.old j free)
+  ; shift-measure = λ now. now.k
+  }
+
+abbrev pub congestion-impl-Congestion-selective {𝓁} : congestion-impl-Congestion-selective-given {𝓁, _}
+congestion-impl-Congestion-selective = record
+  { blocks = λ now. (now.k ≤ min now.blocks 4)
+      × Marks now.edges now.unacked now.flight now.k now.args.self.old.board now.self.old.board now.news
+      × ((n : ℕ) → IsSoundBoard n now.args.self.old.board → now.flight ≤ n → IsSoundBoard n now.self.old.board)
+  ; blocks-measure = λ now. 4 - now.k
+  }
+
+abbrev pub blocks-blocks {𝓁} : blocks-blocks-given {𝓁, _}
+blocks-blocks = record
+  { runs = λ now. (now.k ≤ 16) × (now.n ≤ now.most)
+      × Tells now.runs.now now.next now.most (first now.repeat now.most) now.k now.n now.edges
+  ; runs-measure = λ now. 16 - now.k
+  }
+
+abbrev pub receive-impl-Receive-covers {𝓁} : receive-impl-Receive-covers-given {𝓁, _}
+receive-impl-Receive-covers = record
+  { runs = λ now. (now.k ≤ 16)
+      × ((j : ℕ) → j < now.k → (run now.self.now.runs j).at ≤ now.at
+        → now.at + now.len ≤ (run now.self.now.runs j).at + (run now.self.now.runs j).len → ⊥)
+  ; runs-measure = λ now. 16 - now.k
+  }

@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: MIT
+
+-- CUBIC's window in congestion avoidance, by RFC 9438.
+--
+-- The RFC has W_cubic(t) = C * (t - K)^3 + W_max, with C = 0.4 segments per cubic second. With bytes and milliseconds that
+-- is mss * (t - K)^3 / 2500000000 + W_max. Nothing here is rounded: every rule compares products of whole numbers, and so
+-- says how far the program's integers can be from the RFC's real ones.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ◌⊎◌
+from Rattle.tcp.types use cubic-Cubic as Cubic
+from native.Bool use ltb
+from std.Bool use cond, false, true
+from std.Path use ◌≡◌
+
+abbrev pub largest_window : ℕ
+largest_window = 1073725440
+
+abbrev pub cube : ℕ → ℕ
+cube n = n * n * n
+
+-- The largest whole number whose cube is at most `x`.
+abbrev pub IsRoot : (x root : ℕ) → Type 0
+IsRoot x root = (cube root ≤ x) × (x < cube (root + 1))
+
+-- 1 / C, for cubic milliseconds and segments.
+abbrev pub scale : ℕ
+scale = 2500000000
+
+-- From here on, the curve is beyond the largest window.
+abbrev pub far : ℕ
+far = 1400000
+
+-- C * away^3, less than 2 bytes too small.
+abbrev pub IsRise : (mss away rise : ℕ) → Type 0
+IsRise mss away rise =
+    (away ≤ far → (rise * scale ≤ mss * cube away) × (mss * cube away < (rise + 2) * scale))
+    × (far < away → largest_window ≤ rise)
+
+-- Figure 2: K is the cube root of (W_max - cwnd_epoch) / C, less than 1 ms too small.
+abbrev pub IsDelay : (mss gap delay : ℕ) → Type 0
+IsDelay mss gap delay = (mss * cube delay ≤ gap * scale) × (gap * scale < mss * cube (delay + 1))
+
+-- Figure 1, where the window is 0 if it would be negative.
+abbrev pub IsCurve : (mss highest delay time window : ℕ) → Type 0
+IsCurve mss highest delay time window =
+    (rise : ℕ) × (delay ≤ time → IsRise mss (time - delay) rise × (window ≡ highest + rise))
+      × (time < delay → IsRise mss (delay - time) rise × (window ≡ highest - rise))
+
+pub record Sound (c : Cubic) : Type 0 where
+  pub highest : c.highest ≤ largest_window
+  pub prior : c.prior ≤ largest_window
+  pub reno : c.reno ≤ largest_window
+  pub delay : c.delay ≤ far
+  pub parts : (c.reno_part ≤ 17 * largest_window) × (c.part ≤ largest_window)
+  pub usual : c.is_growing ≡ true → c.is_flat ≡ false
+
+pub record Starts (c : Cubic) : Type 0 where
+  pub sound : Sound c
+  pub fresh : (c.highest ≡ 0) × (c.prior ≡ 0) × (c.is_growing ≡ false) × (c.is_flat ≡ false)
+
+-- 4.6 and 4.7, for a loss. What the last stage of congestion avoidance was is over.
+pub record Reduces (old new : Cubic) (cwnd : ℕ) : Type 0 where
+  pub sound : Sound new
+  pub over : new.is_growing ≡ false
+  -- "cwnd_prior = cwnd      save cwnd".
+  pub prior : new.prior ≡ cwnd
+  -- "cwnd * (1 + beta_cubic) / 2 if cwnd < W_max and fast convergence enabled, further reduce W_max", rounded down, and
+  -- "cwnd otherwise, remember cwnd before reduction".
+  pub converges : cwnd < old.highest → (20 * new.highest ≤ 17 * cwnd) × (17 * cwnd < 20 * new.highest + 20)
+  pub remembers : old.highest ≤ cwnd → new.highest ≡ cwnd
+  pub usual : new.is_flat ≡ false
+
+-- 4.8. The first stage after it begins with K = 0.
+pub record TimesOut (old new : Cubic) (cwnd : ℕ) : Type 0 where
+  pub sound : Sound new
+  pub over : new.is_growing ≡ false
+  pub prior : new.prior ≡ cwnd
+  pub flat : new.is_flat ≡ true
+
+-- 4.2: "The elapsed time t in Figure 1 MUST NOT include periods during which cwnd has not been updated due to
+-- application-limited behavior".
+pub record Pauses (old new : Cubic) : Type 0 where
+  pub sound : Sound new
+  pub over : new.is_growing ≡ false
+  pub same : (new.highest ≡ old.highest) × (new.prior ≡ old.prior) × (new.is_flat ≡ old.is_flat)
+
+-- A stage of congestion avoidance begins with the window `cwnd`, which is cwnd_epoch.
+pub record Begins (old new : Cubic) (now cwnd mss : ℕ) : Type 0 where
+  pub sound : Sound new
+  pub begun : (new.is_growing ≡ true) × (new.is_flat ≡ false) × (new.began_at ≡ now) × (new.prior ≡ old.prior)
+  -- "W_est is set equal to cwnd_epoch at the start of the congestion avoidance stage" (4.3).
+  pub reno : (new.reno ≡ cwnd) × (new.reno_part ≡ 0) × (new.part ≡ 0)
+  -- "During the first congestion avoidance stage after a timeout, [..] K is set to 0, and W_max is set to the congestion
+  -- window size at the beginning of the current congestion avoidance stage" (4.8). It is the same if the window has
+  -- reached W_max already, since Figure 2 has no root then.
+  pub flat : (old.is_flat ≡ true) ⊎ (old.highest ≤ cwnd) → (new.highest ≡ cwnd) × (new.delay ≡ 0)
+  pub delay : old.is_flat ≡ false → cwnd < old.highest
+    → (new.highest ≡ old.highest) × IsDelay mss (old.highest - cwnd) new.delay
+
+-- Figure 4, for `count` bytes: W_est = W_est + alpha_cubic * segments_acked / cwnd, without any loss but at the largest
+-- window. alpha_cubic = 3 * (1 - 0.7) / (1 + 0.7) = 9 / 17, and "Once W_est has grown to reach the cwnd at the time of most
+-- recently setting ssthresh -- that is, W_est >= cwnd_prior -- the sender SHOULD set alpha_cubic to 1".
+abbrev pub Estimates : (old new : Cubic) (cwnd count mss : ℕ) → Type 0
+Estimates old new cwnd count mss =
+    (est : ℕ)
+    × (est * (17 * cwnd) + new.reno_part ≡ old.reno * (17 * cwnd) + old.reno_part + cond (ltb old.reno old.prior) 9 17 * count * mss)
+    × (new.reno_part < 17 * cwnd)
+    × (new.reno ≡ cond (ltb est largest_window) est largest_window)
+
+-- "target": W_cubic(t + RTT), but at least cwnd and at most 1.5 * cwnd (4.2).
+abbrev pub IsTarget : (cwnd curve target : ℕ) → Type 0
+IsTarget cwnd curve target =
+    (curve < cwnd → target ≡ cwnd) × (cwnd + cwnd / 2 < curve → target ≡ cwnd + cwnd / 2)
+    × (cwnd ≤ curve → curve ≤ cwnd + cwnd / 2 → target ≡ curve)
+
+-- An ACK of `acked` more bytes in congestion avoidance. `s` is the stage, which may begin now. All times are in
+-- microseconds.
+pub record Grows (old new : Cubic) (now rtt cwnd acked mss : ℕ) (next : ℕ) : Type 0 where
+  pub sound : Sound new
+  -- "The lower and upper bounds below ensure that CUBIC's congestion window increase rate is non-decreasing".
+  pub monotone : (cwnd ≤ next) × (next ≤ largest_window)
+  pub does :
+    (s : Cubic) × (old.is_growing ≡ true → s ≡ old) × (old.is_growing ≡ false → Begins old s now cwnd mss)
+    × ((count : ℕ) → count ≡ cond (ltb acked cwnd) acked cwnd
+      → Estimates s new cwnd count mss
+        × ((here : ℕ) × IsCurve mss s.highest s.delay ((now - s.began_at) / 1000) here
+          -- "CUBIC checks whether W_cubic(t) is less than W_est. If so, CUBIC is in the Reno-friendly region and cwnd SHOULD
+          -- be set to W_est at each reception of a new ACK" (4.3), but it never falls.
+          × (here < new.reno → next ≡ cond (ltb new.reno cwnd) cwnd new.reno)
+          -- "cwnd MUST be incremented by (target - cwnd) / cwnd for each received new ACK" (4.4 and 4.5), a segment that is.
+          -- So `acked` bytes make it (target - cwnd) * acked / cwnd, of which no part gets lost, but at the largest window.
+          × (new.reno ≤ here → (there target sum : ℕ)
+            × IsCurve mss s.highest s.delay ((now - s.began_at + rtt) / 1000) there × IsTarget cwnd there target
+            × (sum * cwnd + new.part ≡ cwnd * cwnd + s.part + (target - cwnd) * count) × (new.part < cwnd)
+            × (next ≡ cond (ltb sum largest_window) sum largest_window))))
+  pub same : (new.is_growing ≡ true) × (new.is_flat ≡ false) × (new.prior ≡ old.prior)

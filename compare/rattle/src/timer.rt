@@ -35,7 +35,7 @@ fn wait_number(wait: Wait) -> u64 {
     }
 }
 
-/// `both` has 256 bytes. The call 0 writes it.
+/// `both` has 512 bytes. The call 0 writes it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_timer(
     both: *mut Both, call: u32, now: u64, settings: *const [u64; 5], args: *const [u64; 4], out: *mut [u64; 16],
@@ -52,7 +52,7 @@ pub unsafe extern "C" fn rattle_timer(
     let (a, b) = ((args[0] % 4294967296) as u32, (args[1] % 4294967296) as u32);
     let mut o = [0u64; 16];
     if call == 0 {
-        let new = Both { timer: Timer::new(&settings), congestion: Congestion::new(a != 0, (b % 65536) as u16) };
+        let new = Both { timer: Timer::new(&settings), congestion: Congestion::new(a != 0, args[2] != 0, args[3] != 0, (b % 65536) as u16) };
         unsafe { *both = new };
     }
     let mut it = unsafe { *both };
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn rattle_timer(
         13 => t.ack_sent(),
         14 => o[0] = t.may_challenge(now) as u64,
         15 => o[0] = wait_number(needed(args[0] != 0, args[1] != 0, args[2] != 0, args[3] != 0)),
-        20 => o[0] = c.acknowledged(a, b) as u64,
+        20 => o[0] = c.acknowledged(now, args[2], a, b) as u64,
         21 => o[0] = c.duplicate(a) as u64,
         22 => c.timed_out(a),
         23 => {
@@ -134,7 +134,7 @@ pub unsafe extern "C" fn rattle_timer_run(both: *mut Both, is_sender: u32, count
             end = end.wrapping_add(1460);
             it.timer.sent(now, end);
             it.timer.wait_for(now, &settings, needed(false, true, false, false));
-            it.congestion.acknowledged(1460, 0);
+            it.congestion.acknowledged(now, 100, 1460, 0);
             it.timer.acknowledged(now, &settings, end, None);
             it.timer.wait_for(now, &settings, needed(false, false, false, false));
         } else {

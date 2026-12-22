@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT
+
+//! What the peer has said to have beyond SND.UNA (RFC 2018), and what that says of the rest (RFC 6675).
+//!
+//! All positions count from SND.UNA, so nothing wraps. There is room for a fixed number of ranges. What doesn't fit is
+//! forgotten, which costs at most that something is sent again without need. So an ACK costs the same few steps whatever
+//! it says, however small the segments are and however many holes there are.
+
+ghost { use Rattle.tcp.specs.Scoreboard as spec };
+
+/// The bytes from `from` to before `to`.
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub from: u32,
+    pub to: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Scoreboard {
+    /// How many of `ranges` are in use, which are the first. They ascend, with a gap before each.
+    pub used: usize,
+    pub ranges: [Range; 16],
+}
+
+const NONE: Range = Range { from: 0, to: 0 };
+
+#[inline(always)]
+fn min(a: u32, b: u32) -> u32
+    ensures { result ≡ spec.min a b }
+{
+    if a < b { a } else { b }
+}
+
+#[inline(always)]
+fn max(a: u32, b: u32) -> u32
+    ensures { result ≡ spec.max a b }
+{
+    if a < b { b } else { a }
+}
+
+impl Scoreboard {
+    pub fn new() -> Scoreboard
+        ensures { (result.used ≡ 0) × ((flight : ℕ) → spec.Sound flight result) }
+    {
+        Scoreboard { used: 0, ranges: [NONE; 16] }
+    }
+
+    /// Forgets all.
+    pub fn clear(&mut self)
+        ensures { (self.new.used ≡ 0) × ((flight : ℕ) → spec.Sound flight self.new) }
+    {
+        self.used = 0;
+    }
+
+    /// How many ranges end before `from`.
+    fn before(&self, from: u32) -> usize
+        requires { (flight : ℕ) × spec.Sound flight self.now }
+        ensures { spec.IsBefore self.now from result }
+    {
+        let mut k = 0;
+        'before: while k < self.used && self.ranges[k].to < from {
+            k += 1;
+        }
+        k
+    }
+
+    /// How many ranges begin at `to` or before.
+    fn until(&self, to: u32) -> usize
+        requires { (flight : ℕ) × spec.Sound flight self.now }
+        ensures { spec.IsUntil self.now to result }
+    {
+        let mut k = 0;
+        'until: while k < self.used && self.ranges[k].from <= to {
+            k += 1;
+        }
+        k
+    }
+
+    /// Notes that the peer has the bytes from `from` to before `to`. Returns whether any of that is new.
+    pub fn add(&mut self, from: u32, to: u32) -> bool
+        requires { (flight : ℕ) × spec.Sound flight self.old × (0 < from) × (from < to) × (to ≤ flight) }
+        ensures { spec.Adds self.old self.new from to result }
+    {
+        let first = self.before(from);
+        let end = self.until(to);
+        let mut range = Range { from, to };
+        if first < end {
+            let low = self.ranges[first];
+            let high = self.ranges[end - 1];
+            if low.from <= from && to <= low.to {
+                return false;
+            }
+            range = Range { from: min(from, low.from), to: max(to, high.to) };
+        } else if self.used == 16 {
+            return false;
+        }
+        // `range` takes the place of those from `first` to `end`.
+        let old = self.ranges;
+        let mut k = first + 1;
+        'shift: while k < 16 {
+            let from = k + end - first - 1;
+            self.ranges[k] = if from < 16 { old[from] } else { NONE };
+            k += 1;
+        }
+        self.ranges[first] = range;
+        self.used = self.used + first + 1 - end;
+        true
+    }
+
+    /// `count` more bytes are acknowledged, so all positions are less by that. A range that reaches back to the new SND.UNA
+    /// is forgotten: the peer doesn't have its start, whatever it said before.
+    pub fn acknowledged(&mut self, count: u32)
+        requires { (flight : ℕ) × spec.Sound flight self.old × (count ≤ flight) }
+        ensures { spec.Moves self.old self.new count }
+    {
+        let gone = self.until(count);
+        let old = self.ranges;
+        let mut k = 0;
+        'move: while k < 16 {
+            let from = k + gone;
+            if from < self.used {
+                self.ranges[k] = Range { from: old[from].from - count, to: old[from].to - count };
+            }
+            k += 1;
+        }
+        self.used -= gone;
+    }
+
+    /// Up to where all that the peer doesn't have is lost, by IsLost of RFC 6675.
+    pub fn lost(&self, mss: u32) -> u32
+        requires { (flight : ℕ) × spec.Sound flight self.now × (flight ≤ spec.largest_flight) × (mss ≤ 65535) }
+        ensures { spec.IsLostEdge self.now mss result }
+    {
+        let mut k = self.used;
+        let mut above = 0;
+        'above: while k != 0 {
+            k -= 1;
+            above += self.ranges[k].to - self.ranges[k].from;
+            if self.used - k >= 3 || above > 2 * mss {
+                return self.ranges[k].from;
+            }
+        }
+        0
+    }
+
+    /// The first bytes from `from` on that the peer doesn't have: where they start and end, which is at `limit` at most.
+    pub fn hole(&self, from: u32, limit: u32) -> (u32, u32)
+        requires { (flight : ℕ) × spec.Sound flight self.now × (from ≤ limit) × (limit ≤ flight) }
+        ensures { spec.IsHole self.now from limit result.0 result.1 }
+    {
+        let mut at = from;
+        let mut k = 0;
+        'hole: while k < self.used {
+            let range = self.ranges[k];
+            if at < range.from {
+                return (min(at, limit), min(range.from, limit));
+            }
+            at = max(at, range.to);
+            k += 1;
+        }
+        (min(at, limit), limit)
+    }
+
+    /// How many bytes the peer has from `from` to before `to`.
+    pub fn count(&self, from: u32, to: u32) -> u32
+        requires { (flight : ℕ) × spec.Sound flight self.now × (flight ≤ spec.largest_flight) }
+        ensures { result ≡ spec.within self.now.used self.now.ranges from to }
+        ensures small { result ≤ spec.largest_flight }
+    {
+        let mut sum = 0;
+        let mut k = 0;
+        'count: while k < self.used {
+            let range = self.ranges[k];
+            sum += min(range.to, to).saturating_sub(max(range.from, from));
+            k += 1;
+        }
+        sum
+    }
+}

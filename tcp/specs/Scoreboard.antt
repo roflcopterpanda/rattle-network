@@ -1,0 +1,127 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the peer has beyond SND.UNA, by its selective acknowledgments (RFC 2018), and what of the rest is lost (RFC 6675).
+--
+-- Positions count from SND.UNA. `Has b n` is that the peer has told of the byte at `n`, which is all that the ranges mean.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ◌↔◌, ◌≢◌, ◌⊎◌
+from Rattle.tcp.types use scoreboard-Range as Range, scoreboard-Scoreboard as Scoreboard
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub min : ℕ → ℕ → ℕ
+min a b = cond (ltb a b) a b
+
+abbrev pub max : ℕ → ℕ → ℕ
+max a b = cond (ltb a b) b a
+
+-- The largest window that a peer can offer, and one more for a FIN.
+abbrev pub largest_flight : ℕ
+largest_flight = 1073725441
+
+abbrev pub none : Range
+none = record { from = 0; to = 0 }
+
+abbrev pub range : Scoreboard → ℕ → Range
+range b k = get_or b.ranges k none
+
+-- The ranges ascend, and none of them touch. The byte at SND.UNA is never among them, or it would be acknowledged.
+pub record Sound (flight : ℕ) (b : Scoreboard) : Type 0 where
+  pub few : b.used ≤ 16
+  pub some : (k : ℕ) → k < b.used → (0 < (range b k).from) × ((range b k).from < (range b k).to) × ((range b k).to ≤ flight)
+  pub apart : (j k : ℕ) → j < k → k < b.used → (range b j).to < (range b k).from
+
+abbrev pub Has : Scoreboard → ℕ → Type 0
+Has b n = (k : ℕ) × (k < b.used) × ((range b k).from ≤ n) × (n < (range b k).to)
+
+-- The first `count` ranges end before `from`, and no other.
+abbrev pub IsBefore : Scoreboard → (from count : ℕ) → Type 0
+IsBefore b from count =
+    (count ≤ b.used) × ((k : ℕ) → k < count → (range b k).to < from) × ((k : ℕ) → count ≤ k → k < b.used → from ≤ (range b k).to)
+
+-- The first `count` ranges begin at `to` or before, and no other.
+abbrev pub IsUntil : Scoreboard → (to count : ℕ) → Type 0
+IsUntil b to count =
+    (count ≤ b.used) × ((k : ℕ) → k < count → (range b k).from ≤ to) × ((k : ℕ) → count ≤ k → k < b.used → to < (range b k).from)
+
+-- RFC 6675, 4, Update: "each octet that is cumulatively ACKed or SACKed should be marked accordingly".
+pub record Adds (old new : Scoreboard) (from to : ℕ) (news : Bool) : Type 0 where
+  pub sound : (flight : ℕ) → to ≤ flight → Sound flight old → Sound flight new
+  pub marks : news ≡ true → (n : ℕ) → Has new n ↔ (Has old n ⊎ ((from ≤ n) × (n < to)))
+  -- It brings a byte that wasn't there.
+  pub brings : news ≡ true → (n : ℕ) × (from ≤ n) × (n < to) × (Has old n → ⊥)
+  -- Nothing changes only if all of it is there already, or if every range is in use and it touches none of them.
+  pub same : news ≡ false → new ≡ old
+  pub idle : news ≡ false
+    → ((n : ℕ) → from ≤ n → n < to → Has old n)
+      ⊎ ((old.used ≡ 16) × ((k : ℕ) → k < 16 → ((range old k).to < from) ⊎ (to < (range old k).from)))
+
+-- SND.UNA moves on by `count`. A range that starts there or before it is forgotten.
+pub record Moves (old new : Scoreboard) (count : ℕ) : Type 0 where
+  pub sound : (flight : ℕ) → Sound flight old → Sound (flight - count) new
+  pub marks : (n : ℕ) → Has new n
+    ↔ ((k : ℕ) × (k < old.used) × (count < (range old k).from) × ((range old k).from ≤ count + n) × (count + n < (range old k).to))
+
+-- The ranges in use that lie above `n`, and their bytes.
+abbrev pub pieces_above : (used : ℕ) → List Range → (n : ℕ) → ℕ
+pieces_above zero _ n = 0
+pieces_above (suc used) [] n = 0
+pieces_above (suc used) (r ∷ ranges) n = cond (ltb n r.from) 1 0 + pieces_above used ranges n
+
+abbrev pub bytes_above : (used : ℕ) → List Range → (n : ℕ) → ℕ
+bytes_above zero _ n = 0
+bytes_above (suc used) [] n = 0
+bytes_above (suc used) (r ∷ ranges) n = cond (ltb n r.from) (r.to - r.from) 0 + bytes_above used ranges n
+
+-- RFC 6675, 4: "The routine returns true when either DupThresh discontiguous SACKed sequences have arrived above 'SeqNum' or
+-- more than (DupThresh - 1) * SMSS bytes with sequence numbers greater than 'SeqNum' have been SACKed." DupThresh is 3.
+abbrev pub IsLost : Scoreboard → (mss n : ℕ) → Type 0
+IsLost b mss n = (3 ≤ pieces_above b.used b.ranges n) ⊎ (2 * mss < bytes_above b.used b.ranges n)
+
+-- Of the bytes that the peer doesn't have, exactly those before `edge` are lost.
+abbrev pub IsLostEdge : Scoreboard → (mss edge : ℕ) → Type 0
+IsLostEdge b mss edge =
+    ((n : ℕ) → n < edge → IsLost b mss n) × ((n : ℕ) → (Has b n → ⊥) → edge ≤ n → IsLost b mss n → ⊥)
+    × ((flight : ℕ) → Sound flight b → edge ≤ flight)
+
+-- From `start` to before `end` is the first hole from `from` on, as far as `limit`.
+pub record IsHole (b : Scoreboard) (from limit start end : ℕ) : Type 0 where
+  pub order : (from ≤ start) × (start ≤ end) × (end ≤ limit)
+  pub skipped : (n : ℕ) → from ≤ n → n < start → Has b n
+  pub lacks : (n : ℕ) → start ≤ n → n < end → Has b n → ⊥
+  pub whole : (end ≡ limit) ⊎ Has b end
+  pub some : start < limit → start < end
+
+-- How many bytes of [from, to) the ranges have.
+abbrev pub overlap : Range → (from to : ℕ) → ℕ
+overlap r from to = min r.to to - max r.from from
+
+abbrev pub within : (used : ℕ) → List Range → (from to : ℕ) → ℕ
+within zero _ from to = 0
+within (suc used) [] from to = 0
+within (suc used) (r ∷ ranges) from to = overlap r from to + within used ranges from to
+
+-- ---- The blocks of an ACK
+
+abbrev pub Valid : (flight from to : ℕ) → Type 0
+Valid flight from to = (from ≢ 0) × (from < to) × (to ≤ flight)
+
+abbrev pub edge_at : List ℕ → (unacked k : ℕ) → ℕ
+edge_at edges unacked k = (get_or edges k 0 + 4294967296 - unacked) % 4294967296
+
+-- The first `k` blocks are marked, one after the other. Whoever sent them, one that isn't about bytes that are in flight
+-- behind SND.UNA is no more than skipped: what is acknowledged already (RFC 2883 has such blocks for duplicates), what was
+-- never sent, and what ends before it starts.
+pub data Marks (edges : List ℕ) (unacked flight : ℕ) : (k : ℕ) (old new : Scoreboard) (news : Bool) → Type 0 where
+  begins : {b : Scoreboard} → Marks edges unacked flight 0 b b false
+  marks : {old mid new : Scoreboard} {k : ℕ} {news more : Bool} → Marks edges unacked flight k old mid news
+      → Valid flight (edge_at edges unacked (2 * k)) (edge_at edges unacked (2 * k + 1))
+      → Adds mid new (edge_at edges unacked (2 * k)) (edge_at edges unacked (2 * k + 1)) more
+      → Marks edges unacked flight (k + 1) old new (news || more)
+  skips : {old new : Scoreboard} {k : ℕ} {news : Bool} → Marks edges unacked flight k old new news
+      → (Valid flight (edge_at edges unacked (2 * k)) (edge_at edges unacked (2 * k + 1)) → ⊥)
+      → Marks edges unacked flight (k + 1) old new news

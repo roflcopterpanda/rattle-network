@@ -7,6 +7,7 @@
 use crate::ring;
 use crate::seq::{self, Part};
 
+ghost { use Rattle.tcp.specs.Lemmas.Runs as parts };
 ghost { use Rattle.tcp.specs.Receive as spec };
 ghost { use Rattle.tcp.specs.Ring as ring_spec };
 
@@ -29,7 +30,8 @@ pub struct Receive {
     pub len: u32,
     /// Whether any run may be in use.
     pub has_runs: bool,
-    pub runs: [Run; 4],
+    /// The latest is the first.
+    pub runs: [Run; 16],
 }
 
 impl Receive {
@@ -37,7 +39,7 @@ impl Receive {
     pub fn new(next: u32) -> Self
         ensures { spec.Starts next result }
     {
-        Receive { next, start: 0, len: 0, has_runs: false, runs: [Run { at: 0, len: 0 }; 4] }
+        Receive { next, start: 0, len: 0, has_runs: false, runs: [Run { at: 0, len: 0 }; 16] }
     }
 
     /// RCV.WND in bytes. A caller that scales it down may advertise a little less.
@@ -106,7 +108,7 @@ impl Receive {
         ensures { spec.Forgets self.old self.new }
     {
         self.has_runs = false;
-        self.runs = [Run { at: 0, len: 0 }; 4];
+        self.runs = [Run { at: 0, len: 0 }; 16];
     }
 
     /// What the application can read, in up to two parts. It calls `consume` when it is done with them.
@@ -134,6 +136,23 @@ impl Receive {
         self.len -= count;
     }
 
+    /// Whether all of these bytes, which start `at` beyond the next expected number, wait already.
+    #[inline(never)]
+    pub fn covers(&self, at: u32, len: u32) -> bool
+        ensures yes { result ≡ true → spec.IsCovered self.now.runs at len }
+        ensures no { result ≡ false → spec.IsCovered self.now.runs at len → ⊥ }
+    {
+        let mut k = 0;
+        'runs: while k < 16 {
+            let run = self.runs[k];
+            if run.at <= at && at - run.at <= run.len && len <= run.len - (at - run.at) {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
     /// Moves as many bytes as there are to `out`, or as fit, and gives their number.
     #[inline(always)]
     pub fn read(&mut self, ring: &[u8], out: &mut [u8]) -> usize
@@ -148,15 +167,15 @@ impl Receive {
 }
 
 /// Notes `len` bytes at `at`, together with the runs that they touch. Gives `false` if every slot is in use.
-fn note(runs: &mut [Run; 4], at: u32, len: u32) -> bool
+fn note(runs: &mut [Run; 16], at: u32, len: u32) -> bool
     requires some { (0 < at) × (0 < len) }
     requires room { (at + len ≤ 1073741824) × (spec.Within 1073741824 runs.old) }
     ensures { spec.Notes runs.old runs.new at len result }
 {
     let (mut from, mut to) = (at, at + len);
-    let mut slot = 4;
+    let mut slot = 16;
     let mut k = 0;
-    'runs: while k < 4 {
+    'runs: while k < 16 {
         let run = runs[k];
         if run.len == 0 {
             slot = k;
@@ -172,23 +191,36 @@ fn note(runs: &mut [Run; 4], at: u32, len: u32) -> bool
         }
         k += 1;
     }
-    if slot == 4 {
+    if slot == 16 {
         return false;
     }
-    runs[slot] = Run { at: from, len: to - from };
+    front(runs, slot, Run { at: from, len: to - from });
     true
+}
+
+/// Puts a run first, and those before `slot` one further each. What was at `slot` is gone.
+fn front(runs: &mut [Run; 16], slot: usize, run: Run)
+    requires { slot < 16 }
+    ensures { parts.Fronts runs.old runs.new slot run }
+{
+    let mut k = slot;
+    'shift: while k != 0 {
+        runs[k] = runs[k - 1];
+        k -= 1;
+    }
+    runs[0] = run;
 }
 
 /// Joins the runs that `len` bytes in order reach, and counts the others from the end of that.
 ///
 /// Gives that end, and whether any others are left.
-fn join(runs: &mut [Run; 4], len: u32) -> (u32, bool)
+fn join(runs: &mut [Run; 16], len: u32) -> (u32, bool)
     requires { (len ≤ 1073741824) × (spec.Within 1073741824 runs.old) }
     ensures { spec.Joins runs.old runs.new len result.0 result.1 }
 {
     let mut end = len;
     let mut k = 0;
-    'reach: while k < 4 {
+    'reach: while k < 16 {
         let run = runs[k];
         if run.len != 0 && run.at <= end {
             if end < run.at + run.len {
@@ -203,7 +235,7 @@ fn join(runs: &mut [Run; 4], len: u32) -> (u32, bool)
     }
     let mut has_runs = false;
     let mut j = 0;
-    'move: while j < 4 {
+    'move: while j < 16 {
         let run = runs[j];
         if run.len != 0 {
             runs[j] = Run { at: run.at - end, len: run.len };

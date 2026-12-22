@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT
+
+//! The blocks of a selective acknowledgment (RFC 2018), and of one that tells of a duplicate (RFC 2883).
+
+use crate::receive::Run;
+
+ghost { use Rattle.tcp.specs.Blocks as spec };
+
+/// How many blocks fit, where `room` bytes are left for options.
+pub fn most(room: u32) -> u8
+    ensures { result ≡ spec.most_in room }
+{
+    if room < 12 { 0 } else if room >= 36 { 4 } else { ((room - 4) / 8) as u8 }
+}
+
+/// The edges of up to `most` blocks: first `repeat`, and then the runs, which count from `next`, in their order.
+#[inline(never)]
+pub fn blocks(runs: &[Run; 16], next: u32, repeat: Option<(u32, u32)>, most: u8) -> (u8, [u32; 8])
+    requires { most ≤ 4 }
+    ensures { spec.Reports runs.now next repeat most result.0 result.1 }
+{
+    let mut edges = [0; 8];
+    let mut n: usize = 0;
+    if most != 0
+        && let Some((from, to)) = repeat
+    {
+        edges[0] = from;
+        edges[1] = to;
+        n = 1;
+    }
+    let mut k = 0;
+    'runs: while k < 16 && n < most as usize {
+        let run = runs[k];
+        if run.len != 0 {
+            let from = next.wrapping_add(run.at);
+            edges[2 * n] = from;
+            edges[2 * n + 1] = from.wrapping_add(run.len);
+            n += 1;
+        }
+        k += 1;
+    }
+    (n as u8, edges)
+}
