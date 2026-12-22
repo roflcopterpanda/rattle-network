@@ -331,7 +331,8 @@ abbrev pub Holds : (now : ℕ) (s s' : Station) (packet : List ℕ) → Type 0
 Holds now s s' packet =
     ((next : Hop) × (is_kept : Bool) × (way s.host.ip.routes packet ≡ Via next) × Knows s.neighbors now next none
       × Wants s.neighbors s'.neighbors now next × Keeps s.waiting s'.waiting now next packet is_kept × (s'.lost ≡ s.lost))
-    ⊎ ((way s.host.ip.routes packet ≡ Nowhere) × (s'.neighbors ≡ s.neighbors) × (s'.waiting ≡ s.waiting))
+    ⊎ ((way s.host.ip.routes packet ≡ Nowhere) × (s'.neighbors ≡ s.neighbors) × (s'.waiting ≡ s.waiting)
+      × (s'.lost ≡ min (s.lost + 1) 18446744073709551615))
 
 -- The host has nothing.
 pub record IsQuiet (now : ℕ) (s s' : Station) : Type 0 where
@@ -395,12 +396,14 @@ ReleasesOne now s s' out Again = (s'.is_released ≡ false) × SameButWaiting s 
 ReleasesOne now s s' out (Frame n) = (r : Released) × (n ≡ 14 + r.len) × (s'.is_released ≡ s.is_released) × SameButWaiting s s'
     × Releases s.waiting s'.waiting now s.neighbors (drop 14 out) (some r) × IsTo s out r.mac
 
--- One of the four. There are questions only when the time of one has come, and the host sends only if there are none.
+-- One of the four. There are questions only when the time of one has come, and the host sends only if there are
+-- none, and no answer waits that has its turn.
 abbrev pub Steps : (now : ℕ) (s s' : Station) (out : List ℕ) → Sent → Type 0
 Steps now s s' out result = ((s.had_answer ≡ false) × SendsAnswer s s' out result)
     ⊎ ((s.neighbors.wake ≤ now) × Asks now s s' out result)
     ⊎ ((s.is_released ≡ true) × ReleasesOne now s s' out result)
-    ⊎ ((now < s.neighbors.wake) × (s.is_released ≡ false) × Sends now s s' out result)
+    ⊎ ((now < s.neighbors.wake) × (s.is_released ≡ false) × ((s.had_answer ≡ true) ⊎ (waiting s.answers ≡ []))
+      × Sends now s s' out result)
 
 -- Steps that send no frame.
 pub data Quiet (now : ℕ) : (s s' : Station) → Type 0 where
