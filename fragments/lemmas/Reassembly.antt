@@ -1,0 +1,204 @@
+-- SPDX-License-Identifier: MIT
+
+-- What holds of all slots together.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Piece use longest
+from Rattle.fragments.specs.Reassembly use EachSound, Goes, Sound, best_of, earliest_of, find, first_late, is_late, is_same, is_same_source, matches, rank, until, victim, with_slot
+from Rattle.fragments.specs.Slot use opened
+from Rattle.fragments.specs.Split use longest_part
+from Rattle.fragments.types use piece-Piece as Piece, reassembly-Reassembly as Reassembly, slot-Slot as Slot
+from Rattle.fragments.types.slot-Taken use Kept
+from Rattle.fragments.specs.Lemmas.Slot use added-sound
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from native.Bool use ltb
+from native.List use drop, get_elem?, length, length-drop, length-set, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.fragments.specs.Slot as slot
+
+pub drop-at : (slots : List Slot) (i : ℕ) (s : Slot) → get_elem? slots i ≡ some s → drop i slots ≡ s ∷ drop (i + 1) slots
+drop-at [] i s is = absurd (grind only is)
+drop-at (x ∷ rest) zero s is = grind_qf only is
+drop-at (x ∷ rest) (suc i) s is = drop-at rest i s is ∙ ap (λ n. s ∷ drop n (x ∷ rest)) (let e : suc (i + 1) ≡ suc i + 1 = omega in e)
+
+pub set-same : (slots : List Slot) (i : ℕ) (s : Slot) → get_elem? slots i ≡ some s → set slots i s ≡ slots
+set-same [] i s is = refl
+set-same (x ∷ rest) zero s is = grind_qf only is
+set-same (x ∷ rest) (suc i) s is = ap (λ l. x ∷ l) (set-same rest i s is)
+
+pub each-at : (size : ℕ) (slots : List Slot) (i : ℕ) (s : Slot) → EachSound size slots → get_elem? slots i ≡ some s → slot.Sound size s
+each-at size [] i s each is = absurd (grind only is)
+each-at size (x ∷ rest) zero s each is = subst (slot.Sound size) (let e : x ≡ s = grind_qf only is in e) each.0
+each-at size (x ∷ rest) (suc i) s each is = each-at size rest i s each.1 is
+
+pub each-set : (size : ℕ) (slots : List Slot) (i : ℕ) (s : Slot) → EachSound size slots → slot.Sound size s → EachSound size (set slots i s)
+each-set size [] i s each one = each
+each-set size (x ∷ rest) zero s each one = (one, each.1)
+each-set size (x ∷ rest) (suc i) s each one = (each.0, each-set size rest i s each.1 one)
+
+pub matches-at-find : (now : ℕ) (p : Piece) (slots : List Slot) (s : Slot) → get_elem? slots (find now p slots) ≡ some s → matches now p s ≡ true
+matches-at-find now p [] s is = absurd (grind only is)
+matches-at-find now p (x ∷ rest) s is = cases (matches-at-find now p rest s) (matches now p x) refl
+  where
+    cases : (get_elem? rest (find now p rest) ≡ some s → matches now p s ≡ true) → (b : Bool) → matches now p x ≡ b → matches now p s ≡ true
+    cases next true yes_ = let e : x ≡ s = grind_qf only (is, yes_) in subst (λ s. matches now p s ≡ true) e yes_
+    cases next false not_ = next (ap (λ n. get_elem? (x ∷ rest) n) (let e : suc (find now p rest) ≡ find now p (x ∷ rest) = grind_qf only not_ in e) ∙ is)
+
+pub same-longest : (a b : Addresses) → is_same a b ≡ true → longest b ≡ longest a
+same-longest (V4 _ _) (V4 _ _) is = refl
+same-longest (V6 _ _) (V6 _ _) is = refl
+same-longest (V4 _ _) (V6 _ _) is = absurd (grind only is)
+same-longest (V6 _ _) (V4 _ _) is = absurd (grind only is)
+
+pub same-part : (a b : Addresses) → is_same a b ≡ true → longest_part b ≡ longest_part a
+same-part (V4 _ _) (V4 _ _) is = refl
+same-part (V6 _ _) (V6 _ _) is = refl
+same-part (V4 _ _) (V6 _ _) is = absurd (grind only is)
+same-part (V6 _ _) (V4 _ _) is = absurd (grind only is)
+
+matches-same : (now : ℕ) (p : Piece) (s : Slot) → matches now p s ≡ true → is_same s.common.addresses p.addresses ≡ true
+matches-same now p s is = grind_qf only is
+
+pub same-itself : (a : Addresses) → is_same a a ≡ true
+same-itself (V4 _ _) = grind_qf
+same-itself (V6 _ _) = grind_qf
+
+-- A slot's fragments all have the addresses of its first.
+pub goes-same : (slots : List Slot) (taken now i : ℕ) (p : Piece) (s : Slot) → Goes slots taken now p i s → is_same s.common.addresses p.addresses ≡ true
+goes-same slots taken now i p s (y, at, inl (is, same)) =
+    rw same (matches-same now p y (matches-at-find now p slots y (ap (get_elem? slots) (sym is) ∙ at)))
+goes-same slots taken now i p s (y, at, inr (_, _, new)) = rw new (same-itself p.addresses)
+
+pub open-sound : (size : ℕ) (s : Slot) (p : Piece) (t n : ℕ) → slot.Sound size s → slot.Sound size (opened s p t n)
+open-sound size s p t n sound = record {
+  size_fits = sound.size_fits; bytes = sound.bytes; ranges = sound.ranges; count = omega; inside = omega; top = omega;
+  counted = λ n le. none_hit n; ends = inl refl; total = omega; first = omega; total_fits = grind_qf; first_fits = grind_qf }
+  where
+    none_hit : (n : ℕ) → slot.hits [] n ≡ 0
+    none_hit zero = refl
+    none_hit (suc n) = omega (none_hit n)
+
+pub goes-sound : (size : ℕ) (slots : List Slot) (taken now i : ℕ) (p : Piece) (s : Slot) → EachSound size slots → Goes slots taken now p i s → slot.Sound size s
+goes-sound size slots taken now i p s each (y, at, inl (is, same)) = rw same (each-at size slots i y each at)
+goes-sound size slots taken now i p s each (y, at, inr (_, _, new)) = rw new (open-sound size y p (until now) taken (each-at size slots i y each at))
+
+pub find-le : (now : ℕ) (p : Piece) (slots : List Slot) → find now p slots ≤ length slots
+find-le now p [] = omega
+find-le now p (x ∷ rest) = let r = find-le now p rest in grind_qf only r
+
+pub late-le : (now : ℕ) (slots : List Slot) → first_late now slots ≤ length slots
+late-le now [] = omega
+late-le now (x ∷ rest) = let r = late-le now rest in grind_qf only r
+
+pub ended-sound : (size : ℕ) (s : Slot) → slot.Sound size s → slot.Sound size (slot.ended s)
+ended-sound size s sound = record {
+  size_fits = sound.size_fits; bytes = sound.bytes; ranges = sound.ranges; count = sound.count; inside = sound.inside; top = sound.top;
+  counted = sound.counted; ends = sound.ends; total = sound.total; first = sound.first; total_fits = sound.total_fits; first_fits = sound.first_fits }
+
+pub swapped-sound : (size : ℕ) (s : Slot) (until : ℕ) (buffer : List ℕ) → slot.Sound size s → length buffer ≡ 48 + size
+    → slot.Sound size (record s { until = until; bytes = buffer })
+swapped-sound size s until buffer sound len = record {
+  size_fits = sound.size_fits; bytes = len; ranges = sound.ranges; count = sound.count; inside = sound.inside; top = sound.top;
+  counted = sound.counted; ends = sound.ends; total = sound.total; first = sound.first; total_fits = sound.total_fits; first_fits = sound.first_fits }
+
+pub kept-sound : (size : ℕ) (s t : Slot) (p : Piece) (text : List ℕ) → slot.Sound size s → slot.Takes s t p text Kept
+    → 0 < length text → p.at + length text ≤ longest p.addresses → length text ≤ longest_part p.addresses
+    → is_same s.common.addresses p.addresses ≡ true → slot.Sound size t
+kept-sound size s t p text sound (new, _, few, right, free) some_text short part same = rw new
+    (added-sound size s p text sound few right free some_text (same-longest s.common.addresses p.addresses same) short
+      (same-part s.common.addresses p.addresses same) part)
+
+pub sound-set : (size i : ℕ) (r : Reassembly) (s : Slot) (whole : List ℕ) → Sound size r → slot.Sound size s → length whole ≡ 48 + size
+    → Sound size (with_slot r i s whole)
+sound-set size i r s whole sound one len = record {
+  size_fits = sound.size_fits; some_slot = rw (length-set r.slots i s) sound.some_slot; each = each-set size r.slots i s sound.each one;
+  whole = len; wake = refl }
+
+pub places-in : (slots : List Slot) (taken now i : ℕ) (p : Piece) (s : Slot) → Goes slots taken now p i s → i < length slots
+places-in slots taken now i p s (y, at, _) = at_bound slots i at
+
+-- ---- Fairness
+
+elem-of-drop : (all : List Slot) (i : ℕ) (s : Slot) (rest : List Slot) → drop i all ≡ s ∷ rest → get_elem? all i ≡ some s
+elem-of-drop [] zero s rest is = absurd (grind only is)
+elem-of-drop [] (suc i) s rest is = absurd (grind only is)
+elem-of-drop (x ∷ all) zero s rest is = grind_qf only is
+elem-of-drop (x ∷ all) (suc i) s rest is = elem-of-drop all i s rest is
+
+tail-of-drop : (all : List Slot) (i : ℕ) (s : Slot) (rest : List Slot) → drop i all ≡ s ∷ rest → drop (i + 1) all ≡ rest
+tail-of-drop [] zero s rest is = absurd (grind only is)
+tail-of-drop [] (suc i) s rest is = absurd (grind only is)
+tail-of-drop (x ∷ all) zero s rest is = grind_qf only is
+tail-of-drop (x ∷ all) (suc i) s rest is = ap (λ n. drop n (x ∷ all)) (let e : suc i + 1 ≡ suc (i + 1) = omega in e) ∙ tail-of-drop all i s rest is
+
+least-of : (now : ℕ) (p : Piece) (all : List Slot) (best least i : ℕ) (rest : List Slot) (b : Slot)
+    → get_elem? all best ≡ some b → rank now p b ≡ least → drop i all ≡ rest
+    → ((j : ℕ) (y : Slot) → j < i → get_elem? all j ≡ some y → least ≤ rank now p y)
+    → (v : Slot) → get_elem? all (best_of now p best least i rest) ≡ some v
+    → (j : ℕ) (y : Slot) → get_elem? all j ≡ some y → rank now p v ≤ rank now p y
+least-of now p all best least i [] b at is ends before v at_v = λ j y at_y.
+    let same : b ≡ v = grind_qf only (at, at_v) in
+    subst (λ n. n ≤ rank now p y) (sym is ∙ ap (rank now p) same) (before j y (omega (at_bound all j at_y, length-drop i all, ap length ends)) at_y)
+least-of now p all best least i (s ∷ rest) b at is ends before v at_v = cases (least-of now p all i (rank now p s) (i + 1) rest s)
+    (least-of now p all best least (i + 1) rest b at is) (ltb (rank now p s) least) refl
+  where
+    at_s : get_elem? all i ≡ some s
+    at_s = elem-of-drop all i s rest ends
+    next : drop (i + 1) all ≡ rest
+    next = tail-of-drop all i s rest ends
+    cases : (get_elem? all i ≡ some s → rank now p s ≡ rank now p s → drop (i + 1) all ≡ rest
+          → ((j : ℕ) (y : Slot) → j < i + 1 → get_elem? all j ≡ some y → rank now p s ≤ rank now p y)
+          → (v : Slot) → get_elem? all (best_of now p i (rank now p s) (i + 1) rest) ≡ some v → (j : ℕ) (y : Slot) → get_elem? all j ≡ some y → rank now p v ≤ rank now p y)
+        → (drop (i + 1) all ≡ rest → ((j : ℕ) (y : Slot) → j < i + 1 → get_elem? all j ≡ some y → least ≤ rank now p y)
+          → (v : Slot) → get_elem? all (best_of now p best least (i + 1) rest) ≡ some v → (j : ℕ) (y : Slot) → get_elem? all j ≡ some y → rank now p v ≤ rank now p y)
+        → (c : Bool) → ltb (rank now p s) least ≡ c → (j : ℕ) (y : Slot) → get_elem? all j ≡ some y → rank now p v ≤ rank now p y
+    cases one other true less = one at_s refl next (lower less) v (grind_qf only (at_v, less))
+      where
+        lower : ltb (rank now p s) least ≡ true → (j : ℕ) (y : Slot) → j < i + 1 → get_elem? all j ≡ some y → rank now p s ≤ rank now p y
+        lower l j y lt at_y = split (grind only lt)
+          where
+            split : (j ≡ i) ⊎ (j < i) → rank now p s ≤ rank now p y
+            split (inl e) = let same : s ≡ y = grind_qf only (at_s, at_y, e) in subst (λ y. rank now p s ≤ rank now p y) same omega
+            split (inr before_) = let r = before j y before_ at_y in grind_qf only (r, l)
+    cases one other false not_less = other next (lower not_less) v (grind_qf only (at_v, not_less))
+      where
+        lower : ltb (rank now p s) least ≡ false → (j : ℕ) (y : Slot) → j < i + 1 → get_elem? all j ≡ some y → least ≤ rank now p y
+        lower l j y lt at_y = split (grind only lt)
+          where
+            split : (j ≡ i) ⊎ (j < i) → least ≤ rank now p y
+            split (inl e) = let same : s ≡ y = grind_qf only (at_s, at_y, e) in subst (λ y. least ≤ rank now p y) same (grind_qf only l)
+            split (inr before_) = before j y before_ at_y
+
+abbrev IsVictim : (now : ℕ) → Piece → List Slot → Slot → Type 0
+IsVictim now p slots v = get_elem? slots (victim now p slots) ≡ some v
+
+victim-least : (now : ℕ) (p : Piece) (slots : List Slot) (v : Slot) → IsVictim now p slots v
+    → (j : ℕ) (y : Slot) → get_elem? slots j ≡ some y → rank now p v ≤ rank now p y
+victim-least now p [] v at = λ j y at_y. absurd (grind only at)
+victim-least now p (s ∷ rest) v at =
+    least-of now p (s ∷ rest) 0 (rank now p s) 1 rest s refl refl refl
+      (λ j y lt at_y. let z : j ≡ 0 = omega lt in let same : s ≡ y = grind_qf only (at_y, z) in subst (λ y. rank now p s ≤ rank now p y) same omega) v at
+
+pub record Fair (now : ℕ) (p : Piece) (slots : List Slot) (v : Slot) : Type 0 where
+  -- A slot in use is only taken if all are in use.
+  pub free_first : now < v.until → (j : ℕ) (y : Slot) → get_elem? slots j ≡ some y → now < y.until
+  -- One of another source is only taken if the source has none itself.
+  pub own_first : now < v.until → is_same_source v.common.addresses p.addresses ≡ false
+      → (j : ℕ) (y : Slot) → get_elem? slots j ≡ some y → is_same_source y.common.addresses p.addresses ≡ false
+  -- The oldest goes, of the source's own or of all.
+  pub oldest : now < v.until → (j : ℕ) (y : Slot) → get_elem? slots j ≡ some y
+      → is_same_source y.common.addresses p.addresses ≡ is_same_source v.common.addresses p.addresses → v.began ≤ y.began
+
+pub fairness : (now : ℕ) (p : Piece) (slots : List Slot) (v : Slot) → get_elem? slots (victim now p slots) ≡ some v
+    → v.began < 18446744073709551616 → ((j : ℕ) (y : Slot) → get_elem? slots j ≡ some y → y.began < 18446744073709551616)
+    → Fair now p slots v
+fairness now p slots v at small_v small = record {
+  free_first = λ used j y at_y. let r = victim-least now p slots v at j y at_y in grind only (r, used);
+  own_first = λ used other j y at_y. let r = victim-least now p slots v at j y at_y in let l = small j y at_y in grind only (r, used, other, l);
+  oldest = λ used j y at_y same. let r = victim-least now p slots v at j y at_y in let l = small j y at_y in grind only (r, used, same, l, small_v) }

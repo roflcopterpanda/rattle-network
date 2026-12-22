@@ -1,0 +1,64 @@
+-- SPDX-License-Identifier: MIT
+
+-- IPv6's fragment header (RFC 8200, 4.5), and the headers in front of it.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.wire.specs.Ipv4 use u16_at, u32_at, u8_at
+from Rattle.wire.types use fragment-Header as Header
+from native.Bool use eqb, leb
+from native.List use drop, length
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- "|  Next Header  |   Reserved    |      Fragment Offset    |Res|M|" and then "Identification".
+abbrev pub fields : List ℕ → Header
+fields bytes = record {
+  next_header = u8_at bytes 0;
+  offset = u16_at bytes 2 / 8;
+  more_fragments = eqb (u8_at bytes 3 % 2) 1;
+  identification = u32_at bytes 4;
+}
+
+abbrev pub decode : List ℕ → Option Header
+decode bytes = cond (leb 8 (length bytes)) (some (fields bytes)) none
+
+abbrev pub word : Header → ℕ
+word h = h.offset * 8 + cond h.more_fragments 1 0
+
+-- The reserved bits are "initialized to zero for transmission".
+abbrev pub encode : Header → List ℕ
+encode h = [
+  h.next_header, 0, word h / 256, word h % 256,
+  h.identification / 16777216, h.identification / 65536 % 256, h.identification / 256 % 256, h.identification % 256
+]
+
+-- The offset has 13 bits. The other fields fit their types.
+pub record Encodes (h : Header) : Type 0 where
+  pub offset_fits : h.offset < 8192
+
+-- ---- The way to it
+
+-- Routing and destination options. Hop-by-hop options are "restricted to appear immediately after an IPv6 header only"
+-- (4.1). All three have the number of what follows first, and then their "length ... in 8-octet units, not including the
+-- first 8 octets" (4.3, 4.4, 4.6).
+abbrev pub may_skip : (kind at : ℕ) → Bool
+may_skip kind at = eqb kind 43 || eqb kind 60 || (eqb kind 0 && eqb at 0)
+
+abbrev pub size : List ℕ → ℕ
+size bytes = (u8_at bytes 1 + 1) * 8
+
+-- "IPv6 nodes must accept and attempt to process extension headers in any order and occurring any number of times in the
+-- same packet" (4.1). Each takes 8 bytes or more, so there are fewer than the payload has bytes. `at` bytes are behind us.
+abbrev pub walk : (steps kind at : ℕ) → (payload : List ℕ) → Option ℕ
+walk zero kind at payload = none
+walk (suc steps) kind at payload =
+    cond (leb 8 (length (drop at payload)))
+      (cond (eqb kind 44) (some at)
+        (cond (may_skip kind at && leb (size (drop at payload)) (length (drop at payload)))
+          (walk steps (u8_at (drop at payload) 0) (at + size (drop at payload)) payload)
+          none))
+      none
+
+abbrev pub locate : (next_header : ℕ) → (payload : List ℕ) → Option ℕ
+locate next_header payload = walk (length payload) next_header 0 payload

@@ -46,7 +46,7 @@ serve() {
 stop() { kill $SERVER 2> /dev/null; wait $SERVER 2> /dev/null; }
 
 ping_sizes() {  # ADDRESS
-  for len in 0 1 7 56 1000 1452; do ping -c 5 -i 0.01 -W 2 -s $len -p a5 "$1" || return 1; done
+  for len in 0 1 7 56 1000 1452 1473 5000 60000; do ping -c 5 -i 0.01 -W 2 -s $len -p a5 "$1" || return 1; done
 }
 
 get() { curl -sS -m 100 -o "$DIR/got" "http://$1/$2" && cmp "$DIR/got" <(body "$2"); }
@@ -60,10 +60,10 @@ import socket, sys
 s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(3)
 s.connect((sys.argv[1], 7))
-for n in list(range(0, 40)) + [1000, 1451, 1452, 1472 if "." in sys.argv[1] else 1452]:
+for n in list(range(0, 40)) + [1000, *range(1448, 1484), 2953, 5000, 30000, 60000, 65507]:
     data = bytes((i * 7 + n) % 256 for i in range(n))
     s.send(data)
-    assert s.recv(4096) == data, n
+    assert s.recv(65536) == data, n
 P
 }
 
@@ -177,21 +177,54 @@ no_host() { [[ "$(ours ping "$1" 10 4)" == *"error 3 1"* ]]; }
 answered() { (ours ping "$1" "$2" 5); }
 ask() { [ "$(ours udp "$1" "$2" hello)" = "$3" ]; }
 
+ask_long() { (ours datagram "$1" "$2" "$3"); }
+
+some_come() {  # Of 60 pings of 5000 bytes most are answered, and none has other bytes.
+  local log
+  log=$(ping -c 60 -i 0.01 -W 2 -s 5000 -p a5 "$1")
+  echo "$log" | tail -2
+  ! grep -q 'wrong data' <<< "$log" && [ "$(sed -n 's/.* \([0-9]*\) received.*/\1/p' <<< "$log")" -ge "$2" ]
+}
+
+some_echoes() {  # Of 100 datagrams of 1 to 12000 bytes most come back, each as it was sent.
+  python3 - "$1" "$2" <<'P'
+import random, socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(0.2)
+s.connect((sys.argv[1], 7))
+sent, back = set(), set()
+for n in range(100):
+    data = n.to_bytes(4, "big") + random.randbytes(random.randrange(12000))
+    sent.add(data)
+    s.send(data)
+    try:
+        while len(sent) > len(back):
+            got = s.recv(65536)
+            assert got in sent, "nobody sent this"
+            back.add(got)
+    except TimeoutError:
+        pass
+    sent = {it for it in sent if int.from_bytes(it[:4], "big") > n - 20} | back
+print(len(back), "of 100")
+assert len(back) >= int(sys.argv[2])
+P
+}
+
 udp_server() {
   python3 - "$1" 5555 <<'P' &
 import socket, sys
 s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET, socket.SOCK_DGRAM)
 s.bind((sys.argv[1], int(sys.argv[2])))
 while True:
-    data, who = s.recvfrom(9999)
+    data, who = s.recvfrom(65536)
     s.sendto(data[::-1], who)
 P
 }
 
 serving() {  # NAME ADDRESS PLAIN-ADDRESS: what Linux asks us, over one IP version
-  check "$1: ping of 6 sizes" ping_sizes "$3"
+  check "$1: ping of 9 sizes" ping_sizes "$3"
   check "$1: nc -u" udp_echo "$3"
-  check "$1: UDP echo of 44 sizes" udp_sizes "$3"
+  check "$1: UDP echo of 82 sizes" udp_sizes "$3"
   check "$1: a small body" greet "$2"
   for n in 0 1 1460 100000 50000000; do check "$1: a body of $n bytes" get "$2" $n; done
   check "$1: TCP echo, 20 MB" tcp_echo "$3" 20000000 1
@@ -202,7 +235,9 @@ serving() {  # NAME ADDRESS PLAIN-ADDRESS: what Linux asks us, over one IP versi
 asking() {  # NAME ADDRESS: what we ask Linux
   check "$1: our ping, 56 bytes" answered "$2" 56
   check "$1: our ping, 1452 bytes" answered "$2" 1452
+  for n in 1473 5000 60000; do check "$1: our ping, $n bytes" answered "$2" $n; done
   check "$1: our UDP" ask "$2" 5555 olleh
+  for n in 1472 1473 5000 60000 65507; do check "$1: our UDP, $n bytes" ask_long "$2" 5555 $n; done
   check "$1: our UDP to a closed port" ask "$2" 4444 "error $3"
   check "$1: we get a file of 10 MB" fetch "$2" 8000 file "$DIR/www/file"
   sink "$2" 9000
@@ -264,6 +299,8 @@ for WIRE_NAME in "1% lost" "5% lost" "5% twice" "10% overtaken" "all of these"; 
   serve
   check "$WIRE_NAME: a body of 5 MB" get $OURS4 5000000
   check "$WIRE_NAME: TCP echo, 2 MB, 5 connections" tcp_echo $OURS4 2000000 5
+  check "$WIRE_NAME: ping of 5000 bytes" some_come $OURS4 20
+  check "$WIRE_NAME: UDP echo of up to 12000 bytes" some_echoes $OURS4 25
   stop
   sink $LINUX4 9000
   check "$WIRE_NAME: we send 5 MB" send $LINUX4 9000 5000000

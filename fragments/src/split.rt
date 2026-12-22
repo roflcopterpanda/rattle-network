@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT
+
+//! Fragments of what is too long for a link.
+//!
+//! What is split is the payload of an IP packet. Here that is always 8 bytes, UDP's or ICMP's header, and a body.
+
+use wire::fragment;
+use wire::pseudo::Addresses;
+use wire::{ipv4, ipv6};
+
+ghost { from native.List use length };
+ghost { from native.List use take };
+ghost { use Rattle.fragments.specs.Split as spec };
+
+/// What an IP header and a fragment's own fields take.
+#[inline(always)]
+pub fn head_len(addresses: &Addresses) -> usize
+    ensures { result ≡ spec.head_len addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => 20,
+        Addresses::V6(_, _) => 48,
+    }
+}
+
+/// What all fragments of a packet have in common.
+#[derive(Clone, Copy)]
+pub struct Common {
+    pub addresses: Addresses,
+    pub protocol: u8,
+    pub traffic_class: u8,
+    pub hop_limit: u8,
+    /// IPv4 has only its low 16 bits.
+    pub ident: u32,
+}
+
+/// Writes the headers in front of the `len` bytes at `at` of the payload.
+#[inline(always)]
+pub fn head(common: &Common, at: usize, len: usize, more: bool, front: &mut [u8])
+    requires room { length front.old ≡ spec.head_len common.now.addresses }
+    requires fits { (len ≤ spec.longest_part common.now.addresses) × (at < 65536) × (at % 8 ≡ 0) }
+    ensures { front.new ≡ spec.head common.now at len more }
+{
+    match &common.addresses {
+        Addresses::V4(source, destination) => {
+            let header = ipv4::Header {
+                header_len: 20,
+                traffic_class: common.traffic_class,
+                total_len: (20 + len) as u16,
+                identification: (common.ident % 65536) as u16,
+                dont_fragment: false,
+                more_fragments: more,
+                fragment_offset: (at / 8) as u16,
+                ttl: common.hop_limit,
+                protocol: common.protocol,
+                source: *source,
+                destination: *destination,
+            };
+            front.copy_from_slice(&ipv4::emit(&header));
+        }
+        Addresses::V6(source, destination) => {
+            let header = ipv6::Header {
+                traffic_class: common.traffic_class,
+                flow_label: 0,
+                payload_len: (8 + len) as u16,
+                next_header: fragment::PROTOCOL,
+                hop_limit: common.hop_limit,
+                source: *source,
+                destination: *destination,
+            };
+            let own = fragment::Header {
+                next_header: common.protocol,
+                offset: (at / 8) as u16,
+                more_fragments: more,
+                identification: common.ident,
+            };
+            let (first, second) = front.split_at_mut(40);
+            first.copy_from_slice(&ipv6::emit(&header));
+            second.copy_from_slice(&fragment::emit(&own));
+        }
+    }
+}
+
+/// Writes the fragment that begins at `at` at the start of `out`, as long as `mtu` allows, and gives how many bytes of the
+/// payload it has. The payload is `start` and then `body`.
+#[inline(never)]
+pub fn put(common: &Common, start: &[u8; 8], body: &[u8], at: usize, mtu: usize, out: &mut [u8]) -> usize
+    requires begins { (at < 8 + length body.now) × (at % 8 ≡ 0) }
+    requires fits { 8 + length body.now ≤ 65535 }
+    requires mtu { (spec.head_len common.now.addresses + 8 ≤ mtu) × (mtu ≤ 65535) }
+    requires room { mtu ≤ length out.old }
+    ensures len { result ≡ spec.part_len common.now.addresses mtu (8 + length body.now) at }
+    ensures packet {
+        take (spec.head_len common.now.addresses + result) out.new
+            ≡ spec.fragment common.now mtu (start.now ++ body.now) at
+    }
+{
+    let front = head_len(&common.addresses);
+    let total = 8 + body.len();
+    let most = (mtu - front) / 8 * 8;
+    let left = total - at;
+    let len = if most < left { most } else { left };
+    let (first, rest) = out.split_at_mut(front);
+    let text = &mut rest[..len];
+    if at == 0 {
+        let (one, two) = text.split_at_mut(8);
+        one.copy_from_slice(start);
+        two.copy_from_slice(&body[..len - 8]);
+    } else {
+        text.copy_from_slice(&body[at - 8..at - 8 + len]);
+    }
+    head(common, at, len, len < left, first);
+    len
+}

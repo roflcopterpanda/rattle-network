@@ -1,0 +1,52 @@
+-- SPDX-License-Identifier: MIT
+
+-- A fragment header that is written and read back is the same.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Fragment use Encodes, decode, encode, may_skip, size, walk, word
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use fragment-Header as Header
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+read : (m : Bool) (o : ℕ) → o < 8192 → let w = o * 8 + cond m 1 0 in
+    ((w / 256 * 256 + w % 256) / 8 ≡ o) × (eqb (w % 256 % 2) 1 ≡ m)
+read true o f = (omega, grind)
+read false o f = (omega, grind)
+
+pub decode-encode : (h : Header) (rest : List ℕ) → Encodes h → decode (encode h ++ rest) ≡ some h
+decode-encode h rest e = grind_qf (is.0, is.1, id)
+  where
+    is : ((word h / 256 * 256 + word h % 256) / 8 ≡ h.offset) × (eqb (word h % 256 % 2) 1 ≡ h.more_fragments)
+    is = read h.more_fragments h.offset e.offset_fits
+    id : (h.identification / 16777216 * 256 + h.identification / 65536 % 256) * 65536 + (h.identification / 256 % 256 * 256 + h.identification % 256) ≡ h.identification
+    id = omega
+
+-- ---- One header further
+
+may : (kind at : ℕ) → (kind ≡ 43) ⊎ (kind ≡ 60) ⊎ ((kind ≡ 0) × (at ≡ 0)) → may_skip kind at ≡ true
+may kind at (inl is) = rw is refl
+may kind at (inr (inl is)) = rw is refl
+may kind at (inr (inr (is, first))) = rw (is, first) refl
+
+pub walk-on : (steps kind at : ℕ) (payload rest : List ℕ) → rest ≡ drop at payload → 0 < steps → 8 ≤ length rest → ¬ (kind ≡ 44)
+    → (kind ≡ 43) ⊎ (kind ≡ 60) ⊎ ((kind ≡ 0) × (at ≡ 0)) → size rest ≤ length rest
+    → walk steps kind at payload ≡ walk (steps - 1) (u8_at rest 0) (at + size rest) payload
+walk-on zero kind at payload rest is left long other can fits = absurd (omega left)
+walk-on (suc steps) kind at payload rest is left long other can fits =
+  let ok = may kind at can in grind_qf only (is, other, ok, long, fits)
+
+pub walk-cut : (steps kind at : ℕ) (payload rest : List ℕ) → rest ≡ drop at payload → 0 < steps → ¬ (kind ≡ 44)
+    → length rest < size rest → walk steps kind at payload ≡ none
+walk-cut zero kind at payload rest is left other cut = refl
+walk-cut (suc steps) kind at payload rest is left other cut = grind_qf (is, other, cut)
+
+pub value-at : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ some v → u8_at l i ≡ v
+value-at [] i v is = grind
+value-at (x ∷ l) zero v is = grind
+value-at (x ∷ l) (suc i) v is = value-at l i v is

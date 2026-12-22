@@ -6,7 +6,8 @@ Packet formats, so far:
 |---|---|
 | `checksum`, `pseudo` | The internet checksum (RFC 1071), and that over a pseudo-header and a segment |
 | `ipv4` | The IPv4 header (RFC 791) |
-| `ipv6` | The fixed IPv6 header (RFC 8200). Extension headers are not walked: the caller sees `next_header` |
+| `ipv6` | The fixed IPv6 header (RFC 8200). Only `fragment` walks extension headers, else the caller sees `next_header` |
+| `fragment` | IPv6's fragment header, and the way to it past the extension headers before it (RFC 8200) |
 | `udp` | The UDP header (RFC 768), over IPv4 and IPv6 |
 | `tcp` | The TCP header (RFC 9293), with MSS, window scale, SACK-permitted, SACK and timestamps (RFC 7323, RFC 2018) |
 | `ethernet` | The Ethernet II header (RFC 894, RFC 2464) |

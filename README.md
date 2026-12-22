@@ -7,8 +7,8 @@ Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP an
 `tcp` has a proved TCP endpoint: whatever a network loses, repeats, reorders or delays, one side reads a prefix of what
 the other wrote. `udp` and `net` have proved UDP sockets and an interface over raw IPv4 and IPv6 packets, which finds
 the socket or connection that each packet is for, and routes. `link` has proved Ethernet, ARP, IPv6 neighbor discovery
-and ICMP echo and errors. `drivers/tap` connects that to Linux. IP fragments, DHCP, DNS and IPv6 autoconfiguration
-are missing. See [PLAN.md](PLAN.md) for what is proved and what isn't.
+and ICMP echo and errors. `fragments` has proved splitting and joining of what is too long for a link. `drivers/tap`
+connects that to Linux. DHCP, DNS and IPv6 autoconfiguration are missing. See [PLAN.md](PLAN.md) for what is proved and what isn't.
 
 **Not ready for production, or for networks that you don't trust.** "Proved" means that the code does what our
 specifications say, and these can be incomplete: a review in December 2026 found 16 bugs that the first proofs of TCP and
@@ -34,7 +34,7 @@ Then:
 
 ```sh
 bazel build --output_groups=code //wire   # compile without proving
-bazel build //wire //tcp //udp //net //link   # prove; the first run also checks Rattle's library
+bazel build //wire //tcp //udp //net //fragments //link   # prove; the first run also checks Rattle's library
 tools/check-specs.sh                      # only the specs and lemmas of wire and udp, with AnTT (`cargo build` in ../rattle/antt)
 tools/compare.sh                          # test and time against smoltcp
 tools/compare.sh test                     # only test, whole stacks too
@@ -64,7 +64,7 @@ echo hello | nc -u -w 1 10.1.0.2 7        # UDP and TCP echo on port 7
 
 `tools/tap.py` opens the TAP device, which Rattle's library can't, and starts the program. The two `-` are the gateways for
 IPv4 and IPv6. Instead of `serve` it also takes `ping ADDRESS BYTES COUNT`, `get ADDRESS PORT PATH`,
-`send ADDRESS PORT BYTES` and `udp ADDRESS PORT TEXT`. `sudo tools/interop.sh` runs all of it with checks, over a network with
+`send ADDRESS PORT BYTES`, `udp ADDRESS PORT TEXT` and `datagram ADDRESS PORT BYTES`. `sudo tools/interop.sh` runs all of it with checks, over a network with
 loss too, and `sudo tools/interop.sh bulk` times it next to smoltcp.
 
 License: MIT.

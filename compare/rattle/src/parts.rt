@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+
+//! A `Host`, which passes IP packets, for the tests of fragments in `compare/stack/src/fragments.rs`.
+
+use crate::host::{address, config, seed};
+use ::link::host::{Heard, Host};
+use ::link::setup::{Sizes as LinkSizes, host};
+use ::net::interface::Received;
+use ::net::routes::Routes;
+use ::net::setup::{Sizes, interface};
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use fragments::piece;
+use fragments::reassembly::Heard as Part;
+
+/// The numbers are the MTU, how many datagrams are joined at a time, how long they can be, and the bytes of each queue.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_open(own: *const u8, own_len: usize, mtu: usize, parts: usize, part_bytes: usize, room: usize, key: u64) -> *mut Host {
+    let sizes = Sizes { sockets: 2, datagrams: 64, datagram_bytes: room, connections: 1, stream_bytes: 4096, listeners: 1 };
+    let mut routes = Routes::new(4, 4);
+    let own = unsafe { address(own, own_len) };
+    routes.add_own(&own, if own_len == 4 { 24 } else { 64 });
+    let ip = interface(mtu, routes, config(536), config(516), [seed(5), seed(6), seed(7)], &sizes);
+    let sizes = LinkSizes { neighbors: 0, waiting: 0, messages: 256, message_bytes: room, parts, part_bytes, long: 64, long_bytes: room };
+    Box::leak(Box::new(host(ip, &sizes, [key, key ^ 0x9e3779b97f4a7c15, key.rotate_left(17), !key])))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_close(it: *mut Host) {
+    drop(unsafe { Box::from_raw(it) });
+}
+
+/// 0 for what the interface took, 1 for what it calls broken, 2 for an echo request, 3 for an answer, 4 for an error, 5
+/// for ICMP that is ignored, and 6 to 9 for a fragment that is kept, came before, contradicts others, or is refused.
+/// `more` gets an answer's place or an error's kind and code, and whether the answer is in the buffer for fragments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_receive(it: *mut Host, now: u64, start: *const u8, len: usize, more: *mut [usize; 3]) -> usize {
+    match unsafe { (*it).receive(now, 99, from_raw_parts(start, len)) } {
+        Heard::Ip(Received::Broken) => 1,
+        Heard::Ip(_) => 0,
+        Heard::Echo(_) => 2,
+        Heard::Pong(it) => {
+            unsafe { *more = [it.start, it.end, it.is_joined as usize] };
+            3
+        }
+        Heard::Report(it) => {
+            unsafe { *more = [it.header.kind as usize, it.header.code as usize, 0] };
+            4
+        }
+        Heard::Ignored => 5,
+        Heard::Part(Part::Kept) => 6,
+        Heard::Part(Part::Again) => 7,
+        Heard::Part(Part::Ended) => 8,
+        Heard::Part(_) => 9,
+    }
+}
+
+/// Copies from the buffer that has a datagram once all its fragments came.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_whole(it: *const Host, from: usize, to: usize, out: *mut u8) {
+    unsafe { from_raw_parts_mut(out, to - from).copy_from_slice(&(*it).parts.whole[from..to]) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_transmit(it: *mut Host, now: u64, out: *mut u8, len: usize) -> usize {
+    match unsafe { (*it).transmit(now, from_raw_parts_mut(out, len)) } {
+        Some(len) => len,
+        None => usize::MAX,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_deadline(it: *const Host) -> u64 {
+    unsafe { (*it).deadline() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_bind(it: *mut Host, i: usize, port: u16) -> bool {
+    unsafe { (*it).ip.datagrams.bind(i, None, port).is_ok() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_send(it: *mut Host, i: usize, to: *const u8, to_len: usize, port: u16, start: *const u8, len: usize) -> bool {
+    unsafe { (*it).send(i, &address(to, to_len), port, from_raw_parts(start, len)).is_ok() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_take(it: *mut Host, i: usize, out: *mut u8) -> usize {
+    match unsafe { (*it).ip.datagrams.receive(i) } {
+        Some((_, text)) => {
+            unsafe { from_raw_parts_mut(out, text.len()).copy_from_slice(text) };
+            text.len()
+        }
+        None => usize::MAX,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_ping(it: *mut Host, to: *const u8, to_len: usize, sequence: u16, start: *const u8, len: usize) -> bool {
+    unsafe { (*it).ping(&address(to, to_len), 77, sequence, from_raw_parts(start, len)) }
+}
+
+/// Reads a fragment: its protocol, number, place, whether more follow, and where its bytes are.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_piece(start: *const u8, len: usize, out: *mut [usize; 6]) -> bool {
+    match piece::open(unsafe { from_raw_parts(start, len) }) {
+        Some(it) => {
+            unsafe { *out = [it.protocol as usize, it.ident as usize, it.at, it.more as usize, it.start, it.end] };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Passes on all that a host has to send now to another one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parts_pass(from: *mut Host, to: *mut Host, now: u64, packet: *mut u8, len: usize) {
+    let packet = unsafe { from_raw_parts_mut(packet, len) };
+    while let Some(len) = unsafe { (*from).transmit(now, packet) } {
+        unsafe { (*to).receive(now, 99, &packet[..len]) };
+    }
+}

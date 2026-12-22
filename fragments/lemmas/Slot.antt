@@ -1,0 +1,254 @@
+-- SPDX-License-Identifier: MIT
+
+-- What joining the fragments of one datagram gives.
+
+from Prim.Native.Nat use ℕ, max, min, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Piece use longest
+from Rattle.fragments.specs.Split use longest_part
+from Rattle.fragments.specs.Slot use IsWhole, Sound, added, covered, covers, hits, is_end_right, meets, put, tops, used
+from Rattle.fragments.types use piece-Piece as Piece, slot-Range as Range, slot-Slot as Slot
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.List use drop, drop-take, drop-eq-get_or-cons, ext_get_or, get_elem?, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, length-append, length-drop, length-set, length-take_of_le, set, take, take-take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev nothing : Range
+nothing = record { at = 0; len = 0 }
+
+pub used-step : (s : Slot) (i : ℕ) → i < s.count → s.count ≤ length s.ranges
+    → drop i (used s) ≡ get_or s.ranges i (record { at = 0; len = 0 }) ∷ drop (suc i) (used s)
+used-step s i lt fits =
+    drop-eq-get_or-cons (used s) i nothing (omega (length-take_of_le s.count s.ranges fits, lt))
+    ∙ ap (λ r. r ∷ drop (suc i) (used s)) (get_or-take s.count s.ranges i nothing lt)
+
+pub value-at-range : (rs : List Range) (i : ℕ) (r : Range) → get_elem? rs i ≡ some r → get_or rs i (record { at = 0; len = 0 }) ≡ r
+value-at-range [] i r is = absurd (grind only is)
+value-at-range (x ∷ rs) zero r is = grind_qf only is
+value-at-range (x ∷ rs) (suc i) r is = value-at-range rs i r is
+
+pub take-snoc : (rs : List Range) (n : ℕ) (r : Range) → n < length rs → take (suc n) (set rs n r) ≡ take n rs ++ [ r ]
+take-snoc [] n r lt = absurd (omega lt)
+take-snoc (x ∷ rs) zero r lt = refl
+take-snoc (x ∷ rs) (suc n) r lt = ap (λ l. x ∷ l) (take-snoc rs n r (omega lt))
+
+pub covered-snoc : (rs : List Range) (r : Range) (i : ℕ) → covered (rs ++ [ r ]) i ≡ (covered rs i || covers r i)
+covered-snoc [] r i = grind_qf
+covered-snoc (x ∷ rs) r i = let rest = covered-snoc rs r i in grind_qf
+
+tops-snoc : (rs : List Range) (r : Range) → tops (rs ++ [ r ]) ≡ max (tops rs) (r.at + r.len)
+tops-snoc [] r = omega
+tops-snoc (x ∷ rs) r = omega (tops-snoc rs r)
+
+pub before-top : (rs : List Range) (i : ℕ) → covered rs i ≡ true → i < tops rs
+before-top [] i is = absurd (grind_qf only is)
+before-top (r ∷ rs) i is = cases (before-top rs i) (covers r i) refl
+  where
+    cases : (covered rs i ≡ true → i < tops rs) → (b : Bool) → covers r i ≡ b → i < tops (r ∷ rs)
+    cases rest true here = grind_qf only here
+    cases rest false not_here = omega (rest (grind_qf only (is, not_here)))
+
+pub hits-le : (rs : List Range) (n : ℕ) → hits rs n ≤ n
+hits-le rs zero = omega
+hits-le rs (suc n) = let rest = hits-le rs n in grind_qf only rest
+
+-- What `meets` doesn't find isn't there.
+pub apart : (at end : ℕ) (rs : List Range) (i : ℕ) → meets at end rs ≡ none → at ≤ i → i < end → covered rs i ≡ false
+apart at end [] i missing from to = refl
+apart at end (r ∷ rs) i missing from to =
+    let rest = apart at end rs i (grind_qf only missing) from to in grind_qf only (missing, from, to, rest)
+
+-- The part of a range that is before `n`.
+abbrev pub within : Range → ℕ → ℕ
+within r zero = 0
+within r (suc n) = within r n + cond (covers r n) 1 0
+
+pub within-is : (r : Range) (n : ℕ) → (n ≤ r.at → within r n ≡ 0) × (r.at ≤ n → n ≤ r.at + r.len → r.at + within r n ≡ n) × (r.at + r.len ≤ n → within r n ≡ r.len)
+within-is r zero = (λ _. refl, λ a b. omega (a, b), λ a. omega a)
+within-is r (suc n) = let (a, b, c) = within-is r n in
+    (λ x. grind_qf (a (omega x), x), λ x y. grind (a, b, c, x, y), λ x. grind (a, b, c, x))
+
+pub hits-snoc : (rs : List Range) (r : Range) (n : ℕ) → ((i : ℕ) → covers r i ≡ true → covered rs i ≡ false)
+    → hits (rs ++ [ r ]) n ≡ hits rs n + within r n
+hits-snoc rs r zero apart_ = refl
+hits-snoc rs r (suc n) apart_ = cases (hits-snoc rs r n apart_) (covers r n) refl
+  where
+    is : covered (rs ++ [ r ]) n ≡ (covered rs n || covers r n)
+    is = covered-snoc rs r n
+    cases : hits (rs ++ [ r ]) n ≡ hits rs n + within r n → (b : Bool) → covers r n ≡ b
+        → hits (rs ++ [ r ]) (suc n) ≡ hits rs (suc n) + within r (suc n)
+    cases rest true here = let gone = apart_ n here in grind_qf only (rest, is, here, gone)
+    cases rest false not_here = grind_qf only (rest, is, not_here)
+
+-- If as many came as there are, each came.
+pub full : (rs : List Range) (n : ℕ) → hits rs n ≡ n → (i : ℕ) → i < n → covered rs i ≡ true
+full rs zero all i lt = absurd (omega lt)
+full rs (suc n) all i lt = cases (λ e l. full rs n e i l) (covered rs n) refl
+  where
+    le : hits rs n ≤ n
+    le = hits-le rs n
+    cases : (hits rs n ≡ n → i < n → covered rs i ≡ true) → (b : Bool) → covered rs n ≡ b → covered rs i ≡ true
+    cases rest true here = split (grind only lt)
+      where
+        split : (i ≡ n) ⊎ (i < n) → covered rs i ≡ true
+        split (inl e) = ap (covered rs) e ∙ here
+        split (inr l) = rest (grind_qf only (all, here, le)) l
+    cases rest false not_here = absurd (grind_qf only (all, not_here, le))
+
+-- And the other way round.
+pub all-hit : (rs : List Range) (n : ℕ) → ((i : ℕ) → i < n → covered rs i ≡ true) → hits rs n ≡ n
+all-hit rs zero each = refl
+all-hit rs (suc n) each =
+    let rest = all-hit rs n (λ i lt. each i (omega lt)) in let last = each n omega in grind_qf only (rest, last)
+
+-- Nothing before `at` is behind the last end, so there is nothing to look for.
+pub meets-none : (at end : ℕ) (rs : List Range) → tops rs ≤ at → meets at end rs ≡ none
+meets-none at end [] le = refl
+meets-none at end (r ∷ rs) le = let rest = meets-none at end rs (omega le) in grind only (rest, le)
+
+pub hits-none : (n : ℕ) → hits [] n ≡ 0
+hits-none zero = refl
+hits-none (suc n) = omega (hits-none n)
+
+pub used-added : (s : Slot) (p : Piece) (text : List ℕ) → s.count < length s.ranges
+    → used (added s p text) ≡ used s ++ [ record { at = p.at; len = length text } ]
+used-added s p text lt = ap (λ n. take n (set s.ranges s.count (record { at = p.at; len = length text }))) (let e : s.count + 1 ≡ suc s.count = omega in e)
+    ∙ take-snoc s.ranges s.count (record { at = p.at; len = length text }) lt
+
+pub length-put : (at : ℕ) (text bytes : List ℕ) → at + length text ≤ length bytes → length (put at text bytes) ≡ length bytes
+length-put at text bytes fits =
+    omega (length-append (take at bytes) (text ++ drop (at + length text) bytes), length-append text (drop (at + length text) bytes),
+      length-take_of_le at bytes (omega fits), length-drop (at + length text) bytes, fits)
+
+pub added-sound : (size : ℕ) (s : Slot) (p : Piece) (text : List ℕ) → Sound size s → s.count < 128
+    → is_end_right s (p.at + length text) p.more ≡ true → meets p.at (p.at + length text) (used s) ≡ none → 0 < length text
+    → longest p.addresses ≡ longest s.common.addresses → p.at + length text ≤ longest p.addresses
+    → longest_part p.addresses ≡ longest_part s.common.addresses → length text ≤ longest_part p.addresses
+    → Sound size (added s p text)
+added-sound size s p text sound few right free some_text same_whole short same_part short_part = record {
+    size_fits = sound.size_fits;
+    bytes = length-put (48 + p.at) text s.bytes (omega (sound.bytes, fits)) ∙ sound.bytes;
+    ranges = length-set s.ranges s.count new ∙ sound.ranges;
+    count = omega few;
+    inside = omega (ap tops is, tops-snoc (used s) new, sound.inside);
+    top = omega (sound.top, fits);
+    counted = λ n le. ap (λ l. hits l n) is ∙ hits-snoc (used s) new n (λ i here. apart p.at (p.at + length text) (used s) i free
+          (grind_qf only here) (grind_qf only here))
+        ∙ ap₂ (λ a b. a + b) (sound.counted n (omega le)) ((within-is new n).2 (omega le));
+    ends = ends p.more refl;
+    total = total p.more refl;
+    first = first;
+    total_fits = total_fits;
+    first_fits = first_fits;
+  }
+  where
+    new : Range
+    new = record { at = p.at; len = length text }
+    is : used (added s p text) ≡ used s ++ [ record { at = p.at; len = length text } ]
+    is = used-added s p text (omega (few, sound.ranges))
+    size_is : length s.bytes - 48 ≡ size
+    size_is = omega sound.bytes
+    fits : p.at + length text ≤ size
+    fits = grind_qf only (right, size_is)
+    ends : (m : Bool) → p.more ≡ m → ((added s p text).total ≡ 0) ⊎ ((added s p text).top ≤ (added s p text).total)
+    ends true more = let e = sound.ends in grind only (e, more, right)
+    ends false last = let e = sound.ends in grind only (e, last, right)
+    total : (m : Bool) → p.more ≡ m → (added s p text).total ≤ size
+    total true more = let e = sound.total in grind_qf only (e, more)
+    total false last = grind_qf only (last, fits)
+    first : (added s p text).first ≤ (added s p text).top
+    first = let e = sound.first in grind only e
+    total_fits : (added s p text).total ≤ longest (added s p text).common.addresses
+    total_fits = let e = sound.total_fits in grind_qf only (e, same_whole, short)
+    first_fits : (added s p text).first ≤ longest_part (added s p text).common.addresses
+    first_fits = let e = sound.first_fits in grind_qf only (e, same_part, short_part)
+
+pub have-le : (size : ℕ) (s : Slot) → Sound size s → s.have ≤ s.top
+have-le size s sound = subst (λ n. n ≤ s.top) (sound.counted s.top omega) (hits-le (used s) s.top)
+
+-- ---- The bytes
+
+-- Every byte that came is the one that `whole` has there. `whole` is any packet's payload.
+abbrev pub From : (whole : List ℕ) → Slot → Type 0
+From whole s = (i : ℕ) → covered (used s) i ≡ true → get_or s.bytes (48 + i) 0 ≡ get_or whole i 0
+
+get_or-put-in : (at i : ℕ) (text bytes : List ℕ) → at ≤ length bytes → at ≤ i → i < at + length text
+    → get_or (put at text bytes) i 0 ≡ get_or text (i - at) 0
+get_or-put-in at i text bytes fits from to =
+    let front = length-take_of_le at bytes fits in
+    get_or-append_right (take at bytes) (text ++ drop (at + length text) bytes) 0 i (omega (front, from))
+    ∙ ap (λ n. get_or (text ++ drop (at + length text) bytes) (i - n) 0) front
+    ∙ get_or-append text (drop (at + length text) bytes) 0 (i - at) (omega (from, to))
+
+get_or-put-before : (at i : ℕ) (text bytes : List ℕ) → at ≤ length bytes → i < at → get_or (put at text bytes) i 0 ≡ get_or bytes i 0
+get_or-put-before at i text bytes fits lt =
+    get_or-append (take at bytes) (text ++ drop (at + length text) bytes) 0 i (omega (length-take_of_le at bytes fits, lt))
+    ∙ get_or-take at bytes i 0 lt
+
+get_or-put-after : (at i : ℕ) (text bytes : List ℕ) → at ≤ length bytes → at + length text ≤ i → get_or (put at text bytes) i 0 ≡ get_or bytes i 0
+get_or-put-after at i text bytes fits le =
+    let front = length-take_of_le at bytes fits in
+    let rest = drop (at + length text) bytes in
+    get_or-append_right (take at bytes) (text ++ rest) 0 i (omega (front, le))
+    ∙ ap (λ n. get_or (text ++ rest) (i - n) 0) front
+    ∙ get_or-append_right text rest 0 (i - at) (omega le)
+    ∙ get_or-drop (at + length text) bytes (i - at - length text) 0
+    ∙ ap (λ n. get_or bytes n 0) (let e : at + length text + (i - at - length text) ≡ i = omega le in e)
+
+pub added-from : (whole : List ℕ) (size : ℕ) (s : Slot) (p : Piece) (text : List ℕ) → Sound size s → s.count < 128
+    → is_end_right s (p.at + length text) p.more ≡ true
+    → ((i : ℕ) → i < length text → get_or text i 0 ≡ get_or whole (p.at + i) 0) → From whole s → From whole (added s p text)
+added-from whole size s p text sound few right part from i here = cases (covers new i) refl
+  where
+    new : Range
+    new = record { at = p.at; len = length text }
+    fits : 48 + p.at + length text ≤ length s.bytes
+    fits = let b = sound.bytes in grind_qf only (right, b)
+    here' : (covered (used s) i || covers (record { at = p.at; len = length text }) i) ≡ true
+    here' = sym (covered-snoc (used s) (record { at = p.at; len = length text }) i)
+        ∙ ap (λ l. covered l i) (sym (used-added s p text (omega (few, sound.ranges)))) ∙ here
+    cases : (b : Bool) → covers new i ≡ b → get_or (put (48 + p.at) text s.bytes) (48 + i) 0 ≡ get_or whole i 0
+    cases true in_new =
+        let lo : p.at ≤ i = grind_qf only in_new in
+        let hi : i < p.at + length text = grind_qf only in_new in
+        get_or-put-in (48 + p.at) (48 + i) text s.bytes (omega fits) (omega lo) (omega hi)
+        ∙ ap (λ n. get_or text n 0) (let e : 48 + i - (48 + p.at) ≡ i - p.at = omega in e)
+        ∙ part (i - p.at) (omega (lo, hi))
+        ∙ ap (λ n. get_or whole n 0) (let e : p.at + (i - p.at) ≡ i = omega lo in e)
+    cases false not_in =
+        let old : covered (used s) i ≡ true = grind_qf only (here', not_in) in
+        outside (grind only not_in) ∙ from i old
+      where
+        outside : (i < p.at) ⊎ (p.at + length text ≤ i) → get_or (put (48 + p.at) text s.bytes) (48 + i) 0 ≡ get_or s.bytes (48 + i) 0
+        outside (inl lt) = get_or-put-before (48 + p.at) (48 + i) text s.bytes (omega fits) (omega lt)
+        outside (inr le) = get_or-put-after (48 + p.at) (48 + i) text s.bytes (omega fits) (omega le)
+
+-- What is handed on is the payload that the fragments are of: nothing is missing, and nothing else is in it.
+pub whole-is : (whole : List ℕ) (size : ℕ) (s : Slot) → Sound size s → From whole s → IsWhole s → s.total ≡ length whole
+    → take s.total (drop 48 s.bytes) ≡ whole
+whole-is whole size s sound from done long =
+    ext_get_or 0 (take s.total (drop 48 s.bytes)) whole (len ∙ long) λ i lt.
+      let lt' : i < s.total = omega (lt, len) in
+      get_or-take s.total (drop 48 s.bytes) i 0 lt' ∙ get_or-drop 48 s.bytes i 0
+      ∙ from i (full (used s) s.total (sound.counted s.total top ∙ done.all) i lt')
+  where
+    len : length (take s.total (drop 48 s.bytes)) ≡ s.total
+    len = length-take_of_le s.total (drop 48 s.bytes) (omega (length-drop 48 s.bytes, sound.bytes, sound.total))
+    top : s.top ≤ s.total
+    top = let e = sound.ends in let k = done.known in grind only (e, k)
+
+-- And as soon as nothing is missing, it is handed on.
+pub done-when : (size : ℕ) (s : Slot) → Sound size s → 0 < s.total → ((i : ℕ) → i < s.total → covered (used s) i ≡ true) → IsWhole s
+done-when size s sound known each = record {
+    all = sym (sound.counted s.total (let e = sound.ends in grind only (e, known))) ∙ all-hit (used s) s.total each;
+    known = known }
+
+pub picked : (at len : ℕ) (bytes : List ℕ) → drop at (take (at + len) bytes) ≡ take len (drop at bytes)
+picked at len bytes = drop-take at (at + len) bytes ∙ ap (λ n. take n (drop at bytes)) (let e : at + len - at ≡ len = omega in e)
+
+pub written : (at : ℕ) (text bytes : List ℕ) → (take at (take (at + length text) bytes) ++ text) ++ drop (at + length text) bytes ≡ put at text bytes
+written at text bytes =
+    append_assoc (take at (take (at + length text) bytes)) text (drop (at + length text) bytes)
+    ∙ ap (λ l. l ++ (text ++ drop (at + length text) bytes))
+        (take-take at (at + length text) bytes ∙ ap (λ n. take n bytes) (let e : min at (at + length text) ≡ at = omega in e))

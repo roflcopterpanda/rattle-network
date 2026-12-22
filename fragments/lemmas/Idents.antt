@@ -1,0 +1,110 @@
+-- SPDX-License-Identifier: MIT
+
+-- No identification comes twice before all others have come.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.fragments.specs.Idents use join, key, mix, number, permute, turn
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+IsSize : ℕ → Type 0
+IsSize size = (size ≡ 256) ⊎ (size ≡ 65536)
+
+cancel : (size a b h : ℕ) → (size ≡ 256) ⊎ (size ≡ 65536) → a < size → b < size → (a + h) % size ≡ (b + h) % size → a ≡ b
+cancel size a b h (inl is) = rw is (λ x y e. omega (x, y, e))
+cancel size a b h (inr is) = rw is (λ x y e. omega (x, y, e))
+
+small : (size a : ℕ) → (size ≡ 256) ⊎ (size ≡ 65536) → a % size < size
+small size a (inl is) = rw is omega
+small size a (inr is) = rw is omega
+
+pub record Same (p q : ℕ × ℕ) : Type 0 where
+  pub first : p.0 ≡ q.0
+  pub second : p.1 ≡ q.1
+
+pub record Small (size : ℕ) (p : ℕ × ℕ) : Type 0 where
+  pub first : p.0 < size
+  pub second : p.1 < size
+
+-- A round can be undone, whatever the hash is.
+back : (k size : ℕ) (p q : ℕ × ℕ) → (size ≡ 256) ⊎ (size ≡ 65536) → Small size p → Small size q
+    → Same (turn k size p) (turn k size q) → Same p q
+back k size (a, b) (a', b') is p q same = record {
+  first = cancel size a a' (mix k b size) is p.first q.first
+    (same.second ∙ ap (λ n. (a' + mix k n size) % size) (sym same.first));
+  second = same.first;
+}
+
+turned : (k size : ℕ) (p : ℕ × ℕ) → (size ≡ 256) ⊎ (size ≡ 65536) → Small size p → Small size (turn k size p)
+turned k size (a, b) is p = record { first = p.second; second = small size (a + mix k b size) is }
+
+apart_joined : (size a b c d : ℕ) → (size ≡ 256) ⊎ (size ≡ 65536) → b < size → d < size → a * size + b ≡ c * size + d → (a ≡ c) × (b ≡ d)
+apart_joined size a b c d (inl is) = rw is (λ x y e. (omega (x, y, e), omega (x, y, e)))
+apart_joined size a b c d (inr is) = rw is (λ x y e. (omega (x, y, e), omega (x, y, e)))
+
+halves : (size n m : ℕ) → (size ≡ 256) ⊎ (size ≡ 65536) → n / size ≡ m / size → n % size ≡ m % size → n ≡ m
+halves size n m (inl is) = rw is (λ a b. omega (a, b))
+halves size n m (inr is) = rw is (λ a b. omega (a, b))
+
+half : (size n : ℕ) → (size ≡ 256) ⊎ (size ≡ 65536) → n < size * size → n / size < size
+half size n (inl is) = rw is (λ a. omega a)
+half size n (inr is) = rw is (λ a. omega a)
+
+pub permute-apart : (keys : List ℕ) (n m size : ℕ) → (size ≡ 256) ⊎ (size ≡ 65536) → n < size * size → m < size * size
+    → permute keys n size ≡ permute keys m size → n ≡ m
+permute-apart keys n m size is small_n small_m same = halves size n m is start.first start.second
+  where
+    p0 : ℕ × ℕ
+    p0 = (n / size, n % size)
+    q0 : ℕ × ℕ
+    q0 = (m / size, m % size)
+    k : ℕ → ℕ
+    k = key keys
+    sp0 : Small size (n / size, n % size)
+    sp0 = record { first = half size n is small_n; second = small size n is }
+    sq0 : Small size (m / size, m % size)
+    sq0 = record { first = half size m is small_m; second = small size m is }
+    sp1 : Small size (turn (key keys 0) size (n / size, n % size))
+    sp1 = turned (key keys 0) size (n / size, n % size) is sp0
+    sq1 : Small size (turn (key keys 0) size (m / size, m % size))
+    sq1 = turned (key keys 0) size (m / size, m % size) is sq0
+    sp2 : Small size (turn (key keys 1) size (turn (key keys 0) size (n / size, n % size)))
+    sp2 = turned (key keys 1) size _ is sp1
+    sq2 : Small size (turn (key keys 1) size (turn (key keys 0) size (m / size, m % size)))
+    sq2 = turned (key keys 1) size _ is sq1
+    sp3 : Small size (turn (key keys 2) size (turn (key keys 1) size (turn (key keys 0) size (n / size, n % size))))
+    sp3 = turned (key keys 2) size _ is sp2
+    sq3 : Small size (turn (key keys 2) size (turn (key keys 1) size (turn (key keys 0) size (m / size, m % size))))
+    sq3 = turned (key keys 2) size _ is sq2
+    sp4 : Small size (turn (key keys 3) size (turn (key keys 2) size (turn (key keys 1) size (turn (key keys 0) size (n / size, n % size)))))
+    sp4 = turned (key keys 3) size _ is sp3
+    sq4 : Small size (turn (key keys 3) size (turn (key keys 2) size (turn (key keys 1) size (turn (key keys 0) size (m / size, m % size)))))
+    sq4 = turned (key keys 3) size _ is sq3
+    ends : Same (turn (key keys 3) size (turn (key keys 2) size (turn (key keys 1) size (turn (key keys 0) size (n / size, n % size)))))
+        (turn (key keys 3) size (turn (key keys 2) size (turn (key keys 1) size (turn (key keys 0) size (m / size, m % size)))))
+    ends = let e = apart_joined size _ _ _ _ is sp4.second sq4.second same in record { first = e.0; second = e.1 }
+    start : Same (n / size, n % size) (m / size, m % size)
+    start = back (key keys 0) size _ _ is sp0 sq0 (back (key keys 1) size _ _ is sp1 sq1 (back (key keys 2) size _ _ is sp2 sq2
+        (back (key keys 3) size _ _ is sp3 sq3 ends)))
+
+one : Bool → ℕ
+one b = cond b 1 0
+
+pub apart4 : (keys : List ℕ) (o o' : Bool) (n m : ℕ) → number keys o false n ≡ number keys o' false m → n % 65536 ≡ m % 65536
+apart4 keys o o' n m same = permute-apart keys (n % 65536) (m % 65536) 256 (inl refl) omega omega same
+
+pub apart6 : (keys : List ℕ) (o o' : Bool) (n m : ℕ) → number keys o true n ≡ number keys o' true m
+    → (n % 2147483648 ≡ m % 2147483648) × (o ≡ o')
+apart6 keys o o' n m same = split o o' (permute-apart keys (n % 2147483648 * 2 + cond o 1 0) (m % 2147483648 * 2 + cond o' 1 0) 65536 (inr refl)
+    (fits o n) (fits o' m) same)
+  where
+    fits : (o : Bool) (n : ℕ) → n % 2147483648 * 2 + cond o 1 0 < 65536 * 65536
+    fits true n = omega
+    fits false n = omega
+    split : (o o' : Bool) → n % 2147483648 * 2 + cond o 1 0 ≡ m % 2147483648 * 2 + cond o' 1 0 → (n % 2147483648 ≡ m % 2147483648) × (o ≡ o')
+    split true true e = (omega e, refl)
+    split false false e = (omega e, refl)
+    split true false e = absurd (omega e)
+    split false true e = absurd (omega e)

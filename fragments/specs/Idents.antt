@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: MIT
+
+-- Which identification a datagram gets that is split.
+--
+-- "The Identification must be different than that of any other fragmented packet sent recently with the same Source Address
+-- and Destination Address" (RFC 8200, 4.5). For IPv4, "Sources emitting non-atomic datagrams MUST NOT repeat IPv4 ID
+-- values within one MDL for a given source address/destination address/protocol tuple" (RFC 6864, 4.3). And "Predictable
+-- Identification values result in an information leakage that can be exploited in a number of ways" (RFC 7739, 3).
+--
+-- What we have: `Idents.apart` in the lemmas says that two datagrams get the same number only if 65536 (IPv4) or
+-- 2147483648 (IPv6) others were split between them, whoever they are for. So IPv4's rule holds if we split fewer than
+-- 65536 datagrams in the two minutes of an MDL, which nothing here enforces. That nobody can guess them isn't proved.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.fragments.types use idents-Idents as Idents
+from native.List use get_or
+from std.Bool use Bool, cond
+from std.List use List
+
+abbrev pub word64 : ℕ
+word64 = 18446744073709551616
+
+abbrev pub spread : ℕ → ℕ
+spread key = key / 2 * 2 + 1
+
+abbrev pub square : (x more : ℕ) → ℕ
+square x more = (x * x % word64 + more) % word64
+
+abbrev pub swap : ℕ → ℕ
+swap x = x % 4294967296 * 4294967296 + x / 4294967296
+
+-- Three rounds of Widynski's "Squares", from the number `start`.
+abbrev pub squares : (key start : ℕ) → ℕ
+squares key start = square (swap (square (swap (square start start)) ((start + key) % word64))) start
+
+abbrev pub mix : (key half size : ℕ) → ℕ
+mix key half size = squares (spread key) (spread key * half % word64) / 281474976710656 % size
+
+-- One round of a Feistel network: the halves change places, and one is added to by a hash of the other.
+abbrev pub turn : (key size : ℕ) → ℕ × ℕ → ℕ × ℕ
+turn key size (a, b) = (b, (a + mix key b size) % size)
+
+abbrev pub join : (size : ℕ) → ℕ × ℕ → ℕ
+join size (a, b) = a * size + b
+
+abbrev pub key : List ℕ → ℕ → ℕ
+key keys i = get_or keys i 0
+
+abbrev pub permute : (keys : List ℕ) → (number size : ℕ) → ℕ
+permute keys number size =
+    join size (turn (key keys 3) size (turn (key keys 2) size (turn (key keys 1) size (turn (key keys 0) size (number / size, number % size)))))
+
+abbrev pub number : (keys : List ℕ) → (is_odd is_v6 : Bool) → (count : ℕ) → ℕ
+number keys is_odd is_v6 count = cond is_v6
+    (permute keys (count % 2147483648 * 2 + cond is_odd 1 0) 65536)
+    (permute keys (count % 65536) 256)
+
+abbrev pub counted : Idents → Idents
+counted i = record i { count = (i.count + 1) % 4294967296 }

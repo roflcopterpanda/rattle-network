@@ -5,53 +5,75 @@
 --
 -- In short:
 -- * An echo is answered with the request's own bytes, identifier and sequence number (`Echo` in `Hears`).
--- * The only error that is ever sent is "port unreachable" (`Refuses`). It is about a UDP datagram, so never about an
---   ICMP message, nor a fragment, which `opened` doesn't take. Its destination was an address of ours, so no broadcast
---   and no group, and `may_answer` holds for its source. `Control.Allows` limits how many there are.
+-- * Two errors are ever sent. "Port unreachable" (`Refuses`) is about a UDP datagram, so never about an ICMP message, nor a
+--   fragment, which `opened` doesn't take. "Time exceeded" (`GivesUp`) is about the first fragment of a datagram that
+--   never became whole, and not if that has an ICMP error (`is_error`). For both, the destination was an address of ours,
+--   so no broadcast and no group, and `may_answer` holds for the source. `Control.Allows` limits how many there are.
 -- * An error that comes changes nothing (`Report` in `Hears`).
+-- * A fragment for us goes to `parts` (`Unusual`), and as soon as those of a datagram are all there, the host hears the
+--   packet that they make as if it had come so (`Joined`).
+-- * What is too long for the link waits in `sender`, and goes out in fragments (`Says`, `Sent`, `Transmits`).
 
 from Prim.Native.Nat use ℕ, min, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use of_big_endian
-from Rattle.link.specs.Control use Allows, Pushes, protocol
+from Rattle.fragments.specs.Piece use text as piece_text
+from Rattle.fragments.specs.Piece use opened as piece_opened
+from Rattle.fragments.specs.Reassembly use Expires, IsSound
+from Rattle.fragments.specs.Reassembly use Hears as Gather
+from Rattle.fragments.specs.Sender use longest
+from Rattle.fragments.specs.Sender use Pushes as Sender-pushes
+from Rattle.fragments.specs.Sender use Sound as Sender-is-sound
+from Rattle.fragments.specs.Sender use Transmits as Sender-transmits
+from Rattle.fragments.specs.Sender use path_of as split_path
+from Rattle.fragments.types use piece-Piece as Piece, reassembly-Heard as Part_heard, reassembly-Reassembly as Reassembly, sender-Sender as Sender
+from Rattle.fragments.types.reassembly-Heard use Whole
+from Rattle.link.specs.Control use Allows, Pushes, message, protocol
 from Rattle.link.specs.Control use Sound as Control-is-sound
 from Rattle.link.specs.Control use Transmits as Control-transmits
 from Rattle.link.specs.Quote use decode4, decode6
 from Rattle.link.types use
     control-Control as Control, host-Heard as Heard, host-Host as Host, host-Kind as Kind, quote-Quote as Quote
-from Rattle.link.types.host-Heard use Echo, Ignored, Ip, Pong, Report
+from Rattle.link.types.host-Heard use Echo, Ignored, Ip, Part, Pong, Report
 from Rattle.link.types.host-Kind use Echo as Is_echo, Else, Error, Pong as Is_pong
 from Rattle.net.specs.Connection use swapped
 from Rattle.net.specs.Interface use IsNextTime as Interface-next-time
+from Rattle.net.specs.Datagrams use at
 from Rattle.net.specs.Interface use IsOurs
+from Rattle.net.specs.Interface use Sent as Interface-sent
 from Rattle.net.specs.Interface use Receives as Interface-receives
 from Rattle.net.specs.Interface use Sound as Interface-is-sound
 from Rattle.net.specs.Interface use Transmits as Interface-transmits
-from Rattle.net.specs.Packet use opened, payload
+from Rattle.net.specs.Key use destination
+from Rattle.net.specs.Packet use head_len, opened, payload
 from Rattle.net.specs.Routes use is_broadcast, is_ours
 from Rattle.net.types use
-    interface-Interface as Interface, packet-Opened as Opened, routes-Routes as Routes
+    datagrams-SendError as SendError, interface-Interface as Interface, packet-Opened as Opened, routes-Routes as Routes
 from Rattle.net.types.datagrams-Arrival use Unowned
-from Rattle.net.types.interface-Received use Other, Udp
+from Rattle.net.types.datagrams-SendError use NoAddress, TooLong, Full as Is_full
+from Rattle.net.types.interface-Received use Broken, Other, Udp
 from Rattle.udp.specs.Queue use waiting
 from Rattle.wire.types use icmp-Header as Header, pseudo-Address as Address, pseudo-Addresses as Addresses
 from Rattle.wire.types.pseudo-Address use V4, V6
 from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
-from RattleGenerated.Prelude use ◌⊎◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌⊎◌
 from native.Bool use eqb, ltb
 from native.List use drop, get_or, length, take
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
-from std.List use List, []
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 use Rattle.wire.specs.Icmp as icmp
+use Rattle.wire.specs.Udp as udp
 
-pub record AreSound (ip : Interface) (control : Control) : Type 0 where
+pub record AreSound (ip : Interface) (control : Control) (sender : Sender) : Type 0 where
   pub ip_sound : Interface-is-sound ip
   pub control_sound : Control-is-sound control
-  pub mtu : control.mtu ≡ ip.mtu
+  pub mtu : (control.mtu ≡ ip.mtu) × (sender.mtu ≡ ip.mtu)
+  pub sender_sound : Sender-is-sound sender
 
-abbrev pub Sound : Host → Type 0
-Sound h = AreSound h.ip h.control
+pub record Sound (h : Host) : Type 0 where
+  pub base : AreSound h.ip h.control h.sender
+  pub parts : IsSound h.parts
 
 -- ---- Whom we answer
 
@@ -104,6 +126,29 @@ abbrev pub quote_in : Addresses → List ℕ → Option Quote
 quote_in (Both4 _ _) = decode4
 quote_in (Both6 _ _) = decode6
 
+-- ---- Sending what may be too long
+
+-- What the host has for fragments stays.
+pub record SameParts (h h' : Host) : Type 0 where
+  pub parts : h'.parts ≡ h.parts
+  pub sender : h'.sender ≡ h.sender
+  pub next : h'.is_part_next ≡ h.is_part_next
+
+pub record SameBase (h h' : Host) : Type 0 where
+  pub ip : h'.ip ≡ h.ip
+  pub control_next : h'.is_control_next ≡ h.is_control_next
+  pub parts : h'.parts ≡ h.parts
+  pub part_next : h'.is_part_next ≡ h.is_part_next
+
+-- A message goes to ICMP's own queue if it fits the link, or if no packet can have it, and then that refuses it. Else it
+-- goes out in fragments.
+abbrev pub Says : (h h' : Host) → Addresses → Header → (body : List ℕ) → Bool → Type 0
+Says h h' a m body result = SameBase h h' ×
+    ((((head_len a + (8 + length body) ≤ h.control.mtu) ⊎ (longest a < 8 + length body))
+        × Pushes h.control h'.control a m body result × (h'.sender ≡ h.sender))
+      ⊎ ((h.control.mtu < head_len a + (8 + length body)) × (8 + length body ≤ longest a) × (h'.control ≡ h.control)
+        × Sender-pushes h.sender h'.sender (split_path a (protocol a) 64) (message a m body) result))
+
 -- ---- Coming in
 
 -- A packet has a right ICMP message from somebody whom we may answer.
@@ -124,13 +169,13 @@ IsUseless h body a m = (kind a m ≡ Else)
 -- What a message for us does, which a packet has that is neither UDP's nor TCP's.
 abbrev pub Hears : (h h' : Host) → (bytes : List ℕ) → Heard → Type 0
 Hears h h' bytes (Ip _) = ⊥
+Hears h h' bytes (Part _) = ⊥
 Hears h h' bytes Ignored = (h' ≡ h)
     × ((o : Opened) (m : Header) → HasMessage h bytes o m → IsUseless h (drop 8 (payload bytes o)) o.addresses m)
-Hears h h' bytes (Echo is_room) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_echo) × (h'.ip ≡ h.ip)
-    × (h'.is_control_next ≡ h.is_control_next)
-    × Pushes h.control h'.control (swapped o.addresses) (answer o.addresses m) (drop 8 (payload bytes o)) is_room
+Hears h h' bytes (Echo is_room) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_echo)
+    × Says h h' (swapped o.addresses) (answer o.addresses m) (drop 8 (payload bytes o)) is_room
 Hears h h' bytes (Pong p) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_pong) × (h' ≡ h)
-    × (p ≡ record { addresses = o.addresses; ident = m.first; sequence = m.second; start = o.start + 8; end = o.end })
+    × (p ≡ record { addresses = o.addresses; ident = m.first; sequence = m.second; start = o.start + 8; end = o.end; is_joined = false })
 Hears h h' bytes (Report r) = (o : Opened) × HasMessage h bytes o r.header × (kind o.addresses r.header ≡ Error) × (h' ≡ h)
     × (quote_in o.addresses (drop 8 (payload bytes o)) ≡ some r.quote) × (is_ours h.ip.routes (source r.quote.addresses) ≡ true)
 
@@ -154,17 +199,114 @@ NoneIsDue h now bytes = (o : Opened) → opened bytes ≡ some o
       ⊎ ((h.control.errors ≡ 0) × (h.control.since ≤ now) × (now < h.control.since + 1000000))
 
 abbrev pub Refuses : (h h' : Host) → (now : ℕ) → (bytes : List ℕ) → Type 0
-Refuses h h' now bytes = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next)
+Refuses h h' now bytes = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next) × SameParts h h'
     × (((h' ≡ h) × NoneIsDue h now bytes)
       ⊎ ((o : Opened) × (between : Control) × (is_room : Bool) × Complains h h' now bytes o between is_room))
 
--- `between` is the host after the interface has seen the packet.
-abbrev pub Receives : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Heard → Type 0
-Receives h h' now random bytes (Ip what) = (between : Host) × (between.control ≡ h.control)
-    × (between.is_control_next ≡ h.is_control_next)
+-- What a packet does that isn't a fragment. `between` is the host after the interface has seen it.
+abbrev pub Direct : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Heard → Type 0
+Direct h h' now random bytes (Ip what) = (between : Host) × (between ≡ record h { ip = between.ip })
     × Interface-receives h.ip between.ip now random bytes what
     × (((h' ≡ between) × ¬ (what ≡ Udp Unowned)) ⊎ ((what ≡ Udp Unowned) × Refuses between h' now bytes))
-Receives h h' now random bytes heard = Interface-receives h.ip h.ip now random bytes Other × Hears h h' bytes heard
+Direct h h' now random bytes heard = Interface-receives h.ip h.ip now random bytes Other × Hears h h' bytes heard
+
+-- ---- Fragments
+
+-- The interface takes only a broadcast or what is for us, and nothing from somebody who can't be one host. So does this.
+-- What nobody wants takes no room.
+abbrev pub is_wanted : Routes → Piece → Bool
+is_wanted r p = (is_ours r (destination p.addresses) || (eqb p.protocol 17 && is_broadcast r (destination p.addresses)))
+    && may_answer r p.addresses
+
+abbrev pub part_of : Routes → Option Piece → Option Piece
+part_of r none = none
+part_of r (some p) = cond (is_wanted r p) (some p) none
+
+abbrev pub part_in : Routes → (bytes : List ℕ) → Option Piece
+part_in r bytes = part_of r (piece_opened bytes)
+
+-- The application finds the data of an answer in `parts.whole`.
+abbrev pub moved : (from : ℕ) → Heard → Heard
+moved from (Pong p) = Pong (record p { start = from + p.start; end = from + p.end; is_joined = true })
+moved from heard = heard
+
+abbrev pub hollow : Host → Host
+hollow h = record h { parts = record h.parts { whole = [] } }
+
+-- The host hears the packet that `parts.whole` has from `from` to `to`. Meanwhile the buffer isn't in its place.
+abbrev pub Joined : (h h' : Host) → (now random from to : ℕ) → Heard → Type 0
+Joined h h' now random from to result = (after : Host) × (heard : Heard)
+    × Direct (hollow h) after now random (drop from (take to h.parts.whole)) heard
+    × (h' ≡ record after { parts = h.parts }) × (result ≡ moved from heard)
+
+abbrev pub Continues : (h h' : Host) → (now random : ℕ) → Part_heard → Heard → Type 0
+Continues h h' now random (Whole from to) result = Joined h h' now random from to result
+Continues h h' now random heard result = (h' ≡ h) × (result ≡ Part heard)
+
+abbrev pub with_parts : Host → Reassembly → Host
+with_parts h r = record h { parts = r }
+
+-- A fragment that we want goes to the others of its datagram.
+abbrev pub Gathers : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Heard → Type 0
+Gathers h h' now random bytes result = (p : Piece) × (r : Reassembly) × (heard : Part_heard) × (part_in h.ip.routes bytes ≡ some p)
+    × Gather h.parts r now p (piece_text bytes p) heard × Continues (with_parts h r) h' now random heard result
+
+-- For what `net` calls broken, or for a protocol that it doesn't know.
+abbrev pub Unusual : (h h' : Host) → (now random : ℕ) → (is_broken : Bool) → (bytes : List ℕ) → Heard → Type 0
+Unusual h h' now random is_broken bytes result =
+    Gathers h h' now random bytes result
+    ⊎ ((part_in h.ip.routes bytes ≡ none)
+      × (((is_broken ≡ true) × (h' ≡ h) × (result ≡ Ip Broken)) ⊎ ((is_broken ≡ false) × Hears h h' bytes result)))
+
+abbrev pub is_usual : Heard → Bool
+is_usual (Ip Broken) = false
+is_usual (Ip _) = true
+is_usual _ = false
+
+abbrev pub Receives : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Heard → Type 0
+Receives h h' now random bytes heard = Gathers h h' now random bytes heard
+    ⊎ (((is_usual heard ≡ true) ⊎ (part_in h.ip.routes bytes ≡ none)) × Direct h h' now random bytes heard)
+
+-- ---- A datagram that never became whole
+
+abbrev pub late : Addresses → Header × ℕ
+late (Both4 _ _) = (record { kind = 11; code = 1; first = 0; second = 0 }, 548)
+late (Both6 _ _) = (record { kind = 3; code = 1; first = 0; second = 0 }, 1232)
+
+-- "An ICMP error message MUST NOT be sent as the result of receiving an ICMP error message" (RFC 1122, 3.2.2), "an ICMPv6
+-- error message" or "an ICMPv6 redirect message" (RFC 4443, 2.4). A redirect is one of the errors for RFC 1122.
+abbrev pub is_error : Addresses → (protocol kind : ℕ) → Bool
+is_error (Both4 _ _) protocol kind =
+    eqb protocol 1 && (eqb kind 3 || (eqb kind 4 || (eqb kind 5 || (eqb kind 11 || eqb kind 12))))
+is_error (Both6 _ _) protocol kind = eqb protocol 58 && (ltb kind 128 || eqb kind 137)
+
+pub record ComplainsLate (h h' : Host) (now : ℕ) (bytes : List ℕ) (p : Piece) (between : Control) (is_room : Bool) : Type 0 where
+  pub opens : piece_opened bytes ≡ some p
+  pub ours : IsOurs h.ip p.addresses
+  pub from : may_answer h.ip.routes p.addresses ≡ true
+  pub kind : is_error p.addresses p.protocol (get_or bytes p.start 0) ≡ false
+  pub allowed : Allows h.control between now true
+  pub quotes : Pushes between h'.control (swapped p.addresses) ((late p.addresses).0)
+      (take (min (length bytes) ((late p.addresses).1)) bytes) is_room
+  pub base : SameBase h h'
+  pub sender : h'.sender ≡ h.sender
+
+abbrev pub NoneIsDueLate : Host → (now : ℕ) → (bytes : List ℕ) → Type 0
+NoneIsDueLate h now bytes = (p : Piece) → piece_opened bytes ≡ some p
+    → ¬ IsOurs h.ip p.addresses ⊎ (may_answer h.ip.routes p.addresses ≡ false)
+      ⊎ (length bytes ≤ p.start) ⊎ (is_error p.addresses p.protocol (get_or bytes p.start 0) ≡ true)
+      ⊎ ((h.control.errors ≡ 0) × (h.control.since ≤ now) × (now < h.control.since + 1000000))
+
+-- `quote` is where `parts.whole` has the first fragment, if that came.
+abbrev pub Tells : (h h' : Host) → (now : ℕ) → (quote : Option (ℕ × ℕ)) → Type 0
+Tells h h' now none = h' ≡ h
+Tells h h' now (some (from, to)) = let bytes = drop from (take to h.parts.whole) in
+    ((h' ≡ h) × NoneIsDueLate h now bytes)
+    ⊎ ((p : Piece) × (between : Control) × (is_room : Bool) × ComplainsLate h h' now bytes p between is_room)
+
+-- The first late slot is free again (`Expires`), and its sender is told.
+abbrev pub GivesUp : (h h' : Host) → (now : ℕ) → Type 0
+GivesUp h h' now = (r : Reassembly) × (quote : Option (ℕ × ℕ)) × Expires h.parts r now quote × Tells (with_parts h r) h' now quote
 
 -- ---- Going out
 
@@ -180,19 +322,67 @@ pub record IpSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type
   pub turn : (h.is_control_next ≡ false) ⊎ (waiting h.control.queue ≡ [])
   pub next : h'.is_control_next ≡ true
 
--- Nothing is sent only if nobody has anything.
-abbrev pub Transmits : (now : ℕ) (h h' : Host) (out : List ℕ) → Option ℕ → Type 0
-Transmits now h h' out none = ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
+-- Of the packets that aren't fragments, nothing is sent only if nobody has anything.
+abbrev pub TransmitsWhole : (now : ℕ) (h h' : Host) (out : List ℕ) → Option ℕ → Type 0
+TransmitsWhole now h h' out none = ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
     × (h'.control ≡ h.control) × (h'.is_control_next ≡ h.is_control_next) × (waiting h.control.queue ≡ [])
-Transmits now h h' out (some len) = ControlSends now h h' out len ⊎ IpSends now h h' out len
+TransmitsWhole now h h' out (some len) = ControlSends now h h' out len ⊎ IpSends now h h' out len
 
--- If nothing else happens, there is nothing to send before then. It is at once if a message waits.
+-- A fragment goes out only if it is their turn, or there is nothing else. After that it is the turn of the rest. So
+-- between two fragments at most one other packet goes out, and neither waits for more than one of the other kind.
+pub record PartSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub sends : Sender-transmits h.sender h'.sender out (some len)
+  pub parts : h'.parts ≡ h.parts
+  pub turn : ((h.is_part_next ≡ true) × (h'.is_part_next ≡ false) × (h'.ip ≡ h.ip) × (h'.control ≡ h.control)
+        × (h'.is_control_next ≡ h.is_control_next))
+      ⊎ ((h'.is_part_next ≡ h.is_part_next) × (between : Host) × (out' : List ℕ) × TransmitsWhole now h between out' none
+        × (h' ≡ record between { sender = h'.sender }) × SameParts h between)
+
+pub record WholeSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub sends : TransmitsWhole now h h' out (some len)
+  pub parts : (h'.parts ≡ h.parts) × (h'.sender ≡ h.sender)
+  pub turn : (h.is_part_next ≡ false) ⊎ (waiting h.sender.queue ≡ [])
+  pub next : h'.is_part_next ≡ true
+
+abbrev pub Writes : (now : ℕ) (h h' : Host) (out : List ℕ) → Option ℕ → Type 0
+Writes now h h' out none = TransmitsWhole now h h' out none × SameParts h h' × (waiting h.sender.queue ≡ [])
+Writes now h h' out (some len) = PartSends now h h' out len ⊎ WholeSends now h h' out len
+
+-- Before anything is sent, one slot is freed whose time is over. The next call frees the next one.
+abbrev pub Transmits : (now : ℕ) (h h' : Host) (out : List ℕ) → Option ℕ → Type 0
+Transmits now h h' out result = (between : Host) × Writes now between h' out result
+    × (((now < h.parts.wake) × (between ≡ h)) ⊎ ((h.parts.wake ≤ now) × GivesUp h between now))
+
+-- If nothing else happens, there is nothing to send before then, and no time is over. It is at once if a message waits.
 abbrev pub IsNextTime : Host → ℕ → Type 0
-IsNextTime h at = ((at ≡ 0) × ¬ (waiting h.control.queue ≡ [])) ⊎ ((waiting h.control.queue ≡ []) × Interface-next-time h.ip at)
+IsNextTime h at = ((at ≡ 0) × (¬ (waiting h.control.queue ≡ []) ⊎ ¬ (waiting h.sender.queue ≡ [])))
+    ⊎ ((waiting h.control.queue ≡ []) × (waiting h.sender.queue ≡ []) × (t : ℕ) × Interface-next-time h.ip t × (at ≡ min t h.parts.wake))
 
 -- ---- For the application
 
 abbrev pub Pings : (h h' : Host) → Option Addresses → (ident sequence : ℕ) → (text : List ℕ) → Bool → Type 0
 Pings h h' none ident sequence text result = (h' ≡ h) × (result ≡ false)
-Pings h h' (some a) ident sequence text result = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next)
-    × Pushes h.control h'.control a (request a ident sequence) text result
+Pings h h' (some a) ident sequence text result = Says h h' a (request a ident sequence) text result
+
+-- The payload of an IP packet with a UDP datagram.
+abbrev pub udp_payload : Addresses → (source_port port : ℕ) → (text : List ℕ) → List ℕ
+udp_payload a source_port port text =
+    udp.encode a (record { source_port = source_port; destination_port = port; len = 8 + length text }) text ++ text
+
+abbrev pub sent_or_full : Bool → Result ⊤ SendError
+sent_or_full true = Ok _
+sent_or_full false = Err Is_full
+
+-- A datagram that the link can't take whole goes to `sender`, unless no packet can have it.
+abbrev pub SentLong : (h h' : Host) (i : ℕ) → Option Addresses → (port : ℕ) → (text : List ℕ) → Result ⊤ SendError → Type 0
+SentLong h h' i none port text result = (h' ≡ h) × (result ≡ Err NoAddress)
+SentLong h h' i (some a) port text result =
+    ((h' ≡ h) × (result ≡ Err TooLong) × (longest a < 8 + length text))
+    ⊎ ((8 + length text ≤ longest a) × (h' ≡ record h { sender = h'.sender }) × (is_room : Bool) × (result ≡ sent_or_full is_room)
+      × Sender-pushes h.sender h'.sender (split_path a 17 (at h.ip.datagrams i).hop_limit)
+          (udp_payload a (at h.ip.datagrams i).port port text) is_room)
+
+abbrev pub Sent : (h h' : Host) (i : ℕ) → Option Addresses → (port : ℕ) → (text : List ℕ) → Result ⊤ SendError → Type 0
+Sent h h' i a port text result =
+    ((h' ≡ record h { ip = h'.ip }) × Interface-sent h.ip h'.ip i a port text result × ¬ (result ≡ Err TooLong))
+    ⊎ ((ip : Interface) × Interface-sent h.ip ip i a port text (Err TooLong) × SentLong (record h { ip = ip }) h' i a port text result)

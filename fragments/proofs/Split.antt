@@ -1,0 +1,46 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Split ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.fragments.crate.needs use split-put-returns-clause-packet-goal
+from Rattle.fragments.specs.Lemmas.Split use at-front, in-body, placed
+from Rattle.fragments.specs.Split use head, head_len, part_len
+from RattleGenerated.Prelude use inl, inr
+from native.Bool use ltb
+from native.List use drop, drop-take, length, length-append, length-take_of_le, take
+from std.List use List, ◌++◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub split-put-returns-clause-packet {𝓁} : split-put-returns-clause-packet-goal {𝓁}
+split-put-returns-clause-packet known =
+  let c = known.args.common.now in
+  let start = known.args.start.now in
+  let body = known.args.body.now in
+  let at = known.args.at in
+  let len = known.if-most-left.len in
+  let total = 8 + length body in
+  let whole : length (start ++ body) ≡ total = omega (length-append start body, known.ranges.start-length) in
+  let is_len : len ≡ part_len c.addresses known.args.mtu total at = grind_qf in
+  let text : known.index-text.result.new ≡ take len (drop at (start ++ body)) = elim known.if-at-eq0.branch [
+    | inl way ↦ (let two : known.index-text.result.new ≡ start ++ take (len - 8) body = grind_qf in
+        two ∙ sym (at-front start body len grind_qf grind_qf) ∙ ap (λ n. take len (drop n (start ++ body))) (sym way.if-at-eq0.is))
+    | inr way ↦ (let gap : at - 8 + len - (at - 8) ≡ len = omega in
+        let one : known.index-text.result.new ≡ take len (drop (at - 8) body) =
+          way.end-text ∙ way.copy_from_slice-else-at-eq0.ensures.value ∙ way.index-else-at-eq0.ensures.value
+            ∙ drop-take (at - 8) (at - 8 + len) body ∙ ap (λ n. take n (drop (at - 8) body)) gap in
+        one ∙ sym (in-body start body at len grind_qf grind_qf))
+  ] in
+  let front = known.split_at_mut-first.result.0.new in
+  let rest = known.split_at_mut-first.result.1.new in
+  let more : ltb len known.left.result ≡ ltb (at + len) (length (start ++ body)) = grind in
+  let is_head : front ≡ head c at len (ltb (at + len) (length (start ++ body))) =
+    known.end-first ∙ known.head.ensures.value ∙ ap (head c at len) more in
+  placed known.args.out.new front rest (head c at len (ltb (at + len) (length (start ++ body)))) (take len (drop at (start ++ body)))
+      (drop len known.split_at_mut-first.result.1.old) (head_len c.addresses) len
+      grind_qf is_head (let e : rest ≡ known.index-text.result.new ++ drop len known.split_at_mut-first.result.1.old = grind_qf in
+        e ∙ ap (λ t. t ++ drop len known.split_at_mut-first.result.1.old) text)
+      (ap length (sym is_head) ∙ grind_qf) (ap length (sym text) ∙ known.index-text.range-last_length ∙ grind_qf (length-take_of_le len known.split_at_mut-first.result.1.old))
+    ∙ ap (λ n. head c at n (ltb (at + n) (length (start ++ body))) ++ take n (drop at (start ++ body)))
+        (is_len ∙ ap (λ t. part_len c.addresses known.args.mtu t at) (sym whole))

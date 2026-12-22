@@ -137,7 +137,9 @@ fn host(case: &Case, is_server: bool, sockets: usize, connections: usize) -> Sta
     let sizes = Sizes { sockets, datagrams: 256, datagram_bytes: case.buffer, connections, stream_bytes: case.buffer, listeners: 1 };
     let ip = interface(case.mtu, routes, config4, config6, [seed(1), seed(2), seed(3)], &sizes);
     let mac = [2, 0, 0, 0, 0, if is_server { 2 } else { 1 }];
-    station(ip, mac, &LinkSizes { neighbors: 8, waiting: 4, messages: 16, message_bytes: 16384 })
+    station(ip, mac, &LinkSizes {
+        neighbors: 8, waiting: 4, messages: 16, message_bytes: 16384, parts: 4, part_bytes: 65535, long: 16, long_bytes: 262144,
+    }, [11, 12, 13, 14])
 }
 
 impl World {
@@ -254,7 +256,7 @@ fn send(it: &mut Station, i: usize, is_server: bool, text: &[u8]) -> bool
 {
     let is_v6 = if let Some(Some(_)) = it.host.ip.routes.six.own.first() { true } else { false };
     let to = own(is_v6, !is_server);
-    i < it.host.ip.datagrams.sockets.len() && it.host.ip.send(i, &to, 1000 + (i % 60000) as u16, text).is_ok()
+    i < it.host.ip.datagrams.sockets.len() && it.host.send(i, &to, 1000 + (i % 60000) as u16, text).is_ok()
 }
 
 /// Copies the next datagram to `out`, and gives its length.

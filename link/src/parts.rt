@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT
+
+//! What a host does with fragments: it joins those that come, says who sent some of a datagram that never became whole,
+//! and sends what is too long for the link in parts.
+
+use crate::control::{HOP_LIMIT, protocol};
+use crate::host::{Heard, Host, Pong, source};
+use core::mem;
+use fragments::piece::{self, Piece};
+use fragments::reassembly;
+use fragments::sender;
+use net::connection::swapped;
+use net::datagrams::SendError;
+use net::interface::Received;
+use net::owners::destination;
+use net::packet;
+use wire::checksum;
+use wire::icmp::{self, Header};
+use wire::pseudo::{Address, Addresses};
+use wire::udp;
+
+ghost { from native.List use length };
+ghost { use Rattle.fragments.specs.Piece as piece_spec };
+ghost { use Rattle.fragments.specs.Split as split_spec };
+ghost { use Rattle.link.specs.Host as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+/// "Time exceeded", because a datagram's fragments didn't all come in time, and the most bytes that it quotes.
+fn late(addresses: &Addresses) -> (Header, usize)
+    ensures { result ≡ spec.late addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => (Header { kind: icmp::TIME_EXCEEDED, code: 1, first: 0, second: 0 }, crate::host::QUOTED4),
+        Addresses::V6(_, _) => (Header { kind: icmp::TIME_EXCEEDED6, code: 1, first: 0, second: 0 }, crate::host::QUOTED6),
+    }
+}
+
+/// Whether a payload is an ICMP message that no error may be about: another error, or a redirect.
+fn is_error(addresses: &Addresses, protocol: u8, kind: u8) -> bool
+    ensures { result ≡ spec.is_error addresses.now protocol kind }
+{
+    match addresses {
+        Addresses::V4(_, _) => protocol == icmp::V4 && (kind == 3 || kind == 4 || kind == 5 || kind == 11 || kind == 12),
+        Addresses::V6(_, _) => protocol == icmp::V6 && (kind < 128 || kind == 137),
+    }
+}
+
+impl Host {
+    /// The fragment that a packet is, if we want it: it is for us, and its sender can be answered.
+    fn part(&self, bytes: &[u8]) -> Option<Piece>
+        ensures value { result ≡ spec.part_in self.now.ip.routes bytes.now }
+        ensures inside { (p : _) → result ≡ Some p → (p.start ≤ p.end) × (p.end ≤ length bytes.now) × (p.at < 65536) }
+        ensures short { (p : _) → result ≡ Some p → piece_spec.size p ≤ split_spec.longest_part p.addresses }
+    {
+        let it = piece::open(bytes)?;
+        let to = destination(&it.addresses);
+        let is_wanted = self.ip.routes.is_ours(&to) || (it.protocol == packet::UDP && self.ip.routes.is_broadcast(&to));
+        if is_wanted && self.may_answer(&it.addresses) { Some(it) } else { None }
+    }
+
+    /// `net` has no use for a packet, because it is a fragment or something else.
+    #[inline(never)]
+    pub(crate) fn unusual(&mut self, now: u64, random: u64, is_broken: bool, bytes: &[u8]) -> Heard
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Unusual self.old self.new now random is_broken bytes.now result }
+    {
+        let Some(it) = self.part(bytes) else {
+            return if is_broken { Heard::Ip(Received::Broken) } else { self.message(bytes) };
+        };
+        match self.parts.receive(now, &it, bytes) {
+            reassembly::Heard::Whole { start, end } => self.joined(now, random, start, end),
+            other => Heard::Part(other),
+        }
+    }
+
+    /// All fragments of a datagram came, and `parts.whole` has the packet that they make. It is as if it had come now.
+    #[inline(never)]
+    fn joined(&mut self, now: u64, random: u64, start: usize, end: usize) -> Heard
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires inside { (start ≤ end) × (end ≤ length self.old.parts.whole) }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Joined self.old self.new now random start end result }
+    {
+        let whole = mem::replace(&mut self.parts.whole, Vec::new());
+        let heard = self.direct(now, random, &whole[start..end]);
+        self.parts.whole = whole;
+        match heard {
+            Heard::Pong(it) => Heard::Pong(Pong {
+                addresses: it.addresses, ident: it.ident, sequence: it.sequence, start: start + it.start,
+                end: start + it.end, is_joined: true,
+            }),
+            _ => heard,
+        }
+    }
+
+    /// A datagram's time is over. "If this timeout expires, the partially-reassembled datagram MUST be discarded and an
+    /// ICMP Time Exceeded message sent to the source host (if fragment zero has been received)" (RFC 1122, 3.3.2).
+    #[inline(never)]
+    pub(crate) fn give_up(&mut self, now: u64)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.GivesUp self.old self.new now }
+    {
+        let Some((start, end)) = self.parts.expire(now) else {
+            return;
+        };
+        let bytes = &self.parts.whole[start..end];
+        let Some(it) = piece::open(bytes) else {
+            return;
+        };
+        if !self.ip.is_ours(&it.addresses) {
+            return;
+        }
+        if !self.may_answer(&it.addresses) {
+            return;
+        }
+        let Some(kind) = bytes.get(it.start) else {
+            return;
+        };
+        if is_error(&it.addresses, it.protocol, *kind) {
+            return;
+        }
+        if !self.control.may_fail(now) {
+            return;
+        }
+        let (header, most) = late(&it.addresses);
+        let len = if bytes.len() < most { bytes.len() } else { most };
+        self.control.push(&swapped(&it.addresses), &header, &bytes[..len]);
+    }
+
+    /// Queues an ICMP message, which goes out in fragments if it is too long for the link.
+    pub(crate) fn say(&mut self, addresses: &Addresses, header: &Header, body: &[u8]) -> bool
+        requires sound { spec.AreSound self.old.ip self.old.control self.old.sender }
+        ensures sound { spec.AreSound self.new.ip self.new.control self.new.sender }
+        ensures done { spec.Says self.old self.new addresses.now header.now body.now result }
+    {
+        let len = 8 + body.len();
+        if packet::header_len(addresses) + len <= self.control.mtu || sender::longest(addresses) < len {
+            return self.control.push(addresses, header, body);
+        }
+        let start = icmp::emit(addresses, header, body.len(), checksum::sum(body));
+        self.sender.push(addresses, protocol(addresses), HOP_LIMIT, &start, body)
+    }
+
+    /// Queues a datagram from a UDP socket. It is as `Interface::send`, but one that is too long for the link goes out in
+    /// fragments. Those wait in a queue that all sockets share.
+    #[inline(always)]
+    pub fn send(&mut self, socket: usize, to: &Address, port: u16, payload: &[u8]) -> Result<(), SendError>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.ip.datagrams.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Sent self.old self.new socket (routes_spec.addresses_to self.old.ip.routes to.now) port payload.now result }
+    {
+        let sent = self.ip.send(socket, to, port, payload);
+        if let Err(SendError::TooLong) = sent {
+            return self.send_long(socket, to, port, payload);
+        }
+        sent
+    }
+
+    #[inline(never)]
+    fn send_long(&mut self, socket: usize, to: &Address, port: u16, payload: &[u8]) -> Result<(), SendError>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.ip.datagrams.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.SentLong self.old self.new socket (routes_spec.addresses_to self.old.ip.routes to.now) port payload.now result }
+    {
+        let Some(addresses) = self.ip.routes.addresses_to(to) else {
+            return Err(SendError::NoAddress);
+        };
+        let len = 8 + payload.len();
+        if sender::longest(&addresses) < len {
+            return Err(SendError::TooLong);
+        }
+        let own = &self.ip.datagrams.sockets[socket];
+        let hop_limit = own.hop_limit;
+        let header = udp::Header { source_port: own.port, destination_port: port, len: len as u16 };
+        let start = udp::emit(&addresses, &header, checksum::sum(payload));
+        if self.sender.push(&addresses, packet::UDP, hop_limit, &start, payload) { Ok(()) } else { Err(SendError::Full) }
+    }
+}

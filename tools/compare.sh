@@ -26,4 +26,5 @@ if [ "${1:-}" = test ]; then
   cd stack
   cargo run --release -- test
   cargo run --release --features frames -- frames
+  cargo run --release --features frames -- fragments
 fi

@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+
+//! One datagram that comes in fragments.
+
+use crate::piece::Piece;
+use crate::split::Common;
+use wire::pseudo::Addresses;
+use wire::{ipv4, ipv6};
+
+ghost { from native.List use length };
+ghost { from native.List use take };
+ghost { use Rattle.fragments.specs.Piece as piece_spec };
+ghost { use Rattle.fragments.specs.Slot as spec };
+
+/// What there is room for in front of the payload: IPv6's header and the fragment header.
+pub const FRONT: usize = 48;
+/// The most fragments that a datagram can have.
+pub const LIMIT: usize = 128;
+
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub at: usize,
+    pub len: usize,
+}
+
+#[derive(Drop)]
+pub struct Slot {
+    /// From the first fragment if it came, or else from the one that came first.
+    pub common: Common,
+    /// The slot is free from then on. It is 0 if the slot doesn't have to be cleared either.
+    pub until: u64,
+    /// A number that grows from one datagram to the next, for who began first. Deadlines can be equal.
+    pub began: u64,
+    /// Fragments contradicted each other, so nothing will come of it.
+    pub is_dead: bool,
+    /// How long the fragment at 0 is, or 0 if it didn't come.
+    pub first: usize,
+    /// The payload's length, or 0 if the last fragment didn't come.
+    pub total: usize,
+    /// How many bytes came.
+    pub have: usize,
+    /// Where the last of them ends.
+    pub top: usize,
+    pub count: usize,
+    pub ranges: Vec<Range>,
+    /// The payload begins at `FRONT`.
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Taken {
+    Kept,
+    /// It came before.
+    Again,
+    /// It contradicts the others, or there was a contradiction before.
+    Ended,
+}
+
+pub const NO_COMMON: Common =
+    Common { addresses: Addresses::V4(0, 0), protocol: 0, traffic_class: 0, hop_limit: 0, ident: 0 };
+
+#[inline(always)]
+pub fn common(piece: &Piece) -> Common
+    ensures { result ≡ spec.common_of piece.now }
+{
+    Common {
+        addresses: piece.addresses,
+        protocol: piece.protocol,
+        traffic_class: piece.traffic_class,
+        hop_limit: piece.hop_limit,
+        ident: piece.ident,
+    }
+}
+
+impl Slot {
+    /// A free slot for payloads of up to `size` bytes.
+    pub fn new(size: usize) -> Slot
+        requires { size < 65536 }
+        ensures { spec.Sound size result × (result.until ≡ 0) }
+    {
+        Slot {
+            common: NO_COMMON,
+            until: 0,
+            began: 0,
+            is_dead: false,
+            first: 0,
+            total: 0,
+            have: 0,
+            top: 0,
+            count: 0,
+            ranges: vec![Range { at: 0, len: 0 }; LIMIT],
+            bytes: vec![0; FRONT + size],
+        }
+    }
+
+    /// Makes it the slot of another datagram, of which nothing came yet.
+    pub fn open(&mut self, piece: &Piece, until: u64, began: u64)
+        ensures { self.new ≡ spec.opened self.old piece.now until began }
+    {
+        self.common = common(piece);
+        self.until = until;
+        self.began = began;
+        self.is_dead = false;
+        self.first = 0;
+        self.total = 0;
+        self.have = 0;
+        self.top = 0;
+        self.count = 0;
+    }
+
+    /// Whether the end of a fragment goes with the ends that we know, and with our room.
+    #[inline(always)]
+    fn is_end_right(&self, end: usize, more: bool) -> bool
+        requires { 48 ≤ length self.now.bytes }
+        ensures { result ≡ spec.is_end_right self.now end more }
+    {
+        if end > self.bytes.len() - FRONT {
+            false
+        } else if more {
+            self.total == 0 || end < self.total
+        } else if self.total == 0 {
+            self.top < end
+        } else {
+            self.total == end
+        }
+    }
+
+    /// The first range that has a byte from `at` to `end`.
+    fn meets(&self, at: usize, end: usize) -> Option<Range>
+        requires { (self.now.count ≤ length self.now.ranges) × (spec.tops (spec.used self.now) < 65536) }
+        ensures { result ≡ spec.meets at end (spec.used self.now) }
+    {
+        let mut i = 0;
+        while i < self.count {
+            let it = self.ranges[i];
+            if it.at < end && at < it.at + it.len {
+                return Some(it);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Takes a fragment of this datagram.
+    pub fn take(&mut self, piece: &Piece, text: &[u8]) -> Taken
+        requires sound { (size : ℕ) × spec.Sound size self.old }
+        requires text { (0 < length text.now) × (piece.now.at + length text.now < 65536) }
+        ensures { spec.Takes self.old self.new piece.now text.now result }
+    {
+        let at = piece.at;
+        let len = text.len();
+        let end = at + len;
+        if self.is_dead {
+            return Taken::Ended;
+        }
+        if !self.is_end_right(end, piece.more) {
+            self.is_dead = true;
+            return Taken::Ended;
+        }
+        if at < self.top {
+            if let Some(it) = self.meets(at, end) {
+                if it.at == at && it.len == len && self.bytes[FRONT + at..FRONT + end] == *text {
+                    return Taken::Again;
+                }
+                self.is_dead = true;
+                return Taken::Ended;
+            }
+        }
+        if self.count == LIMIT {
+            self.is_dead = true;
+            return Taken::Ended;
+        }
+        if at == 0 {
+            self.common = common(piece);
+            self.first = len;
+        }
+        if !piece.more {
+            self.total = end;
+        }
+        self.have += len;
+        if self.top < end {
+            self.top = end;
+        }
+        self.ranges[self.count] = Range { at, len };
+        self.count += 1;
+        self.bytes[FRONT + at..FRONT + end].copy_from_slice(text);
+        Taken::Kept
+    }
+}
+
+/// Writes the header of a packet that isn't split any more in front of its payload, and gives where the packet begins.
+pub fn close(common: &Common, total: usize, bytes: &mut [u8]) -> usize
+    requires { (48 ≤ length bytes.old) × (total ≤ piece_spec.longest common.now.addresses) }
+    ensures start { result ≡ spec.start common.now.addresses }
+    ensures bytes { bytes.new ≡ spec.closed common.now total bytes.old }
+{
+    match &common.addresses {
+        Addresses::V4(source, destination) => {
+            let header = ipv4::Header {
+                header_len: 20,
+                traffic_class: common.traffic_class,
+                total_len: (20 + total) as u16,
+                identification: (common.ident % 65536) as u16,
+                dont_fragment: false,
+                more_fragments: false,
+                fragment_offset: 0,
+                ttl: common.hop_limit,
+                protocol: common.protocol,
+                source: *source,
+                destination: *destination,
+            };
+            bytes[28..48].copy_from_slice(&ipv4::emit(&header));
+            28
+        }
+        Addresses::V6(source, destination) => {
+            let header = ipv6::Header {
+                traffic_class: common.traffic_class,
+                flow_label: 0,
+                payload_len: total as u16,
+                next_header: common.protocol,
+                hop_limit: common.hop_limit,
+                source: *source,
+                destination: *destination,
+            };
+            bytes[8..48].copy_from_slice(&ipv6::emit(&header));
+            8
+        }
+    }
+}

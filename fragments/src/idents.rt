@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+
+//! The identifications of datagrams that are split.
+//!
+//! A counter goes through a permutation that secret keys choose. So nobody can tell the next number from the last ones,
+//! as RFC 7739, 3 and 5.3 want, and none comes again before all others have.
+
+ghost { use Rattle.fragments.specs.Idents as spec };
+
+#[derive(Clone, Copy)]
+pub struct Idents {
+    /// They should be hard to guess.
+    pub keys: [u64; 4],
+    pub count: u32,
+    /// Two users of the same keys, one odd and one even, never have the same number for IPv6.
+    pub is_odd: bool,
+}
+
+/// Hashes one half to a number below `size`, with the rounds of Widynski's generator "Squares" (arXiv 2004.06278). They
+/// are not linear, as one multiplication would be: then the numbers' differences would soon give the next one.
+#[inline(always)]
+fn mix(key: u64, half: u32, size: u32) -> u32
+    requires { (size ≡ 256) ⊎ (size ≡ 65536) }
+    ensures value { result ≡ spec.mix key half size }
+    ensures small { result < size }
+{
+    let key = spread(key);
+    let start = key.wrapping_mul(half as u64);
+    let first = swap(square(start, start));
+    let second = swap(square(first, start.wrapping_add(key)));
+    (square(second, start) / 281474976710656) as u32 % size
+}
+
+#[inline(always)]
+fn square(x: u64, more: u64) -> u64
+    ensures { result ≡ spec.square x more }
+{
+    x.wrapping_mul(x).wrapping_add(more)
+}
+
+/// The two halves of the bits change places.
+#[inline(always)]
+fn swap(x: u64) -> u64
+    ensures { result ≡ spec.swap x }
+{
+    x % 4294967296 * 4294967296 + x / 4294967296
+}
+
+#[inline(always)]
+fn spread(key: u64) -> u64
+    ensures { result ≡ spec.spread key }
+{
+    key / 2 * 2 + 1
+}
+
+/// A permutation of the numbers below `size` squared: Feistel's, with four rounds.
+fn permute(keys: &[u64; 4], number: u32, size: u32) -> u32
+    requires size { (size ≡ 256) ⊎ (size ≡ 65536) }
+    requires number { number < size * size }
+    ensures { result ≡ spec.permute keys.now number size }
+{
+    let [k0, k1, k2, k3] = *keys;
+    let a = number / size;
+    let b = number % size;
+    let c = (a + mix(k0, b, size)) % size;
+    let d = (b + mix(k1, c, size)) % size;
+    let e = (c + mix(k2, d, size)) % size;
+    let f = (d + mix(k3, e, size)) % size;
+    e * size + f
+}
+
+impl Idents {
+    pub fn new(keys: [u64; 4], is_odd: bool) -> Idents
+        ensures { (result.keys ≡ keys) × (result.is_odd ≡ is_odd) × (result.count ≡ 0) }
+    {
+        Idents { keys, count: 0, is_odd }
+    }
+
+    /// The number for the next datagram that is split. IPv4 has 16 bits for it.
+    pub fn next(&mut self, is_v6: bool) -> u32
+        ensures value { result ≡ spec.number self.old.keys self.old.is_odd is_v6 self.old.count }
+        ensures counted { self.new ≡ spec.counted self.old }
+        ensures fits { is_v6 ≡ false → result < 65536 }
+    {
+        let count = self.count;
+        self.count = count.wrapping_add(1);
+        if is_v6 {
+            permute(&self.keys, count % 2147483648 * 2 + self.is_odd as u32, 65536)
+        } else {
+            permute(&self.keys, count % 65536, 256)
+        }
+    }
+}

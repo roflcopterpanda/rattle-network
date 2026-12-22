@@ -4,20 +4,26 @@ from RattleGenerated.Prelude use ThisTarget
 mod Host ⦃this_target : ThisTarget⦄ where
 
 from Rattle.link.crate.needs use
-    host-impl-Host-receive-returns-clause-done-goal, host-impl-Host-refuse-returns-clause-done-goal
-from Rattle.link.specs.Host use Hears
-from Rattle.link.specs.Lemmas.Host use other
+    host-impl-Host-direct-returns-clause-done-goal, host-impl-Host-receive-returns-clause-done-goal, host-impl-Host-refuse-returns-clause-done-goal,
+    host-impl-Host-transmit-returns-then-not-is_empty-clause-sound-goal
+from Rattle.link.specs.Host use Hears, Receives, Sound, Unusual, is_usual
+from Rattle.link.specs.Lemmas.Host use other, unusual-broken, unusual-other
 from Rattle.link.types use host-Host as HostOf
 from Rattle.net.specs.Interface use Receives as Interface-receives
-from Rattle.net.types.interface-Received use Other, Udp
+from Rattle.net.types.datagrams-Arrival use Unowned
+from Rattle.net.types.interface-Received use Broken, Other, Udp
+from Rattle.link.types.host-Heard use Ip
 from RattleGenerated.Prelude use inl, inr
+from std.Bool use false, true
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub host-impl-Host-refuse-returns-clause-done {𝓁} : host-impl-Host-refuse-returns-clause-done-goal {𝓁}
 host-impl-Host-refuse-returns-clause-done known =
   let o = known.in-Some.field-0 in
   let push = known.push.ensures.done in
-  (ap (λ h. h.ip) known.end-self, ap (λ h. h.is_control_next) known.end-self, inr (o, known.borrow-may_fail.new, known.push.result, record {
+  (ap (λ h. h.ip) known.end-self, ap (λ h. h.is_control_next) known.end-self
+    , record { parts = ap (λ h. h.parts) known.end-self; sender = ap (λ h. h.sender) known.end-self; next = ap (λ h. h.is_part_next) known.end-self }
+    , inr (o, known.borrow-may_fail.new, known.push.result, record {
     opens = sym known.open-it.ensures.value ∙ known.in-Some.is;
     ours = known.is_ours.ensures.value.0 known.if-not-is_ours.is;
     from = sym known.may_answer.ensures.value ∙ known.if-not-may_answer.is;
@@ -25,15 +31,15 @@ host-impl-Host-refuse-returns-clause-done known =
     quotes = grind_qf;
   }))
 
-pub host-impl-Host-receive-returns-clause-done {𝓁} : host-impl-Host-receive-returns-clause-done-goal {𝓁}
-host-impl-Host-receive-returns-clause-done known =
+pub host-impl-Host-direct-returns-clause-done {𝓁} : host-impl-Host-direct-returns-clause-done-goal {𝓁}
+host-impl-Host-direct-returns-clause-done known =
   let h = known.args.self.old in
   let ip = known.borrow-receive.new in
   let now = known.args.now in
   let random = known.args.random in
   let bytes = known.args.bytes.now in
   let what = known.receive-what.result in
-  let between : HostOf = record { ip = ip; control = h.control; is_control_next = h.is_control_next } in
+  let between : HostOf = record h { ip = ip } in
   let says = known.receive-what.ensures.done in
   elim known.after-match-what.branch [
     | inl way ↦
@@ -42,7 +48,58 @@ host-impl-Host-receive-returns-clause-done known =
         rw way.value-is (other h known.args.self.new now random bytes way.message.result
           (subst (λ i. Interface-receives h.ip i now random bytes Other) same is)
           (subst (λ m. Hears m known.args.self.new bytes way.message.result)
-            (ap (λ i. record { ip = i; control = h.control; is_control_next = h.is_control_next }) same) way.message.ensures.done))
-    | inr (inl way) ↦ rw way.value-is (between, refl, refl, says, inr (way.in-Udp.is ∙ ap Udp way.in-Unowned.is, way.refuse.ensures.done))
-    | inr (inr way) ↦ rw way.value-is (between, refl, refl, says, inl (way.end-self, grind_qf))
+            (ap (λ i. record h { ip = i }) same) way.message.ensures.done))
+    | inr (inl way) ↦ rw way.value-is (between, refl, says, inr (way.in-Udp.is ∙ ap Udp way.in-Unowned.is, way.refuse.ensures.done))
+    | inr (inr way) ↦ rw way.value-is (between, refl, says, inl (way.end-self, grind_qf))
   ]
+
+pub host-impl-Host-receive-returns-clause-done {𝓁} : host-impl-Host-receive-returns-clause-done-goal {𝓁}
+host-impl-Host-receive-returns-clause-done known =
+  let h = known.args.self.old in
+  let h' = known.args.self.new in
+  let ip = known.borrow-receive.new in
+  let now = known.args.now in
+  let random = known.args.random in
+  let bytes = known.args.bytes.now in
+  let what = known.receive-what.result in
+  let between : HostOf = record h { ip = ip } in
+  let says = known.receive-what.ensures.done in
+  elim known.after-match-what.branch [
+    | inl way ↦
+        let is = subst (Interface-receives h.ip ip now random bytes) way.in-Other.is says in
+        let same : ip ≡ h.ip = is.4 in
+        rw way.value-is (unusual-other h h' now random bytes way.unusual.result
+          (subst (λ i. Interface-receives h.ip i now random bytes Other) same is)
+          (subst (λ m. Unusual m h' now random false bytes way.unusual.result) (ap (λ i. record h { ip = i }) same) way.unusual.ensures.done))
+    | inr (inl way) ↦
+        let is = subst (Interface-receives h.ip ip now random bytes) way.in-Broken.is says in
+        let same : ip ≡ h.ip = is.0 in
+        rw way.value-is (unusual-broken h h' now random bytes way.unusual-in-Broken.result
+          (subst (λ i. Interface-receives h.ip i now random bytes Broken) same is)
+          (subst (λ m. Unusual m h' now random true bytes way.unusual-in-Broken.result) (ap (λ i. record h { ip = i }) same) way.unusual-in-Broken.ensures.done))
+    | inr (inr (inl way)) ↦
+        let udp : what ≡ Udp Unowned = way.in-Udp.is ∙ ap Udp way.in-Unowned.is in
+        rw way.value-is (inr (inl (ap (λ w. is_usual (Ip w)) udp), (between, refl, says, inr (udp, way.refuse.ensures.done))))
+    | inr (inr (inr way)) ↦
+        let usual : is_usual (Ip what) ≡ true = elim way.match-what.branch [
+          | inl it ↦ ap (λ w. is_usual (Ip w)) it.in-Udp.is
+          | inr it ↦ elim it.in_default-what.is [
+              | inl tcp ↦ ap (λ w. is_usual (Ip w)) tcp.is
+              | inr foreign ↦ ap (λ w. is_usual (Ip w)) foreign.is ] ] in
+        rw way.value-is (inr (inl usual, (between, refl, says, inl (way.end-self, grind_qf))))
+  ]
+
+pub host-impl-Host-transmit-returns-then-not-is_empty-clause-sound {𝓁} : host-impl-Host-transmit-returns-then-not-is_empty-clause-sound-goal {𝓁}
+host-impl-Host-transmit-returns-then-not-is_empty-clause-sound known =
+  let before : Sound known.if-now-wake.self = elim known.if-now-wake.branch [
+    inl way ↦ subst Sound (sym way.self-is) way.give_up.ensures.sound
+  | inr way ↦ subst Sound (sym way.self-is) known.requires.sound ] in
+  rw known.end-self record
+    { base = record
+      { ip_sound = before.base.ip_sound
+      ; control_sound = before.base.control_sound
+      ; mtu = (before.base.mtu.0, known.transmit.ensures.mtu ∙ before.base.mtu.1)
+      ; sender_sound = known.transmit.ensures.sound
+      }
+    ; parts = before.parts
+    }

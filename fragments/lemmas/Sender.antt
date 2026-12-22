@@ -1,0 +1,77 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Sender use AllFit, GoesOn, IsInside, Sends, Sound, Transmits, longest
+from Rattle.fragments.specs.Split use head_len, most, part_len
+from Rattle.fragments.types use sender-Sender as Sender
+from Rattle.udp.specs.Queue use Datagram, waiting
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use inl, inr
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub fit-more : (l : List Datagram) (x : Datagram) → AllFit l → 8 ≤ length x.payload → length x.payload ≤ longest x.path.addresses
+    → AllFit (l ++ [ x ])
+fit-more [] x fit least most = (least, most, tt)
+fit-more (y ∷ l) x fit least most = (fit.0, fit.1, fit-more l x fit.2 least most)
+
+pub inside-more : (at : ℕ) (l : List Datagram) (x : Datagram) → IsInside at l → 8 ≤ length x.payload → IsInside at (l ++ [ x ])
+inside-more at [] x inside least = omega (inside, least)
+inside-more at (y ∷ l) x inside least = inside
+
+pub longest-short : (a : Addresses) → longest a ≤ 65535
+longest-short (V4 _ _) = omega
+longest-short (V6 _ _) = omega
+
+pub head-fits : (a : Addresses) (mtu : ℕ) → 68 ≤ mtu → head_len a + 8 ≤ mtu
+head-fits (V4 _ _) mtu is = omega
+head-fits (V6 _ _) mtu is = omega
+
+-- A fragment has something, and it doesn't make the packet too long.
+pub part-some : (a : Addresses) (mtu total at : ℕ) → 68 ≤ mtu → at < total → 0 < part_len a mtu total at
+part-some a mtu total at fits inside = omega (head-fits a mtu fits, inside)
+
+pub part-fits : (a : Addresses) (mtu total at : ℕ) → 68 ≤ mtu → head_len a + part_len a mtu total at ≤ mtu
+part-fits a mtu total at fits = omega (head-fits a mtu fits)
+
+pub part-inside : (a : Addresses) (mtu total at : ℕ) → at < total → at + part_len a mtu total at ≤ total
+part-inside a mtu total at inside = omega
+
+-- If more follows, the next one begins at a multiple of 8.
+pub part-even : (a : Addresses) (mtu total at : ℕ) → at % 8 ≡ 0 → at + part_len a mtu total at < total
+    → (at + part_len a mtu total at) % 8 ≡ 0
+part-even a mtu total at even more = omega
+
+-- ---- The last fragment goes out
+
+abbrev pub sizes : List Datagram → ℕ
+sizes [] = 0
+sizes (x ∷ rest) = length x.payload + sizes rest
+
+-- How many bytes still have to go out.
+abbrev pub unsent : Sender → ℕ
+unsent s = sizes (waiting s.queue) - s.at
+
+pub goes-down : (old new : Sender) (out : List ℕ) (len : ℕ) → Sound old → Transmits old new out (some len) → unsent new < unsent old
+goes-down old new out len sound (x, sends) =
+  let (rest, first) = sends.first in
+  let a = x.path.addresses in
+  let inside : old.at < length x.payload = subst (IsInside old.at) first sound.inside in
+  let part = part_len a old.mtu (length x.payload) old.at in
+  let positive : 0 < part = part-some a old.mtu (length x.payload) old.at sound.mtu.0 inside in
+  let before : sizes (waiting old.queue) ≡ length x.payload + sizes rest = ap sizes first in
+  elim sends.goes_on [
+    | inl (more, at, queue) ↦ omega (ap (λ q. sizes (waiting q)) queue, before, at, positive, inside, more)
+    | inr (ends, at, all) ↦ omega (ap sizes all, at, inside)
+  ]
+
+-- So as many calls as there are bytes are enough, and then nothing waits.
+pub nothing-left : (s : Sender) → Sound s → unsent s ≡ 0 → waiting s.queue ≡ []
+nothing-left s sound is = left (waiting s.queue) s.at sound.fit sound.inside is
+  where
+    left : (l : List Datagram) (at : ℕ) → AllFit l → IsInside at l → sizes l - at ≡ 0 → l ≡ []
+    left [] at fit inside is = refl
+    left (x ∷ l) at fit inside is = absurd (omega (inside, is))

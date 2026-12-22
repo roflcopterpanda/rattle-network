@@ -37,7 +37,7 @@ const DISCARD: u16 = 9;
 const SOURCE: u16 = 19;
 const HTTP: u16 = 80;
 const USAGE: &str = "usage: host DEVICE ADDRESS/PREFIX[,…] GATEWAY4|- GATEWAY6|- (serve | get ADDRESS PORT PATH |
-    send ADDRESS PORT BYTES | ping ADDRESS BYTES COUNT | udp ADDRESS PORT TEXT)";
+    send ADDRESS PORT BYTES | ping ADDRESS BYTES COUNT | udp ADDRESS PORT TEXT | datagram ADDRESS PORT BYTES)";
 
 /// What the application does with a connection.
 #[derive(Drop)]
@@ -232,7 +232,9 @@ fn echo(it: &mut Station) -> bool
         return false;
     };
     let (to, port, text) = (link::host::source(&path.addresses), path.source_port, text.to_vec());
-    black_box(it.host.ip.send(0, &to, port, &text).is_ok());
+    if 0 < it.host.ip.datagrams.sockets.len() {
+        black_box(it.host.send(0, &to, port, &text).is_ok());
+    }
     true
 }
 
@@ -317,6 +319,7 @@ fn routes(own: &str, gateways: [&str; 2]) -> Option<Routes>
     Some(routes)
 }
 
+#[unconfined]
 fn start(routes: Routes, mac: [u8; 6], seeds: [Seed; 3]) -> Station
     requires { routes_spec.Sound routes }
     ensures { spec.Sound result }
@@ -325,7 +328,10 @@ fn start(routes: Routes, mac: [u8; 6], seeds: [Seed; 3]) -> Station
         sockets: 2, datagrams: 256, datagram_bytes: 1 << 20, connections: CONNECTIONS, stream_bytes: BUFFER, listeners: 4,
     };
     let ip = interface(MTU, routes, config(1460, 536), config(1440, 1220), seeds, &sizes);
-    station(ip, mac, &LinkSizes { neighbors: 64, waiting: 16, messages: 64, message_bytes: 1 << 17 })
+    let sizes = LinkSizes {
+        neighbors: 64, waiting: 64, messages: 64, message_bytes: 1 << 17, parts: 16, part_bytes: 65535, long: 64, long_bytes: 1 << 20,
+    };
+    station(ip, mac, &sizes, [random(), random(), random(), random()])
 }
 
 /// Frames in, the application, and frames out, until `is_done`.
@@ -459,7 +465,8 @@ fn ping(tap: &mut Tap, it: &mut Station, to: &Address, len: usize, count: u16) -
         while tap.now().saturating_sub(start) < 2_000_000 {
             match turn(tap, it) {
                 Some(Got::Host(Heard::Pong(pong))) if pong.ident == ident && pong.sequence == sequence => {
-                    let is_same = match tap.frame().get(14..) {
+                    let whole = if pong.is_joined { Some(it.host.parts.whole.as_slice()) } else { tap.frame().get(14..) };
+                    let is_same = match whole {
                         Some(packet) => packet.get(pong.start..pong.end) == Some(data.as_slice()),
                         None => false,
                     };
@@ -479,31 +486,47 @@ fn ping(tap: &mut Tap, it: &mut Station, to: &Address, len: usize, count: u16) -
     answers == count as u32
 }
 
-/// Sends a datagram, and shows what comes back.
+/// Sends a datagram, and gives what comes back.
 #[unconfined]
-fn ask(tap: &mut Tap, it: &mut Station, to: &Address, port: u16, text: &str) -> bool
+fn ask(tap: &mut Tap, it: &mut Station, to: &Address, port: u16, text: &[u8]) -> Option<Vec<u8>>
     requires { spec.Sound it.old }
     ensures { spec.Sound it.new }
 {
-    let Some(own) = it.host.ip.datagrams.free_port(&None, random()) else {
-        return false;
-    };
-    if !bind(it, 1, own) || 1 >= it.host.ip.datagrams.sockets.len() || it.host.ip.send(1, to, port, text.as_bytes()).is_err() {
-        return false;
+    let own = it.host.ip.datagrams.free_port(&None, random())?;
+    if !bind(it, 1, own) || 1 >= it.host.ip.datagrams.sockets.len() || it.host.send(1, to, port, text).is_err() {
+        return None;
     }
     let start = tap.now();
     while tap.now().saturating_sub(start) < 3_000_000 {
         if let Some(Got::Host(Heard::Report(report))) = turn(tap, it) {
             println!("error {} {}", report.header.kind, report.header.code);
-            return false;
+            return None;
         }
         if let Some(text) = take(it, 1) {
-            println!("{}", String::from_utf8_lossy(&text));
-            return true;
+            return Some(text);
         }
     }
     println!("no answer");
-    false
+    None
+}
+
+/// Whether a datagram of `len` bytes comes back in reverse.
+#[unconfined]
+fn ask_long(tap: &mut Tap, it: &mut Station, to: &Address, port: u16, len: usize) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let mut data: Vec<u8> = Vec::new();
+    for i in 0..len {
+        data.push((i % 251) as u8);
+    }
+    let Some(mut text) = ask(tap, it, to, port, &data) else {
+        return false;
+    };
+    text.reverse();
+    let is_same = text == data;
+    println!("{}", if is_same { "right" } else { "wrong" });
+    is_same
 }
 
 #[unconfined]
@@ -541,7 +564,14 @@ fn main() {
             result.is_some()
         }
         "ping" => ping(&mut tap, &mut it, &to, (number(7) % 65536) as usize, (number(8) % 65536) as u16),
-        "udp" => ask(&mut tap, &mut it, &to, port, arg(8)),
+        "udp" => match ask(&mut tap, &mut it, &to, port, arg(8).as_bytes()) {
+            Some(text) => {
+                println!("{}", String::from_utf8_lossy(&text));
+                true
+            }
+            None => false,
+        },
+        "datagram" => ask_long(&mut tap, &mut it, &to, port, (number(8) % 65536) as usize),
         _ => {
             println!("{USAGE}");
             false

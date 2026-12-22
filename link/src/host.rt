@@ -8,6 +8,8 @@
 
 use crate::control::Control;
 use crate::quote::{self, Quote};
+use fragments::reassembly::{self, Reassembly};
+use fragments::sender::Sender;
 use net::connection::swapped;
 use net::datagrams::Arrival;
 use net::interface::{Interface, Received};
@@ -16,20 +18,26 @@ use wire::icmp::{self, Header};
 use wire::pseudo::{Address, Addresses};
 
 ghost { from native.List use length };
+ghost { use Rattle.fragments.specs.Reassembly as parts_spec };
 ghost { use Rattle.link.specs.Host as spec };
 ghost { use Rattle.net.specs.Routes as routes_spec };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
 
 /// How much of a datagram an error quotes, so that the whole packet has at most 576 bytes (RFC 1812, 4.3.2.3) or 1280
 /// (RFC 4443, 3.1).
-const QUOTED4: usize = 548;
-const QUOTED6: usize = 1232;
+pub(crate) const QUOTED4: usize = 548;
+pub(crate) const QUOTED6: usize = 1232;
 
 #[derive(Drop)]
 pub struct Host {
     pub ip: Interface,
     pub control: Control,
     pub is_control_next: bool,
+    /// The fragments that came of datagrams that aren't whole yet.
+    pub parts: Reassembly,
+    /// What is too long for the link, and goes out in fragments.
+    pub sender: Sender,
+    pub is_part_next: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -38,12 +46,14 @@ pub enum Heard {
     Ip(Received),
     /// An echo request, and whether there was room for the answer.
     Echo(bool),
-    /// An answer to an echo request. Its data are the packet's bytes from `start` to `end`.
+    /// An answer to an echo request.
     Pong(Pong),
     /// An error about a packet that has an address of ours as its source.
     Report(Report),
     /// ICMP that we don't use, or that is wrong.
     Ignored,
+    /// A fragment for us, and what came of it. It is never `Whole`: then the datagram was heard as if it had come so.
+    Part(reassembly::Heard),
 }
 
 #[derive(Clone, Copy)]
@@ -52,8 +62,11 @@ pub struct Pong {
     pub addresses: Addresses,
     pub ident: u16,
     pub sequence: u16,
+    /// Its data are from `start` to `end` of the packet, or of `Host::parts.whole` if it came in fragments. There they
+    /// are until the next packet comes.
     pub start: usize,
     pub end: usize,
+    pub is_joined: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -146,16 +159,18 @@ fn read_quote(addresses: &Addresses, body: &[u8]) -> Option<Quote>
 }
 
 impl Host {
-    pub fn new(ip: Interface, control: Control) -> Host
-        requires { spec.AreSound ip control }
-        ensures { spec.Sound result × (result.ip ≡ ip) × (result.control ≡ control) }
+    pub fn new(ip: Interface, control: Control, parts: Reassembly, sender: Sender) -> Host
+        requires { spec.AreSound ip control sender }
+        requires parts { parts_spec.IsSound parts }
+        ensures sound { spec.Sound result }
+        ensures same { (result.ip ≡ ip) × (result.control ≡ control) × (result.parts ≡ parts) × (result.sender ≡ sender) }
     {
-        Host { ip, control, is_control_next: false }
+        Host { ip, control, is_control_next: false, parts, sender, is_part_next: false }
     }
 
     /// Whether errors and answers may go to who sent a packet. A broadcast address or a group can't have sent it, and
     /// an answer would go to many (RFC 1122, 3.2.1.3 and 3.2.2).
-    fn may_answer(&self, addresses: &Addresses) -> bool
+    pub(crate) fn may_answer(&self, addresses: &Addresses) -> bool
         ensures { result ≡ spec.may_answer self.now.ip.routes addresses.now }
     {
         let from = source(addresses);
@@ -172,6 +187,27 @@ impl Host {
     {
         let what = self.ip.receive(now, random, bytes);
         match what {
+            Received::Other => self.unusual(now, random, false, bytes),
+            Received::Broken => self.unusual(now, random, true, bytes),
+            Received::Udp(Arrival::Unowned) => {
+                self.refuse(now, bytes);
+                Heard::Ip(what)
+            }
+            _ => Heard::Ip(what),
+        }
+    }
+
+    /// `receive` for a packet that isn't a fragment.
+    #[inline(always)]
+    pub(crate) fn direct(&mut self, now: u64, random: u64, bytes: &[u8]) -> Heard
+        requires sound { spec.AreSound self.old.ip self.old.control self.old.sender }
+        requires soon { now < timer_spec.latest }
+        ensures sound { spec.AreSound self.new.ip self.new.control self.new.sender }
+        ensures done { spec.Direct self.old self.new now random bytes.now result }
+        ensures parts { self.new.parts ≡ self.old.parts }
+    {
+        let what = self.ip.receive(now, random, bytes);
+        match what {
             Received::Other => self.message(bytes),
             Received::Udp(Arrival::Unowned) => {
                 self.refuse(now, bytes);
@@ -183,10 +219,11 @@ impl Host {
 
     /// A packet for us has neither UDP nor TCP.
     #[inline(never)]
-    fn message(&mut self, bytes: &[u8]) -> Heard
-        requires sound { spec.Sound self.old }
-        ensures sound { spec.Sound self.new }
+    pub(crate) fn message(&mut self, bytes: &[u8]) -> Heard
+        requires sound { spec.AreSound self.old.ip self.old.control self.old.sender }
+        ensures sound { spec.AreSound self.new.ip self.new.control self.new.sender }
         ensures done { spec.Hears self.old self.new bytes.now result }
+        ensures parts { self.new.parts ≡ self.old.parts }
     {
         let Some(it) = packet::open(bytes) else {
             return Heard::Ignored;
@@ -201,9 +238,10 @@ impl Host {
         };
         let body = &message[8..];
         match kind(&addresses, &header) {
-            Kind::Echo => Heard::Echo(self.control.push(&swapped(&addresses), &answer(&addresses, &header), body)),
+            Kind::Echo => Heard::Echo(self.say(&swapped(&addresses), &answer(&addresses, &header), body)),
             Kind::Pong => Heard::Pong(Pong {
                 addresses, ident: header.first, sequence: header.second, start: it.start + 8, end: it.end,
+                is_joined: false,
             }),
             Kind::Error => {
                 let Some(quote) = read_quote(&addresses, body) else {
@@ -222,8 +260,8 @@ impl Host {
     /// be sent" (RFC 1122, 3.2.2.1), but only to one host, for what was sent to us alone, and not too often.
     #[inline(never)]
     fn refuse(&mut self, now: u64, bytes: &[u8])
-        requires sound { spec.Sound self.old }
-        ensures sound { spec.Sound self.new }
+        requires sound { spec.AreSound self.old.ip self.old.control self.old.sender }
+        ensures sound { spec.AreSound self.new.ip self.new.control self.new.sender }
         ensures done { spec.Refuses self.old self.new now bytes.now }
     {
         let Some(it) = packet::open(bytes) else {
@@ -237,7 +275,7 @@ impl Host {
         self.control.push(&swapped(&it.addresses), &header, &bytes[..len]);
     }
 
-    /// Writes the next packet at the start of `out`, and gives its length. ICMP and the sockets take turns.
+    /// Writes the next packet at the start of `out`, and gives its length. Fragments take turns with all else.
     #[inline(always)]
     pub fn transmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize>
         requires sound { spec.Sound self.old }
@@ -247,6 +285,32 @@ impl Host {
         ensures done { spec.Transmits now self.old self.new out.new result }
         ensures fits { (len : ℕ) → result ≡ Some len → len ≤ self.old.ip.mtu }
         ensures setup { (self.new.ip.mtu ≡ self.old.ip.mtu) × (self.new.ip.routes ≡ self.old.ip.routes) }
+    {
+        if now >= self.parts.wake {
+            self.give_up(now);
+        }
+        if self.is_part_next && !self.sender.is_empty() {
+            self.is_part_next = false;
+            return self.sender.transmit(out);
+        }
+        if let Some(len) = self.transmit_whole(now, out) {
+            self.is_part_next = true;
+            return Some(len);
+        }
+        self.sender.transmit(out)
+    }
+
+    /// The next packet that isn't a fragment. ICMP and the sockets take turns.
+    #[inline(always)]
+    fn transmit_whole(&mut self, now: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires room { self.old.ip.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.TransmitsWhole now self.old self.new out.new result }
+        ensures fits { (len : ℕ) → result ≡ Some len → len ≤ self.old.ip.mtu }
+        ensures setup { (self.new.ip.mtu ≡ self.old.ip.mtu) × (self.new.ip.routes ≡ self.old.ip.routes) }
+        ensures rest { spec.SameParts self.old self.new }
     {
         if self.is_control_next && !self.control.queue.is_empty() {
             self.is_control_next = false;
@@ -259,16 +323,21 @@ impl Host {
         self.control.transmit(out)
     }
 
-    /// When `transmit` may next have something, if nothing else happens before.
+    /// When `transmit` may next have something, or has to be called because a datagram's time is over, if nothing else
+    /// happens before.
     pub fn deadline(&self) -> u64
         requires { spec.Sound self.now }
         ensures { spec.IsNextTime self.now result }
     {
-        if self.control.queue.is_empty() { self.ip.deadline() } else { 0 }
+        if !self.control.queue.is_empty() || !self.sender.is_empty() {
+            return 0;
+        }
+        let at = self.ip.deadline();
+        if self.parts.wake < at { self.parts.wake } else { at }
     }
 
     /// Sends an echo request. The answer comes as a `Pong` with the same two numbers. It gives false if we have no
-    /// address for this, the packet would be too long, or too much waits to be sent.
+    /// address for this, no packet can be so long, or too much waits to be sent.
     pub fn ping(&mut self, to: &Address, ident: u16, sequence: u16, data: &[u8]) -> bool
         requires { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
@@ -281,6 +350,6 @@ impl Host {
             Addresses::V4(_, _) => icmp::ECHO,
             Addresses::V6(_, _) => icmp::ECHO6,
         };
-        self.control.push(&addresses, &Header { kind, code: 0, first: ident, second: sequence }, data)
+        self.say(&addresses, &Header { kind, code: 0, first: ident, second: sequence }, data)
     }
 }

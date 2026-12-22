@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+
+//! What is too long for one packet waits here, and goes out in fragments, one for each call.
+//!
+//! All of a host's datagrams that are too long have this one queue, so none of the ordinary ones waits for them.
+
+use crate::idents::Idents;
+use crate::split::{self, Common};
+use udp::queue::{Path, Queue};
+use wire::pseudo::Addresses;
+
+ghost { from native.List use length };
+ghost { use Rattle.fragments.specs.Sender as spec };
+ghost { use Rattle.udp.specs.Queue as queue_spec };
+
+#[derive(Drop)]
+pub struct Sender {
+    /// The longest packet that the link takes.
+    pub mtu: usize,
+    /// Each has the whole payload of an IP packet. What its path says of ports is the packet's protocol and hop limit.
+    pub queue: Queue,
+    /// How many bytes of the first one went out.
+    pub at: usize,
+    /// The first one's number, once something of it went out.
+    pub ident: u32,
+    pub idents: Idents,
+}
+
+/// The most that a packet can have behind its header.
+#[inline(always)]
+pub fn longest(addresses: &Addresses) -> usize
+    ensures { result ≡ spec.longest addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => 65515,
+        Addresses::V6(_, _) => 65535,
+    }
+}
+
+impl Sender {
+    pub fn new(mtu: usize, queue: Queue, idents: Idents) -> Sender
+        requires mtu { (68 ≤ mtu) × (mtu ≤ 65535) }
+        requires queue { queue_spec.Sound queue × (queue.count ≡ 0) }
+        ensures sound { spec.Sound result }
+        ensures value { (result.mtu ≡ mtu) × (result.queue ≡ queue) × (result.idents ≡ idents) }
+    {
+        Sender { mtu, queue, at: 0, ident: 0, idents }
+    }
+
+    /// Queues a payload, `start` and then `body`, or changes nothing if there is no room.
+    #[inline(never)]
+    pub fn push(&mut self, addresses: &Addresses, protocol: u8, hop_limit: u8, start: &[u8; 8], body: &[u8]) -> bool
+        requires sound { spec.Sound self.old }
+        requires fits { 8 + length body.now ≤ spec.longest addresses.now }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Pushes self.old self.new (spec.path_of addresses.now protocol hop_limit) (start.now ++ body.now) result }
+    {
+        let path = Path { addresses: *addresses, source_port: protocol as u16, destination_port: hop_limit as u16 };
+        let Some(room) = self.queue.grant(&path, 8 + body.len()) else {
+            return false;
+        };
+        let (head, text) = room.split_at_mut(8);
+        head.copy_from_slice(start);
+        text.copy_from_slice(body);
+        true
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ true ↔ self.now.queue.count ≡ 0 }
+    {
+        self.queue.is_empty()
+    }
+
+    /// Writes the next fragment at the start of `out`, and gives its length.
+    #[inline(never)]
+    pub fn transmit(&mut self, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires room { self.old.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Transmits self.old self.new out.new result }
+        ensures mtu { self.new.mtu ≡ self.old.mtu }
+    {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let (path, message) = self.queue.peek();
+        let Some((start, body)) = message.split_first_chunk::<8>() else {
+            return None;
+        };
+        let is_v6 = match path.addresses {
+            Addresses::V4(_, _) => false,
+            Addresses::V6(_, _) => true,
+        };
+        if self.at == 0 {
+            self.ident = self.idents.next(is_v6);
+        }
+        let common = Common {
+            addresses: path.addresses,
+            protocol: (path.source_port % 256) as u8,
+            traffic_class: 0,
+            hop_limit: (path.destination_port % 256) as u8,
+            ident: self.ident,
+        };
+        let len = split::put(&common, start, body, self.at, self.mtu, out);
+        let end = self.at + len;
+        if end < message.len() {
+            self.at = end;
+        } else {
+            self.at = 0;
+            self.queue.pop();
+        }
+        Some(split::head_len(&path.addresses) + len)
+    }
+}
