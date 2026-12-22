@@ -14,6 +14,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::transmute;
 
+#[path = "strangers.rs"]
+pub mod strangers;
+
 pub struct Random(pub u64);
 
 impl Random {
@@ -1107,8 +1110,8 @@ fn test_connect_to_no_host(calls: Calls) {
     }
 }
 
-/// Four SYNs, whose senders never answer, take the four places. With a user timeout they are free again after a while.
-/// Without one they stay. In both cases the next SYN takes the place of the oldest, but never that of an established
+/// Four SYNs, whose senders never answer, take the four places. They are free again after a while, with a user
+/// timeout or without. Before that the next SYN takes the place of the oldest, but never that of an established
 /// connection. (RFC 4987, 3.4.)
 fn test_syn_flood(calls: Calls) {
     for user_timeout in [0, 900_000_000] {
@@ -1124,7 +1127,7 @@ fn syn_flood(calls: Calls, user_timeout: u64) {
         assert_ne!(host.receive(now, 77, &segment(&[10, 9, 9, i], 1000, &own, 80, [5, 0], SYN, b"")) & BEGAN, 0);
     }
     pass(&mut host, &mut now, 16 * 60 * 1000);
-    assert_eq!([0, 1, 2, 3].map(|i| host.state(i)), [if user_timeout == 0 { 1 } else { 99 }; 4], "16 minutes later");
+    assert_eq!([0, 1, 2, 3].map(|i| host.state(i)), [99; 4], "16 minutes later");
 
     let mut open = [0; 4];
     for i in 0..4 {
@@ -1283,6 +1286,6 @@ fn rules(calls: Calls) {
         ("the table stays fast", test_table_stays_fast),
     ];
     let failed: Vec<&str> =
-        all.iter().filter(|(_, run)| std::panic::catch_unwind(|| run(calls)).is_err()).map(|(name, _)| *name).collect();
-    assert!(failed.is_empty(), "{} of {} rules are broken: {failed:#?}", failed.len(), all.len());
+        all.iter().chain(strangers::RULES).filter(|(_, run)| std::panic::catch_unwind(|| run(calls)).is_err()).map(|(name, _)| *name).collect();
+    assert!(failed.is_empty(), "{} of {} rules are broken: {failed:#?}", failed.len(), all.len() + strangers::RULES.len());
 }

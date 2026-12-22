@@ -403,9 +403,10 @@ is_close_wait CloseWait = true
 is_close_wait _ = false
 
 -- "The only thing that can arrive in this state is a retransmission of the remote FIN. Acknowledge it, and restart the
--- 2 MSL timeout." That FIN has the last number before RCV.NXT, and no other FIN restarts anything.
+-- 2 MSL timeout." That FIN has the last number before RCV.NXT, and no other FIN restarts anything. Neither does one without
+-- a good ACK: it isn't the peer's, and somebody else could make the connection wait for ever.
 abbrev pub is_again : Tcb → Segment → Bool
-is_again t g = is_time_wait t.state && (g.fin && (not g.rst && (not g.syn && eqb (g.seq + size g) t.rcv)))
+is_again t g = is_time_wait t.state && (g.fin && (not g.rst && (not g.syn && (eqb (g.seq + size g) t.rcv && is_repeat t g))))
 
 -- What our user gets to know once the ACK, the text and the FIN are done.
 pub record Told (t : Tcb) (g : Segment) (u v : Tcb) (out : Outcome) : Type 0 where

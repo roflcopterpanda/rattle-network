@@ -15,7 +15,7 @@ use net::interface::Interface;
 use net::setup::repeat;
 use udp::queue::{Queue, no_entry};
 
-ghost { from native.List use length };
+ghost { from native.List use get_elem?, length };
 ghost { use Rattle.fragments.specs.Reassembly as parts_spec };
 ghost { use Rattle.link.specs.Host as host_spec };
 ghost { use Rattle.link.specs.Lemmas.Setup as setup_spec };
@@ -55,6 +55,7 @@ fn queue(sizes: &Sizes) -> Queue
 pub fn parts(count: usize, size: usize) -> Reassembly
     requires { (0 < count) × (size < 65536) }
     ensures { parts_spec.Sound size result × (length result.slots ≡ count) }
+    ensures free { setup_spec.AllWait result.slots × (result.taken ≡ 0) }
 {
     let mut slots = Vec::new();
     for _ in 0..count {
@@ -65,6 +66,7 @@ pub fn parts(count: usize, size: usize) -> Reassembly
 
 fn neighbors(count: usize) -> Neighbors
     ensures { neighbors_spec.Sound result × (length result.all ≡ count) }
+    ensures nobody { (i : ℕ) (n : _) → get_elem? result.all i ≡ Some n → n.is_used ≡ false }
 {
     Neighbors::new(repeat(NOBODY, count))
 }
@@ -89,8 +91,12 @@ pub fn host(ip: Interface, sizes: &Sizes, keys: [u64; 4]) -> Host
     requires sizes { setup_spec.Fit sizes.now }
     ensures sound { host_spec.Sound result }
     ensures ip { result.ip ≡ ip }
+    ensures keys { result.sender.idents.keys ≡ keys }
     ensures sizes { (length result.control.queue.entries ≡ sizes.now.messages) × (length result.control.queue.bytes ≡ sizes.now.message_bytes) }
     ensures parts { (length result.parts.slots ≡ sizes.now.parts) × parts_spec.Sound sizes.now.part_bytes result.parts }
+    // Nothing waits, no place is taken, and no error has gone out.
+    ensures quiet { (result.control.queue.count ≡ 0) × (result.control.errors ≡ 100) × (result.sender.queue.count ≡ 0) × (result.sender.at ≡ 0) }
+    ensures free { setup_spec.AllWait result.parts.slots × (result.parts.taken ≡ 0) }
     ensures long { (length result.sender.queue.entries ≡ sizes.now.long) × (length result.sender.queue.bytes ≡ sizes.now.long_bytes) }
 {
     let control = Control::new(ip.mtu, queue(sizes));
@@ -106,10 +112,18 @@ pub fn station(ip: Interface, mac: [u8; 6], sizes: &Sizes, keys: [u64; 4]) -> St
     requires sizes { setup_spec.Fit sizes.now }
     ensures sound { station_spec.Sound result }
     ensures same { (result.host.ip ≡ ip) × (result.mac ≡ mac) }
+    ensures keys { result.host.sender.idents.keys ≡ keys }
     ensures sizes { (length result.neighbors.all ≡ sizes.now.neighbors) × (length result.waiting.slots ≡ sizes.now.waiting) }
     ensures room { setup_spec.AllNew result.host.ip.mtu result.waiting.slots }
     ensures messages { length result.host.control.queue.entries ≡ sizes.now.messages }
     ensures message_bytes { length result.host.control.queue.bytes ≡ sizes.now.message_bytes }
+    ensures quiet { (result.answers.count ≡ 0) × (result.host.control.queue.count ≡ 0) × (result.host.control.errors ≡ 100) }
+    ensures parts { (length result.host.parts.slots ≡ sizes.now.parts) × parts_spec.Sound sizes.now.part_bytes result.host.parts × setup_spec.AllWait result.host.parts.slots }
+    ensures long {
+        (length result.host.sender.queue.entries ≡ sizes.now.long) × (length result.host.sender.queue.bytes ≡ sizes.now.long_bytes)
+            × (result.host.sender.queue.count ≡ 0) × (result.host.sender.at ≡ 0)
+    }
+    ensures nobody { (i : ℕ) (n : _) → get_elem? result.neighbors.all i ≡ Some n → n.is_used ≡ false }
     ensures answers { (length result.answers.entries ≡ sizes.now.messages) × (length result.answers.bytes ≡ sizes.now.message_bytes) }
 {
     let waiting = waiting(ip.mtu, sizes.waiting);

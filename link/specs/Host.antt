@@ -180,34 +180,34 @@ Hears h h' bytes (Report r) = (o : Opened) × HasMessage h bytes o r.header × (
     × (quote_in o.addresses (drop 8 (payload bytes o)) ≡ some r.quote) × (is_ours h.ip.routes (source r.quote.addresses) ≡ true)
 
 -- An error about a datagram.
-pub record Complains (h h' : Host) (now : ℕ) (bytes : List ℕ) (o : Opened) (between : Control) (is_room : Bool) : Type 0 where
+pub record Complains (h h' : Host) (now random : ℕ) (bytes : List ℕ) (o : Opened) (between : Control) (is_room : Bool) : Type 0 where
   pub opens : opened bytes ≡ some o
   -- The datagram was sent to us alone, by one host.
   pub ours : IsOurs h.ip o.addresses
   pub from : may_answer h.ip.routes o.addresses ≡ true
   -- It is counted.
-  pub allowed : Allows h.control between now true
+  pub allowed : Allows h.control between now random true
   pub quotes : Pushes between h'.control (swapped o.addresses) ((unreachable o.addresses).0)
       (take (min o.end ((unreachable o.addresses).1)) bytes) is_room
 
 -- "If the datagram can not be delivered, a Destination Unreachable with code 3 SHOULD be sent" by RFC 1122, 3.2.2.1, and
 -- "MUST limit the rate" by RFC 4443, 2.4. So no error is due if the datagram isn't to us alone, its source can't be
--- answered, or 100 errors have gone out in this second.
+-- answered, or nothing is left of what this second had for errors.
 abbrev pub NoneIsDue : Host → (now : ℕ) → (bytes : List ℕ) → Type 0
 NoneIsDue h now bytes = (o : Opened) → opened bytes ≡ some o
     → ¬ IsOurs h.ip o.addresses ⊎ (may_answer h.ip.routes o.addresses ≡ false)
       ⊎ ((h.control.errors ≡ 0) × (h.control.since ≤ now) × (now < h.control.since + 1000000))
 
-abbrev pub Refuses : (h h' : Host) → (now : ℕ) → (bytes : List ℕ) → Type 0
-Refuses h h' now bytes = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next) × SameParts h h'
+abbrev pub Refuses : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Type 0
+Refuses h h' now random bytes = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next) × SameParts h h'
     × (((h' ≡ h) × NoneIsDue h now bytes)
-      ⊎ ((o : Opened) × (between : Control) × (is_room : Bool) × Complains h h' now bytes o between is_room))
+      ⊎ ((o : Opened) × (between : Control) × (is_room : Bool) × Complains h h' now random bytes o between is_room))
 
 -- What a packet does that isn't a fragment. `between` is the host after the interface has seen it.
 abbrev pub Direct : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Heard → Type 0
 Direct h h' now random bytes (Ip what) = (between : Host) × (between ≡ record h { ip = between.ip })
     × Interface-receives h.ip between.ip now random bytes what
-    × (((h' ≡ between) × ¬ (what ≡ Udp Unowned)) ⊎ ((what ≡ Udp Unowned) × Refuses between h' now bytes))
+    × (((h' ≡ between) × ¬ (what ≡ Udp Unowned)) ⊎ ((what ≡ Udp Unowned) × Refuses between h' now random bytes))
 Direct h h' now random bytes heard = Interface-receives h.ip h.ip now random bytes Other × Hears h h' bytes heard
 
 -- ---- Fragments
@@ -285,7 +285,7 @@ pub record ComplainsLate (h h' : Host) (now : ℕ) (bytes : List ℕ) (p : Piece
   pub ours : IsOurs h.ip p.addresses
   pub from : may_answer h.ip.routes p.addresses ≡ true
   pub kind : is_error p.addresses p.protocol (get_or bytes p.start 0) ≡ false
-  pub allowed : Allows h.control between now true
+  pub allowed : Allows h.control between now h.control.noise true
   pub quotes : Pushes between h'.control (swapped p.addresses) ((late p.addresses).0)
       (take (min (length bytes) ((late p.addresses).1)) bytes) is_room
   pub base : SameBase h h'

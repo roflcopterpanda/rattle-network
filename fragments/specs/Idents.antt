@@ -7,15 +7,21 @@
 -- values within one MDL for a given source address/destination address/protocol tuple" (RFC 6864, 4.3). And "Predictable
 -- Identification values result in an information leakage that can be exploited in a number of ways" (RFC 7739, 3).
 --
--- What we have: `Idents.apart` in the lemmas says that two datagrams get the same number only if 65536 (IPv4) or
--- 2147483648 (IPv6) others were split between them, whoever they are for. So IPv4's rule holds if we split fewer than
--- 65536 datagrams in the two minutes of an MDL, which nothing here enforces. That nobody can guess them isn't proved.
+-- What we have: two datagrams get the same number only if 49152 (IPv4) or 2147483647 (IPv6) others were split between them,
+-- whoever they are for (`apart4` and `apart6` in the lemmas about `Idents`). So IPv4's rule holds if we split fewer than
+-- 49152 datagrams in the two minutes of an MDL, which nothing here enforces. That nobody can guess them isn't proved.
+--
+-- IPv4 has so few numbers that one permutation of them would be known to whoever has seen them once. So its numbers are in
+-- 4 parts of 16384, which take turns, and each time that a part has its turn it has another order, from other keys. Whoever
+-- has seen all numbers and knows the parts still has 1 chance in 16384 to guess the next one, if the part has just begun.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
 from Rattle.fragments.types use idents-Idents as Idents
 from native.List use get_or
 from std.Bool use Bool, cond
-from std.List use List
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ◌⊎◌
 
 abbrev pub word64 : ℕ
 word64 = 18446744073709551616
@@ -30,11 +36,17 @@ abbrev pub swap : ℕ → ℕ
 swap x = x % 4294967296 * 4294967296 + x / 4294967296
 
 -- Three rounds of Widynski's "Squares", from the number `start`.
-abbrev pub squares : (key start : ℕ) → ℕ
-squares key start = square (swap (square (swap (square start start)) ((start + key) % word64))) start
+abbrev pub rounds : (key start : ℕ) → ℕ
+rounds key start = square (swap (square (swap (square start start)) ((start + key) % word64))) start
+
+abbrev pub squares : (key at : ℕ) → ℕ
+squares key at = rounds (spread key) (spread key * at % word64)
+
+abbrev pub IsSize : ℕ → Type 0
+IsSize size = (size ≡ 128) ⊎ (size ≡ 256) ⊎ (size ≡ 65536)
 
 abbrev pub mix : (key half size : ℕ) → ℕ
-mix key half size = squares (spread key) (spread key * half % word64) / 281474976710656 % size
+mix key half size = squares key half / 281474976710656 % size
 
 -- One round of a Feistel network: the halves change places, and one is added to by a hash of the other.
 abbrev pub turn : (key size : ℕ) → ℕ × ℕ → ℕ × ℕ
@@ -50,10 +62,20 @@ abbrev pub permute : (keys : List ℕ) → (number size : ℕ) → ℕ
 permute keys number size =
     join size (turn (key keys 3) size (turn (key keys 2) size (turn (key keys 1) size (turn (key keys 0) size (number / size, number % size)))))
 
+-- Other keys for each part of 16384 numbers. The generator has not been asked for these positions before: `mix` has only
+-- those below 65536.
+abbrev pub renewed : (keys : List ℕ) → (block : ℕ) → List ℕ
+renewed keys block =
+  [ squares (key keys 0) (65536 + block), squares (key keys 1) (65536 + block), squares (key keys 2) (65536 + block), squares (key keys 3) (65536 + block) ]
+
+-- The first two bits say whose turn it is, and the rest is in this turn's order. The keys from the start then hide both.
+abbrev pub number4 : (keys : List ℕ) → (count : ℕ) → ℕ
+number4 keys count = permute keys (count / 16384 % 4 * 16384 + permute (renewed keys (count / 16384)) (count % 16384) 128) 256
+
 abbrev pub number : (keys : List ℕ) → (is_odd is_v6 : Bool) → (count : ℕ) → ℕ
 number keys is_odd is_v6 count = cond is_v6
     (permute keys (count % 2147483648 * 2 + cond is_odd 1 0) 65536)
-    (permute keys (count % 65536) 256)
+    (number4 keys count)
 
 abbrev pub counted : Idents → Idents
 counted i = record i { count = (i.count + 1) % 4294967296 }

@@ -23,6 +23,8 @@ const BATCH: usize = 64;
 /// It sleeps no longer than this, in microseconds.
 const LONGEST: u64 = 1_000_000;
 const POOL: usize = 4096;
+const EINTR: isize = -4;
+const EAGAIN: isize = -11;
 
 #[derive(Drop)]
 pub struct Tap {
@@ -63,19 +65,21 @@ impl Tap {
         let len = linux::read(self.device, &mut self.buffer);
         if len <= 0 {
             // Only EAGAIN and EINTR say that something may still come.
-            self.is_over = len != -11 && len != -4;
+            self.is_over = len != EAGAIN && len != EINTR;
             return None;
         }
         let Some(frame) = self.buffer.get(..len as usize) else {
             return None;
         };
         let mut random: [u8; 8] = [0; 8];
-        if self.used >= POOL && !self.pool.is_empty() {
-            linux::getrandom(&mut self.pool, 0);
+        if self.used >= POOL {
+            fill(&mut self.pool);
             self.used = 0;
         }
         if let Some(next) = self.pool.get(self.used..self.used.saturating_add(8)) {
             random.copy_from_slice(next);
+        } else {
+            fill(&mut random);
         }
         self.used = self.used.saturating_add(8);
         Some(station.receive(now, u64::from_le_bytes(random), frame))
@@ -109,7 +113,7 @@ impl Tap {
 
     /// Sleeps until a frame comes, or the station has something to do.
     #[unconfined]
-    pub fn wait(&self, station: &Station)
+    pub fn wait(&mut self, station: &Station)
         requires { spec.Sound station.now }
     {
         let now = self.now();
@@ -126,7 +130,27 @@ impl Tap {
         let mut time: [u8; 16] = [0; 16];
         time[..8].copy_from_slice(&seconds);
         time[8..].copy_from_slice(&nanos);
-        linux::ppoll(&mut entry, 1, Some(&mut time), 0);
+        let ready = linux::ppoll(&mut entry, 1, Some(&mut time), 0);
+        if ready < 0 && ready != EINTR {
+            // Without this, who waits in a loop would never sleep again.
+            self.is_over = true;
+        }
+    }
+}
+
+/// Fills all of `bytes` with random ones. Linux may give fewer than were asked for, or none if a signal comes. If it can't
+/// give any, the program ends here: with zeros, all would go on as before, and anybody could guess our sequence numbers.
+#[unconfined]
+fn fill(bytes: &mut [u8]) {
+    let mut done = 0;
+    while let Some(rest) = bytes.get_mut(done..) && !rest.is_empty() {
+        let got = linux::getrandom(rest, 0);
+        if got > 0 {
+            done = done.saturating_add(got as usize);
+        } else if got != EINTR {
+            eprintln!("Linux gives no random bytes: getrandom returned {got}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -134,6 +158,6 @@ impl Tap {
 #[unconfined]
 pub fn random() -> u64 {
     let mut bytes: [u8; 8] = [0; 8];
-    linux::getrandom(&mut bytes, 0);
+    fill(&mut bytes);
     u64::from_le_bytes(bytes)
 }

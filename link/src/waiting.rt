@@ -6,6 +6,7 @@ use crate::neighbors::{Hop, NOBODY, Neighbors, later};
 
 ghost { from native.List use length };
 ghost { use Rattle.link.specs.Waiting as spec };
+ghost { from Rattle.link.specs.Neighbors use worth };
 
 /// How long a packet waits, which is as long as we ask for an address.
 pub const PATIENCE: u64 = 4_000_000;
@@ -16,6 +17,8 @@ pub struct Slot {
     /// The packet's, or 0 if the slot is free.
     pub len: usize,
     pub until: u64,
+    /// Whether it is something of our own, and not only an answer to somebody, who may be anybody.
+    pub is_ours: bool,
     pub bytes: Vec<u8>,
 }
 
@@ -35,8 +38,25 @@ impl Slot {
     pub fn new(mtu: usize) -> Slot
         ensures { (result.len ≡ 0) × (length result.bytes ≡ mtu) }
     {
-        Slot { hop: NOBODY.hop, len: 0, until: 0, bytes: vec![0; mtu] }
+        Slot { hop: NOBODY.hop, len: 0, until: 0, is_ours: false, bytes: vec![0; mtu] }
     }
+}
+
+fn rank(now: u64, hop: &Hop, is_ours: bool, it: &Slot) -> (u8, u64)
+    ensures value { worth result ≡ spec.rank now hop.now is_ours it.now }
+    ensures small { result.0 ≤ 5 }
+{
+    if it.len == 0 || it.until <= now {
+        return (0, 0);
+    }
+    let class = if !it.is_ours {
+        if !is_ours && it.hop.is(hop) { 1 } else { 2 }
+    } else if is_ours {
+        if it.hop.is(hop) { 3 } else { 4 }
+    } else {
+        5
+    };
+    (class, it.until)
 }
 
 impl Waiting {
@@ -46,39 +66,29 @@ impl Waiting {
         Waiting { slots }
     }
 
-    /// Where a new packet goes: a free slot, or else the oldest one of the same hop, or else the oldest of all. So the
-    /// latest packet for a hop is kept (RFC 1122, 2.3.2.2), and one hop can't take the slots of others.
-    fn place(&self, now: u64, hop: &Hop) -> Option<usize>
-        ensures { spec.IsPlace self.now now hop.now result }
+    /// Where a new packet goes: `spec.rank` has the order.
+    fn place(&self, now: u64, hop: &Hop, is_ours: bool) -> Option<usize>
+        ensures { spec.IsPlace self.now now hop.now is_ours result }
     {
-        let mut oldest: Option<usize> = None;
-        let mut least = 18446744073709551615;
-        let mut own: Option<usize> = None;
-        let mut own_least = 18446744073709551615;
+        let mut best: usize = 0;
+        let mut least: (u8, u64) = (5, 0);
         let mut i = 0;
         while i < self.slots.len() {
-            let it = &self.slots[i];
-            if it.len == 0 || it.until <= now {
-                return Some(i);
-            }
-            if oldest.is_none() || it.until < least {
-                least = it.until;
-                oldest = Some(i);
-            }
-            if (own.is_none() || it.until < own_least) && it.hop.is(hop) {
-                own_least = it.until;
-                own = Some(i);
+            let rank = rank(now, hop, is_ours, &self.slots[i]);
+            if rank.0 < least.0 || (rank.0 == least.0 && rank.1 < least.1) {
+                least = rank;
+                best = i;
             }
             i += 1;
         }
-        if own.is_some() { own } else { oldest }
+        if least.0 >= 5 { None } else { Some(best) }
     }
 
-    /// Keeps a packet. It gives false if it is too long for a slot, or there are none.
-    pub fn keep(&mut self, now: u64, hop: &Hop, packet: &[u8]) -> bool
-        ensures done { spec.Keeps self.old self.new now hop.now packet.now result }
+    /// Keeps a packet. It gives false if it is too long for a slot, or there is none for it.
+    pub fn keep(&mut self, now: u64, hop: &Hop, is_ours: bool, packet: &[u8]) -> bool
+        ensures done { spec.Keeps self.old self.new now hop.now is_ours packet.now result }
     {
-        let Some(i) = self.place(now, hop) else {
+        let Some(i) = self.place(now, hop, is_ours) else {
             return false;
         };
         if packet.len() > self.slots[i].bytes.len() {
@@ -88,6 +98,7 @@ impl Waiting {
         it.bytes[..packet.len()].copy_from_slice(packet);
         it.hop = *hop;
         it.len = packet.len();
+        it.is_ours = is_ours;
         it.until = later(now, PATIENCE);
         true
     }

@@ -31,7 +31,7 @@ AreFresh members groups = (i : ℕ) → i < length groups → IsFresh (at_list g
 
 -- Each has room for as many datagrams and bytes.
 abbrev pub AreNew : (datagrams bytes : ℕ) → List Socket → Type 0
-AreNew datagrams bytes sockets = (i : ℕ) → i < length sockets → IsNew (at sockets i) × HasSize (at sockets i).incoming datagrams bytes
+AreNew datagrams bytes sockets = (i : ℕ) → i < length sockets → IsNew (at sockets i) × HasSize datagrams bytes (at sockets i).incoming
 
 -- What `setup` gives has all the room that was asked for. Nobody is in a group, and nothing waits.
 pub record HasRoom (s : Sizes) (g : Groups) : Type 0 where
@@ -40,7 +40,7 @@ pub record HasRoom (s : Sizes) (g : Groups) : Type 0 where
   pub members : AreFresh s.members g.interface.groups
   pub sockets : length g.sockets ≡ s.sockets
   pub incoming : AreNew s.datagrams s.bytes g.sockets
-  pub outgoing : HasSize g.outgoing s.outgoing s.outgoing_bytes
+  pub outgoing : HasSize s.outgoing s.outgoing_bytes g.outgoing
   pub empty : (g.outgoing.count ≡ 0) × (g.had_report ≡ false)
 
 pub record HasParts (s : Sizes) (parts : Reassembly) : Type 0 where
@@ -74,7 +74,7 @@ fresh-more all all' value members n (each, size) more fresh = rw more
   , snoc-length all value ∙ ap (λ k. k + 1) size )
 
 pub new-more : (all all' : List Socket) (value : Socket) (datagrams bytes n : ℕ) → AreNew datagrams bytes all × (length all ≡ n) → all' ≡ all ++ [ value ]
-    → IsNew value × HasSize value.incoming datagrams bytes → AreNew datagrams bytes all' × (length all' ≡ n + 1)
+    → IsNew value × HasSize datagrams bytes value.incoming → AreNew datagrams bytes all' × (length all' ≡ n + 1)
 new-more all all' value datagrams bytes n (each, size) more fresh = rw more
   ( (λ i lt. elim (snoc-get all value no_socket i lt) [ | inl (low, same) ↦ rw same (each i low) | inr is ↦ rw is fresh ])
   , snoc-length all value ∙ ap (λ k. k + 1) size )

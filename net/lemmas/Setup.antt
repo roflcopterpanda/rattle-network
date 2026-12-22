@@ -3,13 +3,14 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.net.specs.Connection use IsFree
 from Rattle.net.specs.Datagrams use IsFresh, at_list, no_socket
-from Rattle.net.types use connection-Connection as Connection, interface-Interface as Interface, setup-Sizes as Sizes
+from Rattle.net.specs.Table use IsNew as IsNewTable
+from Rattle.net.types use streams-Listener as Listener, connection-Connection as Connection, interface-Interface as Interface, setup-Sizes as Sizes
 from Rattle.tcp.specs.Endpoint use IsSize
 from Rattle.udp.specs.Queue use Sound
 from Rattle.udp.types use queue-Queue as Queue, socket-Socket as Socket
 from native.List use get_elem?, get_or, length
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use some
+from std.Option use none, some
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
@@ -25,23 +26,42 @@ pub record IsNewQueue (q : Queue) : Type 0 where
   pub empty : q.count ≡ 0
 
 -- How many datagrams it has room for, and how many bytes.
-pub record HasSize (q : Queue) (count size : ℕ) : Type 0 where
-  pub entries : length q.entries ≡ count
-  pub bytes : length q.bytes ≡ size
+abbrev pub HasSize : (entries bytes : ℕ) → Queue → Type 0
+HasSize entries bytes q = (length q.entries ≡ entries) × (length q.bytes ≡ bytes)
 
-abbrev pub AreFresh : List Socket → Type 0
-AreFresh sockets = (i : ℕ) → i < length sockets → IsFresh (at_list sockets i)
+-- A socket that nobody has bound, whose queues are empty and as large as was asked for.
+pub record IsNewSocket (s : Sizes) (x : Socket) : Type 0 where
+  pub fresh : IsFresh x
+  pub empty : (x.incoming.count ≡ 0) × (x.dropped ≡ 0)
+  pub sizes : HasSize s.datagrams s.datagram_bytes x.incoming × HasSize s.datagrams s.datagram_bytes x.outgoing
+  -- RFC 1700 and RFC 1122, 3.2.1.7: 64 hops.
+  pub hop_limit : x.hop_limit ≡ 64
 
-abbrev pub AreFree : List Connection → Type 0
-AreFree connections = (i : ℕ) (c : Connection) → get_elem? connections i ≡ some c → IsFree c
+pub record IsNewConnection (s : Sizes) (c : Connection) : Type 0 where
+  pub free : IsFree c
+  pub sizes : (length c.incoming ≡ s.stream_bytes) × (length c.outgoing ≡ s.stream_bytes)
 
-pub record HasRoom (s : Sizes) (n : Interface) : Type 0 where
-  pub sockets : length n.datagrams.sockets ≡ s.sockets
-  pub connections : length n.streams.connections ≡ s.connections
-  pub listeners : length n.streams.listeners ≡ s.listeners
+abbrev pub AreFresh : Sizes → List Socket → Type 0
+AreFresh s sockets = (i : ℕ) → i < length sockets → IsNewSocket s (at_list sockets i)
+
+abbrev pub AreFree : Sizes → List Connection → Type 0
+AreFree s connections = (i : ℕ) (c : Connection) → get_elem? connections i ≡ some c → IsNewConnection s c
+
+abbrev pub unbound_listener : Listener
+unbound_listener = record { local = none; port = 0 }
 
 abbrev pub AreAll : {A : Type 0} → A → List A → Type 0
 AreAll {A} value all = (i : ℕ) (other : A) → i < length all → get_or all i other ≡ value
+
+pub record HasRoom (s : Sizes) (n : Interface) : Type 0 where
+  pub sockets : (length n.datagrams.sockets ≡ s.sockets) × AreFresh s n.datagrams.sockets
+  pub connections : (length n.streams.connections ≡ s.connections) × AreFree s n.streams.connections
+  pub listeners : (length n.streams.listeners ≡ s.listeners) × AreAll unbound_listener n.streams.listeners
+
+-- Nobody has a port, and nothing waits to be sent.
+pub record IsQuiet (n : Interface) : Type 0 where
+  pub tables : IsNewTable n.datagrams.table × IsNewTable n.streams.known × IsNewTable n.streams.listening
+  pub lines : (n.datagrams.ready.count ≡ 0) × (n.streams.ready.count ≡ 0) × (n.streams.over.count ≡ 0) × (n.streams.refusals.count ≡ 0)
 
 -- ---- One more at the end
 
@@ -66,9 +86,9 @@ all-more value all all' n (each, size) more = rw more
   ( (λ i other lt. elim (snoc-get all value other i lt) [ | inl (low, same) ↦ same ∙ each i other low | inr is ↦ is ])
   , snoc-length all value ∙ ap (λ k. k + 1) size )
 
-pub fresh-more : (all all' : List Socket) (value : Socket) (n : ℕ) → AreFresh all × (length all ≡ n) → all' ≡ all ++ [ value ] → IsFresh value
-    → AreFresh all' × (length all' ≡ n + 1)
-fresh-more all all' value n (each, size) more fresh = rw more
+pub fresh-more : (s : Sizes) (all all' : List Socket) (value : Socket) (n : ℕ) → AreFresh s all × (length all ≡ n) → all' ≡ all ++ [ value ] → IsNewSocket s value
+    → AreFresh s all' × (length all' ≡ n + 1)
+fresh-more s all all' value n (each, size) more fresh = rw more
   ( (λ i lt. elim (snoc-get all value no_socket i lt) [
       | inl (low, same) ↦ rw same (each i low)
       | inr is ↦ rw is fresh
@@ -82,9 +102,9 @@ snoc-at [] value c (suc i) is = absurd (grind_qf is)
 snoc-at (x ∷ all) value c zero is = inl is
 snoc-at (x ∷ all) value c (suc i) is = snoc-at all value c i is
 
-pub free-more : (all all' : List Connection) (value : Connection) (n : ℕ) → AreFree all × (length all ≡ n) → all' ≡ all ++ [ value ] → IsFree value
-    → AreFree all' × (length all' ≡ n + 1)
-free-more all all' value n (each, size) more free = rw more
+pub free-more : (s : Sizes) (all all' : List Connection) (value : Connection) (n : ℕ) → AreFree s all × (length all ≡ n) → all' ≡ all ++ [ value ] → IsNewConnection s value
+    → AreFree s all' × (length all' ≡ n + 1)
+free-more s all all' value n (each, size) more free = rw more
   ( (λ i c is. elim (snoc-at all value c i is) [
       | inl was ↦ each i c was
       | inr same ↦ rw same free
