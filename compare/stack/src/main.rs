@@ -480,6 +480,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("fragments") {
         return fragments::run();
     }
+    #[cfg(feature = "frames")]
+    if std::env::args().nth(1).as_deref() == Some("fragments-bench") {
+        return fragments::bench();
+    }
     let calls = Calls::load();
     let ours = if calls.is_some() || std::env::var("RATTLE_WHOLE").is_ok() { "ours" } else { "" };
     println!("{:54} {:>15} {ours:>15}   best and median of {ROUNDS} rounds", "", "smoltcp 0.14.0");

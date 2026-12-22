@@ -30,7 +30,7 @@ const REFUSED: usize = 9;
 
 #[derive(Clone, Copy)]
 struct Parts {
-    open: unsafe extern "C" fn(*const u8, usize, usize, usize, usize, u64) -> Raw,
+    open: unsafe extern "C" fn(*const u8, usize, usize, usize, usize, usize, u64) -> Raw,
     close: unsafe extern "C" fn(Raw),
     receive: unsafe extern "C" fn(Raw, u64, *const u8, usize, *mut [usize; 3]) -> usize,
     whole: unsafe extern "C" fn(Raw, usize, usize, *mut u8),
@@ -40,6 +40,7 @@ struct Parts {
     send: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16, *const u8, usize) -> bool,
     take: unsafe extern "C" fn(Raw, usize, *mut u8) -> usize,
     ping: unsafe extern "C" fn(Raw, *const u8, usize, u16, *const u8, usize) -> bool,
+    pass: unsafe extern "C" fn(Raw, Raw, u64, *mut u8, usize),
     piece: unsafe extern "C" fn(*const u8, usize, *mut [usize; 6]) -> bool,
 }
 
@@ -60,6 +61,7 @@ impl Parts {
                 send: transmute(find("parts_send")),
                 take: transmute(find("parts_take")),
                 ping: transmute(find("parts_ping")),
+                pass: transmute(find("parts_pass")),
                 piece: transmute(find("piece")),
             }
         }
@@ -83,8 +85,11 @@ impl Drop for Host {
 impl Host {
     /// It has 10.0.0.n/24 or fd00::n/64, and a socket for port 53.
     fn new(calls: Parts, v6: bool, n: u8, mtu: usize, slots: usize, size: usize) -> Host {
+        Host::with_room(calls, v6, n, mtu, slots, size, 1 << 20)
+    }
+    fn with_room(calls: Parts, v6: bool, n: u8, mtu: usize, slots: usize, size: usize, room: usize) -> Host {
         let own = address(v6, n);
-        let it = unsafe { (calls.open)(own.as_ptr(), own.len(), mtu, slots, size, u64::from(n) * 0x1234_5678_9abc_def1) };
+        let it = unsafe { (calls.open)(own.as_ptr(), own.len(), mtu, slots, size, room, u64::from(n) * 0x1234_5678_9abc_def1) };
         assert!(unsafe { (calls.bind)(it, 0, 53) });
         Host { calls, it, now: 0, mtu, more: [0; 3] }
     }
@@ -855,4 +860,135 @@ pub fn run() {
     sending(calls);
     alone(calls, false, 300);
     alone(calls, true, 300);
+}
+
+// ---- Speed
+
+/// Packets on their way, whose buffers are used again.
+#[derive(Default)]
+struct Ring {
+    packets: VecDeque<Vec<u8>>,
+    free: Vec<Vec<u8>>,
+}
+
+struct Ends<'a>(&'a mut Ring, &'a mut Ring);
+struct Taken<'a>(Vec<u8>, &'a mut Vec<Vec<u8>>);
+struct Given<'a>(&'a mut Ring);
+
+impl smoltcp::phy::RxToken for Taken<'_> {
+    #[inline(always)]
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, read: F) -> R {
+        let result = read(&self.0);
+        self.1.push(self.0);
+        result
+    }
+}
+
+impl smoltcp::phy::TxToken for Given<'_> {
+    #[inline(always)]
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, write: F) -> R {
+        let mut packet = self.0.free.pop().unwrap_or_default();
+        packet.resize(len, 0);
+        let result = write(&mut packet);
+        self.0.packets.push_back(packet);
+        result
+    }
+}
+
+impl Device for Ends<'_> {
+    type RxToken<'a>
+        = Taken<'a>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = Given<'a>
+    where
+        Self: 'a;
+    fn receive(&mut self, _: Instant) -> Option<(Taken<'_>, Given<'_>)> {
+        let packet = self.0.packets.pop_front()?;
+        Some((Taken(packet, &mut self.0.free), Given(self.1)))
+    }
+    fn transmit(&mut self, _: Instant) -> Option<Given<'_>> {
+        Some(Given(self.1))
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = 1500;
+        caps
+    }
+}
+
+/// Gbit/s of datagrams with `len` bytes from one application to the other, in the best of 8 runs.
+fn best(len: usize, mut one: impl FnMut()) -> f64 {
+    let count = 200_000_000 / len;
+    let mut run = || {
+        let start = std::time::Instant::now();
+        (0..count).for_each(|_| one());
+        (count * len * 8) as f64 / start.elapsed().as_nanos() as f64
+    };
+    (0..8).map(|_| run()).fold(0.0, f64::max)
+}
+
+fn smoltcp_rate(len: usize) -> f64 {
+    let mut hosts = [1, 2].map(|n| {
+        let mut host = Smol::new(1500);
+        host.iface.update_ip_addrs(|all| all[0] = IpCidr::new(to_ip(&address(false, n)), 24));
+        host
+    });
+    let mut rings = [Ring::default(), Ring::default()];
+    let (text, mut out) = (vec![7; len], vec![0; 65536]);
+    let to = (to_ip(&address(false, 2)), 53);
+    let mut now = 0;
+    best(len, || {
+        now += 1;
+        hosts[0].sockets.get_mut::<udp::Socket>(hosts[0].udp).send_slice(&text, to).unwrap();
+        // It sends one fragment at a call.
+        while !hosts[1].sockets.get_mut::<udp::Socket>(hosts[1].udp).can_recv() {
+            let [a, b] = &mut rings;
+            let Smol { iface, sockets, .. } = &mut hosts[0];
+            iface.poll(Instant::from_micros(now), &mut Ends(b, a), sockets);
+            let Smol { iface, sockets, .. } = &mut hosts[1];
+            iface.poll(Instant::from_micros(now), &mut Ends(a, b), sockets);
+        }
+        assert_eq!(hosts[1].sockets.get_mut::<udp::Socket>(hosts[1].udp).recv_slice(&mut out).unwrap().0, len);
+    })
+}
+
+fn our_rate(calls: Parts, v6: bool, len: usize) -> f64 {
+    let [mut a, b] = [1, 2].map(|n| Host::with_room(calls, v6, n, 1500, 4, 65535, 1 << 18));
+    let (text, to) = (vec![7; len], address(v6, 2));
+    let (mut packet, mut out) = (vec![0; 1500], vec![0; 65536]);
+    best(len, || {
+        a.now += 1;
+        assert!(a.send(&to, 53, &text));
+        unsafe {
+            (calls.pass)(a.it, b.it, a.now, packet.as_mut_ptr(), packet.len());
+            assert_eq!((calls.take)(b.it, 0, out.as_mut_ptr()), len);
+        }
+    })
+}
+
+/// Datagrams that go in fragments, at an MTU of 1500, in memory.
+pub fn bench() {
+    let calls = Parts::load();
+    println!("{:34} {:>14} {:>14}   Gbit/s, the median of 9 rounds", "", "smoltcp 0.14.0", "ours");
+    for v6 in [false, true] {
+        for len in [1472 - 20 * usize::from(v6), 2000, 8000, 65507] {
+            if !std::env::args().nth(2).is_none_or(|it| it == format!("{}-{len}", if v6 { 6 } else { 4 })) {
+                continue;
+            }
+            let median = |mut all: Vec<f64>| {
+                all.sort_by(f64::total_cmp);
+                all[all.len() / 2]
+            };
+            let (mut theirs, mut own) = (vec![], vec![]);
+            for _ in 0..9 {
+                theirs.extend((!v6).then(|| smoltcp_rate(len)));
+                own.push(our_rate(calls, v6, len));
+            }
+            let theirs = if v6 { "-".into() } else { format!("{:.1}", median(theirs)) };
+            println!("{} UDP one way, {len:5} bytes {theirs:>16} {:>14.1}", if v6 { "IPv6" } else { "IPv4" }, median(own));
+        }
+    }
 }
