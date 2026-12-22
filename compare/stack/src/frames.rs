@@ -8,7 +8,7 @@ use crate::tests::{Calls, Random, Raw, address, datagram, fix_ip, ip, sealed, se
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{tcp, udp};
-use smoltcp::time::{Duration, Instant};
+use smoltcp::time::Instant;
 use smoltcp::wire::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::transmute;
@@ -675,18 +675,19 @@ impl Theirs {
 fn meaning(frame: &[u8]) -> String {
     let to = &frame[..6];
     match frame[12..14] {
-        [8, 6] => format!("ARP {to:?} {:?}", &frame[20..42]),
+        // smoltcp writes all ones for the address that it asks for, and we write zeros.
+        [8, 6] => format!("ARP {to:?} {:?} {:?}", &frame[20..32], &frame[38..42]),
         [8, 0] => {
             let at = 14 + usize::from(frame[14] % 16) * 4;
             match (frame[23], frame[at]) {
                 // smoltcp writes the header of the packet anew, so we compare what is behind its checksum.
-                (1, 3) => format!("error {to:?} {:?} {:?} {:?}", &frame[26..34], &frame[at..at + 2], &frame[at + 20..at + 36]),
+                (1, 3) => format!("error {to:?} {:?} {:?} {:?}", &frame[26..34], &frame[at..at + 2], &frame[at + 20..frame.len().min(at + 36)]),
                 (6, _) => format!("TCP {to:?} {:?}", &frame[at..at + 14]),
                 _ => format!("IPv4 {to:?} {} {:?} {:?}", frame[23], &frame[26..34], &frame[at..]),
             }
         }
         _ => match (frame[20], frame[54]) {
-            (58, 1) => format!("error {to:?} {:?} {:?} {:?}", &frame[22..54], &frame[54..56], &frame[62..110]),
+            (58, 1 | 4) => format!("error {to:?} {:?} {:?} {:?}", &frame[22..54], &frame[54..56], &frame[66..frame.len().min(110)]),
             // smoltcp doesn't say that its answer overrides, so its checksum is another.
             (58, 136) => format!("advertisement {to:?} {:?} {:?}", &frame[22..54], &frame[62..]),
             (6, _) => format!("TCP {to:?} {:?}", &frame[54..68]),
@@ -754,14 +755,14 @@ fn random_frames(calls: Frames) {
         counts[0] += 1;
         counts[1] += usize::from(!own.is_empty());
         if own != other {
-            let name = why(&sent, &own, &other).unwrap_or_else(|| panic!("round {round}, v6 {v6}, kind {kind}\n{sent:?}\nours {own:#?}\ntheirs {other:#?}"));
+            let name = why(&sent, &own, &other).unwrap_or_else(|| panic!("round {round}, v6 {v6}, kind {kind}\n{sent:?}\nours {own:?}\ntheirs {other:?}"));
             *differences.entry(name).or_default() += 1;
         }
         // The datagram reaches the application at both, or at neither.
         let text = it.take(0);
         let got = theirs.sockets.get_mut::<udp::Socket>(theirs.udp).recv().ok().map(|(text, _)| text.to_vec());
         if text != got {
-            let name = why(&sent, &own, &other).unwrap_or_else(|| panic!("round {round}: {sent:?}\nours {text:?}\ntheirs {got:?}"));
+            let name = why(&sent, &own, &other).unwrap_or_else(|| panic!("round {round}: {sent:?}\nours took {text:?}\ntheirs {got:?}"));
             *differences.entry(name).or_default() += 1;
         }
     }
@@ -771,12 +772,32 @@ fn random_frames(calls: Frames) {
 /// The reasons why we answer another way than smoltcp, all on purpose.
 fn why(sent: &[u8], own: &[String], other: &[String]) -> Option<&'static str> {
     let to = &sent[..6];
-    if to[0] % 2 == 1 && to != ALL && to[..2] != [0x33, 0x33] && own.is_empty() {
+    if to[0] % 2 == 1 && to != ALL && to != [0x33, 0x33, 0xff, 0, 0, 1] && own.is_empty() {
         return Some("smoltcp takes a frame to any group");
     }
     let is_kind = |text: &String, v4: &str, v6: &str| text.starts_with("error") && (text.contains(v4) || text.contains(v6));
     if own.is_empty() && other.iter().all(|text| is_kind(text, "] [3, 2] [", "] [4, ")) && !other.is_empty() {
         return Some("smoltcp says that it doesn't know a protocol or an option");
+    }
+    if own.is_empty() && sent[12..14] == [8, 0] && [[10, 0, 0, 255], [255; 4]].contains(&sent[30..34].try_into().unwrap()) {
+        return Some("smoltcp answers echo requests to a broadcast address");
+    }
+    if own.is_empty() && sent[12..14] == [8, 0] && ![1, 6, 17].contains(&sent[23]) && other.iter().all(|text| text.starts_with("ARP")) {
+        return Some("smoltcp asks for whom to tell that it doesn't know a protocol or an option");
+    }
+    if sent[12..14] == [0x86, 0xdd] && other.is_empty() && own.iter().all(|text| text.starts_with("advertisement")) {
+        // We answer the frame's sender, whom we need no route for.
+        return Some("we answer a solicitation from another net, or for a group that isn't our address's");
+    }
+    let is_v6 = sent[12..14] == [0x86, 0xdd];
+    if own.is_empty() && is_v6 && ![6, 17, 58].contains(&sent[20]) && other.iter().all(|text| text.contains("] [135, 0, ")) {
+        return Some("smoltcp asks for whom to tell that it doesn't know a protocol or an option");
+    }
+    if own.is_empty() && is_v6 && sent.len() >= 54 && sent[38..54] != address(true, 1) && sent[38] != 255 {
+        return Some("smoltcp takes a packet for another address");
+    }
+    if own.is_empty() && sent[12..14] == [8, 6] && [[10, 0, 0, 255], [10, 0, 0, 1]].contains(&sent[28..32].try_into().unwrap()) {
+        return Some("smoltcp answers ARP from a broadcast address, or from its own");
     }
     None
 }
@@ -879,5 +900,5 @@ pub fn run() {
         let names = [if v6 { "IPv6" } else { "IPv4" }, if we_connect { "we connect" } else { "smoltcp connects" }];
         println!("bad Ethernet, {}, {}: 30 runs, {frames} frames, {pongs} pings answered, {time} ms", names[0], names[1]);
     }
-    let _ = Duration::ZERO;
+
 }
