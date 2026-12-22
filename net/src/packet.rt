@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+
+//! The IP headers around what the sockets send and receive.
+
+use wire::pseudo::Addresses;
+use wire::{ipv4, ipv6};
+
+pub const TCP: u8 = 6;
+pub const UDP: u8 = 17;
+
+/// What a packet is, once its header is right.
+#[derive(Clone, Copy)]
+pub struct Opened {
+    pub addresses: Addresses,
+    pub protocol: u8,
+    /// Its payload is from `start` to `end`.
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Reads the IP header. It gives nothing for a fragment, or if a part of the packet is missing.
+#[inline(always)]
+pub fn open(packet: &[u8]) -> Option<Opened> {
+    if packet.len() == 0 {
+        return None;
+    }
+    if packet[0] / 16 == 4 {
+        let header = ipv4::parse(packet)?;
+        if header.more_fragments || header.fragment_offset != 0 {
+            return None;
+        }
+        let addresses = Addresses::V4(header.source, header.destination);
+        Some(Opened {
+            addresses, protocol: header.protocol, start: header.header_len as usize, end: header.total_len as usize,
+        })
+    } else {
+        let header = ipv6::parse(packet)?;
+        let addresses = Addresses::V6(header.source, header.destination);
+        Some(Opened { addresses, protocol: header.next_header, start: 40, end: 40 + header.payload_len as usize })
+    }
+}
+
+#[inline(always)]
+pub fn header_len(addresses: &Addresses) -> usize {
+    match addresses {
+        Addresses::V4(_, _) => 20,
+        Addresses::V6(_, _) => 40,
+    }
+}
+
+/// Writes the IP header in front of `len` bytes.
+#[inline(always)]
+pub fn close(addresses: &Addresses, protocol: u8, hop_limit: u8, len: usize, front: &mut [u8]) {
+    match addresses {
+        Addresses::V4(source, destination) => {
+            let header = ipv4::Header {
+                header_len: 20,
+                traffic_class: 0,
+                total_len: (20 + len) as u16,
+                identification: 0,
+                dont_fragment: true,
+                more_fragments: false,
+                fragment_offset: 0,
+                ttl: hop_limit,
+                protocol,
+                source: *source,
+                destination: *destination,
+            };
+            front.copy_from_slice(&ipv4::emit(&header));
+        }
+        Addresses::V6(source, destination) => {
+            let header = ipv6::Header {
+                traffic_class: 0,
+                flow_label: 0,
+                payload_len: len as u16,
+                next_header: protocol,
+                hop_limit,
+                source: *source,
+                destination: *destination,
+            };
+            front.copy_from_slice(&ipv6::emit(&header));
+        }
+    }
+}

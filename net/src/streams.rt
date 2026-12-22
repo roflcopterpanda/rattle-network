@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: MIT
+
+//! The TCP connections and listeners, and which of them a segment is for.
+
+use crate::key::Key;
+use crate::packet;
+use crate::ready::Ready;
+use crate::table::Table;
+use tcp::endpoint::{self, Config, Endpoint, Segment};
+use tcp::state;
+use tcp::timer::NEVER;
+use wire::pseudo::{Address, Addresses};
+use wire::tcp::{self as header};
+
+/// A connection's room. It can be used again and again.
+#[derive(Drop)]
+pub struct Connection {
+    pub end: Endpoint,
+    /// Whether `end` is a connection that the application has yet to release.
+    pub is_used: bool,
+    /// Whether segments for it are looked up.
+    pub is_known: bool,
+    /// Ours and the peer's.
+    pub addresses: Addresses,
+    pub port: u16,
+    pub remote_port: u16,
+    /// The listener that it came from, until the application has it.
+    pub listener: Option<u32>,
+    pub incoming: Vec<u8>,
+    pub outgoing: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Listener {
+    pub local: Option<Address>,
+    /// 0 if it isn't open.
+    pub port: u16,
+}
+
+/// A RST for a segment that nobody waits for.
+#[derive(Clone, Copy)]
+pub struct Refusal {
+    pub addresses: Addresses,
+    pub port: u16,
+    pub remote_port: u16,
+    pub segment: Segment,
+}
+
+#[derive(Drop)]
+pub struct Streams {
+    pub config4: Config,
+    pub config6: Config,
+    pub connections: Vec<Connection>,
+    pub listeners: Vec<Listener>,
+    pub known: Table,
+    pub listening: Table,
+    pub ready: Ready,
+    pub refusal: Option<Refusal>,
+    /// No connection that isn't in `ready` has anything to send before this.
+    pub wake: u64,
+    pub last: Key,
+    pub last_owner: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Event {
+    /// Something happened to this connection.
+    Changed(usize),
+    /// A listener has this new one, which isn't open yet.
+    Began(usize),
+    /// Nobody waits for it. A RST goes out if one is due.
+    Unowned,
+    /// Every connection is in use.
+    Full,
+    Broken,
+}
+
+#[inline(always)]
+pub fn swapped(addresses: &Addresses) -> Addresses {
+    match addresses {
+        Addresses::V4(source, destination) => Addresses::V4(*destination, *source),
+        Addresses::V6(source, destination) => Addresses::V6(*destination, *source),
+    }
+}
+
+impl Streams {
+    pub fn new(
+        config4: Config, config6: Config, connections: Vec<Connection>, listeners: Vec<Listener>, known: Table,
+        listening: Table, ready: Ready,
+    ) -> Streams {
+        Streams {
+            config4, config6, connections, listeners, known, listening, ready, refusal: None, wake: NEVER,
+            last: Key::any(0), last_owner: None,
+        }
+    }
+
+    pub fn listen(&mut self, listener: usize, local: Option<Address>, port: u16) -> bool {
+        if port == 0 || self.listeners[listener].port != 0 {
+            return false;
+        }
+        let key = match &local {
+            None => Key::any(port),
+            Some(address) => Key::bound(address, port),
+        };
+        if self.listening.find(&key).is_some() || !self.listening.insert(&key, listener as u32) {
+            return false;
+        }
+        self.listeners[listener] = Listener { local, port };
+        true
+    }
+
+    /// A connection that nobody uses.
+    fn free(&self) -> Option<usize> {
+        for i in 0..self.connections.len() {
+            if !self.connections[i].is_used {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Opens a connection. `addresses` are ours and the peer's.
+    pub fn connect(&mut self, now: u64, addresses: &Addresses, port: u16, remote_port: u16, random: u64) -> Option<usize> {
+        if port == 0 || remote_port == 0 {
+            return None;
+        }
+        let key = Key::exact(&swapped(addresses), remote_port, port);
+        if self.known.find(&key).is_some() {
+            return None;
+        }
+        let i = self.free()?;
+        let config = match addresses { Addresses::V4(_, _) => &self.config4, Addresses::V6(_, _) => &self.config6 };
+        let size = self.connections[i].incoming.len();
+        let end = Endpoint::connect(config, now, size, (random % 4294967296) as u32, (random / 4294967296) as u32);
+        if !self.known.insert(&key, i as u32) {
+            return None;
+        }
+        self.begin(i, end, addresses, port, remote_port, None);
+        Some(i)
+    }
+
+    fn begin(&mut self, i: usize, end: Endpoint, addresses: &Addresses, port: u16, remote_port: u16, listener: Option<u32>) {
+        let it = &mut self.connections[i];
+        it.end = end;
+        it.is_used = true;
+        it.is_known = true;
+        it.addresses = *addresses;
+        it.port = port;
+        it.remote_port = remote_port;
+        it.listener = listener;
+        self.last_owner = None;
+        self.ready.push(i as u32);
+    }
+
+    /// The most specific listener for a segment.
+    fn listener(&self, addresses: &Addresses, port: u16) -> Option<u32> {
+        let local = match addresses {
+            Addresses::V4(_, local) => Address::V4(*local),
+            Addresses::V6(_, local) => Address::V6(*local),
+        };
+        if let Some(listener) = self.listening.find(&Key::bound(&local, port)) {
+            return Some(listener);
+        }
+        self.listening.find(&Key::any(port))
+    }
+
+    #[inline(always)]
+    pub fn arrives(&mut self, now: u64, random: u64, addresses: &Addresses, bytes: &[u8]) -> Event {
+        let Some(header) = header::parse(addresses, bytes) else {
+            return Event::Broken;
+        };
+        let text = &bytes[header.header_len as usize..];
+        let key = Key::exact(addresses, header.source_port, header.destination_port);
+        let found = if self.last_owner.is_some() && self.last.is(&key) {
+            self.last_owner
+        } else {
+            let found = self.known.find(&key);
+            self.last = key;
+            self.last_owner = found;
+            found
+        };
+        let Some(i) = found else {
+            return self.unknown(now, random, addresses, &key, &header, text);
+        };
+        let config = match addresses { Addresses::V4(_, _) => &self.config4, Addresses::V6(_, _) => &self.config6 };
+        let it = &mut self.connections[i as usize];
+        let size = it.outgoing.len();
+        it.end.arrives(config, now, size, &mut it.incoming, &header, text);
+        self.ready.push(i);
+        Event::Changed(i as usize)
+    }
+
+    #[inline(never)]
+    fn unknown(&mut self, now: u64, random: u64, addresses: &Addresses, key: &Key, header: &header::Header, text: &[u8]) -> Event {
+        let len = text.len() as u32;
+        let Some(listener) = self.listener(addresses, header.destination_port) else {
+            self.refuse(addresses, header, endpoint::refusal(state::refuse(header, len)));
+            return Event::Unowned;
+        };
+        let Some(i) = self.free() else {
+            return Event::Full;
+        };
+        let config = match addresses { Addresses::V4(_, _) => &self.config4, Addresses::V6(_, _) => &self.config6 };
+        let size = self.connections[i].incoming.len();
+        match Endpoint::accept(config, now, size, (random % 4294967296) as u32, (random / 4294967296) as u32, header, len) {
+            Err(refusal) => {
+                self.refuse(addresses, header, refusal);
+                Event::Unowned
+            }
+            Ok(end) => {
+                if !self.known.insert(key, i as u32) {
+                    return Event::Full;
+                }
+                self.begin(i, end, &swapped(addresses), header.destination_port, header.source_port, Some(listener));
+                Event::Began(i)
+            }
+        }
+    }
+
+    fn refuse(&mut self, addresses: &Addresses, header: &header::Header, segment: Option<Segment>) {
+        if let Some(segment) = segment {
+            self.refusal = Some(Refusal {
+                addresses: swapped(addresses), port: header.destination_port, remote_port: header.source_port, segment,
+            });
+        }
+    }
+
+    /// Puts every connection whose time has come in line.
+    #[inline(never)]
+    fn wake_up(&mut self, now: u64) {
+        let mut wake = NEVER;
+        for i in 0..self.connections.len() {
+            if self.connections[i].is_used {
+                let deadline = self.connections[i].end.deadline();
+                if deadline <= now {
+                    self.ready.push(i as u32);
+                } else if deadline < wake {
+                    wake = deadline;
+                }
+            }
+        }
+        self.wake = wake;
+    }
+
+    /// Writes the next segment's packet at the start of `out`, and gives its length.
+    #[inline(always)]
+    pub fn transmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
+        if let Some(refusal) = self.refusal {
+            self.refusal = None;
+            let head = refusal.segment.header(refusal.port, refusal.remote_port);
+            let ip = packet::header_len(&refusal.addresses);
+            let (front, rest) = out.split_at_mut(ip);
+            header::emit(rest, &refusal.addresses, &head, 0, 0);
+            packet::close(&refusal.addresses, packet::TCP, 64, head.header_len as usize, front);
+            return Some(ip + head.header_len as usize);
+        }
+        if self.wake <= now {
+            self.wake_up(now);
+        }
+        for _ in 0..self.ready.count {
+            let i = self.ready.pop();
+            let it = &mut self.connections[i as usize];
+            let config = match &it.addresses { Addresses::V4(_, _) => &self.config4, Addresses::V6(_, _) => &self.config6 };
+            let size = it.incoming.len();
+            let Some(segment) = it.end.next(config, now, size) else {
+                let deadline = it.end.deadline();
+                if deadline < self.wake {
+                    self.wake = deadline;
+                }
+                if it.is_known && it.end.is_closed() {
+                    it.is_known = false;
+                    let key = Key::exact(&swapped(&it.addresses), it.remote_port, it.port);
+                    self.known.remove(&key);
+                    self.last_owner = None;
+                }
+                continue;
+            };
+            self.ready.push(i);
+            return Some(Self::put(it, &segment, out));
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn put(it: &Connection, segment: &Segment, out: &mut [u8]) -> usize {
+        let head = segment.header(it.port, it.remote_port);
+        let at = head.header_len as usize;
+        let len = segment.count as usize;
+        let ip = packet::header_len(&it.addresses);
+        let (front, rest) = out.split_at_mut(ip);
+        let sum = if len == 0 { 0 } else { it.end.send.copy(&it.outgoing, segment.offset, &mut rest[at..at + len]) };
+        header::emit(rest, &it.addresses, &head, len, sum);
+        packet::close(&it.addresses, packet::TCP, 64, at + len, front);
+        ip + at + len
+    }
+
+    pub fn write(&mut self, i: usize, text: &[u8]) -> usize {
+        let it = &mut self.connections[i];
+        let count = it.end.write(&mut it.outgoing, text);
+        self.ready.push(i as u32);
+        count
+    }
+
+    pub fn read(&mut self, i: usize, out: &mut [u8]) -> usize {
+        let it = &mut self.connections[i];
+        let count = it.end.read(&it.incoming, out);
+        self.ready.push(i as u32);
+        count
+    }
+
+    pub fn close(&mut self, i: usize) {
+        self.connections[i].end.close();
+        self.ready.push(i as u32);
+    }
+
+    pub fn deadline(&self) -> u64 {
+        if self.ready.count != 0 || self.refusal.is_some() { 0 } else { self.wake }
+    }
+}

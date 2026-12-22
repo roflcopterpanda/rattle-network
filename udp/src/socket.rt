@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MIT
+
+//! A UDP socket: what waits for the application, and what waits to be sent.
+
+use crate::queue::{Path, Queue};
+use wire::pseudo::Address;
+
+#[derive(Drop)]
+pub struct Socket {
+    /// The address that datagrams have to be for, or any.
+    pub local: Option<Address>,
+    /// 0 if it isn't bound.
+    pub port: u16,
+    pub hop_limit: u8,
+    pub incoming: Queue,
+    pub outgoing: Queue,
+    /// How many datagrams came while there was no room for them.
+    pub dropped: u64,
+}
+
+impl Socket {
+    pub fn new(incoming: Queue, outgoing: Queue) -> Socket {
+        Socket { local: None, port: 0, hop_limit: 64, incoming, outgoing, dropped: 0 }
+    }
+
+    /// A datagram for this socket has come. If there is no room for all of it, it is dropped and counted.
+    #[inline(always)]
+    pub fn arrives(&mut self, path: &Path, payload: &[u8]) -> bool {
+        let is_taken = self.incoming.push(path, payload);
+        if !is_taken {
+            self.dropped = self.dropped.wrapping_add(1);
+        }
+        is_taken
+    }
+}

@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT
+
+//! One end of a link that carries IP packets.
+//!
+//! The caller gives it the packets that arrive, the time and random numbers, and asks it for the packets to send.
+//! Ethernet, ARP, neighbor discovery and routes belong between it and the caller, and ICMP beside UDP and TCP.
+
+use crate::datagrams::{Arrival, Datagrams, SendError};
+use crate::packet;
+use crate::streams::{Event, Streams};
+use wire::pseudo::{Address, Addresses};
+
+#[derive(Drop)]
+pub struct Interface {
+    /// The longest packet, up to 65535 bytes.
+    pub mtu: usize,
+    pub own4: Option<u32>,
+    pub own6: Option<[u8; 16]>,
+    pub datagrams: Datagrams,
+    pub streams: Streams,
+    pub is_udp_next: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Received {
+    Udp(Arrival),
+    Tcp(Event),
+    /// It has another protocol.
+    Other,
+    /// It isn't for us.
+    Foreign,
+    /// Its IP header is wrong, or it is a fragment.
+    Broken,
+}
+
+impl Interface {
+    #[inline(always)]
+    fn is_ours(&self, addresses: &Addresses) -> bool {
+        match addresses {
+            Addresses::V4(_, destination) => match self.own4 {
+                Some(own) => own == *destination,
+                None => false,
+            },
+            Addresses::V6(_, destination) => match self.own6 {
+                Some(own) => u128::from_ne_bytes(own) == u128::from_ne_bytes(*destination),
+                None => false,
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub fn receive(&mut self, now: u64, random: u64, bytes: &[u8]) -> Received {
+        let Some(it) = packet::open(bytes) else {
+            return Received::Broken;
+        };
+        if !self.is_ours(&it.addresses) {
+            return Received::Foreign;
+        }
+        let payload = &bytes[it.start..it.end];
+        if it.protocol == packet::TCP {
+            Received::Tcp(self.streams.arrives(now, random, &it.addresses, payload))
+        } else if it.protocol == packet::UDP {
+            Received::Udp(self.datagrams.arrives(&it.addresses, payload))
+        } else {
+            Received::Other
+        }
+    }
+
+    /// Writes the next packet at the start of `out`, which has room for `mtu` bytes, and gives its length.
+    #[inline(always)]
+    pub fn transmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
+        if self.is_udp_next {
+            if let Some(len) = self.datagrams.transmit(out) {
+                self.is_udp_next = false;
+                return Some(len);
+            }
+            self.streams.transmit(now, out)
+        } else {
+            if let Some(len) = self.streams.transmit(now, out) {
+                self.is_udp_next = true;
+                return Some(len);
+            }
+            self.datagrams.transmit(out)
+        }
+    }
+
+    pub fn deadline(&self) -> u64 {
+        if self.datagrams.ready.count != 0 { 0 } else { self.streams.deadline() }
+    }
+
+    #[inline(always)]
+    pub fn send(&mut self, socket: usize, to: &Address, port: u16, payload: &[u8]) -> Result<(), SendError> {
+        let (addresses, head) = match to {
+            Address::V4(peer) => match self.own4 {
+                Some(own) => (Addresses::V4(own, *peer), 28),
+                None => return Err(SendError::NotBound),
+            },
+            Address::V6(peer) => match self.own6 {
+                Some(own) => (Addresses::V6(own, *peer), 48),
+                None => return Err(SendError::NotBound),
+            },
+        };
+        self.datagrams.send(socket, self.mtu - head, &addresses, port, payload)
+    }
+}

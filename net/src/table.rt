@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+
+//! A hash table from keys to sockets, in room that the caller gives. Each key is behind its hash's place, with no
+//! empty slot between.
+
+use crate::key::{Key, Seed};
+
+#[derive(Clone, Copy)]
+pub enum Slot {
+    Empty,
+    /// A key was here, and others may be behind it.
+    Gone,
+    Live(Key, u32),
+}
+
+#[derive(Drop)]
+pub struct Table {
+    pub seed: Seed,
+    pub slots: Vec<Slot>,
+}
+
+#[inline(always)]
+fn after(size: usize, at: usize) -> usize {
+    if at + 1 == size { 0 } else { at + 1 }
+}
+
+#[inline(always)]
+fn home(size: usize, hash: u32) -> usize {
+    ((hash as u64 * size as u64) / 4294967296) as usize
+}
+
+impl Table {
+    /// All `slots` have to be empty. There should be twice as many as there will be keys, or more.
+    pub fn new(seed: Seed, slots: Vec<Slot>) -> Table {
+        Table { seed, slots }
+    }
+
+    #[inline(always)]
+    pub fn find(&self, key: &Key) -> Option<u32> {
+        let size = self.slots.len();
+        let mut at = home(size, key.hash(&self.seed));
+        for _ in 0..size {
+            match &self.slots[at] {
+                Slot::Empty => return None,
+                Slot::Gone => {}
+                Slot::Live(other, value) => {
+                    if other.is(key) {
+                        return Some(*value);
+                    }
+                }
+            }
+            at = after(size, at);
+        }
+        None
+    }
+
+    /// Adds a key that isn't there. It gives false if there is no room.
+    pub fn insert(&mut self, key: &Key, value: u32) -> bool {
+        let size = self.slots.len();
+        let mut at = home(size, key.hash(&self.seed));
+        for _ in 0..size {
+            match &self.slots[at] {
+                Slot::Live(_, _) => {}
+                _ => {
+                    self.slots[at] = Slot::Live(*key, value);
+                    return true;
+                }
+            }
+            at = after(size, at);
+        }
+        false
+    }
+
+    /// Takes a key out, if it is there.
+    pub fn remove(&mut self, key: &Key) {
+        let size = self.slots.len();
+        let mut at = home(size, key.hash(&self.seed));
+        for _ in 0..size {
+            let is_found = match &self.slots[at] {
+                Slot::Empty => return,
+                Slot::Gone => false,
+                Slot::Live(other, _) => other.is(key),
+            };
+            if is_found {
+                self.clear(at);
+                return;
+            }
+            at = after(size, at);
+        }
+    }
+
+    /// Clears a slot. If nothing is behind it, neither does anything look for its way over the slots before it.
+    fn clear(&mut self, from: usize) {
+        let size = self.slots.len();
+        self.slots[from] = Slot::Gone;
+        if !matches!(&self.slots[after(size, from)], Slot::Empty) {
+            return;
+        }
+        let mut at = from;
+        for _ in 0..size {
+            if !matches!(&self.slots[at], Slot::Gone) {
+                return;
+            }
+            self.slots[at] = Slot::Empty;
+            at = if at == 0 { size - 1 } else { at - 1 };
+        }
+    }
+}

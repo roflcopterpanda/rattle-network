@@ -2,7 +2,7 @@
 
 //! The numbers to match: smoltcp's whole stack, with two hosts joined in memory on one core.
 //! `cargo run --release`, and with RATTLE_SO it also runs ours (`tools/compare.sh stack`), whose hosts are in
-//! `../rattle/src/stack.rt`. All checksums are computed and checked. The clock is virtual, so no time is spent
+//! `../rattle/src/stack.rt`. Both do the same work: IP headers and addresses, finding the socket, and serving sockets in turn. All checksums are computed and checked. The clock is virtual, so no time is spent
 //! waiting or reading it, and a time here is the work of both hosts.
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -75,44 +75,66 @@ impl Device for Port<'_> {
     }
 }
 
-/// Two hosts with a socket each. Host 0 is the client.
+/// Two hosts, whose sockets with the same index talk to each other. Host 0 is the client.
 struct Pair {
     wires: [Wire; 2],
-    hosts: [(Interface, SocketSet<'static>, SocketHandle); 2],
+    hosts: [(Interface, SocketSet<'static>, Vec<SocketHandle>); 2],
+    v6: bool,
     mtu: usize,
     now: i64,
 }
 
 impl Pair {
-    fn new(v6: bool, mtu: usize, mut socket: impl FnMut(&mut SocketSet<'static>) -> SocketHandle) -> Self {
+    fn new(v6: bool, mtu: usize, count: usize, mut socket: impl FnMut(&mut SocketSet<'static>) -> SocketHandle) -> Self {
         let mut wires = [Wire::new(mtu, 256), Wire::new(mtu, 256)];
         let hosts = [0, 1].map(|side| {
             let [a, b] = &mut wires;
             let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut Port { from: a, to: b, mtu }, Instant::ZERO);
             iface.update_ip_addrs(|all| all.push(IpCidr::new(address(v6, side), if v6 { 64 } else { 24 })).unwrap());
             let mut sockets = SocketSet::new(vec![]);
-            let handle = socket(&mut sockets);
-            (iface, sockets, handle)
+            let handles = (0..count).map(|_| socket(&mut sockets)).collect();
+            (iface, sockets, handles)
         });
-        Pair { wires, hosts, mtu, now: 0 }
+        Pair { wires, hosts, v6, mtu, now: 0 }
     }
 
-    fn poll(&mut self, side: usize) {
-        self.now += 1;
-        let [a, b] = &mut self.wires;
-        let (from, to) = if side == 0 { (a, b) } else { (b, a) };
-        let (iface, sockets, _) = &mut self.hosts[side];
-        iface.poll(Instant::from_micros(self.now), &mut Port { from, to, mtu: self.mtu }, sockets);
+    fn tcp(&mut self, side: usize, i: usize) -> &mut tcp::Socket<'static> {
+        let (_, sockets, handles) = &mut self.hosts[side];
+        sockets.get_mut(handles[i])
     }
 
-    fn tcp(&mut self, side: usize) -> &mut tcp::Socket<'static> {
-        let (_, sockets, handle) = &mut self.hosts[side];
-        sockets.get_mut(*handle)
+    fn udp(&mut self, side: usize, i: usize) -> &mut udp::Socket<'static> {
+        let (_, sockets, handles) = &mut self.hosts[side];
+        sockets.get_mut(handles[i])
     }
 
-    fn udp(&mut self, side: usize) -> &mut udp::Socket<'static> {
-        let (_, sockets, handle) = &mut self.hosts[side];
-        sockets.get_mut(*handle)
+    fn connected(v6: bool, mtu: usize, buffer: usize, count: usize) -> Pair {
+        let mut pair = Pair::new(v6, mtu, count, |sockets| {
+            let [rx, tx] = [0, 0].map(|_| tcp::SocketBuffer::new(vec![0; buffer]));
+            let mut socket = tcp::Socket::new(rx, tx);
+            socket.set_nagle_enabled(false);
+            sockets.add(socket)
+        });
+        for i in 0..count {
+            pair.tcp(1, i).listen(80).unwrap();
+            let (iface, sockets, handles) = &mut pair.hosts[0];
+            let socket = sockets.get_mut::<tcp::Socket>(handles[i]);
+            socket.connect(iface.context(), (address(v6, 1), 80), 50_000 + i as u16).unwrap();
+            while !(pair.tcp(0, i).may_send() && pair.tcp(1, i).may_send()) {
+                pair.poll(0);
+                pair.poll(1);
+            }
+        }
+        pair
+    }
+
+    fn bound(v6: bool, count: usize) -> Pair {
+        let mut pair = Pair::new(v6, 1500, count, |sockets| {
+            let [rx, tx] = [0, 0].map(|_| udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 256], vec![0; 1 << 18]));
+            sockets.add(udp::Socket::new(rx, tx))
+        });
+        (0..2 * count).for_each(|i| pair.udp(i % 2, i / 2).bind(1000 + i as u16 / 2).unwrap());
+        pair
     }
 }
 
@@ -120,55 +142,61 @@ fn address(v6: bool, side: usize) -> IpAddress {
     if v6 { IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, side as u16 + 1) } else { IpAddress::v4(10, 0, 0, side as u8 + 1) }
 }
 
-fn connected(v6: bool, mtu: usize, buffer: usize) -> Pair {
-    let mut pair = Pair::new(v6, mtu, |sockets| {
-        let [rx, tx] = [0, 0].map(|_| tcp::SocketBuffer::new(vec![0; buffer]));
-        let mut socket = tcp::Socket::new(rx, tx);
-        socket.set_nagle_enabled(false);
-        sockets.add(socket)
-    });
-    pair.tcp(1).listen(80).unwrap();
-    let (iface, sockets, handle) = &mut pair.hosts[0];
-    sockets.get_mut::<tcp::Socket>(*handle).connect(iface.context(), (address(v6, 1), 80), 50_000).unwrap();
-    while !(pair.tcp(0).may_send() && pair.tcp(1).may_send()) {
-        pair.poll(0);
-        pair.poll(1);
-    }
-    pair
-}
-
-/// Two connected hosts, of either stack.
+/// Two hosts, of either stack.
 trait Hosts {
     fn poll(&mut self, side: usize);
     /// Takes as much of `text` as there is room for.
-    fn write(&mut self, side: usize, text: &[u8]);
-    fn read(&mut self, side: usize, out: &mut [u8]) -> usize;
+    fn write(&mut self, side: usize, i: usize, text: &[u8]);
+    fn read(&mut self, side: usize, i: usize, out: &mut [u8]) -> usize;
+    /// Sends a datagram to the other host's socket `i`.
+    fn send(&mut self, side: usize, i: usize, text: &[u8]);
+    /// Receives a datagram, which has to be there.
+    fn take(&mut self, side: usize, i: usize, out: &mut [u8]) -> usize;
 }
 
 impl Hosts for Pair {
     #[inline(always)]
     fn poll(&mut self, side: usize) {
-        Pair::poll(self, side)
+        self.now += 1;
+        let [a, b] = &mut self.wires;
+        let (from, to) = if side == 0 { (a, b) } else { (b, a) };
+        let (iface, sockets, _) = &mut self.hosts[side];
+        iface.poll(Instant::from_micros(self.now), &mut Port { from, to, mtu: self.mtu }, sockets);
     }
     #[inline(always)]
-    fn write(&mut self, side: usize, text: &[u8]) {
-        self.tcp(side).send_slice(text).unwrap();
+    fn write(&mut self, side: usize, i: usize, text: &[u8]) {
+        self.tcp(side, i).send_slice(text).unwrap();
     }
     #[inline(always)]
-    fn read(&mut self, side: usize, out: &mut [u8]) -> usize {
-        self.tcp(side).recv_slice(out).unwrap()
+    fn read(&mut self, side: usize, i: usize, out: &mut [u8]) -> usize {
+        self.tcp(side, i).recv_slice(out).unwrap()
+    }
+    #[inline(always)]
+    fn send(&mut self, side: usize, i: usize, text: &[u8]) {
+        let to = (address(self.v6, 1 - side), 1000 + i as u16);
+        self.udp(side, i).send_slice(text, to).unwrap();
+    }
+    #[inline(always)]
+    fn take(&mut self, side: usize, i: usize, out: &mut [u8]) -> usize {
+        self.udp(side, i).recv_slice(out).unwrap().0
     }
 }
 
-type World = [u64; 1200];
+#[repr(C)]
+struct World {
+    _it: [u8; 0],
+}
 
 #[derive(Clone, Copy)]
 struct Calls {
-    open: unsafe extern "C" fn(*mut World, *mut u8, bool, usize, usize),
+    /// IPv6, the MTU, each buffer's size, and the numbers of UDP sockets and of connections.
+    open: unsafe extern "C" fn(bool, usize, usize, usize, usize) -> *mut World,
     poll: unsafe extern "C" fn(*mut World, usize),
-    write: unsafe extern "C" fn(*mut World, usize, *const u8, usize) -> usize,
-    read: unsafe extern "C" fn(*mut World, usize, *mut u8, usize) -> usize,
-    is_open: unsafe extern "C" fn(*const World) -> bool,
+    write: unsafe extern "C" fn(*mut World, usize, usize, *const u8, usize) -> usize,
+    read: unsafe extern "C" fn(*mut World, usize, usize, *mut u8, usize) -> usize,
+    send: unsafe extern "C" fn(*mut World, usize, usize, *const u8, usize) -> bool,
+    take: unsafe extern "C" fn(*mut World, usize, usize, *mut u8, usize) -> usize,
+    close: unsafe extern "C" fn(*mut World),
 }
 
 unsafe extern "C" {
@@ -187,15 +215,14 @@ impl Calls {
             function
         };
         unsafe {
-            let size: unsafe extern "C" fn() -> usize =
-                transmute::<*mut c_void, unsafe extern "C" fn() -> usize>(find("rattle_stack_size"));
-            assert!(size() <= size_of::<World>(), "a world has {} bytes", size());
             Some(Calls {
                 open: transmute(find("rattle_stack_open")),
                 poll: transmute(find("rattle_stack_poll")),
                 write: transmute(find("rattle_stack_write")),
                 read: transmute(find("rattle_stack_read")),
-                is_open: transmute(find("rattle_stack_is_open")),
+                send: transmute(find("rattle_stack_send")),
+                take: transmute(find("rattle_stack_take")),
+                close: transmute(find("rattle_stack_close")),
             })
         }
     }
@@ -203,52 +230,72 @@ impl Calls {
 
 struct Ours {
     calls: Calls,
-    world: Box<World>,
-    /// What `world` points into.
-    memory: Vec<u8>,
+    world: *mut World,
 }
 
 impl Ours {
-    fn connected(calls: Calls, v6: bool, mtu: usize, buffer: usize) -> Ours {
-        let mut ours = Ours { calls, world: Box::new([0; 1200]), memory: vec![0; 512 * (mtu + 63) + 4 * buffer + 64] };
-        let start = ours.memory.as_ptr().align_offset(64);
-        unsafe { (calls.open)(&mut *ours.world, ours.memory.as_mut_ptr().add(start), v6, mtu, buffer) };
-        for _ in 0..4 {
+    fn connected(calls: Calls, v6: bool, mtu: usize, buffer: usize, count: usize) -> Ours {
+        let mut ours = Ours { calls, world: unsafe { (calls.open)(v6, mtu, buffer, 0, count) } };
+        for i in 0..count {
+            ours.write(0, i, b"x");
             ours.poll(0);
             ours.poll(1);
+            assert_eq!(ours.read(1, i, &mut [0; 9]), 1, "connection {i} isn't open");
+            ours.poll(1);
         }
-        assert!(unsafe { (calls.is_open)(&*ours.world) });
         ours
+    }
+
+    fn bound(calls: Calls, v6: bool, count: usize) -> Ours {
+        Ours { calls, world: unsafe { (calls.open)(v6, 1500, 1 << 18, count, 0) } }
+    }
+}
+
+impl Drop for Ours {
+    fn drop(&mut self) {
+        unsafe { (self.calls.close)(self.world) }
     }
 }
 
 impl Hosts for Ours {
     #[inline(always)]
     fn poll(&mut self, side: usize) {
-        unsafe { (self.calls.poll)(&mut *self.world, side) }
+        unsafe { (self.calls.poll)(self.world, side) }
     }
     #[inline(always)]
-    fn write(&mut self, side: usize, text: &[u8]) {
-        unsafe { (self.calls.write)(&mut *self.world, side, text.as_ptr(), text.len()) };
+    fn write(&mut self, side: usize, i: usize, text: &[u8]) {
+        unsafe { (self.calls.write)(self.world, side, i, text.as_ptr(), text.len()) };
     }
     #[inline(always)]
-    fn read(&mut self, side: usize, out: &mut [u8]) -> usize {
-        unsafe { (self.calls.read)(&mut *self.world, side, out.as_mut_ptr(), out.len()) }
+    fn read(&mut self, side: usize, i: usize, out: &mut [u8]) -> usize {
+        unsafe { (self.calls.read)(self.world, side, i, out.as_mut_ptr(), out.len()) }
+    }
+    #[inline(always)]
+    fn send(&mut self, side: usize, i: usize, text: &[u8]) {
+        assert!(unsafe { (self.calls.send)(self.world, side, i, text.as_ptr(), text.len()) });
+    }
+    #[inline(always)]
+    fn take(&mut self, side: usize, i: usize, out: &mut [u8]) -> usize {
+        unsafe { (self.calls.take)(self.world, side, i, out.as_mut_ptr(), out.len()) }
     }
 }
 
-/// Gbit/s from one application's buffer to the other's.
-fn bulk(mut pair: impl Hosts, buffer: usize) -> f64 {
+/// Gbit/s from one application's buffers to the other's, over `count` connections in turn.
+fn bulk(mut pair: impl Hosts, buffer: usize, count: usize) -> f64 {
     let data: Vec<u8> = (0..buffer).map(|i| (i * 31 >> 3) as u8).collect();
     let mut into = vec![0; buffer];
     let mut run = |total: usize| {
         let mut got = 0;
         let start = Clock::now();
         while got < total {
-            pair.write(0, &data);
+            for i in 0..count {
+                pair.write(0, i, &data);
+            }
             pair.poll(0);
             pair.poll(1);
-            got += pair.read(1, &mut into);
+            for i in 0..count {
+                got += pair.read(1, i, &mut into);
+            }
             black_box(&into);
             pair.poll(1);
         }
@@ -258,68 +305,57 @@ fn bulk(mut pair: impl Hosts, buffer: usize) -> f64 {
     run(200_000_000)
 }
 
-/// The time of every round trip in ns, in order: a request to the other application, and its reply.
-fn round_trips(mut trip: impl FnMut()) -> (f64, f64) {
-    (0..20_000).for_each(|_| trip());
+/// The median time of a round trip in ns: a request to the other application, and its reply. The sockets take turns.
+fn round_trips(count: usize, mut trip: impl FnMut(usize)) -> f64 {
+    (0..20_000).for_each(|n| trip(n % count));
     let mut times: Vec<u64> = (0..100_000)
-        .map(|_| {
+        .map(|n| {
             let start = Clock::now();
-            trip();
+            trip(n % count);
             start.elapsed().as_nanos() as u64
         })
         .collect();
     times.sort();
-    (times[times.len() / 2] as f64, times[times.len() * 99 / 100] as f64)
+    times[times.len() / 2] as f64
 }
 
-fn tcp_trips(mut pair: impl Hosts, len: usize) -> (f64, f64) {
+fn tcp_trips(mut pair: impl Hosts, len: usize, count: usize) -> f64 {
     let mut bytes = vec![7; len];
-    round_trips(|| {
+    round_trips(count, |i| {
         for side in [0, 1] {
-            pair.write(side, &bytes);
+            pair.write(side, i, &bytes);
             pair.poll(side);
             pair.poll(1 - side);
-            assert_eq!(pair.read(1 - side, &mut bytes), len);
+            assert_eq!(pair.read(1 - side, i, &mut bytes), len);
         }
     })
 }
 
-fn udp_pair(v6: bool) -> Pair {
-    let mut pair = Pair::new(v6, 1500, |sockets| {
-        let [rx, tx] = [0, 0].map(|_| udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 256], vec![0; 1 << 20]));
-        sockets.add(udp::Socket::new(rx, tx))
-    });
-    (0..2).for_each(|side| pair.udp(side).bind(1000 + side as u16).unwrap());
-    pair
-}
-
-fn udp_trips(v6: bool, len: usize) -> (f64, f64) {
-    let mut pair = udp_pair(v6);
+fn udp_trips(mut pair: impl Hosts, len: usize, count: usize) -> f64 {
     let mut bytes = vec![7; len];
-    round_trips(|| {
+    round_trips(count, |i| {
         for side in [0, 1] {
-            pair.udp(side).send_slice(&bytes, (address(v6, 1 - side), 1001 - side as u16)).unwrap();
+            pair.send(side, i, &bytes);
             pair.poll(side);
             pair.poll(1 - side);
-            assert_eq!(pair.udp(1 - side).recv_slice(&mut bytes).unwrap().0, len);
+            assert_eq!(pair.take(1 - side, i, &mut bytes), len);
         }
     })
 }
 
-/// Millions of datagrams a second from one application to the other, in batches of 64.
-fn udp_rate(v6: bool, len: usize) -> f64 {
-    let mut pair = udp_pair(v6);
+/// Millions of datagrams a second from one application to the other, in batches of 64 from each socket in turn.
+fn udp_rate(mut pair: impl Hosts, len: usize, count: usize) -> f64 {
     let mut bytes = vec![7; len];
     let mut run = || {
         let start = Clock::now();
-        for _ in 0..5_000 {
+        for n in 0..5_000 {
             for _ in 0..64 {
-                pair.udp(0).send_slice(&bytes, (address(v6, 1), 1001)).unwrap();
+                pair.send(0, n % count, &bytes);
             }
             pair.poll(0);
             pair.poll(1);
             for _ in 0..64 {
-                assert_eq!(pair.udp(1).recv_slice(&mut bytes).unwrap().0, len);
+                assert_eq!(pair.take(1, n % count, &mut bytes), len);
             }
         }
         320_000.0 * 1e3 / start.elapsed().as_nanos() as f64
@@ -338,35 +374,56 @@ fn sum_up(mut all: Vec<f64>, is_rate: bool) -> String {
     format!("{:7.1} {:7.1}", all[0], all[all.len() / 2])
 }
 
-/// Runs both stacks in turn, so that noise on the machine hits both.
+/// Runs both stacks in turn, so that noise on the machine hits both. An argument picks the rows whose names have it.
 fn compare(name: String, is_rate: bool, mut smoltcp: impl FnMut() -> f64, mut ours: impl FnMut() -> Option<f64>) {
+    if !std::env::args().nth(1).is_none_or(|part| name.contains(&part)) {
+        return;
+    }
     let (mut theirs, mut own) = (vec![], vec![]);
     for _ in 0..ROUNDS {
         theirs.push(smoltcp());
         own.extend(ours());
     }
     let own = if own.is_empty() { String::new() } else { sum_up(own, is_rate) };
-    println!("{name:42} {} {own}", sum_up(theirs, is_rate));
+    println!("{name:54} {} {own}", sum_up(theirs, is_rate));
 }
 
 fn main() {
     let calls = Calls::load();
-    println!("{:42} {:>15} {:>15}   best and median of {ROUNDS} rounds", "", "smoltcp 0.14.0", if calls.is_some() { "ours" } else { "" });
+    println!("{:54} {:>15} {:>15}   best and median of {ROUNDS} rounds", "", "smoltcp 0.14.0", if calls.is_some() { "ours" } else { "" });
     for v6 in [false, true] {
         let ip = if v6 { "IPv6" } else { "IPv4" };
         for (mtu, buffer) in [(1500, 65536), (1500, 1 << 20), (9000, 1 << 20), (65535, 1 << 20)] {
             compare(format!("{ip} TCP, MTU {mtu:5}, {:4} KiB, Gbit/s", buffer >> 10), true,
-                || bulk(connected(v6, mtu, buffer), buffer),
-                || calls.map(|c| bulk(Ours::connected(c, v6, mtu, buffer), buffer)));
+                || bulk(Pair::connected(v6, mtu, buffer, 1), buffer, 1),
+                || calls.map(|c| bulk(Ours::connected(c, v6, mtu, buffer, 1), buffer, 1)));
         }
         for len in [1, 64, 1024] {
-            compare(format!("{ip} TCP round trip, {len:4} bytes, median ns"), false,
-                || tcp_trips(connected(v6, 1500, 65536), len).0,
-                || calls.map(|c| tcp_trips(Ours::connected(c, v6, 1500, 65536), len).0));
+            compare(format!("{ip} TCP round trip, {len:4} bytes, ns"), false,
+                || tcp_trips(Pair::connected(v6, 1500, 65536, 1), len, 1),
+                || calls.map(|c| tcp_trips(Ours::connected(c, v6, 1500, 65536, 1), len, 1)));
         }
         for len in [18, 1024] {
-            compare(format!("{ip} UDP round trip, {len:4} bytes, median ns"), false, || udp_trips(v6, len).0, || None);
-            compare(format!("{ip} UDP one way, {len:4} bytes, million/s"), true, || udp_rate(v6, len), || None);
+            compare(format!("{ip} UDP round trip, {len:4} bytes, ns"), false,
+                || udp_trips(Pair::bound(v6, 1), len, 1),
+                || calls.map(|c| udp_trips(Ours::bound(c, v6, 1), len, 1)));
+            compare(format!("{ip} UDP one way, {len:4} bytes, million/s"), true,
+                || udp_rate(Pair::bound(v6, 1), len, 1),
+                || calls.map(|c| udp_rate(Ours::bound(c, v6, 1), len, 1)));
         }
+    }
+    for count in [16, 256] {
+        compare(format!("IPv4 TCP, MTU  1500,   16 KiB, {count:3} sockets, Gbit/s"), true,
+            || bulk(Pair::connected(false, 1500, 16384, count), 16384, count),
+            || calls.map(|c| bulk(Ours::connected(c, false, 1500, 16384, count), 16384, count)));
+        compare(format!("IPv4 TCP round trip,   64 bytes, {count:3} sockets, ns"), false,
+            || tcp_trips(Pair::connected(false, 1500, 16384, count), 64, count),
+            || calls.map(|c| tcp_trips(Ours::connected(c, false, 1500, 16384, count), 64, count)));
+        compare(format!("IPv4 UDP round trip,   18 bytes, {count:3} sockets, ns"), false,
+            || udp_trips(Pair::bound(false, count), 18, count),
+            || calls.map(|c| udp_trips(Ours::bound(c, false, count), 18, count)));
+        compare(format!("IPv4 UDP one way,   18 bytes, {count:3} sockets, million/s"), true,
+            || udp_rate(Pair::bound(false, count), 18, count),
+            || calls.map(|c| udp_rate(Ours::bound(c, false, count), 18, count)));
     }
 }

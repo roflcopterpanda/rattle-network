@@ -11,6 +11,6 @@ export RATTLE_SO=$(bazel info execution_root 2> /dev/null)/$RATTLE_SO
 cd compare
 if [ "${1:-}" = stack ]; then
   cd stack
-  exec cargo run --release
+  exec cargo run --release -- "${@:2}"
 fi
 cargo run --release -- "$@"

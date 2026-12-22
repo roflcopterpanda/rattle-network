@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+
+//! What a socket is found by, as numbers that are quick to compare and to hash.
+
+use wire::pseudo::{Address, Addresses};
+
+/// A connection has both addresses and ports. A listener or a UDP socket has only its own, and maybe no address.
+#[derive(Clone, Copy)]
+pub struct Key {
+    pub local: u128,
+    pub remote: u128,
+    /// Our port, the peer's from bit 16 on, and from bit 32 on what kind of key it is.
+    pub ports: u64,
+}
+
+pub const ANY: u64 = 0;
+pub const BOUND_V4: u64 = 1;
+pub const BOUND_V6: u64 = 2;
+pub const EXACT_V4: u64 = 3;
+pub const EXACT_V6: u64 = 4;
+
+/// The numbers that make a table's hashes hard to guess: random ones, which nobody else knows.
+#[derive(Clone, Copy)]
+pub struct Seed {
+    pub words: [u64; 6],
+    pub last: u128,
+}
+
+#[inline(always)]
+fn low(n: u128) -> u64 {
+    (n % 18446744073709551616) as u64
+}
+
+#[inline(always)]
+fn high(n: u128) -> u64 {
+    (n / 18446744073709551616) as u64
+}
+
+#[inline(always)]
+fn product(a: u64, b: u64) -> u128 {
+    a as u128 * b as u128
+}
+
+impl Key {
+    #[inline(always)]
+    pub fn is(&self, other: &Key) -> bool {
+        self.ports == other.ports && self.local == other.local && self.remote == other.remote
+    }
+
+    /// The key of the sockets for any of our addresses.
+    #[inline(always)]
+    pub fn any(port: u16) -> Key {
+        Key { local: 0, remote: 0, ports: port as u64 }
+    }
+
+    /// The key of the sockets for this address of ours.
+    #[inline(always)]
+    pub fn bound(local: &Address, port: u16) -> Key {
+        match local {
+            Address::V4(a) => Key { local: *a as u128, remote: 0, ports: port as u64 + BOUND_V4 * 4294967296 },
+            Address::V6(a) => {
+                Key { local: u128::from_be_bytes(*a), remote: 0, ports: port as u64 + BOUND_V6 * 4294967296 }
+            }
+        }
+    }
+
+    /// The key of a connection, whose packets come with these addresses and ports.
+    #[inline(always)]
+    pub fn exact(from: &Addresses, remote_port: u16, port: u16) -> Key {
+        let ports = port as u64 + remote_port as u64 * 65536;
+        match from {
+            Addresses::V4(remote, local) => {
+                Key { local: *local as u128, remote: *remote as u128, ports: ports + EXACT_V4 * 4294967296 }
+            }
+            Addresses::V6(remote, local) => Key {
+                local: u128::from_be_bytes(*local), remote: u128::from_be_bytes(*remote),
+                ports: ports + EXACT_V6 * 4294967296,
+            },
+        }
+    }
+
+    /// UMAC's hash NH, and then a random multiple's upper bits. Whoever doesn't know the seed can't choose keys that
+    /// collide, unless by chance.
+    #[inline(always)]
+    pub fn hash(&self, seed: &Seed) -> u32 {
+        let s = &seed.words;
+        let a = product(low(self.local).wrapping_add(s[0]), low(self.remote).wrapping_add(s[1]));
+        let b = product(high(self.local).wrapping_add(s[2]), high(self.remote).wrapping_add(s[3]));
+        let c = product(self.ports.wrapping_add(s[4]), s[5]);
+        let sum = a.wrapping_add(b).wrapping_add(c);
+        (sum.wrapping_mul(seed.last) / 79228162514264337593543950336) as u32
+    }
+}
