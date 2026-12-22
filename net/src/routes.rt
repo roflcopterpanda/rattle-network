@@ -8,6 +8,9 @@
 use crate::setup::repeat;
 use wire::pseudo::{Address, Addresses};
 
+ghost { from native.List use drop };
+ghost { from native.List use get_elem? };
+ghost { from native.List use length };
 ghost { use Rattle.net.specs.Routes as spec };
 ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
 
@@ -210,16 +213,38 @@ impl Family {
     pub fn source(&self, to: u128) -> Option<u128>
         ensures { result ≡ spec.source self.now to }
     {
-        let mut sole: Option<u128> = None;
-        for slot in self.own.iter() {
-            if let Some(own) = slot {
-                if sole.is_some() {
-                    return self.choose(to);
-                }
-                sole = Some(own.address);
-            }
+        // The address is read when it is clear which one. A loop that carries it takes it apart and is slower.
+        let at = self.first(0);
+        if at >= self.own.len() {
+            return None;
         }
-        sole
+        if self.first(at + 1) < self.own.len() {
+            return self.choose(to);
+        }
+        match &self.own[at] {
+            Some(own) => Some(own.address),
+            None => None,
+        }
+    }
+
+    /// The first place from `from` on that has an address, or the end.
+    #[inline(always)]
+    fn first(&self, from: usize) -> usize
+        requires { from ≤ length self.now.own }
+        ensures bounds { (from ≤ result) × (result ≤ length self.now.own) }
+        ensures holds { result < length self.now.own → (own : _) × (get_elem? self.now.own result ≡ Some (Some own)) }
+        ensures skips {
+            (near to : ℕ) (best : _) → spec.choose (drop result self.now.own) near to best ≡ spec.choose (drop from self.now.own) near to best
+        }
+    {
+        let mut i = from;
+        while i < self.own.len() {
+            if self.own[i].is_some() {
+                return i;
+            }
+            i += 1;
+        }
+        i
     }
 
     /// The best one of several.

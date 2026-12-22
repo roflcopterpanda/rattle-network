@@ -51,6 +51,7 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-lost-returns-then-place-ne0-clause-again-goal,
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-urges-goal,
     endpoint-impl-Endpoint-next-returns-then-has_news-clause-urges-goal,
+    endpoint-impl-Endpoint-next-returns-then-has_news-clause-less-goal,
     endpoint-impl-Endpoint-arrives_unread-returns-then-not-is_right-clause-refuses-goal,
     endpoint-impl-Endpoint-arrives_unread-returns-clause-arrives-goal,
     endpoint-window-returns-goal, endpoint-impl-Endpoint-offer-returns-clause-news-goal
@@ -1162,3 +1163,25 @@ endpoint-impl-Endpoint-unusual-returns-in_err-offset-clause-rests known = grind
 
 pub endpoint-impl-Endpoint-unusual-returns-clause-minds {𝓁} : endpoint-impl-Endpoint-unusual-returns-clause-minds-goal {𝓁}
 endpoint-impl-Endpoint-unusual-returns-clause-minds known = grind
+
+pub endpoint-impl-Endpoint-next-returns-then-has_news-clause-less {𝓁} : endpoint-impl-Endpoint-next-returns-then-has_news-clause-less-goal {𝓁}
+endpoint-impl-Endpoint-next-returns-then-has_news-clause-less known =
+  let c = known.args.config.now in
+  let now = known.args.now in
+  let e = known.args.self.old in
+  let b = known.if-is_usual.self in
+  let m = known.borrow-settle.new in
+  let settle = known.settle.ensures in
+  let cuts = known.segment-then-has_news.ensures.cuts in
+  let lives : b.connection.state ≢ Closed = λ is. absurd (grind only (known.is_closed.ensures.value.1 is, known.if-is_closed.is)) in
+  let rested : (e.connection.state ≢ Closed) × (is_due b.timer now ≡ false) × (is_pending b.answer ≡ false) × (spend b ≤ spend e)
+        × (b.connection ≡ e.connection) × (b.edge ≡ e.edge) × (b.timer.ack_at ≡ e.timer.ack_at) = elim known.if-is_usual.branch [
+      | inl way ↦ rw way.self-is (grind only (known.is_usual.ensures.usual way.if-is_usual.is, known.is_usual.ensures.calm way.if-is_usual.is,
+          way.in-None.is, way.fresh.ensures.spends, way.fresh.ensures.careful))
+      | inr way ↦
+        let rests = way.unusual.ensures.rests way.in-None-unusual.is in
+        let lives' = rw way.self-is at lives in
+        rw way.self-is (grind only (rests.due lives', rests.spend lives', rests.same lives', lives', rests.acks, way.unusual.ensures.urges.idle way.in-None-unusual.is))
+    ] in
+  λ s is. grind only (rested, settle.same, settle.due, settle.notes, settle.waits, cuts.same, cuts.timer,
+    known.segment-then-has_news.ensures.notes, known.segment-then-has_news.ensures.news, known.after-if-ack_at-now-2.branch)

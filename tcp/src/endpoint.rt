@@ -727,6 +727,7 @@ impl Endpoint {
         ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
         ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures stays { spec.IsCalm now self.old → self.new.connection.state ≢ types.state-State.Closed }
         ensures done { result ≡ None → spec.IsDone config.now now incoming self.new }
         ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.work config.now now incoming self.new < spec.work config.now now incoming self.old }
     {
@@ -768,12 +769,13 @@ impl Endpoint {
 
     /// Whether there can only be new text, a FIN or an ACK to send.
     #[inline(always)]
-    fn is_usual(&self, now: u64) -> bool
+    pub fn is_usual(&self, now: u64) -> bool
         ensures usual { result ≡ true → parts.IsUsual self.now }
         ensures calm {
             result ≡ true → (self.now.answer ≡ types.endpoint-Answer.Nothing) × (self.now.resend ≡ false) × (now < self.now.timer.at)
               × (now < self.now.timer.give_up_at)
         }
+        ensures means { result ≡ true ↔ spec.IsCalm now self.now }
     {
         matches!(self.answer, Answer::Nothing)
             && self.connection.syn_acked
@@ -1025,6 +1027,7 @@ impl Endpoint {
         ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
         ensures spends { parts.Spends now self.old self.new result }
         ensures sent { result ≡ None → spec.HasSent config.now self.new }
+        ensures state { self.new.connection.state ≡ self.old.connection.state }
         ensures still {
             (self.new.congestion.phase ≡ self.old.congestion.phase) × (self.new.congestion.recover ≡ self.old.congestion.recover)
               × (self.new.congestion.again ≡ self.old.congestion.again)

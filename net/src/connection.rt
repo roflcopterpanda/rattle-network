@@ -178,6 +178,27 @@ impl Connection {
             → (now < self.new.leave_at) × (now < self.new.end.timer.at) × (now < self.new.end.timer.give_up_at) × (now < self.new.end.timer.ack_at)
         }
     {
+        if now < self.leave_at && self.end.is_usual(now) {
+            // It isn't over, and won't be.
+            return self.end.next(config, now, self.incoming.len());
+        }
+        self.next_rarely(config, now)
+    }
+
+    /// The same if it may be over now.
+    #[inline(never)]
+    fn next_rarely(&mut self, config: &Config, now: u64) -> Option<Segment>
+        requires config { endpoint_spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires sound { spec.Sound config.now self.old }
+        requires used { self.old.is_used ≡ true }
+        ensures sound { spec.Sound config.now self.new }
+        ensures next { spec.Goes config.now now self.old self.new result }
+        ensures later {
+            result ≡ None → self.new.end.connection.state ≢ tcp_types.state-State.Closed
+            → (now < self.new.leave_at) × (now < self.new.end.timer.at) × (now < self.new.end.timer.give_up_at) × (now < self.new.end.timer.ack_at)
+        }
+    {
         let size = self.incoming.len();
         let is_done = matches!(self.end.connection.state, State::TimeWait);
         if self.leave_at <= now && !self.end.is_closed() {

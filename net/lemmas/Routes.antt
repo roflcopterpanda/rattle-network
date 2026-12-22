@@ -4,13 +4,13 @@
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.net.specs.Routes use
-    Adds, IsFamily, IsNet, IsOwn, IsRoute, by_route, contains, directly, has, hop, hop_of, longer, way
+    Adds, IsFamily, IsNet, IsOwn, IsRoute, address_of, better, by_route, choose, contains, directly, has, hop, hop_of, longer, or, rank, source, way
 from Rattle.net.types use
-    routes-Family as Family, routes-Net as Net, routes-Own as Own, routes-Route as Route, routes-Way as Way
+    routes-Choice as Choice, routes-Family as Family, routes-Net as Net, routes-Own as Own, routes-Route as Route, routes-Way as Way
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
 from native.Bits use two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, get_elem?-eq-get_or, length, set
+from native.List use drop, drop_of_length-le, get_elem?, get_elem?-eq-get_or, length, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
 from Rattle.net.specs.Lemmas.Setup use AreAll
 from native.Nat use div-add-mod', div-lt_iff_lt-mul, mod-lt, mod-eq_of_lt, mul-le-mul_right, mul-mod_left, pow-add
@@ -222,3 +222,28 @@ pub route-added : (bits : ℕ) (f : Family) (l : List (Option Route)) (r : Route
     → Adds f.routes l r result → IsFamily bits (record f { routes = l })
 route-added bits f l r result family route adds =
     record { own = family.own; routes = adds-each (IsRoute bits) f.routes l r result family.routes route adds }
+
+-- ---- The choice of our address can start at the first place that has one.
+
+pub skip-free : (own : List (Option Own)) (i near to : ℕ) (best : Option Choice) → get_elem? own i ≡ some none
+    → choose (drop (suc i) own) near to best ≡ choose (drop i own) near to best
+skip-free [] i near to best is = absurd (grind only (is))
+skip-free (o ∷ rest) zero near to best is = grind only (is)
+skip-free (o ∷ rest) (suc i) near to best is = skip-free rest i near to best is
+
+pub meet-own : (own : List (Option Own)) (i near to : ℕ) (o : Own) (best : Option Choice) → get_elem? own i ≡ some (some o)
+    → choose (drop i own) near to best ≡ choose (drop (suc i) own) near to (better (rank o near to) o.address best)
+meet-own [] i near to o best is = absurd (grind only (is))
+meet-own (x ∷ rest) zero near to o best is = grind only (is)
+meet-own (x ∷ rest) (suc i) near to o best is = meet-own rest i near to o best is
+
+pub sole-to-choose : (f : Family) (to at next : ℕ) (o : Own) → get_elem? f.own at ≡ some (some o) → length f.own ≤ next
+    → ((near to : ℕ) (best : Option Choice) → choose (drop at f.own) near to best ≡ choose (drop 0 f.own) near to best)
+    → ((near to : ℕ) (best : Option Choice) → choose (drop next f.own) near to best ≡ choose (drop (at + 1) f.own) near to best)
+    → source f to ≡ some o.address
+sole-to-choose f to at next o is over first second =
+  let near = or (hop f to) to in
+  let one-more : at + 1 ≡ suc at = omega in
+  let best = better (rank o near to) o.address none in
+  ap address_of (sym (first near to none) ∙ meet-own f.own at near to o none is ∙ ap (λ n. choose (drop n f.own) near to best) (sym one-more) ∙ sym (second near to best)
+    ∙ ap (λ l. choose l near to best) (drop_of_length-le f.own over))
