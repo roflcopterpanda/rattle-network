@@ -1,15 +1,18 @@
 -- SPDX-License-Identifier: MIT
 
--- What isn't a question for us has one of the reasons that the spec allows.
+-- What isn't a question for us has one of the reasons that the spec allows (`ignored`), and all others are heard (`heard`).
 
 from Prim.Native.Nat use ℕ
+from Rattle.link.specs.Control use protocol
 from Rattle.multicast.specs.Interface use Finds, Is
-from Rattle.multicast.specs.Look use IsIgnored, Joined, asked, asks4, asks6, group_of, in_group, is_all, is_local, is_marked, is_there
+from Rattle.multicast.specs.Look use IsIgnored, IsOther, IsUdp, Joined, Looks, asked, asks4, asks6, group_of, in_group, is_all, is_local, is_marked, is_there
 from Rattle.multicast.specs.Look.IsIgnored use
     is_elsewhere, is_far4, is_far6, is_general, is_no_igmp, is_no_mld, is_no_query4, is_no_query6, is_strangers, is_unmarked4, is_unmarked6
-from Rattle.multicast.types use interface-Interface as Interface
+from Rattle.multicast.specs.Look.IsOther use has_no_source, is_no_packet, is_strange
+from Rattle.multicast.types use interface-Interface as Interface, look-Asked as Asked, look-Seen as Seen
+from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data as Datagram, Other, Unjoined
 from Rattle.net.specs.Key use destination
-from Rattle.net.specs.Packet use payload
+from Rattle.net.specs.Packet use opened, payload
 from Rattle.net.specs.Routes use is_ours
 from Rattle.net.types use packet-Opened as Opened, routes-Routes as Routes
 from Rattle.wire.specs.Alert use is_in4, message6
@@ -105,3 +108,79 @@ ignored n r packet o joined j is = by o.addresses refl
                             let away : is_there us joined q.group (V6 d) ≡ false = grind (asks) in
                             place n r packet o joined q.group j (subst (λ t. is_there us joined q.group t ≡ false) (sym to) away)
                               (λ d' same all. absurd (grind only (to, same))) ] ] ] ] ]
+
+-- ---- And the other way round: what has such a reason is no question
+
+-- A question is IGMP's, or it has hop-by-hop options.
+pub protocols : (us joined : Bool) (packet : List ℕ) (o : Opened) (q : Asked) → asked us joined packet o ≡ some q
+    → (o.protocol ≢ 6) × (o.protocol ≢ 17) × (o.protocol ≢ protocol o.addresses)
+protocols us joined packet o q is = by o.addresses refl
+  where
+    by : (a : _) → o.addresses ≡ a → (o.protocol ≢ 6) × (o.protocol ≢ 17) × (o.protocol ≢ protocol o.addresses)
+    by (Both4 s d) a = (λ e. absurd (grind (is, a, e)), λ e. absurd (grind (is, a, e)), λ e. absurd (grind (is, a, e)))
+    by (Both6 s d) a = (λ e. absurd (grind (is, a, e)), λ e. absurd (grind (is, a, e)), λ e. absurd (grind (is, a, e)))
+
+is-some : (o : Option Query) → o ≡ none → (q : Query) → ¬ (o ≡ some q)
+is-some o a q b = absurd (grind only (a, b))
+
+pub silent : (n : Interface) (r : Routes) (packet : List ℕ) (o : Opened) (joined : Bool) (q : Asked) → Joined n (destination o.addresses) joined
+    → IsIgnored n r packet o → ¬ (asked (is_ours r (destination o.addresses)) joined packet o ≡ some q)
+silent n r packet o joined q j (is_no_igmp s d a other) = λ is. absurd (grind (is, a, other))
+silent n r packet o joined q j (is_no_mld s d a other) = λ is. absurd (grind (is, a, other))
+silent n r packet o joined q j (is_far4 s d a far) = λ is. absurd (grind (is, a, far))
+silent n r packet o joined q j (is_far6 s d a far) = λ is. absurd (grind (is, a, far))
+silent n r packet o joined q j (is_strangers s d a stranger) = λ is. absurd (grind (is, a, stranger))
+silent n r packet o joined q j (is_unmarked6 s d a unmarked) = λ is. absurd (grind (is, a, unmarked))
+silent n r packet o joined q j (is_unmarked4 s d x a query version unmarked) = λ is. absurd (grind (is, a, query, version, unmarked))
+silent n r packet o joined q j (is_no_query4 s d a query) = λ is. absurd (grind (is, a, query))
+silent n r packet o joined q j (is_no_query6 s d start a starts query) = λ is. absurd (grind (is, a, starts, query))
+silent n r packet o joined q j (is_general s d x a query all us everyone) = λ is. absurd (grind (is, a, query, all, us, everyone))
+silent n r packet o joined q j (is_elsewhere us everyone nobody) = λ is.
+  let off : joined ≡ false = elim (either joined) [ | inl on ↦ (let here = j.is.0 on in absurd (nobody here.0 here.1)) | inr off ↦ off ] in
+  by o.addresses refl off is
+  where
+    by : (a : _) → o.addresses ≡ a → joined ≡ false → ¬ (asked (is_ours r (destination o.addresses)) joined packet o ≡ some q)
+    by (Both4 s d) a off is = absurd (grind (is, a, us, everyone, off))
+    by (Both6 s d) a off is = absurd (grind (is, a, us, everyone, off))
+
+pub not-udp : (us joined : Bool) (packet : List ℕ) (o : Opened) (q : Asked) → asked us joined packet o ≡ some q → o.protocol ≢ 17
+not-udp us joined packet o q is udp = by o.addresses refl
+  where
+    by : (a : _) → o.addresses ≡ a → ⊥
+    by (Both4 s d) a = absurd (grind (is, a, udp))
+    by (Both6 s d) a = absurd (grind (is, a, udp))
+
+pub same-joined : (n : Interface) (to : Address) (a b : Bool) → Joined n to a → Joined n to b → a ≡ b
+same-joined n to true true x y = refl
+same-joined n to false false x y = refl
+same-joined n to true false x y = absurd (grind only (y.is.1 (x.is.0 refl)))
+same-joined n to false true x y = absurd (grind only (x.is.1 (y.is.0 refl)))
+
+-- Every question that has none of those reasons is heard.
+pub heard : (n : Interface) (r : Routes) (packet : List ℕ) (seen : Seen) (o : Opened) (joined : Bool) (q : Asked) → Looks n r packet seen
+    → opened packet ≡ some o → Joined n (destination o.addresses) joined → asked (is_ours r (destination o.addresses)) joined packet o ≡ some q
+    → seen ≡ Question q
+heard n r packet seen o joined q looks opens j is = by seen looks
+  where
+    one : (o' : Opened) → opened packet ≡ some o' → o' ≡ o
+    one o' opens' = grind only (opens, opens')
+    udp : (o' : Opened) → IsUdp packet o' → ⊥
+    udp o' u = not-udp (is_ours r (destination o.addresses)) joined packet o q is (ap (λ x. x.protocol) (sym (one o' u.opens)) ∙ u.protocol)
+    other : IsOther n r packet → ⊥
+    other (is_no_packet off) = absurd (grind only (off, opens))
+    other (has_no_source o' u off) = udp o' u
+    other (is_strange o' opens' off why) = silent n r packet o joined q j (subst (IsIgnored n r packet) (one o' opens') why) is
+    by : (seen : Seen) → Looks n r packet seen → seen ≡ Question q
+    by (Datagram d) x = absurd (udp x.opened_as x.is)
+    by Unjoined x = absurd (udp x.opened_as x.is)
+    by Broken x = absurd (udp x.opened_as x.is)
+    by Other x = absurd (other x)
+    by (Question q') x =
+      let same = one x.opened_as x.opens in
+      let j' : Joined n (destination o.addresses) x.is_joined = subst (λ o. Joined n (destination o.addresses) x.is_joined) same x.joined in
+      let is' : asked (is_ours r (destination o.addresses)) x.is_joined packet o ≡ some q' =
+          subst (λ o. asked (is_ours r (destination o.addresses)) x.is_joined packet o ≡ some q') same x.is in
+      let b = same-joined n (destination o.addresses) x.is_joined joined j' j in
+      let is'' : asked (is_ours r (destination o.addresses)) joined packet o ≡ some q' =
+          subst (λ b. asked (is_ours r (destination o.addresses)) b packet o ≡ some q') b is' in
+      let e : q' ≡ q = grind only (is, is'') in ap Question e
