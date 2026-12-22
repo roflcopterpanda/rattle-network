@@ -131,7 +131,8 @@ fn why(it: &JoinError) -> &'static str {
         JoinError::NeedsSource => "needs a source",
         JoinError::BadSource => "bad source",
         JoinError::IsMember => "is a member",
-        JoinError::NoRoom => "no room",
+        JoinError::ManyMembers => "many members",
+        JoinError::ManyGroups => "many groups",
     }
 }
 
@@ -222,6 +223,26 @@ fn show(it: &mut Station, out: &mut String)
     }
 }
 
+/// Sends up to 64 frames, and says whether there may be more.
+#[unconfined]
+fn send(it: &mut Station, device: u32, start: &Instant, buffer: &mut [u8]) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    for _ in 0..64 {
+        if buffer.len() < 14 || buffer.len() - 14 < it.link.host.ip.mtu || buffer.len() - 14 < it.groups.mtu {
+            return false;
+        }
+        let Some(len) = it.transmit(now(start), random(), buffer) else {
+            return false;
+        };
+        if let Some(frame) = buffer.get(..len) {
+            black_box(linux::write(device, frame));
+        }
+    }
+    true
+}
+
 #[unconfined]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -286,30 +307,21 @@ fn main() {
         if !is_held {
             show(&mut it, &mut out);
         }
-        for _ in 0..64 {
-            if buffer.len() < 14 || buffer.len() - 14 < it.link.host.ip.mtu || buffer.len() - 14 < it.groups.mtu {
-                break;
-            }
-            let Some(len) = it.transmit(now(&start_time), random(), &mut buffer) else {
-                break;
-            };
+        if send(&mut it, device, &start_time, &mut buffer) {
             is_idle = false;
-            if let Some(frame) = buffer.get(..len) {
-                black_box(linux::write(device, frame));
-            }
         }
         if !out.is_empty() {
             black_box(stdout.write_all(out.as_bytes()).is_ok());
             black_box(stdout.flush().is_ok());
         }
         if is_idle {
-            // Both descriptors for POLLIN, for at most a millisecond, and less if a report is due before.
+            // Until a frame comes, but at most a millisecond, since a command may come too.
             let left = it.deadline().saturating_sub(now(&start_time)).min(1000);
             let device = device.to_le_bytes();
-            let mut entries = [0, 0, 0, 0, 1, 0, 0, 0, device[0], device[1], device[2], device[3], 1, 0, 0, 0];
+            let mut entry = [device[0], device[1], device[2], device[3], 1, 0, 0, 0];
             let mut time: [u8; 16] = [0; 16];
             time[8..].copy_from_slice(&(left * 1000).to_le_bytes());
-            linux::ppoll(&mut entries, 2, Some(&mut time), 0);
+            linux::ppoll(&mut entry, 1, Some(&mut time), 0);
         }
     }
 }
