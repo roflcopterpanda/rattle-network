@@ -10,6 +10,10 @@ the socket or connection that each packet is for, and routes. `link` has proved 
 and ICMP echo and errors. `drivers/tap` connects that to Linux. IP fragments, DHCP, DNS and IPv6 autoconfiguration
 are missing. See [PLAN.md](PLAN.md) for what is proved and what isn't.
 
+**Not ready for production, or for networks that you don't trust.** "Proved" means that the code does what our
+specifications say, and these can be incomplete: a review in December 2026 found 16 bugs that the first proofs of TCP and
+the interface had allowed. They are fixed, and the specifications now forbid them, but nobody outside has audited it.
+
 ## Building
 
 You need x86-64 Linux with AVX2, 16 GiB of memory, gcc, rustup, and
