@@ -1,0 +1,133 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Slot ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, max, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from Rattle.fragments.crate.needs use
+    slot-impl-Slot-meets-loop-i-preserved-goal, slot-impl-Slot-meets-overflow_add-at-goal, slot-impl-Slot-meets-returns-then-at-at-goal,
+    slot-impl-Slot-new-returns-goal,
+    slot-impl-Slot-take-meets-requires-goal, slot-impl-Slot-take-overflow_add-have-goal, slot-impl-Slot-take-returns-goal,
+    slot-impl-Slot-take-returns-in-Some-goal, slot-impl-Slot-take-returns-then-eq-goal
+from Rattle.fragments.specs.Lemmas.Slot use have-le, hits-none, meets-none, picked, used-step, value-at-range, written
+from Rattle.fragments.specs.Slot use IsSame, common_of, meets, put, tops, used
+from RattleGenerated.Prelude use inl, inr
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, set, take
+from std.Bool use cond, true
+from std.List use List, ◌++◌
+from std.Option use none
+from Rattle.core.specs.Traits.Cmp use list_eq
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub slot-impl-Slot-new-returns {𝓁} : slot-impl-Slot-new-returns-goal {𝓁}
+slot-impl-Slot-new-returns known =
+  (record {
+    size_fits = known.requires; bytes = known.vec!from_zero.ensures.len; ranges = known.vec!from_elem.ensures.len;
+    count = omega; inside = omega; top = omega; counted = λ n le. hits-none n; ends = inl refl; total = omega; first = omega }, refl)
+
+pub slot-impl-Slot-meets-overflow_add-at {𝓁} : slot-impl-Slot-meets-overflow_add-at-goal {𝓁}
+slot-impl-Slot-meets-overflow_add-at known =
+  let s = known.args.self.now in
+  let i = known.loop-i.i in
+  let step = ap tops (used-step s i known.loop-i-test.is known.requires.0) in
+  let it = value-at-range s.ranges i known.element-value.value (ap (λ l. get_elem? l i) (sym known.deref-it.ensures.value) ∙ known.element-value.is) in
+  let low = known.loop-i.invariant.1 in
+  let wide = known.wide_words.address_space in
+  grind_qf only (step, it, low, wide)
+
+pub slot-impl-Slot-meets-returns-then-at-at {𝓁} : slot-impl-Slot-meets-returns-then-at-at-goal {𝓁}
+slot-impl-Slot-meets-returns-then-at-at known =
+  let s = known.args.self.now in
+  let i = known.loop-i.i in
+  let step = ap (meets known.args.at known.args.end) (used-step s i known.loop-i-test.is known.requires.0) in
+  let it = value-at-range s.ranges i known.element-value.value (ap (λ l. get_elem? l i) (sym known.deref-it.ensures.value) ∙ known.element-value.is) in
+  let before = known.loop-i.invariant.0 in
+  let a = known.if-at-end.is in
+  let b = known.if-at-at.is in
+  grind_qf only (step, it, before, a, b)
+
+pub slot-impl-Slot-meets-loop-i-preserved {𝓁} : slot-impl-Slot-meets-loop-i-preserved-goal {𝓁}
+slot-impl-Slot-meets-loop-i-preserved known =
+  let s = known.args.self.now in
+  let i = known.loop-i.i in
+  let step = used-step s i known.loop-i-test.is known.requires.0 in
+  let step_meets = ap (meets known.args.at known.args.end) step in
+  let step_tops = ap tops step in
+  let it = value-at-range s.ranges i known.element-value.value (ap (λ l. get_elem? l i) (sym known.deref-it.ensures.value) ∙ known.element-value.is) in
+  let before = known.loop-i.invariant.0 in
+  let low = known.loop-i.invariant.1 in
+  let next = known.i.is in
+  (elim known.not-then-at-end.branch [
+    | inl way ↦ (let test = way.if-at-end.is in grind_qf only (step_meets, it, before, next, test))
+    | inr way ↦ (let test = way.if-at-at.is in grind_qf only (step_meets, it, before, next, test))
+  ], grind_qf only (step_tops, it, low, next))
+
+pub slot-impl-Slot-take-overflow_add-have {𝓁} : slot-impl-Slot-take-overflow_add-have-goal {𝓁}
+slot-impl-Slot-take-overflow_add-have known =
+  let (size, sound) = known.requires.sound in
+  let some_text = known.requires.text.1 in
+  omega (have-le size known.args.self.old sound, sound.top, sound.size_fits, some_text, known.len-len.ensures.value, known.wide_words.address_space)
+
+pub slot-impl-Slot-take-returns-then-eq {𝓁} : slot-impl-Slot-take-returns-then-eq-goal {𝓁}
+slot-impl-Slot-take-returns-then-eq known =
+  let s = known.args.self.old in
+  let p = known.args.piece.now in
+  let text = known.args.text.now in
+  let len : known.len-len.result ≡ length text = known.len-len.ensures.value in
+  let end : known.end.result ≡ p.at + length text = known.end.is ∙ ap (λ n. p.at + n) len in
+  (grind_qf, grind_qf, known.in-Some.field-0, grind_qf, record {
+    at = known.if-at-at.is; len = known.if-len-len.is ∙ len;
+    bytes = sym (picked (48 + p.at) (length text) s.bytes)
+        ∙ ap (λ n. drop (48 + p.at) (take n s.bytes)) (omega end)
+        ∙ ap (λ l. drop (48 + p.at) (take (48 + known.end.result) l)) (sym known.deref.ensures.value)
+        ∙ sym known.index.ensures.value ∙ same_if_list_eq _ known.index.result.now text (sym known.eq.ensures.value ∙ known.if-eq.is) (λ x y e. grind_qf only e) })
+
+pub slot-impl-Slot-take-returns-in-Some {𝓁} : slot-impl-Slot-take-returns-in-Some-goal {𝓁}
+slot-impl-Slot-take-returns-in-Some known =
+  let s = known.args.self.old in
+  let p = known.args.piece.now in
+  let text = known.args.text.now in
+  let r = known.in-Some.field-0 in
+  let len : known.len-len.result ≡ length text = known.len-len.ensures.value in
+  let end : known.end.result ≡ p.at + length text = known.end.is ∙ ap (λ n. p.at + n) len in
+  let differs : ¬ IsSame s p text r = λ is. elim known.not-then-at-at.branch [
+    | inl way ↦ way.if-at-at.is is.at
+    | inr (inl way) ↦ way.if-len-len.is (is.len ∙ sym len)
+    | inr (inr way) ↦ (let e : way.index.result.now ≡ text = way.index.ensures.value
+          ∙ ap (λ l. drop (48 + p.at) (take (48 + known.end.result) l)) way.deref.ensures.value
+          ∙ ap (λ n. drop (48 + p.at) (take n s.bytes)) (omega end)
+          ∙ picked (48 + p.at) (length text) s.bytes ∙ is.bytes in
+        absurd (let a = way.eq.ensures.value ∙ ap (λ l. list_eq _ l text) e ∙ list_eq_itself _ text (λ x. grind_qf) in
+          let c = way.if-eq.is in grind_qf only (a, c)))
+  ] in
+  (grind_qf, inr (inr (inl (r, grind_qf, differs))))
+
+pub slot-impl-Slot-take-returns {𝓁} : slot-impl-Slot-take-returns-goal {𝓁}
+slot-impl-Slot-take-returns known =
+  let s = known.args.self.old in
+  let p = known.args.piece.now in
+  let text = known.args.text.now in
+  let (size, sound) = known.requires.sound in
+  let len : known.len-len.result ≡ length text = known.len-len.ensures.value in
+  let end : known.end.result ≡ p.at + length text = known.end.is ∙ ap (λ n. p.at + n) len in
+  let free : meets p.at (p.at + length text) (used s) ≡ none = elim known.if-at-top.branch [
+    | inl way ↦ (let a = way.meets.ensures.value in let b = way.in-None.is in ap (λ e. meets p.at e (used s)) (sym end) ∙ sym a ∙ b)
+    | inr way ↦ meets-none p.at (p.at + length text) (used s) (omega (sound.inside, way.if-at-top.is))
+  ] in
+  let ranges : known.borrow-deref_mut.new ≡ set s.ranges s.count record { at = p.at; len = length text } = grind_qf in
+  let from = 48 + p.at in
+  let to : 48 + known.end.result ≡ from + length text = omega end in
+  let before : known.deref_mut-2.result.old ≡ s.bytes = known.deref_mut-2.ensures.before in
+  let bytes : known.borrow-deref_mut-2.new ≡ put (48 + p.at) text s.bytes =
+    sym known.deref_mut-2.ensures.after ∙ known.index-2.ensures.value.1
+    ∙ ap₂ (λ l t. (take from (take (48 + known.end.result) l) ++ t) ++ drop (48 + known.end.result) l) before known.copy_from_slice.ensures.value
+    ∙ ap (λ n. (take from (take n s.bytes) ++ text) ++ drop n s.bytes) to
+    ∙ written from text s.bytes in
+  let common : known.if-at-eq0.self-common ≡ cond (eqb p.at 0) (common_of p) s.common = grind_qf in
+  let first : known.if-at-eq0.self-first ≡ cond (eqb p.at 0) (length text) s.first = grind_qf in
+  let total : known.if-not-more.self-total ≡ cond p.more s.total (p.at + length text) = grind_qf in
+  let top : known.if-top-end.self-top ≡ max s.top (p.at + length text) = grind in
+  (known.end-self ∙ rw (common, first, total, top, ranges, bytes, len) refl,
+    known.if-is_dead.is, grind_qf (sound.count), grind_qf, free)
