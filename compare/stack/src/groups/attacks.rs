@@ -57,11 +57,11 @@ fn far(calls: Calls) {
         // MLDv1 has to come from fe80::/10, which no router forwards.
         let question = if six {
             let mut it = query(true, true, 1000, None, &[]);
-            // To fe80::1, with the checksum changed accordingly: ff02::1 has 0xff02 where that has 0xfe80.
+            // To fd00::1, with the checksum changed accordingly: ff02::1 has 0xff02 where that has 0xfd00.
             it[..6].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
-            it[38..40].copy_from_slice(&[0xfe, 0x80]);
+            it[38..40].copy_from_slice(&[0xfd, 0]);
             let at = 14 + 40 + 8 + 2;
-            let check = u32::from(u16::from_be_bytes([it[at], it[at + 1]])) + 0xff02 - 0xfe80;
+            let check = u32::from(u16::from_be_bytes([it[at], it[at + 1]])) + 0xff02 - 0xfd00;
             it[at..at + 2].copy_from_slice(&((check & 0xffff) as u16 + (check >> 16) as u16).to_be_bytes());
             it
         } else {
@@ -201,13 +201,14 @@ fn options(calls: Calls) {
 
 // ---- What the application meets
 
-/// The table is full, and groups are left for others, with no call of `transmit` between.
+/// We are in as many groups as `Sizes` says, or in as many as there are slots, and leave some for others with no call of
+/// `transmit` between.
 fn swap(calls: Calls) {
     for old in [false, true] {
-        for count in [1, 4, 100] {
+        for (size, count) in [(1, 1), (4, 4), (100, 100), (1, 33), (100, 132)] {
             // As many leaves as there are slots for them (`setup::LEFT`), and many more.
             for swaps in [1, 32, 1000] {
-                let mut ours = Ours::new(calls, count, 4, 1, 1);
+                let mut ours = Ours::new(calls, size, 4, 1, 1);
                 let (mut router, mut now) = (State::new(), 5 * SECOND);
                 let mut told = |ours: &mut Ours, now| ours.all(now).iter().flat_map(|it| read(it)).for_each(|it| hear(&mut router, &it));
                 if old {
@@ -215,7 +216,9 @@ fn swap(calls: Calls) {
                 }
                 let mut has: VecDeque<_> = (0..count).map(group4).collect();
                 has.iter().for_each(|it| assert_eq!(ours.join(now, 0, *it, None), 0));
-                assert_eq!(ours.join(now, 0, group4(5000), None), 6);
+                if count > size {
+                    assert_eq!(ours.join(now, 0, group4(5000), None), 6);
+                }
                 (0..5).for_each(|i| told(&mut ours, now + i * SECOND));
                 now += 5 * SECOND;
                 for i in 0..swaps {
@@ -228,7 +231,7 @@ fn swap(calls: Calls) {
                 told(&mut ours, now);
                 let has: BTreeSet<_> = has.into_iter().collect();
                 let theirs: BTreeSet<_> = router.keys().copied().collect();
-                if swaps <= 32 {
+                if swaps <= 32 && count == size {
                     assert_eq!(theirs, has, "swap: {count} groups, {swaps} times, old: {old}");
                 } else {
                     assert!(theirs.is_superset(&has), "swap: {count} groups, {swaps} times, old: {old}");
