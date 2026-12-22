@@ -305,18 +305,15 @@ fn bulk(mut pair: impl Hosts, buffer: usize, count: usize) -> f64 {
     run(200_000_000)
 }
 
-/// The median time of a round trip in ns: a request to the other application, and its reply. The sockets take turns.
+/// The ns of a round trip, a request to the other application and its reply, in the best of 12 runs. The sockets take
+/// turns.
 fn round_trips(count: usize, mut trip: impl FnMut(usize)) -> f64 {
-    (0..20_000).for_each(|n| trip(n % count));
-    let mut times: Vec<u64> = (0..100_000)
-        .map(|n| {
-            let start = Clock::now();
-            trip(n % count);
-            start.elapsed().as_nanos() as u64
-        })
-        .collect();
-    times.sort();
-    times[times.len() / 2] as f64
+    let mut run = || {
+        let start = Clock::now();
+        (0..10_000).for_each(|n| trip(n % count));
+        start.elapsed().as_nanos() as f64 / 1e4
+    };
+    (0..12).map(|_| run()).fold(f64::MAX, f64::min)
 }
 
 fn tcp_trips(mut pair: impl Hosts, len: usize, count: usize) -> f64 {
@@ -374,15 +371,66 @@ fn sum_up(mut all: Vec<f64>, is_rate: bool) -> String {
     format!("{:7.1} {:7.1}", all[0], all[all.len() / 2])
 }
 
+/// What to time: the IP version, the MTU, each buffer's size, the bytes a message, and the number of sockets.
+#[derive(Clone, Copy)]
+struct Case {
+    kind: &'static str,
+    v6: bool,
+    mtu: usize,
+    buffer: usize,
+    len: usize,
+    count: usize,
+}
+
+impl Case {
+    fn run(self, pair: impl Hosts) -> f64 {
+        match self.kind {
+            "bulk" => bulk(pair, self.buffer, self.count),
+            "tcp" => tcp_trips(pair, self.len, self.count),
+            "udp" => udp_trips(pair, self.len, self.count),
+            _ => udp_rate(pair, self.len, self.count),
+        }
+    }
+
+    fn is_udp(self) -> bool {
+        self.kind == "udp" || self.kind == "rate"
+    }
+
+    fn smoltcp(self) -> f64 {
+        self.run(if self.is_udp() { Pair::bound(self.v6, self.count) } else { Pair::connected(self.v6, self.mtu, self.buffer, self.count) })
+    }
+
+    fn ours(self, calls: Calls) -> f64 {
+        self.run(if self.is_udp() {
+            Ours::bound(calls, self.v6, self.count)
+        } else {
+            Ours::connected(calls, self.v6, self.mtu, self.buffer, self.count)
+        })
+    }
+
+    /// The same in the proved program `../whole`, which RATTLE_WHOLE names.
+    fn proved(self) -> Option<f64> {
+        let numbers = [if self.v6 { 6 } else { 4 }, self.mtu, self.buffer, self.len, self.count];
+        let output = std::process::Command::new(std::env::var("RATTLE_WHOLE").ok()?)
+            .arg(self.kind)
+            .args(numbers.map(|n| n.to_string()))
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        Some(text.trim().parse::<f64>().unwrap_or_else(|_| panic!("{text}")) / 1e3)
+    }
+}
+
 /// Runs both stacks in turn, so that noise on the machine hits both. An argument picks the rows whose names have it.
-fn compare(name: String, is_rate: bool, mut smoltcp: impl FnMut() -> f64, mut ours: impl FnMut() -> Option<f64>) {
+fn compare(name: String, case: Case, calls: Option<Calls>) {
     if !std::env::args().nth(1).is_none_or(|part| name.contains(&part)) {
         return;
     }
+    let is_rate = matches!(case.kind, "bulk" | "rate");
     let (mut theirs, mut own) = (vec![], vec![]);
     for _ in 0..ROUNDS {
-        theirs.push(smoltcp());
-        own.extend(ours());
+        theirs.push(case.smoltcp());
+        own.extend(calls.map(|calls| case.ours(calls)).or_else(|| case.proved()));
     }
     let own = if own.is_empty() { String::new() } else { sum_up(own, is_rate) };
     println!("{name:54} {} {own}", sum_up(theirs, is_rate));
@@ -390,40 +438,30 @@ fn compare(name: String, is_rate: bool, mut smoltcp: impl FnMut() -> f64, mut ou
 
 fn main() {
     let calls = Calls::load();
-    println!("{:54} {:>15} {:>15}   best and median of {ROUNDS} rounds", "", "smoltcp 0.14.0", if calls.is_some() { "ours" } else { "" });
+    let ours = if calls.is_some() || std::env::var("RATTLE_WHOLE").is_ok() { "ours" } else { "" };
+    println!("{:54} {:>15} {ours:>15}   best and median of {ROUNDS} rounds", "", "smoltcp 0.14.0");
     for v6 in [false, true] {
         let ip = if v6 { "IPv6" } else { "IPv4" };
         for (mtu, buffer) in [(1500, 65536), (1500, 1 << 20), (9000, 1 << 20), (65535, 1 << 20)] {
-            compare(format!("{ip} TCP, MTU {mtu:5}, {:4} KiB, Gbit/s", buffer >> 10), true,
-                || bulk(Pair::connected(v6, mtu, buffer, 1), buffer, 1),
-                || calls.map(|c| bulk(Ours::connected(c, v6, mtu, buffer, 1), buffer, 1)));
+            let name = format!("{ip} TCP, MTU {mtu:5}, {:4} KiB, Gbit/s", buffer >> 10);
+            compare(name, Case { kind: "bulk", v6, mtu, buffer, len: 0, count: 1 }, calls);
         }
         for len in [1, 64, 1024] {
-            compare(format!("{ip} TCP round trip, {len:4} bytes, ns"), false,
-                || tcp_trips(Pair::connected(v6, 1500, 65536, 1), len, 1),
-                || calls.map(|c| tcp_trips(Ours::connected(c, v6, 1500, 65536, 1), len, 1)));
+            let name = format!("{ip} TCP round trip, {len:4} bytes, ns");
+            compare(name, Case { kind: "tcp", v6, mtu: 1500, buffer: 65536, len, count: 1 }, calls);
         }
         for len in [18, 1024] {
-            compare(format!("{ip} UDP round trip, {len:4} bytes, ns"), false,
-                || udp_trips(Pair::bound(v6, 1), len, 1),
-                || calls.map(|c| udp_trips(Ours::bound(c, v6, 1), len, 1)));
-            compare(format!("{ip} UDP one way, {len:4} bytes, million/s"), true,
-                || udp_rate(Pair::bound(v6, 1), len, 1),
-                || calls.map(|c| udp_rate(Ours::bound(c, v6, 1), len, 1)));
+            let case = Case { kind: "udp", v6, mtu: 1500, buffer: 1 << 18, len, count: 1 };
+            compare(format!("{ip} UDP round trip, {len:4} bytes, ns"), case, calls);
+            compare(format!("{ip} UDP one way, {len:4} bytes, million/s"), Case { kind: "rate", ..case }, calls);
         }
     }
     for count in [16, 256] {
-        compare(format!("IPv4 TCP, MTU  1500,   16 KiB, {count:3} sockets, Gbit/s"), true,
-            || bulk(Pair::connected(false, 1500, 16384, count), 16384, count),
-            || calls.map(|c| bulk(Ours::connected(c, false, 1500, 16384, count), 16384, count)));
-        compare(format!("IPv4 TCP round trip,   64 bytes, {count:3} sockets, ns"), false,
-            || tcp_trips(Pair::connected(false, 1500, 16384, count), 64, count),
-            || calls.map(|c| tcp_trips(Ours::connected(c, false, 1500, 16384, count), 64, count)));
-        compare(format!("IPv4 UDP round trip,   18 bytes, {count:3} sockets, ns"), false,
-            || udp_trips(Pair::bound(false, count), 18, count),
-            || calls.map(|c| udp_trips(Ours::bound(c, false, count), 18, count)));
-        compare(format!("IPv4 UDP one way,   18 bytes, {count:3} sockets, million/s"), true,
-            || udp_rate(Pair::bound(false, count), 18, count),
-            || calls.map(|c| udp_rate(Ours::bound(c, false, count), 18, count)));
+        let tcp = Case { kind: "bulk", v6: false, mtu: 1500, buffer: 16384, len: 64, count };
+        compare(format!("IPv4 TCP, MTU  1500,   16 KiB, {count:3} sockets, Gbit/s"), tcp, calls);
+        compare(format!("IPv4 TCP round trip,   64 bytes, {count:3} sockets, ns"), Case { kind: "tcp", ..tcp }, calls);
+        let udp = Case { kind: "udp", buffer: 1 << 18, len: 18, ..tcp };
+        compare(format!("IPv4 UDP round trip,   18 bytes, {count:3} sockets, ns"), udp, calls);
+        compare(format!("IPv4 UDP one way,   18 bytes, {count:3} sockets, million/s"), Case { kind: "rate", ..udp }, calls);
     }
 }
