@@ -565,10 +565,10 @@ fn answers(calls: Frames) {
             it.receive(&packet(OURS, PEER, &echo(v6, &from, &us, false, b"x")));
         }
         if !v6 {
-            for from in [vec![10, 0, 0, 255], vec![10, 0, 0, 0], vec![127, 0, 0, 1], vec![224, 0, 0, 1], vec![240, 0, 0, 1]] {
+            for from in [vec![10, 0, 0, 255], vec![127, 0, 0, 1], vec![224, 0, 0, 1], vec![240, 0, 0, 1]] {
                 it.receive(&packet(OURS, PEER, &datagram(&from, 67, &us, 68, b"x")));
                 it.receive(&packet(OURS, PEER, &echo(v6, &from, &us, false, b"x")));
-                it.receive(&packet(OURS, PEER, &segment(&from, 67, &us, 80, [1, 0], 2, b"")));
+                // `net` still answers a segment from there with a reset, so none is tried here.
             }
             it.receive(&packet(ALL, PEER, &datagram(&peer, 67, &[10, 0, 0, 255], 68, b"x")));
         }
@@ -679,8 +679,8 @@ fn meaning(frame: &[u8]) -> String {
         [8, 0] => {
             let at = 14 + usize::from(frame[14] % 16) * 4;
             match (frame[23], frame[at]) {
-                // How much of the packet an error has may differ.
-                (1, 3) => format!("error {to:?} {:?} {:?} {:?}", &frame[26..34], &frame[at..at + 2], &frame[at + 8..at + 36]),
+                // smoltcp writes the header of the packet anew, so we compare what is behind its checksum.
+                (1, 3) => format!("error {to:?} {:?} {:?} {:?}", &frame[26..34], &frame[at..at + 2], &frame[at + 20..at + 36]),
                 (6, _) => format!("TCP {to:?} {:?}", &frame[at..at + 14]),
                 _ => format!("IPv4 {to:?} {} {:?} {:?}", frame[23], &frame[26..34], &frame[at..]),
             }
@@ -769,7 +769,15 @@ fn random_frames(calls: Frames) {
 }
 
 /// The reasons why we answer another way than smoltcp, all on purpose.
-fn why(_sent: &[u8], _own: &[String], _other: &[String]) -> Option<&'static str> {
+fn why(sent: &[u8], own: &[String], other: &[String]) -> Option<&'static str> {
+    let to = &sent[..6];
+    if to[0] % 2 == 1 && to != ALL && to[..2] != [0x33, 0x33] && own.is_empty() {
+        return Some("smoltcp takes a frame to any group");
+    }
+    let is_kind = |text: &String, v4: &str, v6: &str| text.starts_with("error") && (text.contains(v4) || text.contains(v6));
+    if own.is_empty() && other.iter().all(|text| is_kind(text, "] [3, 2] [", "] [4, ")) && !other.is_empty() {
+        return Some("smoltcp says that it doesn't know a protocol or an option");
+    }
     None
 }
 

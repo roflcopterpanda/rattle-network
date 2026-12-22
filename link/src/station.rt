@@ -185,6 +185,13 @@ fn can_answer(from: &[u8; 6], it: &Discovery) -> bool
     }
 }
 
+/// Whether somebody else asks for an address of ours.
+fn asks_us(family: &Family, from: &[u8; 6], it: &Discovery) -> bool
+    ensures { result ≡ spec.asks_us family.now from.now it.now }
+{
+    family.has(u128::from_be_bytes(it.neighbor.target)) && !family.has(u128::from_be_bytes(it.source)) && can_answer(from, it)
+}
+
 /// Which version the packet is of, as Ethernet writes it.
 #[inline(always)]
 fn ether_type(packet: &[u8]) -> u16
@@ -334,10 +341,7 @@ impl Station {
             self.is_released = self.is_released || is_new;
             return;
         }
-        if !self.host.ip.routes.six.has(target) {
-            return;
-        }
-        if !can_answer(from, &it) {
+        if !asks_us(&self.host.ip.routes.six, from, &it) {
             return;
         }
         self.advertise(now, from, &it);
