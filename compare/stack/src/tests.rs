@@ -38,7 +38,7 @@ pub type Raw = *mut c_void;
 
 #[derive(Clone, Copy)]
 pub struct Calls {
-    pub open: unsafe extern "C" fn(*const u8, usize, usize, *const [usize; 6]) -> Raw,
+    pub open: unsafe extern "C" fn(*const u8, usize, usize, *const [usize; 6], u64) -> Raw,
     pub close: unsafe extern "C" fn(Raw),
     pub receive: unsafe extern "C" fn(Raw, u64, u64, *const u8, usize) -> usize,
     pub transmit: unsafe extern "C" fn(Raw, u64, *mut u8, usize) -> usize,
@@ -124,7 +124,11 @@ impl Drop for Host {
 /// the listeners.
 impl Host {
     fn new(calls: Calls, own: &[u8], mtu: usize, sizes: [usize; 6]) -> Host {
-        Host { calls, it: unsafe { (calls.open)(own.as_ptr(), own.len(), mtu, &sizes) }, mtu }
+        Host::with_timeout(calls, own, mtu, sizes, 0)
+    }
+    /// With a user timeout in microseconds, or none if it is 0.
+    fn with_timeout(calls: Calls, own: &[u8], mtu: usize, sizes: [usize; 6], user_timeout: u64) -> Host {
+        Host { calls, it: unsafe { (calls.open)(own.as_ptr(), own.len(), mtu, &sizes, user_timeout) }, mtu }
     }
     fn receive(&mut self, now: u64, random: u64, packet: &[u8]) -> usize {
         // Exactly as long as the packet, so that a read past its end would be past the allocation's.
@@ -1045,7 +1049,11 @@ fn drain(host: &mut Host, now: u64) -> Vec<Vec<u8>> {
 
 /// A host with a listener at port 80.
 fn listening(calls: Calls, connections: usize) -> Host {
-    let host = Host::new(calls, &address(false, 1), 1500, [1, 4, 4096, connections, 4096, 1]);
+    listening_with(calls, connections, 0)
+}
+
+fn listening_with(calls: Calls, connections: usize, user_timeout: u64) -> Host {
+    let host = Host::with_timeout(calls, &address(false, 1), 1500, [1, 4, 4096, connections, 4096, 1], user_timeout);
     assert_eq!(unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) }, 0);
     host
 }
@@ -1099,26 +1107,35 @@ fn test_connect_to_no_host(calls: Calls) {
     }
 }
 
-/// Four SYNs, whose senders never answer, take the four places. They are free again after a while, and until then the next
-/// SYN takes the place of the oldest, but never that of an established connection. (RFC 4987, 3.4.)
+/// Four SYNs, whose senders never answer, take the four places. With a user timeout they are free again after a while.
+/// Without one they stay. In both cases the next SYN takes the place of the oldest, but never that of an established
+/// connection. (RFC 4987, 3.4.)
 fn test_syn_flood(calls: Calls) {
+    for user_timeout in [0, 900_000_000] {
+        syn_flood(calls, user_timeout);
+    }
+}
+
+fn syn_flood(calls: Calls, user_timeout: u64) {
     let own = address(false, 1);
-    let mut host = listening(calls, 4);
+    let mut host = listening_with(calls, 4, user_timeout);
     let mut now = 1;
     for i in 0..4 {
         assert_ne!(host.receive(now, 77, &segment(&[10, 9, 9, i], 1000, &own, 80, [5, 0], SYN, b"")) & BEGAN, 0);
     }
     pass(&mut host, &mut now, 16 * 60 * 1000);
-    assert_eq!([0, 1, 2, 3].map(|i| host.state(i)), [99; 4], "past the user timeout");
+    assert_eq!([0, 1, 2, 3].map(|i| host.state(i)), [if user_timeout == 0 { 1 } else { 99 }; 4], "16 minutes later");
 
     let mut open = [0; 4];
     for i in 0..4 {
         now += 1000;
-        open[i as usize] = host.receive(now, 77, &segment(&[10, 9, 9, i], 1000, &own, 80, [5, 0], SYN, b"")) - BEGAN;
+        let got = host.receive(now, 77, &segment(&[10, 9, 8, i], 1000, &own, 80, [5, 0], SYN, b""));
+        assert_ne!(got & BEGAN, 0, "SYN {i} finds no place");
+        open[i as usize] = got - BEGAN;
         drain(&mut host, now);
         if i == 1 {
             let place = open[1];
-            host.receive(now, 77, &segment(&[10, 9, 9, 1], 1000, &own, 80, [6, 78], ACK, b""));
+            host.receive(now, 77, &segment(&[10, 9, 8, 1], 1000, &own, 80, [6, 78], ACK, b""));
             assert_eq!(host.state(place), 2);
         }
     }
@@ -1160,7 +1177,7 @@ fn test_release(calls: Calls) {
 fn test_reasons(calls: Calls) {
     let (own, peer) = (address(false, 1), address(false, 2));
     for (reason, what) in ["done", "a RST", "silence", "abort"].into_iter().enumerate() {
-        let mut host = listening(calls, 1);
+        let mut host = listening_with(calls, 1, 900_000_000);
         let mut now = 1;
         host.receive(now, 77, &segment(&peer, 1000, &own, 80, [5, 0], SYN, b""));
         drain(&mut host, now);

@@ -155,7 +155,7 @@ pub record IsOldest (s : Streams) (i : ℕ) : Type 0 where
   pub it : Connection
   pub here : conn s i ≡ some it
   pub open_ : IsHalfOpen it
-  pub first : (j : ℕ) (c : Connection) → conn s j ≡ some c → IsHalfOpen c → it.end.timer.give_up_at ≤ c.end.timer.give_up_at
+  pub first : (j : ℕ) (c : Connection) → conn s j ≡ some c → IsHalfOpen c → it.began_at ≤ c.began_at
 
 -- A place is free, or all are taken and this is the half-open connection that has waited longest.
 pub record IsPlace (s : Streams) (i : ℕ) (c : Connection) : Type 0 where
@@ -163,11 +163,12 @@ pub record IsPlace (s : Streams) (i : ℕ) (c : Connection) : Type 0 where
   pub free : (c.is_used ≡ false) ⊎ (IsCrowded s × IsOldest s i)
 
 -- A new connection is in place `i`.
-pub record Begun (s s' : Streams) (i : ℕ) (addresses : Addresses) (port remote_port : ℕ) (is_new : Bool) (Starts : (incoming : ℕ) → Endpoint → Type 0) : Type 0 where
+pub record Begun (s s' : Streams) (i : ℕ) (addresses : Addresses) (port remote_port : ℕ) (is_new : Bool) (at : ℕ) (Starts : (incoming : ℕ) → Endpoint → Type 0) : Type 0 where
   pub was : Connection
   pub now : Connection
   pub free : (conn s i ≡ some was) × (was.is_used ≡ false)
   pub here : (conn s' i ≡ some now) × (now.is_used ≡ true) × (now.is_known ≡ true)
+  pub began : now.began_at ≡ at
   -- Nobody has let go of it, and no reason has ended it.
   pub fresh : (now.is_new ≡ is_new) × (now.is_left ≡ false) × (now.leave_at ≡ never) × (now.reason ≡ none)
   pub owner : (now.addresses ≡ addresses) × (now.port ≡ port) × (now.remote_port ≡ remote_port)
@@ -187,10 +188,10 @@ pub record Evicts (s s' : Streams) (i : ℕ) : Type 0 where
   pub room : ¬ IsFull s'.known
 
 -- A listener's new connection. It is in a free place, or in that of the oldest half-open one.
-abbrev pub Joins : (s s' : Streams) (i : ℕ) (addresses : Addresses) (port remote_port : ℕ) (Starts : (incoming : ℕ) → Endpoint → Type 0) → Type 0
-Joins s s' i a port remote_port Starts = (c : Connection) × IsPlace s i c
-    × (Begun s s' i a port remote_port true Starts
-      ⊎ ((mid : Streams) × Evicts s mid i × Begun mid s' i a port remote_port true Starts))
+abbrev pub Joins : (s s' : Streams) (at i : ℕ) (addresses : Addresses) (port remote_port : ℕ) (Starts : (incoming : ℕ) → Endpoint → Type 0) → Type 0
+Joins s s' at i a port remote_port Starts = (c : Connection) × IsPlace s i c
+    × (Begun s s' i a port remote_port true at Starts
+      ⊎ ((mid : Streams) × Evicts s mid i × Begun mid s' i a port remote_port true at Starts))
 
 abbrev pub NoPlace : Streams → Type 0
 NoPlace s = IsCrowded s × ((j : ℕ) (c : Connection) → conn s j ≡ some c → ¬ IsHalfOpen c)
@@ -225,7 +226,7 @@ Arrived s s' now random a bytes (Was_changed i) =
 Arrived s s' now random a bytes (Began i) =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
     × (l : ℕ) × ListensTo s a h.destination_port (some l)
-    × Joins s s' i (swapped a) h.destination_port h.source_port
+    × Joins s s' now i (swapped a) h.destination_port h.source_port
         (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) h (Ok e))
 Arrived s s' now random a bytes Unowned =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
@@ -324,14 +325,14 @@ abbrev pub refusing : Streams → Option Refusal → Streams
 refusing s r = record s { refusal = r }
 
 -- What becomes of a segment that is for no connection.
-abbrev pub Unknown : (s s' : Streams) → (random : ℕ) → Addresses → Header → (len : ℕ) → Event → Type 0
-Unknown s s' random a h len Broken = ⊥
-Unknown s s' random a h len (Was_changed i) = ⊥
-Unknown s s' random a h len (Began i) = (l : ℕ) × ListensTo s a h.destination_port (some l)
-    × Joins s s' i (swapped a) h.destination_port h.source_port
+abbrev pub Unknown : (s s' : Streams) → (now random : ℕ) → Addresses → Header → (len : ℕ) → Event → Type 0
+Unknown s s' now random a h len Broken = ⊥
+Unknown s s' now random a h len (Was_changed i) = ⊥
+Unknown s s' now random a h len (Began i) = (l : ℕ) × ListensTo s a h.destination_port (some l)
+    × Joins s s' now i (swapped a) h.destination_port h.source_port
         (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) h (Ok e))
-Unknown s s' random a h len Unowned = Refuses s s' a h len
-Unknown s s' random a h len Full = (h.ack ≡ false) × (NoPlace s ⊎ IsFull s.known) × SameSetup s s' × (s'.connections ≡ s.connections)
+Unknown s s' now random a h len Unowned = Refuses s s' a h len
+Unknown s s' now random a h len Full = (h.ack ≡ false) × (NoPlace s ⊎ IsFull s.known) × SameSetup s s' × (s'.connections ≡ s.connections)
 
 -- Everybody keeps the place in line, and some may be behind them.
 pub record Wakes (now : ℕ) (s s' : Streams) : Type 0 where
@@ -408,13 +409,13 @@ Ended s s' (some e) = (s' ≡ record s { over = s'.over }) × IsOver s e.connect
     × (n : ℕ) × Waits s.over e.connection n × ((j k : ℕ) (r : End) → Waits s.over j k → k < n → ¬ IsOver s j r)
     × ((j k : ℕ) → Waits s.over j (k + (n + 1)) → Waits s'.over j k)
 
-abbrev pub Connected : (s s' : Streams) (addresses : Addresses) (port remote_port iss : ℕ) → Result ℕ ConnectError → Type 0
-Connected s s' a port remote_port iss (Ok i) = IsUnicast (destination a) ×
-    Begun s s' i a port remote_port false (λ incoming e. Connects (family s.config4 s.config6 a) incoming iss e)
-Connected s s' a port remote_port iss (Err NoAddress) = (s' ≡ s) × ¬ IsUnicast (destination a)
-Connected s s' a port remote_port iss (Err No_port) = (s' ≡ s) × ((port ≡ 0) ⊎ (remote_port ≡ 0))
-Connected s s' a port remote_port iss (Err In_use) = (s' ≡ s) × ¬ Nobody s (swapped a) remote_port port
-Connected s s' a port remote_port iss (Err NoRoom) = (s' ≡ s) × (IsCrowded s ⊎ IsFull s.known)
+abbrev pub Connected : (s s' : Streams) (now : ℕ) (addresses : Addresses) (port remote_port iss : ℕ) → Result ℕ ConnectError → Type 0
+Connected s s' now a port remote_port iss (Ok i) = IsUnicast (destination a) ×
+    Begun s s' i a port remote_port false now (λ incoming e. Connects (family s.config4 s.config6 a) incoming iss e)
+Connected s s' now a port remote_port iss (Err NoAddress) = (s' ≡ s) × ¬ IsUnicast (destination a)
+Connected s s' now a port remote_port iss (Err No_port) = (s' ≡ s) × ((port ≡ 0) ⊎ (remote_port ≡ 0))
+Connected s s' now a port remote_port iss (Err In_use) = (s' ≡ s) × ¬ Nobody s (swapped a) remote_port port
+Connected s s' now a port remote_port iss (Err NoRoom) = (s' ≡ s) × (IsCrowded s ⊎ IsFull s.known)
 
 pub record Binds (s s' : Streams) (l : ℕ) (b : Binding) : Type 0 where
   pub now : listeners_of s' l ≡ b
