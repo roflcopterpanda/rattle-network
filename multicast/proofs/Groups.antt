@@ -34,6 +34,8 @@ from Rattle.multicast.crate.needs use
     groups-impl-Groups-transmit_datagram-returns-clause-done-goal,
     groups-impl-Groups-transmit_report-returns-in-Some-2-clause-done-goal,
     groups-impl-Groups-transmit_report-returns-in-Some-clause-done-goal,
+    groups-impl-Groups-tune-returns-clause-done-goal,
+    groups-impl-Groups-tune-returns-clause-sound-goal,
     groups-impl-Groups-wants-knows-requires-goal,
     groups-impl-Groups-wants-returns-goal
 from Rattle.multicast.specs.Address use is_group, number
@@ -58,9 +60,10 @@ from Rattle.net.specs.Key use IsUnicast, destination
 from Rattle.net.specs.Packet use head_len
 from Rattle.udp.specs.Queue use Grants, datagram, waiting
 from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.specs.Ipv4 use u8_at
 from Rattle.wire.types use icmp-Header as Header
 from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
-from RattleGenerated.Prelude use inl, inr, ◌↔◌
+from RattleGenerated.Prelude use inl, inr, ◌↔◌, ◌≢◌
 from native.List use drop, get_elem?, length, length-drop, length-take, length-take_of_le, set, take
 from std.Bool use cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -203,7 +206,7 @@ groups-impl-Groups-bind-returns-clause-sound known =
   let count : known.wrapping_add-changes.result ≡ next old.changes = grind_qf in
   let is : new ≡ with_sockets base (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (λ c. with_sockets (with_changes old c) known.borrow-deref_mut.new) count ∙ ap (with_sockets base) all in
   let was = subst Socket-is-sound here (known.requires.sound.sockets i known.requires.inside) in
-  one-sound base new i known.borrow-it.new (counted-sound old (next old.changes) known.requires.sound) known.requires.inside is (rw known.end-it record { queue = was.queue; stamped = was.stamped })
+  one-sound base new i known.borrow-it.new (counted-sound old (next old.changes) known.requires.sound) known.requires.inside is (rw known.end-it record { queue = was.queue; stamped = was.stamped; hops = was.hops })
 
 pub groups-impl-Groups-bind-returns-clause-done {𝓁} : groups-impl-Groups-bind-returns-clause-done-goal {𝓁}
 groups-impl-Groups-bind-returns-clause-done known =
@@ -241,7 +244,8 @@ groups-impl-Groups-close-returns-clause-sound known =
   let is : new ≡ with_sockets mid (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (λ c. with_sockets (with_changes (with_interface old known.borrow-clear.new) c) known.borrow-deref_mut.new) count ∙ ap (with_sockets mid) all in
   let s = known.requires.sound in
   let right : Sound mid = record { interface = known.clear.ensures.sound; sockets = s.sockets; few = s.few; mtu = s.mtu; outgoing = s.outgoing; fit = s.fit; queriers = s.queriers; own = s.own } in
-  one-sound mid new i known.borrow-it.new right known.requires.inside is (rw known.end-it record { queue = known.clear-2.ensures.sound; stamped = rw known.clear-2.ensures.empty tt })
+  one-sound mid new i known.borrow-it.new right known.requires.inside is (rw known.end-it record { queue = known.clear-2.ensures.sound; stamped = rw known.clear-2.ensures.empty tt
+    ; hops = (subst Socket-is-sound here (known.requires.sound.sockets i known.requires.inside)).hops })
 
 pub groups-impl-Groups-close-returns-clause-done {𝓁} : groups-impl-Groups-close-returns-clause-done-goal {𝓁}
 groups-impl-Groups-close-returns-clause-done known =
@@ -349,7 +353,7 @@ groups-impl-Groups-send-echo-requires-clause-sound known =
   let s = known.requires.sound in
   let head : head_len a ≤ 40 = head-small a in
   let fits : Fits old.mtu (datagram path (hop ∷ payload)) = record
-      { some_hop = omega; short = (let m = s.mtu in omega (m, head, known.if-len-mtu.is, known.len.ensures.value, known.header_len.ensures.value)) } in
+      { some_hop = omega; hops = subst (λ s. s.hop_limit ≢ 0) (here ∙ sym first) (s.sockets i known.requires.inside).hops; short = (let m = s.mtu in omega (m, head, known.if-len-mtu.is, known.len.ensures.value, known.header_len.ensures.value)) } in
   let right = outgoing-sound old known.borrow-grant.new s granted.sound (rw waits (fit-more old.mtu (waiting old.outgoing) (datagram path (hop ∷ payload)) s.fit fits)) in
   right
 
@@ -378,7 +382,7 @@ groups-impl-Groups-send-returns-clause-sound known =
   let s = known.requires.sound in
   let head : head_len a ≤ 40 = head-small a in
   let fits : Fits old.mtu (datagram path (hop ∷ payload)) = record
-      { some_hop = omega; short = (let m = s.mtu in omega (m, head, known.if-len-mtu.is, known.len.ensures.value, known.header_len.ensures.value)) } in
+      { some_hop = omega; hops = subst (λ s. s.hop_limit ≢ 0) (here ∙ sym first) (s.sockets i known.requires.inside).hops; short = (let m = s.mtu in omega (m, head, known.if-len-mtu.is, known.len.ensures.value, known.header_len.ensures.value)) } in
   let right = outgoing-sound old known.borrow-grant.new s granted.sound (rw waits (fit-more old.mtu (waiting old.outgoing) (datagram path (hop ∷ payload)) s.fit fits)) in
   elim known.if-loops.branch [ | inl way ↦ way.echo.ensures.sound | inr way ↦ rw way.end-self right ]
 
@@ -439,6 +443,7 @@ groups-impl-Groups-transmit_datagram-returns-clause-done known =
   record
   { path = path; hop_limit = known.if-len-eq0.hop_limit; payload = known.if-len-eq0-2.payload.now
   ; is_first = known.receive-path.ensures.first ∙ ap₂ (λ b q. datagram path b ∷ waiting q) whole (sym q)
+  ; hops = subst (λ b. u8_at b 0 ≢ 0) whole fits.hops
   ; text = ap (take known.put_udp.result) known.end-out ∙ known.put_udp.ensures.packet
   ; len_is = (known.put_udp.ensures.len, omega (known.put_udp.ensures.len, short, ap length whole))
   ; rest = known.end-self ∙ ap (with_outgoing old) (sym q) }
@@ -642,3 +647,28 @@ groups-impl-Groups-wants-returns known =
         let nobody = subst (Finds n known.destination.result) way.in-None.is known.find.ensures.value in
         rw way.value-is (λ yes_it. absurd (grind only (yes_it)), λ r. absurd (nobody r.slot (subst (Is n r.slot) (sym to) r.is)))
   ]
+
+pub groups-impl-Groups-tune-returns-clause-sound {𝓁} : groups-impl-Groups-tune-returns-clause-sound-goal {𝓁}
+groups-impl-Groups-tune-returns-clause-sound known =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let i = known.args.socket in
+  let x = known.element-value.value in
+  let here : socket_at old.sockets i ≡ x = socket-is old.sockets known.deref_mut-it.result.old i x grind_qf known.element-value.is in
+  let all : known.borrow-deref_mut.new ≡ set old.sockets i known.borrow-it.new = grind_qf in
+  let is : new ≡ with_sockets old (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (with_sockets old) all in
+  let was = subst Socket-is-sound here (known.requires.sound.sockets i known.requires.inside) in
+  one-sound old new i known.borrow-it.new known.requires.sound known.requires.inside is
+    (rw known.end-it record { queue = was.queue; stamped = was.stamped; hops = known.if-hop_limit-eq0.is })
+
+pub groups-impl-Groups-tune-returns-clause-done {𝓁} : groups-impl-Groups-tune-returns-clause-done-goal {𝓁}
+groups-impl-Groups-tune-returns-clause-done known =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let i = known.args.socket in
+  let x = known.element-value.value in
+  let here : socket_at old.sockets i ≡ x = socket-is old.sockets known.deref_mut-it.result.old i x grind_qf known.element-value.is in
+  let all : known.borrow-deref_mut.new ≡ set old.sockets i known.borrow-it.new = grind_qf in
+  let is : new ≡ with_sockets old (set old.sockets i known.borrow-it.new) = known.end-self ∙ ap (with_sockets old) all in
+  (known.if-hop_limit-eq0.is, self-sockets old new (set old.sockets i known.borrow-it.new) is
+  , record { is = ap (λ g. g.sockets) is ∙ ap (set old.sockets i) (rw here known.end-it) })

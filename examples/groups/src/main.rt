@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT
+
+//! Sockets in multicast groups on a TAP device, told what to do line by line. `tools/multicast.py` tests with it.
+//!
+//! The arguments are the descriptor of the open device, our addresses, each with the length of its prefix, and the
+//! link-local address that MLD reports come from, or `::`. Neither the device nor the standard input should block.
+//! Then each line of the standard input is a command:
+//!
+//!   bind SOCKET PORT | join SOCKET GROUP [SOURCE] | leave SOCKET GROUP [SOURCE] | close SOCKET | quit |
+//!   tune SOCKET HOPS LOOP | send SOCKET FROM GROUP PORT TEXT | dropped SOCKET | filter | hold | go
+//!
+//! Each is answered by a line that begins with `=`. A datagram gives a line with its socket, source, group, length and
+//! the first bytes of its text. After `hold` they stay in their queues until `go`.
+
+#![targets("x86_64-linux")]
+
+use link::setup::{Sizes as LinkSizes, station as link_station};
+use multicast::group::JoinError;
+use multicast::groups::SendError;
+use multicast::setup::{Sizes as GroupSizes, station};
+use multicast::station::Station;
+use net::key::Seed;
+use net::routes::Routes;
+use net::setup::{Sizes, interface};
+use std::hint::black_box;
+use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::linux;
+use std::time::Instant;
+use tap::random;
+use tcp::endpoint::Config;
+use tcp::timer::Settings;
+use wire::pseudo::{Address, Addresses};
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Groups as groups_spec };
+ghost { use Rattle.multicast.specs.Station as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+
+const MTU: usize = 1500;
+const SOCKETS: usize = 8;
+
+#[unconfined]
+fn now(start: &Instant) -> u64
+    ensures { result < 2 ^ 63 }
+{
+    (start.elapsed().as_micros() % (1 << 62)) as u64
+}
+
+#[unconfined]
+fn address(text: &str) -> Option<Address> {
+    if let Ok(it) = text.parse::<Ipv4Addr>() {
+        return Some(Address::V4(u32::from_be_bytes(it.octets())));
+    }
+    match text.parse::<Ipv6Addr>() {
+        Ok(it) => Some(Address::V6(it.octets())),
+        Err(_) => None,
+    }
+}
+
+#[unconfined]
+fn shown(address: &Address) -> String {
+    match address {
+        Address::V4(it) => Ipv4Addr::from(it.to_be_bytes()).to_string(),
+        Address::V6(it) => Ipv6Addr::from(*it).to_string(),
+    }
+}
+
+#[unconfined]
+fn seed() -> Seed {
+    Seed { words: [random(), random(), random(), random(), random(), random()], last: ((random() as u128) << 64) | random() as u128 }
+}
+
+#[unconfined]
+fn routes(own: &str) -> Option<Routes>
+    ensures { (r : _) → result ≡ Some r → routes_spec.Sound r }
+{
+    let mut routes = Routes::new(4, 4);
+    for text in own.split(',') {
+        let (ip, len) = text.split_once('/')?;
+        let ip = address(ip)?;
+        let len = len.parse::<u8>().ok()?;
+        let most = match ip { Address::V4(_) => 32, Address::V6(_) => 128 };
+        if len > most || !routes.add_own(&ip, len) {
+            return None;
+        }
+    }
+    Some(routes)
+}
+
+fn config(mss: u16) -> Config
+    requires { (13 ≤ mss) × (mss ≤ 65495) }
+    ensures { endpoint_spec.IsConfig result × (result.mss ≡ mss) }
+{
+    let timers = Settings { min_timeout: 200_000, ack_delay: 40_000, time_wait: 1_000_000, user_timeout: Some(60_000_000), keep_alive: None };
+    Config { timers, mss, usual_mss: 536, timestamps: true, is_congestion_on: true, nagle: true }
+}
+
+/// What a report may come from: a link-local address, or the unspecified one.
+fn speaker(own6: [u8; 16]) -> [u8; 16]
+    ensures { groups_spec.MaySpeak result }
+{
+    if own6[0] == 254 && own6[1] / 64 == 2 {
+        return own6;
+    }
+    [0; 16]
+}
+
+#[unconfined]
+fn start(routes: Routes, mac: [u8; 6], own4: u32, own6: [u8; 16]) -> Station
+    requires { routes_spec.Sound routes }
+    ensures { spec.Sound result }
+{
+    let sizes = Sizes { sockets: 2, datagrams: 16, datagram_bytes: 1 << 16, connections: 2, stream_bytes: 65536, listeners: 2 };
+    let ip = interface(MTU, routes, config(1460), config(1440), [seed(), seed(), seed()], &sizes);
+    let sizes = LinkSizes {
+        neighbors: 16, waiting: 4, messages: 16, message_bytes: 1 << 16, parts: 4, part_bytes: 65535, long: 4, long_bytes: 1 << 17,
+    };
+    let link = link_station(ip, mac, &sizes, [random(), random(), random(), random()]);
+    let sizes = GroupSizes {
+        groups: 1024, members: 64, sockets: SOCKETS, datagrams: 1024, bytes: 1 << 20, outgoing: 64, outgoing_bytes: 1 << 17,
+        parts: 4, part_bytes: 65535,
+    };
+    station(link, own4, speaker(own6), seed(), &sizes)
+}
+
+fn why(it: &JoinError) -> &'static str {
+    match it {
+        JoinError::NoGroup => "no group",
+        JoinError::NeedsSource => "needs a source",
+        JoinError::BadSource => "bad source",
+        JoinError::IsMember => "is a member",
+        JoinError::NoRoom => "no room",
+    }
+}
+
+fn why_unsent(it: &SendError) -> &'static str {
+    match it {
+        SendError::NoPort => "no port",
+        SendError::NoGroup => "no group",
+        SendError::TooLong => "too long",
+        SendError::Full => "full",
+    }
+}
+
+/// Does what a line says, and gives the answer.
+#[unconfined]
+fn command(it: &mut Station, now: u64, line: &str) -> String
+    requires { spec.Sound it.old }
+    requires { now < 2 ^ 63 }
+    ensures { spec.Sound it.new }
+{
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let word = |i: usize| words.get(i).map_or("", |it| *it);
+    let number = |i: usize| word(i).parse::<u64>().unwrap_or(0);
+    if word(0) == "filter" {
+        let mut text = format!("{}", it.groups.changes);
+        for slot in 0..it.groups.interface.groups.len() {
+            if slot < it.groups.interface.groups.len() && let Some(wanted) = it.groups.wanted(slot) {
+                text.push(' ');
+                text.push_str(&shown(&wanted.group));
+            }
+        }
+        return text;
+    }
+    let i = number(1) as usize;
+    if i >= it.groups.sockets.len() {
+        return String::from("no socket");
+    }
+    match word(0) {
+        "bind" => String::from(if it.groups.bind(i, (number(2) % 65536) as u16) { "ok" } else { "no" }),
+        "tune" => String::from(if it.groups.tune(i, (number(2) % 256) as u8, number(3) != 0) { "ok" } else { "no" }),
+        "close" => {
+            it.groups.close(now, i);
+            String::from("ok")
+        }
+        "dropped" => match it.groups.sockets.get(i) {
+            Some(socket) => format!("{}", socket.dropped),
+            None => String::new(),
+        },
+        "join" | "leave" => {
+            let Some(group) = address(word(2)) else {
+                return String::from("no address");
+            };
+            let source = address(word(3));
+            if word(0) == "leave" {
+                return String::from(if it.groups.leave(now, i, &group, &source) { "ok" } else { "no" });
+            }
+            match it.groups.join(now, i, &group, &source) {
+                Ok(()) => String::from("ok"),
+                Err(error) => String::from(why(&error)),
+            }
+        }
+        "send" => {
+            let addresses = match (address(word(2)), address(word(3))) {
+                (Some(Address::V4(from)), Some(Address::V4(to))) => Addresses::V4(from, to),
+                (Some(Address::V6(from)), Some(Address::V6(to))) => Addresses::V6(from, to),
+                _ => return String::from("no address"),
+            };
+            match it.groups.send(now, i, &addresses, (number(4) % 65536) as u16, word(5).as_bytes()) {
+                Ok(()) => String::from("ok"),
+                Err(error) => String::from(why_unsent(&error)),
+            }
+        }
+        _ => String::from("what?"),
+    }
+}
+
+/// Prints what has come.
+#[unconfined]
+fn show(it: &mut Station, out: &mut String)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    for i in 0..SOCKETS {
+        while i < it.groups.sockets.len() && let Some((path, _, bytes)) = it.groups.take(i) {
+            let (source, group) = (multicast::look::source(&path.addresses), net::owners::destination(&path.addresses));
+            let text = String::from_utf8_lossy(bytes.get(..bytes.len().min(24)).unwrap_or(bytes)).into_owned();
+            out.push_str(&format!("{i} {} {} {} {text}\n", shown(&source), shown(&group), bytes.len()));
+        }
+    }
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |i: usize| args.get(i).map_or("", |it| it.as_str());
+    let own = match arg(2).split_once('/') {
+        Some((ip, _)) => address(ip),
+        None => None,
+    };
+    let (Ok(device), Some(routes), Some(Address::V4(own4)), Some(Address::V6(own6))) =
+        (arg(1).parse::<u32>(), routes(arg(2)), own, address(arg(3)))
+    else {
+        println!("usage: groups DEVICE ADDRESS4/PREFIX[,…] ADDRESS6");
+        std::process::exit(2);
+    };
+    let start_time = Instant::now();
+    let mut it = start(routes, [2, 0, 0, 0, 0, 2], own4, own6);
+    let mut buffer: Vec<u8> = vec![0; 1 << 16];
+    let mut input: Vec<u8> = vec![0; 1 << 16];
+    let mut lines: Vec<u8> = Vec::new();
+    let mut is_held = false;
+    let mut stdout = std::io::stdout();
+    loop {
+        let mut is_idle = true;
+        let mut out = String::new();
+        let len = linux::read(0, &mut input);
+        if len == 0 {
+            return;
+        }
+        if len > 0 && let Some(text) = input.get(..len as usize) {
+            is_idle = false;
+            lines.extend_from_slice(text);
+            while let Some(end) = lines.iter().position(|it| *it == b'\n') {
+                let rest = lines.split_off(end.saturating_add(1));
+                let line = String::from_utf8_lossy(&lines).into_owned();
+                lines = rest;
+                let line = line.trim();
+                if line == "quit" {
+                    return;
+                }
+                let answer = if line == "hold" || line == "go" {
+                    is_held = line == "hold";
+                    String::from("ok")
+                } else {
+                    command(&mut it, now(&start_time), line)
+                };
+                out.push_str("= ");
+                out.push_str(&answer);
+                out.push('\n');
+            }
+        }
+        for _ in 0..64 {
+            let len = linux::read(device, &mut buffer);
+            if len <= 0 {
+                break;
+            }
+            is_idle = false;
+            if let Some(frame) = buffer.get(..len as usize) {
+                let time = now(&start_time);
+                black_box(it.receive(time, time, random(), frame));
+            }
+        }
+        if !is_held {
+            show(&mut it, &mut out);
+        }
+        for _ in 0..64 {
+            if buffer.len() < 14 || buffer.len() - 14 < it.link.host.ip.mtu || buffer.len() - 14 < it.groups.mtu {
+                break;
+            }
+            let Some(len) = it.transmit(now(&start_time), random(), &mut buffer) else {
+                break;
+            };
+            is_idle = false;
+            if let Some(frame) = buffer.get(..len) {
+                black_box(linux::write(device, frame));
+            }
+        }
+        if !out.is_empty() {
+            black_box(stdout.write_all(out.as_bytes()).is_ok());
+            black_box(stdout.flush().is_ok());
+        }
+        if is_idle {
+            // Both descriptors for POLLIN, for at most a millisecond, and less if a report is due before.
+            let left = it.deadline().saturating_sub(now(&start_time)).min(1000);
+            let device = device.to_le_bytes();
+            let mut entries = [0, 0, 0, 0, 1, 0, 0, 0, device[0], device[1], device[2], device[3], 1, 0, 0, 0];
+            let mut time: [u8; 16] = [0; 16];
+            time[8..].copy_from_slice(&(left * 1000).to_le_bytes());
+            linux::ppoll(&mut entries, 2, Some(&mut time), 0);
+        }
+    }
+}

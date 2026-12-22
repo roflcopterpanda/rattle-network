@@ -36,6 +36,7 @@ from Rattle.net.types use routes-Routes as Routes
 from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
+from Rattle.wire.specs.Ipv4 use u8_at
 from Rattle.wire.types use icmp-Header as Header, pseudo-Address as Address, pseudo-Addresses as Addresses
 from Rattle.wire.types.pseudo-Address use V4, V6
 from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
@@ -104,6 +105,7 @@ is_ok (Err _) = false
 -- In the queue, the hop limit is before the payload, and all fits a packet.
 pub record Fits (mtu : ℕ) (x : Datagram) : Type 0 where
   pub some_hop : 1 ≤ length x.payload
+  pub hops : u8_at x.payload 0 ≢ 0
   pub short : head_len x.path.addresses + 7 + length x.payload ≤ mtu
 
 abbrev pub AllFit : (mtu : ℕ) → List Datagram → Type 0
@@ -176,6 +178,13 @@ Binds old new socket port true =
         port = port; hop_limit = (socket_at old.sockets socket).hop_limit; loops = (socket_at old.sockets socket).loops;
         incoming = (socket_at old.sockets socket).incoming; dropped = (socket_at old.sockets socket).dropped }
 Binds old new socket port false = (new ≡ old) × ((port ≡ 0) ⊎ ((socket_at old.sockets socket).port ≢ 0))
+
+abbrev pub Tunes : (old new : Groups) (socket hop_limit : ℕ) (loops : Bool) → Bool → Type 0
+Tunes old new socket hop_limit loops true =
+    (hop_limit ≢ 0) × (new ≡ with_sockets old new.sockets) × Sets old.sockets new.sockets socket record {
+        port = (socket_at old.sockets socket).port; hop_limit = hop_limit; loops = loops;
+        incoming = (socket_at old.sockets socket).incoming; dropped = (socket_at old.sockets socket).dropped }
+Tunes old new socket hop_limit loops false = (new ≡ old) × (hop_limit ≡ 0)
 
 pub record Closes (old new : Groups) (now socket : ℕ) : Type 0 where
   pub rest : new ≡ with_changes (with_sockets (with_interface old new.interface) new.sockets) (next old.changes)
@@ -304,6 +313,7 @@ pub record TransmitsDatagram (old new : Groups) (out : List ℕ) (len : ℕ) : T
   pub hop_limit : ℕ
   pub payload : List ℕ
   pub is_first : waiting old.outgoing ≡ datagram path (hop_limit ∷ payload) ∷ waiting new.outgoing
+  pub hops : hop_limit ≢ 0
   pub text : take len out ≡ udp_packet path hop_limit payload
   pub len_is : (len ≡ head_len path.addresses + (8 + length payload)) × (len ≤ old.mtu)
   pub rest : new ≡ with_outgoing old new.outgoing

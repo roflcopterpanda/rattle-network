@@ -153,6 +153,23 @@ impl Groups {
         true
     }
 
+    /// Sets how many routers may pass on what a socket sends, which is at first 1 so that it stays on the link, and whether
+    /// our own sockets get it too, which they don't at first. A hop limit of 0 isn't allowed.
+    pub fn tune(&mut self, socket: usize, hop_limit: u8, loops: bool) -> bool
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Tunes self.old self.new socket hop_limit loops result }
+    {
+        if hop_limit == 0 {
+            return false;
+        }
+        let it = &mut self.sockets[socket];
+        it.hop_limit = hop_limit;
+        it.loops = loops;
+        true
+    }
+
     /// Puts a socket into a group, for one source or for any.
     pub fn join(&mut self, now: u64, socket: usize, group: &Address, source: &Option<Address>) -> Result<(), JoinError>
         requires sound { spec.Sound self.old }
