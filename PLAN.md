@@ -99,7 +99,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
-| **M8** (done, but IPv6 with Linux isn't tested) | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast |
+| **M8** (done, but IPv6 with Linux isn't tested) | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast (it is, by 7 to 8 ns) |
 
 ### Features, against smoltcp 0.14.0
 
@@ -698,6 +698,50 @@ group. Then it changes bytes of right frames at random, 400,000 times.
 **A bug in smoltcp 0.14.0** that the tests showed: over IPv6 it reports "change to include" of no source when it joins, and "change to exclude" when it
 leaves. That is the wrong way round (RFC 9777, 5.2.13), so a router takes a join for a leave.
 
-@NUMBERS@
+**Numbers.** `tools/compare.sh multicast` on Ethernet frames in memory at an MTU of 1500, 22 December 2026, on a machine that others used too.
+Each is the median of 5 processes in turns. `receive` is the time from a frame in memory to its bytes in the application's
+buffer, for each of 200,000 datagrams by itself, and has the 21 to 26 ns in it that reading the clock takes. smoltcp is asked with
+`poll_ingress_single`, its shortest way. The groups take turns.
 
-**Can the contracts be fooled?** A script broke the code and tried to prove it again. @MUTATIONS@
+| Receive, median / 99th percentile, ns | smoltcp IPv4 | ours IPv4 | smoltcp IPv6 | ours IPv6 |
+|---|---|---|---|---|
+| 18 bytes, 1 group | 65 / 88 | 60 / 67 | 76 / 109 | 64 / 69 |
+| 64 bytes | 66 / 89 | 60 / 70 | 77 / 108 | 65 / 73 |
+| 256 bytes | 68 / 90 | 66 / 84 | 78 / 111 | 72 / 77 |
+| 1400 bytes | 96 / 190 | 89 / 113 | 99 / 130 | 94 / 100 |
+| 18 bytes, 16 groups | 68 / 162 | 60 / 72 | 78 / 105 | 64 / 71 |
+| 18 bytes, 256 groups | 129 / 268 | 61 / 76 | 138 / 205 | 65 / 80 |
+| 18 bytes, 1024 groups (IPv6: 1023) | 273 / 467 | 62 / 100 | 298 / 508 | 66 / 100 |
+| Dropping one that nobody joined, 1 group | 38 / 49 | 39 / 41 | 50 / 64 | 43 / 46 |
+| Dropping, 1024 groups (IPv6: 1023) | 440 / 535 | 44 / 56 | 482 / 636 | 48 / 61 |
+| Unicast, 18 bytes | 73 / 100 | 53 / 68 | 68 / 117 | 56 / 71 |
+
+| One way, million/s | smoltcp IPv4 | ours IPv4 | smoltcp IPv6 | ours IPv6 |
+|---|---|---|---|---|
+| 18 bytes, 1 group | 9.9 | 18.0 | 8.6 | 17.0 |
+| 64 bytes | 8.8 | 17.5 | 8.2 | 16.9 |
+| 256 bytes | 8.5 | 14.0 | 7.4 | 13.0 |
+| 1400 bytes | 3.1 | 4.5 | 3.9 | 5.5 |
+| 18 bytes, 256 groups | 6.2 | 18.1 | 5.4 | 17.4 |
+| 18 bytes, 1024 groups (IPv6: 1023) | 3.2 | 18.0 | 2.8 | 17.2 |
+
+smoltcp looks through a list of groups, and we have a hash table. With one group we lead by 2 to 12 ns in the median, which for some rows is little more than the noise.
+**Receiving from a group takes 7 to 8 ns longer than our own unicast**, so M8's "no slower than unicast" isn't met. Part of the work is more: a group's
+members are looked through, and each datagram is stored with its time.
+
+Unicast doesn't pay for it. `compare/whole` and `compare/ethernet` against the commit before, 15 runs each in turns: round trips differ by
+-0.7 to +2.2%, and packet rates are 2.5 and 3.5% higher, all of which is noise. The bulk rates vary more from run to run than they differ. Unicast through `multicast::Station` takes 1 ns
+longer than through `link`'s for IPv4, and 4 ns for IPv6.
+
+**Can the contracts be fooled?** A script broke the code and tried to prove it again. It tells "refused", "accepted" and "didn't run" apart, and was checked with a change that does nothing and one that does harm.
+
+| Changes | Tried | Accepted |
+|---|---|---|
+| A result that does nothing, or a wrong constant, at once | 168 | 1 |
+| The same behind a condition that the prover knows nothing of | 168 | 1 |
+| A call or an assignment left out | 120 | 0 |
+| Bugs by hand | 57 | 1 |
+
+What is accepted: `mix` may give 0 for every group (counted twice), and with an old router a general question may use its whole time for the first step, and not half. Both
+change only how evenly answers are spread, and never whether they are in time. For 66 of the calls left out and 20 of the bugs by hand, the prover only said that an answer in `proofs/` didn't fit any more.
+Of those 20, `tools/compare.sh test` finds 9, and for the other 11 we found the line of the contract that forbids it. For the 66 we didn't look one by one.
