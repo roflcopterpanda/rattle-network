@@ -5,14 +5,15 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.link.types use control-Control as Control
 from Rattle.net.specs.Packet use head, head_len
-from Rattle.udp.specs.Queue use Datagram, datagram, waiting
+from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.types use icmp-Header as Header, pseudo-Addresses as Addresses
 from Rattle.wire.types.pseudo-Addresses use V4, V6
 from RattleGenerated.Prelude use ⊤, ◌⊎◌
+from native.Bool use leb, ltb
 from native.List use length, take
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -45,18 +46,26 @@ message a h body = icmp.encode a h body ++ body
 
 pub record Pushes (old new : Control) (a : Addresses) (h : Header) (body : List ℕ) (result : Bool) : Type 0 where
   pub taken : result ≡ true → waiting new.queue ≡ waiting old.queue ++ [ datagram (path_of a) (message a h body) ]
-  pub left : result ≡ false → new.queue ≡ old.queue
+  -- Only what is too long for the link, or finds no room, isn't taken.
+  pub left : result ≡ false → (new.queue ≡ old.queue)
+      × ((old.mtu < head_len a + 8 + length body) ⊎ IsFull old.queue (8 + length body))
   pub mtu : new.mtu ≡ old.mtu
   pub budget : (new.errors ≡ old.errors) × (new.since ≡ old.since)
 
--- At most 100 errors for each value of `since`, which only moves on after a second, or if the clock goes back.
+-- 100 errors for a second, which begins with the first that is asked for after the one before is over, or if the clock
+-- goes back.
+abbrev pub is_over : Control → (now : ℕ) → Bool
+is_over c now = ltb now c.since || leb (c.since + 1000000) now
+
+abbrev pub budget : Control → (now : ℕ) → ℕ
+budget c now = cond (is_over c now) 100 c.errors
+
 pub record Allows (old new : Control) (now : ℕ) (result : Bool) : Type 0 where
   pub mtu : new.mtu ≡ old.mtu
   pub queue : new.queue ≡ old.queue
-  pub same_second : new.since ≡ old.since
-      → (result ≡ true → new.errors + 1 ≡ old.errors ⊎ ((now ≡ old.since) × (new.errors ≡ 99)))
-  pub next_second : (new.since ≡ old.since) ⊎ ((new.since ≡ now) × ((now < old.since) ⊎ (old.since + 1000000 ≤ now)))
-  pub refused : result ≡ false → (old.errors ≡ 0) × (new ≡ old)
+  pub since : new.since ≡ cond (is_over old now) now old.since
+  pub counted : result ≡ true → new.errors + 1 ≡ budget old now
+  pub refused : result ≡ false → (budget old now ≡ 0) × (new ≡ old)
 
 -- A whole packet with this message.
 abbrev pub packet : Addresses → (message : List ℕ) → List ℕ

@@ -173,7 +173,7 @@ assert body == open(sys.argv[2], "rb").read()
 P
 }
 
-no_host() { (ours ping "$1" 10 4) | grep "error 3 1"; }
+no_host() { [[ "$(ours ping "$1" 10 4)" == *"error 3 1"* ]]; }
 answered() { (ours ping "$1" "$2" 5); }
 ask() { [ "$(ours udp "$1" "$2" hello)" = "$3" ]; }
 

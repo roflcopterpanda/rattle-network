@@ -216,6 +216,7 @@ impl Station {
         requires { spec.AreSound host neighbors answers }
         ensures sound { spec.Sound result }
         ensures same { (result.host ≡ host) × (result.mac ≡ mac) × (result.neighbors ≡ neighbors) × (result.waiting ≡ waiting) }
+        ensures rest { (result.answers ≡ answers) × (result.had_answer ≡ false) × (result.is_released ≡ false) × (result.lost ≡ 0) }
     {
         Station { host, mac, neighbors, waiting, answers, had_answer: false, is_released: false, lost: 0 }
     }
@@ -286,6 +287,19 @@ impl Station {
         self.answers.push(&Path { addresses: Addresses::V4(0, 0), source_port: 0, destination_port: 0 }, frame);
     }
 
+    /// Who asks for our address tells his own. We take it if he `is_near`.
+    fn meet(&mut self, now: u64, is_near: bool, hop: &Hop, mac: &[u8; 6])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures same { spec.SameButLink self.old self.new × (self.new.answers ≡ self.old.answers) }
+        ensures done { spec.MayMeet self.old self.new now is_near hop.now mac.now }
+    {
+        if is_near {
+            let is_new = self.neighbors.meet(now, hop, mac);
+            self.is_released = self.is_released || is_new;
+        }
+    }
+
     /// ARP, by RFC 826 but for what we believe.
     #[inline(never)]
     fn resolve(&mut self, now: u64, bytes: &[u8])
@@ -308,10 +322,7 @@ impl Station {
             if it.source != 0 && !is_near {
                 return;
             }
-            if is_near {
-                let is_new = self.neighbors.meet(now, &hop, &it.source_mac);
-                self.is_released = self.is_released || is_new;
-            }
+            self.meet(now, is_near, &hop, &it.source_mac);
             self.answer(&frames::arp(&it.source_mac, &Packet {
                 operation: arp::REPLY, source_mac: self.mac, source: it.target, target_mac: it.source_mac, target: it.source,
             }));
@@ -367,10 +378,8 @@ impl Station {
             Some(mac) => mac,
             None => *from,
         };
-        if it.neighbor.options.source_mac.is_some() && is_near(&self.host.ip.routes.six, peer) {
-            let is_new = self.neighbors.meet(now, &Hop { is_v6: true, address: peer }, &to);
-            self.is_released = self.is_released || is_new;
-        }
+        let is_near = it.neighbor.options.source_mac.is_some() && is_near(&self.host.ip.routes.six, peer);
+        self.meet(now, is_near, &Hop { is_v6: true, address: peer }, &to);
         self.answer(&frames::neighbor(&Words {
             to, from: self.mac, source: it.neighbor.target, destination: it.source, kind: icmp::NEIGHBOR_ADVERTISEMENT,
             flags: 24576, target: it.neighbor.target, option: ndp::TARGET,
@@ -389,10 +398,11 @@ impl Station {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits now self.old self.new out.new result }
     {
-        for _ in 0..16 {
+        let mut count: usize = 0;
+        while count < 16 {
             match self.step(now, out) {
                 Sent::Frame(len) => return Some(len),
-                Sent::Again => {}
+                Sent::Again => count += 1,
                 Sent::Nothing => return None,
             }
         }

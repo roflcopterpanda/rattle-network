@@ -10,7 +10,7 @@
 -- * An IP packet goes out only to the address that is known now for its next hop, or to all if it is a broadcast
 --   (`Carries`). If none is known, it waits or is lost, and others go on (`Holds`).
 
-from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 from Rattle.link.specs.Frames use arp_frame, group, group_mac, neighbor_frame
 from Rattle.link.specs.Host use Receives as Host-receives
@@ -30,7 +30,7 @@ from Rattle.link.types.station-Way use Everyone, Nowhere, Via
 from Rattle.net.specs.Packet use opened, payload
 from Rattle.net.specs.Routes use has, hop, is_broadcast, is_net_broadcast, is_ours, source
 from Rattle.net.types use packet-Opened as Opened, routes-Family as Family, routes-Routes as Routes
-from Rattle.udp.specs.Queue use Datagram, datagram, waiting
+from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
 from Rattle.wire.specs.Ipv4 use u8_at, u32_at
@@ -120,9 +120,9 @@ pub record SameButLink (s s' : Station) : Type 0 where
 abbrev pub nobody : Path
 nobody = record { addresses = Both4 0 0; source_port = 0; destination_port = 0 }
 
--- One more frame waits, unless there is no room.
-abbrev pub Queues : (q q' : Queue) → (frame : List ℕ) → Type 0
-Queues q q' frame = (waiting q' ≡ waiting q ++ [ datagram nobody frame ]) ⊎ (q' ≡ q)
+-- One more frame waits, or there is no room for it.
+pub record Queues (q q' : Queue) (frame : List ℕ) : Type 0 where
+  pub how : (waiting q' ≡ waiting q ++ [ datagram nobody frame ]) ⊎ ((q' ≡ q) × IsFull q (length frame))
 
 pub record Answers (s s' : Station) (frame : List ℕ) : Type 0 where
   pub same : SameButLink s s'
@@ -269,14 +269,25 @@ Discovers s s' now from bytes = (IsNoWord s from (open_discovery bytes) × (s' �
 
 -- ---- All that comes
 
+-- "ARP: ... ether_type$ADDRESS_RESOLUTION" (RFC 826), to us alone or to all.
+abbrev pub IsForArp : Station → Header → Type 0
+IsForArp s h = (h.ether_type ≡ 2054) × ((h.destination ≡ s.mac) ⊎ (h.destination ≡ all_stations))
+
+-- A message about neighbors, to us alone or to a solicited-node group (RFC 4861, 4.3 and RFC 2464, 7).
+abbrev pub IsForDiscovery : Station → Header → (bytes : List ℕ) → Type 0
+IsForDiscovery s h bytes = (h.ether_type ≡ 34525) × (begins6 bytes ≡ true) × (is_discovery bytes ≡ true)
+    × ((h.destination ≡ s.mac) ⊎ (is_group h.destination ≡ true))
+
+-- Nobody gets a frame only if it is for none of the three.
 abbrev pub IsPart : Station → Header → (bytes : List ℕ) → Part → Type 0
 IsPart s h bytes To_host = IsForHost s h bytes
-IsPart s h bytes To_arp = (h.ether_type ≡ 2054) × ((h.destination ≡ s.mac) ⊎ (h.destination ≡ all_stations))
-IsPart s h bytes To_discovery = (h.ether_type ≡ 34525) × ((h.destination ≡ s.mac) ⊎ (is_group h.destination ≡ true))
-IsPart s h bytes To_nobody = ¬ IsForHost s h bytes × ((h.ether_type ≡ 2054) → (h.destination ≢ s.mac) × (h.destination ≢ all_stations))
+IsPart s h bytes To_arp = IsForArp s h
+IsPart s h bytes To_discovery = IsForDiscovery s h bytes
+IsPart s h bytes To_nobody = ¬ IsForHost s h bytes × ¬ IsForArp s h × ¬ IsForDiscovery s h bytes
 
 abbrev pub Receives : (s s' : Station) → (now random : ℕ) → (frame : List ℕ) → Got → Type 0
-Receives s s' now random frame Foreign = s' ≡ s
+Receives s s' now random frame Foreign = (s' ≡ s) × ((ethernet.decode frame ≡ none)
+    ⊎ ((h : Header) × (ethernet.decode frame ≡ some h) × IsPart s h (drop 14 frame) To_nobody))
 Receives s s' now random frame (Host heard) = (h : Header) × (ethernet.decode frame ≡ some h) × IsForHost s h (drop 14 frame)
     × SameButHost s s' × Host-receives s.host s'.host now random (drop 14 frame) heard
 Receives s s' now random frame Link = (h : Header) × (ethernet.decode frame ≡ some h)
@@ -331,7 +342,8 @@ abbrev pub Holds : (now : ℕ) (s s' : Station) (packet : List ℕ) → Type 0
 Holds now s s' packet =
     ((next : Hop) × (is_kept : Bool) × (way s.host.ip.routes packet ≡ Via next) × Knows s.neighbors now next none
       × Wants s.neighbors s'.neighbors now next × Keeps s.waiting s'.waiting now next packet is_kept × (s'.lost ≡ s.lost))
-    ⊎ ((way s.host.ip.routes packet ≡ Nowhere) × (s'.neighbors ≡ s.neighbors) × (s'.waiting ≡ s.waiting))
+    ⊎ ((way s.host.ip.routes packet ≡ Nowhere) × (s'.neighbors ≡ s.neighbors) × (s'.waiting ≡ s.waiting)
+      × (s'.lost ≡ min (s.lost + 1) 18446744073709551615))
 
 -- The host has nothing.
 pub record IsQuiet (now : ℕ) (s s' : Station) : Type 0 where
@@ -395,23 +407,29 @@ ReleasesOne now s s' out Again = (s'.is_released ≡ false) × SameButWaiting s 
 ReleasesOne now s s' out (Frame n) = (r : Released) × (n ≡ 14 + r.len) × (s'.is_released ≡ s.is_released) × SameButWaiting s s'
     × Releases s.waiting s'.waiting now s.neighbors (drop 14 out) (some r) × IsTo s out r.mac
 
--- One of the four. There are questions only when the time of one has come, and the host sends only if there are none.
+-- One of the four. There are questions only when the time of one has come, and the host sends only if there are
+-- none, and no answer waits that has its turn.
 abbrev pub Steps : (now : ℕ) (s s' : Station) (out : List ℕ) → Sent → Type 0
 Steps now s s' out result = ((s.had_answer ≡ false) × SendsAnswer s s' out result)
     ⊎ ((s.neighbors.wake ≤ now) × Asks now s s' out result)
     ⊎ ((s.is_released ≡ true) × ReleasesOne now s s' out result)
-    ⊎ ((now < s.neighbors.wake) × (s.is_released ≡ false) × Sends now s s' out result)
+    ⊎ ((now < s.neighbors.wake) × (s.is_released ≡ false) × ((s.had_answer ≡ true) ⊎ (waiting s.answers ≡ []))
+      × Sends now s s' out result)
 
--- Steps that send no frame.
-pub data Quiet (now : ℕ) : (s s' : Station) → Type 0 where
-  stay : (s : Station) → Quiet now s s
-  more : (s between s' : Station) (out : List ℕ) → Quiet now s between → Steps now between s' out Again → Quiet now s s'
+-- So many steps that send no frame.
+pub data Quiet (now : ℕ) : (count : ℕ) → (s s' : Station) → Type 0 where
+  stay : (s : Station) → Quiet now 0 s s
+  more : (count : ℕ) (s between s' : Station) (out : List ℕ) → Quiet now count s between → Steps now between s' out Again
+      → Quiet now (suc count) s s'
+
+-- It gives up only after 16 such steps, or if there is nothing to send.
 
 abbrev pub Transmits : (now : ℕ) (s s' : Station) (out : List ℕ) → Option ℕ → Type 0
-Transmits now s s' out none = Quiet now s s' ⊎ ((between : Station) × Quiet now s between × Steps now between s' out Nothing)
-Transmits now s s' out (some len) = (between : Station) × Quiet now s between × Steps now between s' out (Frame len)
+Transmits now s s' out none = Quiet now 16 s s'
+    ⊎ ((between : Station) × (count : ℕ) × (count < 16) × Quiet now count s between × Steps now between s' out Nothing)
+Transmits now s s' out (some len) = (between : Station) × (count : ℕ) × (count < 16) × Quiet now count s between × Steps now between s' out (Frame len)
 
--- If nothing else happens, there is nothing to send before then.
+-- If nothing else happens, there is nothing to send before then. It is at once if an answer or a released packet waits.
 abbrev pub IsNextTime : Station → ℕ → Type 0
-IsNextTime s at = (at ≡ 0)
+IsNextTime s at = ((at ≡ 0) × ((s.is_released ≡ true) ⊎ (0 < s.answers.count)))
     ⊎ ((s.is_released ≡ false) × (waiting s.answers ≡ []) × (t : ℕ) × Host-next-time s.host t × (at ≡ min t s.neighbors.wake))

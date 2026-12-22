@@ -8,11 +8,11 @@ from Rattle.link.crate.given use
     neighbors-impl-Neighbors-resolve-given, neighbors-impl-Neighbors-victim-given,
     setup-waiting-given, station-impl-Station-transmit-given,
     waiting-impl-Waiting-place-given, waiting-impl-Waiting-release-given
-from Rattle.link.specs.Lemmas.Neighbors use Absent, Asking, First, IsReady, Least, Unknown
+from Rattle.link.specs.Lemmas.Neighbors use Absent, AllBusy, Asking, First, IsReady, Least, Placed, Unknown
+from Rattle.link.specs.Lemmas.Setup use AllNew
 from Rattle.link.specs.Station use Quiet, Sound
-from Prim.Native.Nat use ◌-◌, ◌<◌
+from Prim.Native.Nat use ◌-◌, ◌<◌, ◌≤◌
 from native.List use length
-from RattleGenerated.Prelude use ⊤
 from std.Option use none, some
 from std.Path use ◌≡◌
 
@@ -41,7 +41,7 @@ neighbors-impl-Neighbors-victim = record {
 }
 
 abbrev pub neighbors-impl-Neighbors-free {𝓁} : neighbors-impl-Neighbors-free-given {𝓁, _}
-neighbors-impl-Neighbors-free = record { loop-i = λ now. ⊤; loop-i-measure = λ now. length now.self.all - now.i }
+neighbors-impl-Neighbors-free = record { loop-i = λ now. AllBusy now.self.now now.now now.i; loop-i-measure = λ now. length now.self.all - now.i }
 
 abbrev pub neighbors-impl-Neighbors-next_request {𝓁} : neighbors-impl-Neighbors-next_request-given {𝓁, _}
 neighbors-impl-Neighbors-next_request = record {
@@ -51,9 +51,7 @@ neighbors-impl-Neighbors-next_request = record {
 
 abbrev pub waiting-impl-Waiting-place {𝓁} : waiting-impl-Waiting-place-given {𝓁, _}
 waiting-impl-Waiting-place = record {
-  loop-i = λ now. ((k : _) → now.oldest ≡ some k → k < length now.self.now.slots)
-      × ((k : _) → now.own ≡ some k → k < length now.self.now.slots)
-      × (now.oldest ≡ none → now.i ≡ 0);
+  loop-i = λ now. Placed now.self.now now.now now.hop.now now.i now.oldest now.least now.own now.own_least;
   loop-i-measure = λ now. length now.self.slots - now.i;
 }
 
@@ -67,9 +65,10 @@ waiting-impl-Waiting-release = record {
 
 abbrev pub station-impl-Station-transmit {𝓁} : station-impl-Station-transmit-given {𝓁, _}
 station-impl-Station-transmit = record {
-  loop-out = λ now. Sound now.self.old × (now.self.old.host.ip.mtu ≡ now.args.self.old.host.ip.mtu)
-      × Quiet now.args.now now.args.self.old now.self.old;
+  loop-count = λ now. Sound now.self.old × (now.self.old.host.ip.mtu ≡ now.args.self.old.host.ip.mtu)
+      × (now.count ≤ 16) × Quiet now.args.now now.count now.args.self.old now.self.old;
+  loop-count-measure = λ now. 16 - now.count;
 }
 
 abbrev pub setup-waiting {𝓁} : setup-waiting-given {𝓁, _}
-setup-waiting = record { loop-slots = λ now. length now.slots ≡ now.for-counter }
+setup-waiting = record { loop-slots = λ now. (length now.slots ≡ now.for-counter) × AllNew now.args.mtu now.slots }

@@ -6,8 +6,9 @@ A formally verified, high-performance TCP/UDP network stack for IPv4 and IPv6, w
 Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP and TCP headers and their checksums.
 `tcp` has a proved TCP endpoint: whatever a network loses, repeats, reorders or delays, one side reads a prefix of what
 the other wrote. `udp` and `net` have proved UDP sockets and an interface over raw IPv4 and IPv6 packets, which finds
-the socket or connection that each packet is for. There is no Ethernet, ARP, ICMP or driver yet, so it can't talk to a
-network by itself. See [PLAN.md](PLAN.md) for the rest.
+the socket or connection that each packet is for, and routes. `link` has proved Ethernet, ARP, IPv6 neighbor discovery
+and ICMP echo and errors. `drivers/tap` connects that to Linux. IP fragments, DHCP, DNS and IPv6 autoconfiguration
+are missing. See [PLAN.md](PLAN.md) for what is proved and what isn't.
 
 ## Building
 
@@ -29,7 +30,7 @@ Then:
 
 ```sh
 bazel build --output_groups=code //wire   # compile without proving
-bazel build //wire //tcp //udp //net      # prove; the first run also checks Rattle's library
+bazel build //wire //tcp //udp //net //link   # prove; the first run also checks Rattle's library
 tools/check-specs.sh                      # only the specs and lemmas of wire and udp, with AnTT (`cargo build` in ../rattle/antt)
 tools/compare.sh                          # test and time against smoltcp
 tools/compare.sh test                     # only test, whole stacks too
@@ -38,7 +39,28 @@ bazel run //compare/buffers               # time TCP's buffers in a proved progr
 bazel run //compare/sending               # time writing packets in a proved program
 (cd compare && cargo run --release --bin buffers)   # the same with smoltcp's, or `--bin sending`
 tools/compare.sh whole                    # time whole stacks: ours in a proved program, against smoltcp's
+tools/compare.sh ethernet                 # and over Ethernet, with ARP and neighbor discovery
 tools/compare.sh stack                    # the same with ours unproved, and in one program
 ```
+
+## Trying it with Linux
+
+`examples/host` is a proved program with a small web server, echo servers and a few clients. As root, in a network
+namespace of its own so that nothing of your system changes:
+
+```sh
+bazel build //examples/host
+sudo unshare -n
+ip tuntap add tap0 mode tap && ip addr add 10.1.0.1/24 dev tap0 && ip link set tap0 up
+tools/tap.py tap0 bazel-bin/examples/host/host 10.1.0.2/24 - - serve &
+ping -c 3 10.1.0.2
+curl http://10.1.0.2/1000000 | wc -c      # a body of that many bytes
+echo hello | nc -u -w 1 10.1.0.2 7        # UDP and TCP echo on port 7
+```
+
+`tools/tap.py` opens the TAP device, which Rattle's library can't, and starts the program. The two `-` are the gateways for
+IPv4 and IPv6. Instead of `serve` it also takes `ping ADDRESS BYTES COUNT`, `get ADDRESS PORT PATH`,
+`send ADDRESS PORT BYTES` and `udp ADDRESS PORT TEXT`. `sudo tools/interop.sh` runs all of it with checks, over a network with
+loss too, and `sudo tools/interop.sh bulk` times it next to smoltcp.
 
 License: MIT.

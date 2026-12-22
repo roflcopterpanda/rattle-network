@@ -37,7 +37,8 @@ def relay(device, end, options):
             for _ in range(64):
                 try:
                     frame = os.read(source.fileno(), 65536)
-                except BlockingIOError:
+                except (BlockingIOError, ConnectionResetError):
+                    # Nothing more now, or the program has ended with frames unread.
                     break
                 if not frame:
                     break

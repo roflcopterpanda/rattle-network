@@ -10,7 +10,7 @@
 --   and no group, and `may_answer` holds for its source. `Control.Allows` limits how many there are.
 -- * An error that comes changes nothing (`Report` in `Hears`).
 
-from Prim.Native.Nat use ℕ, min, ◌+◌, ◌/◌
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.link.specs.Control use Allows, Pushes, protocol
 from Rattle.link.specs.Control use Sound as Control-is-sound
@@ -113,11 +113,21 @@ pub record HasMessage (h : Host) (bytes : List ℕ) (o : Opened) (m : Header) : 
   pub from : may_answer h.ip.routes o.addresses ≡ true
   pub message : icmp.decode o.addresses (payload bytes o) ≡ some m
 
+-- "Every host MUST implement an ICMP Echo server function that receives Echo Requests and sends corresponding Echo
+-- Replies" (RFC 1122, 3.2.2.6). And "every ICMP error message" that names a socket is for its user (4.1.3.3, 4.2.3.9).
+-- So only a kind that we don't know, or an error about a packet that isn't ours or can't be read, is ignored.
+abbrev pub IsUseless : Host → (body : List ℕ) → Addresses → Header → Type 0
+IsUseless h body a m = (kind a m ≡ Else)
+    ⊎ ((kind a m ≡ Error) × ((quote_in a body ≡ none)
+      ⊎ ((q : Quote) × (quote_in a body ≡ some q) × (is_ours h.ip.routes (source q.addresses) ≡ false))))
+
 -- What a message for us does, which a packet has that is neither UDP's nor TCP's.
 abbrev pub Hears : (h h' : Host) → (bytes : List ℕ) → Heard → Type 0
 Hears h h' bytes (Ip _) = ⊥
-Hears h h' bytes Ignored = h' ≡ h
+Hears h h' bytes Ignored = (h' ≡ h)
+    × ((o : Opened) (m : Header) → HasMessage h bytes o m → IsUseless h (drop 8 (payload bytes o)) o.addresses m)
 Hears h h' bytes (Echo is_room) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_echo) × (h'.ip ≡ h.ip)
+    × (h'.is_control_next ≡ h.is_control_next)
     × Pushes h.control h'.control (swapped o.addresses) (answer o.addresses m) (drop 8 (payload bytes o)) is_room
 Hears h h' bytes (Pong p) = (o : Opened) × (m : Header) × HasMessage h bytes o m × (kind o.addresses m ≡ Is_pong) × (h' ≡ h)
     × (p ≡ record { addresses = o.addresses; ident = m.first; sequence = m.second; start = o.start + 8; end = o.end })
@@ -135,16 +145,25 @@ pub record Complains (h h' : Host) (now : ℕ) (bytes : List ℕ) (o : Opened) (
   pub quotes : Pushes between h'.control (swapped o.addresses) ((unreachable o.addresses).0)
       (take (min o.end ((unreachable o.addresses).1)) bytes) is_room
 
+-- "If the datagram can not be delivered, a Destination Unreachable with code 3 SHOULD be sent" by RFC 1122, 3.2.2.1, and
+-- "MUST limit the rate" by RFC 4443, 2.4. So no error is due if the datagram isn't to us alone, its source can't be
+-- answered, or 100 errors have gone out in this second.
+abbrev pub NoneIsDue : Host → (now : ℕ) → (bytes : List ℕ) → Type 0
+NoneIsDue h now bytes = (o : Opened) → opened bytes ≡ some o
+    → ¬ IsOurs h.ip o.addresses ⊎ (may_answer h.ip.routes o.addresses ≡ false)
+      ⊎ ((h.control.errors ≡ 0) × (h.control.since ≤ now) × (now < h.control.since + 1000000))
+
 abbrev pub Refuses : (h h' : Host) → (now : ℕ) → (bytes : List ℕ) → Type 0
-Refuses h h' now bytes = (h'.ip ≡ h.ip)
-    × ((waiting h'.control.queue ≡ waiting h.control.queue)
+Refuses h h' now bytes = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next)
+    × (((h' ≡ h) × NoneIsDue h now bytes)
       ⊎ ((o : Opened) × (between : Control) × (is_room : Bool) × Complains h h' now bytes o between is_room))
 
 -- `between` is the host after the interface has seen the packet.
 abbrev pub Receives : (h h' : Host) → (now random : ℕ) → (bytes : List ℕ) → Heard → Type 0
 Receives h h' now random bytes (Ip what) = (between : Host) × (between.control ≡ h.control)
+    × (between.is_control_next ≡ h.is_control_next)
     × Interface-receives h.ip between.ip now random bytes what
-    × ((h' ≡ between) ⊎ ((what ≡ Udp Unowned) × Refuses between h' now bytes))
+    × (((h' ≡ between) × ¬ (what ≡ Udp Unowned)) ⊎ ((what ≡ Udp Unowned) × Refuses between h' now bytes))
 Receives h h' now random bytes heard = Interface-receives h.ip h.ip now random bytes Other × Hears h h' bytes heard
 
 -- ---- Going out
@@ -153,7 +172,7 @@ Receives h h' now random bytes heard = Interface-receives h.ip h.ip now random b
 pub record ControlSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
   pub sends : Control-transmits h.control h'.control out (some len)
   pub turn : ((h.is_control_next ≡ true) × (h'.ip ≡ h.ip) × (h'.is_control_next ≡ false))
-      ⊎ ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
+      ⊎ ((h'.is_control_next ≡ h.is_control_next) × (out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
 
 pub record IpSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type 0 where
   pub sends : Interface-transmits now h.ip h'.ip out (some len)
@@ -164,16 +183,16 @@ pub record IpSends (now : ℕ) (h h' : Host) (out : List ℕ) (len : ℕ) : Type
 -- Nothing is sent only if nobody has anything.
 abbrev pub Transmits : (now : ℕ) (h h' : Host) (out : List ℕ) → Option ℕ → Type 0
 Transmits now h h' out none = ((out' : List ℕ) × Interface-transmits now h.ip h'.ip out' none)
-    × (h'.control ≡ h.control) × (waiting h.control.queue ≡ [])
+    × (h'.control ≡ h.control) × (h'.is_control_next ≡ h.is_control_next) × (waiting h.control.queue ≡ [])
 Transmits now h h' out (some len) = ControlSends now h h' out len ⊎ IpSends now h h' out len
 
--- If nothing else happens, there is nothing to send before then.
+-- If nothing else happens, there is nothing to send before then. It is at once if a message waits.
 abbrev pub IsNextTime : Host → ℕ → Type 0
-IsNextTime h at = (at ≡ 0) ⊎ ((waiting h.control.queue ≡ []) × Interface-next-time h.ip at)
+IsNextTime h at = ((at ≡ 0) × ¬ (waiting h.control.queue ≡ [])) ⊎ ((waiting h.control.queue ≡ []) × Interface-next-time h.ip at)
 
 -- ---- For the application
 
 abbrev pub Pings : (h h' : Host) → Option Addresses → (ident sequence : ℕ) → (text : List ℕ) → Bool → Type 0
 Pings h h' none ident sequence text result = (h' ≡ h) × (result ≡ false)
-Pings h h' (some a) ident sequence text result = (h'.ip ≡ h.ip)
+Pings h h' (some a) ident sequence text result = (h'.ip ≡ h.ip) × (h'.is_control_next ≡ h.is_control_next)
     × Pushes h.control h'.control a (request a ident sequence) text result
