@@ -98,7 +98,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
-| **M8** | DHCPv4, DNS, SLAAC, ICMP and raw sockets, multicast | Each works against its usual Linux counterpart |
+| **M8** | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast |
 
 ### Features, against smoltcp 0.14.0
 
@@ -108,12 +108,13 @@ Each milestone ends with green proofs **and** green interop tests.
 | CUBIC | M6 |
 | Ethernet, ARP with a cache, neighbor discovery, echo replies, "port unreachable", an echo client | Proved |
 | ICMP errors for an unknown protocol or option | Not yet. RFC 1122 (3.2.2.1) and RFC 8200 (4) want them |
-| Duplicate address detection, unsolicited neighbor advertisements, router discovery | M8, with SLAAC |
+| Duplicate address detection, unsolicited neighbor advertisements, router discovery | Not planned: the host's own kernel configures the network |
 | IP fragments, for IPv4 | Proved. For IPv6 too, which smoltcp has only for 6LoWPAN |
 | Path MTU discovery | Neither has it (section 10) |
 | Routes and a default gateway, several addresses | Proved |
-| DHCPv4, DNS, IPv6 autoconfiguration (SLAAC) | M8: needed for a host that configures itself |
-| ICMP and raw sockets, multicast (IGMP, MLD), mDNS, IPv6 extension headers | M8 |
+| DHCPv4, DNS, IPv6 autoconfiguration (SLAAC), mDNS | Not planned: the host's own kernel does these, and the application gives us the addresses and routes |
+| Multicast (IGMP, MLD) | M8 |
+| ICMP and raw sockets | Not planned. `Host` pings and reports ICMP errors |
 | IEEE 802.15.4, 6LoWPAN, RPL (low-power radio), IPsec headers | Not planned |
 | Bare-metal and other processors than x86-64 | Impossible with Rattle today |
 
