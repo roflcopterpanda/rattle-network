@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Parts ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.fragments.specs.Sender use path_of
+from Rattle.fragments.specs.Sender use Pushes as Sender-pushes
+from Rattle.link.crate.needs use
+    parts-impl-Host-say-returns-clause-done-goal, parts-impl-Host-send_long-returns-clause-done-goal
+from Rattle.link.specs.Control use protocol
+from Rattle.link.specs.Host use SentLong, sent_or_full, udp_payload
+from Rattle.net.specs.Datagrams use at
+from Rattle.net.specs.Lemmas.Datagrams use at-is
+from Rattle.udp.types use socket-Socket as Socket
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
+from RattleGenerated.Prelude use inl, inr
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, ◌++◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.wire.specs.Icmp as icmp
+use Rattle.wire.specs.Udp as udp
+
+pub parts-impl-Host-say-returns-clause-done {𝓁} : parts-impl-Host-say-returns-clause-done-goal {𝓁}
+parts-impl-Host-say-returns-clause-done known =
+  let h = known.args.self.old in
+  let a = known.args.addresses.now in
+  let body = known.args.body.now in
+  let written = known.emit-start.ensures.value body (Bytes-each body known.ranges.body-items) (sym known.len-2-2.ensures.value) (sym known.sum.ensures.value) in
+  let pushes = subst (λ p. Sender-pushes h.sender known.borrow-push-2.new (path_of a p 64) (known.emit-start.result ++ body) known.push-2.result)
+      known.protocol.ensures.value known.push-2.ensures.done in
+  rw known.end-self
+    ( record { ip = refl; control_next = refl; parts = refl; part_next = refl }
+    , inr ( omega (known.if-header_len-mtu.is, known.header_len.ensures.value, known.len-2.is, known.len.ensures.value)
+          , omega (known.if-longest-len.is, known.longest.ensures.value, known.len-2.is, known.len.ensures.value)
+          , refl
+          , subst (λ t. Sender-pushes h.sender known.borrow-push-2.new (path_of a (protocol a) 64) (t ++ body) known.push-2.result) written pushes ))
+
+pub parts-impl-Host-send_long-returns-clause-done {𝓁} : parts-impl-Host-send_long-returns-clause-done-goal {𝓁}
+parts-impl-Host-send_long-returns-clause-done known =
+  let h = known.args.self.old in
+  let a = known.in-Some.field-0 in
+  let i = known.args.socket in
+  let port = known.args.port in
+  let text = known.args.payload.now in
+  let s = known.element-value.value in
+  let here : at h.ip.datagrams i ≡ s = at-is h.ip.datagrams i known.deref-own.result.now s grind_qf known.element-value.is in
+  let len : known.len-2.result ≡ 8 + length text = omega (known.len-2.is, known.len.ensures.value) in
+  let written = known.emit-start.ensures.value text (Bytes-each text known.ranges.payload-items) record { whole = len } (sym known.sum.ensures.value) in
+  let payload : known.emit-start.result ++ text ≡ udp_payload a s.port port text =
+    ap (λ t. t ++ text) (written ∙ ap (λ n. udp.encode a (record { source_port = s.port; destination_port = port; len = n }) text) len) in
+  let pushes = subst (λ t. Sender-pushes h.sender known.borrow-push.new (path_of a 17 s.hop_limit) t known.push.result) payload known.push.ensures.done in
+  let result : known.if-push.value ≡ sent_or_full known.push.result = elim known.if-push.branch [
+    | inl way ↦ way.value-is ∙ ap sent_or_full (sym way.if-push.is)
+    | inr way ↦ way.value-is ∙ ap sent_or_full (sym way.if-push.is) ] in
+  subst (λ o. SentLong h known.args.self.new i o port text known.if-push.value) (sym known.in-Some.is ∙ known.addresses_to-addresses.ensures.value)
+    (rw known.end-self (inr ( omega (known.if-longest-len.is, known.longest.ensures.value, len), refl, known.push.result, result
+      , subst (λ s. Sender-pushes h.sender known.borrow-push.new (path_of a 17 s.hop_limit) (udp_payload a s.port port text) known.push.result) (sym here) pushes )))

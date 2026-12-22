@@ -7,11 +7,16 @@ use crate::host::Host;
 use crate::neighbors::{NOBODY, Neighbors};
 use crate::station::Station;
 use crate::waiting::{Slot, Waiting};
+use fragments::idents::Idents;
+use fragments::reassembly::Reassembly;
+use fragments::sender::Sender;
+use fragments::slot;
 use net::interface::Interface;
 use net::setup::repeat;
 use udp::queue::{Queue, no_entry};
 
 ghost { from native.List use length };
+ghost { use Rattle.fragments.specs.Reassembly as parts_spec };
 ghost { use Rattle.link.specs.Host as host_spec };
 ghost { use Rattle.link.specs.Lemmas.Setup as setup_spec };
 ghost { use Rattle.link.specs.Neighbors as neighbors_spec };
@@ -30,6 +35,12 @@ pub struct Sizes {
     /// answers have the same room again.
     pub messages: usize,
     pub message_bytes: usize,
+    /// How many datagrams can be joined from fragments at a time, and how long they can be, without the IP header.
+    pub parts: usize,
+    pub part_bytes: usize,
+    /// How many datagrams that are too long for the link can wait to be sent, and how many bytes they can have together.
+    pub long: usize,
+    pub long_bytes: usize,
 }
 
 fn queue(sizes: &Sizes) -> Queue
@@ -38,6 +49,17 @@ fn queue(sizes: &Sizes) -> Queue
     ensures sizes { (length result.entries ≡ sizes.now.messages) × (length result.bytes ≡ sizes.now.message_bytes) }
 {
     Queue::new(vec![no_entry(); sizes.messages], vec![0; sizes.message_bytes])
+}
+
+fn parts(count: usize, size: usize) -> Reassembly
+    requires { (0 < count) × (size < 65536) }
+    ensures { parts_spec.Sound size result × (length result.slots ≡ count) }
+{
+    let mut slots = Vec::new();
+    for _ in 0..count {
+        slots.push(slot::Slot::new(size));
+    }
+    Reassembly::new(slots, size)
 }
 
 fn neighbors(count: usize) -> Neighbors
@@ -58,20 +80,28 @@ fn waiting(mtu: usize, count: usize) -> Waiting
 }
 
 /// A host on a link that carries IP packets.
-pub fn host(ip: Interface, sizes: &Sizes) -> Host
+///
+/// `keys` should be hard to guess. The numbers of what goes out in fragments come of them.
+pub fn host(ip: Interface, sizes: &Sizes, keys: [u64; 4]) -> Host
     requires ip { interface_spec.Sound ip }
+    requires mtu { 68 ≤ ip.mtu }
     requires sizes { setup_spec.Fit sizes.now }
     ensures sound { host_spec.Sound result }
     ensures ip { result.ip ≡ ip }
     ensures sizes { (length result.control.queue.entries ≡ sizes.now.messages) × (length result.control.queue.bytes ≡ sizes.now.message_bytes) }
+    ensures parts { (length result.parts.slots ≡ sizes.now.parts) × parts_spec.Sound sizes.now.part_bytes result.parts }
+    ensures long { (length result.sender.queue.entries ≡ sizes.now.long) × (length result.sender.queue.bytes ≡ sizes.now.long_bytes) }
 {
     let control = Control::new(ip.mtu, queue(sizes));
-    Host::new(ip, control)
+    let long = Queue::new(vec![no_entry(); sizes.long], vec![0; sizes.long_bytes]);
+    let sender = Sender::new(ip.mtu, long, Idents::new(keys, false));
+    Host::new(ip, control, parts(sizes.parts, sizes.part_bytes), sender)
 }
 
 /// A host on Ethernet with this address.
-pub fn station(ip: Interface, mac: [u8; 6], sizes: &Sizes) -> Station
+pub fn station(ip: Interface, mac: [u8; 6], sizes: &Sizes, keys: [u64; 4]) -> Station
     requires ip { interface_spec.Sound ip }
+    requires mtu { 68 ≤ ip.mtu }
     requires sizes { setup_spec.Fit sizes.now }
     ensures sound { station_spec.Sound result }
     ensures same { (result.host.ip ≡ ip) × (result.mac ≡ mac) }
@@ -82,5 +112,5 @@ pub fn station(ip: Interface, mac: [u8; 6], sizes: &Sizes) -> Station
     ensures answers { (length result.answers.entries ≡ sizes.now.messages) × (length result.answers.bytes ≡ sizes.now.message_bytes) }
 {
     let waiting = waiting(ip.mtu, sizes.waiting);
-    Station::new(host(ip, sizes), mac, neighbors(sizes.neighbors), waiting, queue(sizes))
+    Station::new(host(ip, sizes, keys), mac, neighbors(sizes.neighbors), waiting, queue(sizes))
 }

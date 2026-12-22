@@ -149,6 +149,7 @@ fn join(it: &mut Slot, whole: &mut Vec<u8>, piece: &Piece, text: &[u8]) -> Heard
     requires short { length text.now ≤ split_spec.longest_part piece.now.addresses }
     ensures sound { spec.Fits it.old it.new whole.old whole.new }
     ensures done { spec.Joins it.old it.new whole.old whole.new piece.now text.now result }
+    ensures inside { (start end : ℕ) → result ≡ types.reassembly-Heard.Whole start end → (start ≤ end) × (end ≤ length whole.new) }
 {
     match it.take(piece, text) {
         Taken::Again => Heard::Again,
@@ -171,6 +172,7 @@ fn quit(it: &mut Slot, whole: &mut Vec<u8>) -> Option<(usize, usize)>
     requires { (size : ℕ) × slot_spec.Sound size it.old }
     ensures sound { spec.Fits it.old it.new whole.old whole.new }
     ensures done { spec.Quits it.old it.new whole.old whole.new result }
+    ensures inside { (from to : ℕ) → result ≡ Some (from, to) → (from ≤ to) × (to ≤ length whole.new) }
 {
     it.until = 0;
     if it.first == 0 || it.is_dead {
@@ -216,6 +218,8 @@ impl Reassembly {
         requires short { piece_spec.size piece.now ≤ split_spec.longest_part piece.now.addresses }
         ensures done { spec.Hears self.old self.new now piece.now (piece_spec.text packet.now piece.now) result }
         ensures sound { (size : ℕ) → spec.Sound size self.old → spec.Sound size self.new }
+        ensures is_sound { spec.IsSound self.new }
+        ensures inside { (start end : ℕ) → result ≡ types.reassembly-Heard.Whole start end → (start ≤ end) × (end ≤ length self.new.whole) }
     {
         if !piece::is_right(piece) {
             return Heard::Refused;
@@ -243,6 +247,8 @@ impl Reassembly {
         requires { (size : ℕ) × spec.Sound size self.old }
         ensures done { spec.Expires self.old self.new now result }
         ensures sound { (size : ℕ) → spec.Sound size self.old → spec.Sound size self.new }
+        ensures is_sound { spec.IsSound self.new }
+        ensures inside { (from to : ℕ) → result ≡ Some (from, to) → (from ≤ to) × (to ≤ length self.new.whole) }
     {
         let mut i = 0;
         while i < self.slots.len() {

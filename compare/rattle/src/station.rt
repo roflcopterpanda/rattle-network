@@ -19,8 +19,8 @@ pub unsafe extern "C" fn rattle_station_open(mac: *const [u8; 6], mtu: usize, si
     let [sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners, neighbors, waiting, messages] = unsafe { *sizes };
     let sizes = Sizes { sockets, datagrams, datagram_bytes, connections, stream_bytes, listeners };
     let ip = interface(mtu, Routes::new(4, 4), config(mtu - 40), config(mtu - 60), [seed(5), seed(6), seed(7)], &sizes);
-    let sizes = LinkSizes { neighbors, waiting, messages, message_bytes: 65536 };
-    Box::leak(Box::new(station(ip, unsafe { *mac }, &sizes)))
+    let sizes = LinkSizes { neighbors, waiting, messages, message_bytes: 65536, parts: 4, part_bytes: 65535, long: 16, long_bytes: 262144 };
+    Box::leak(Box::new(station(ip, unsafe { *mac }, &sizes, [11, 12, 13, 14])))
 }
 
 #[unsafe(no_mangle)]
@@ -44,7 +44,7 @@ pub unsafe extern "C" fn rattle_station_route(it: *mut Station, net: *const u8, 
 }
 
 /// 0 for ARP and neighbor discovery, 1 if it isn't for us, 2 for ICMP that is ignored, 3 for an echo request, 4 for an
-/// answer, 5 for an error, and 6 for the rest. `more` gets an answer's numbers and place, or an error's kind and code.
+/// answer, 5 for an error, 6 for the rest, and 7 for a fragment. `more` gets an answer's numbers and place, or an error's kind and code.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_station_receive(
     it: *mut Station, now: u64, random: u64, start: *const u8, len: usize, more: *mut [usize; 4],
@@ -63,6 +63,7 @@ pub unsafe extern "C" fn rattle_station_receive(
             5
         }
         Got::Host(Heard::Ip(_)) => 6,
+        Got::Host(Heard::Part(_)) => 7,
     }
 }
 

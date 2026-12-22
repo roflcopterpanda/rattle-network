@@ -2,6 +2,9 @@
 
 mod Setup where
 
+from Rattle.fragments.specs.Reassembly use EachSound
+from Rattle.fragments.specs.Slot use Sound as Part-is-sound
+from Rattle.fragments.types use slot-Slot as PartSlot
 from Rattle.link.types use setup-Sizes as Sizes, waiting-Slot as Slot
 from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌, ◌<◌
 from native.List use get_elem?, length
@@ -16,9 +19,15 @@ AllNew mtu slots = (i : ℕ) (s : Slot) → get_elem? slots i ≡ some s → (s.
 pub record Fit (s : Sizes) : Type 0 where
   pub messages : (0 < s.messages) × (s.messages ≤ 1073741824)
   pub message_bytes : s.message_bytes ≤ 1073741824
+  pub parts : (0 < s.parts) × (s.part_bytes < 65536)
+  pub long : (0 < s.long) × (s.long ≤ 1073741824) × (s.long_bytes ≤ 1073741824)
 
 pub all-pushed : (mtu : ℕ) (slots : List Slot) (x : Slot) → AllNew mtu slots → x.len ≡ 0 → length x.bytes ≡ mtu → AllNew mtu (slots ++ [ x ])
 all-pushed mtu [] x all free room zero s at = (grind_qf, grind_qf)
 all-pushed mtu [] x all free room (suc i) s at = absurd (grind_qf only at)
 all-pushed mtu (y ∷ rest) x all free room zero s at = all 0 s at
 all-pushed mtu (y ∷ rest) x all free room (suc i) s at = all-pushed mtu rest x (λ i. all (suc i)) free room i s at
+
+pub each-pushed : (size : ℕ) (slots : List PartSlot) (x : PartSlot) → EachSound size slots → Part-is-sound size x → EachSound size (slots ++ [ x ])
+each-pushed size [] x all sound = (sound, tt)
+each-pushed size (y ∷ rest) x all sound = (all.0, each-pushed size rest x all.1 sound)

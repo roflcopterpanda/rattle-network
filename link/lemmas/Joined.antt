@@ -1,0 +1,101 @@
+-- SPDX-License-Identifier: MIT
+
+-- The packet that comes of a datagram's fragments is a right one for `net`: it has the fragments' addresses and
+-- protocol, and their bytes are its payload.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fragments.specs.Slot use closed, start, whole_head, whole_len
+from Rattle.fragments.types use split-Common as Common
+from Rattle.net.specs.Packet use open4, open6, opened, payload
+from Rattle.net.types use packet-Opened as Opened
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from Rattle.wire.types use ipv4-Header, ipv6-Header, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from RattleGenerated.Prelude use inl, inr
+from native.Bool use eqb
+from native.List use drop, drop-take, length, length-append, length-drop, length-take_of_le, take, take-append-drop, take_of_length-le
+from std.Bool use cond, false, true
+from std.List use List, append_assoc, ◌++◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.wire.specs.Ipv4 as ipv4
+use Rattle.wire.specs.Ipv6 as ipv6
+use Rattle.wire.specs.Lemmas.Ipv4 as ipv4_lemmas
+use Rattle.wire.specs.Lemmas.Ipv6 as ipv6_lemmas
+
+-- The bytes of the fragments, as `Identity` in `fragments` has them.
+abbrev pub joined : (total : ℕ) → (bytes : List ℕ) → List ℕ
+joined total bytes = take total (drop 48 bytes)
+
+pub joined-length : (total : ℕ) (bytes : List ℕ) → 48 + total ≤ length bytes → length (joined total bytes) ≡ total
+joined-length total bytes fits = length-take_of_le total (drop 48 bytes) (omega (length-drop 48 bytes, fits))
+
+pub slice-closed : (h bytes : List ℕ) (s n total : ℕ) → length h ≡ n → s + n ≡ 48 → 48 + total ≤ length bytes
+    → drop s (take (48 + total) (take s bytes ++ (h ++ drop (s + length h) bytes))) ≡ h ++ joined total bytes
+slice-closed h bytes s n total h_len is fits =
+    let d = drop 48 bytes in
+    let front : length (take s bytes) ≡ s = length-take_of_le s bytes (omega (is, fits)) in
+    let where_to : s + length h ≡ 48 = omega (h_len, is) in
+    drop-take s (48 + total) (take s bytes ++ (h ++ drop (s + length h) bytes))
+    ∙ ap (take (48 + total - s)) (drop-front (take s bytes) (h ++ drop (s + length h) bytes) s front
+        ∙ ap (λ i. h ++ drop i bytes) where_to ∙ ap (λ t. h ++ t) (sym (take-append-drop total d)) ∙ sym (append_assoc h (take total d) (drop total d)))
+    ∙ take-front (h ++ take total d) (drop total d) (48 + total - s) (omega (length-append h (take total d), joined-length total bytes fits, h_len, is))
+
+pub record Ranges (c : Common) (total : ℕ) (bytes : List ℕ) : Type 0 where
+  pub protocol : c.protocol < 256
+  pub traffic_class : c.traffic_class < 256
+  pub hop_limit : c.hop_limit < 256
+  pub room : 48 + total ≤ length bytes
+
+pub opens4 : (c : Common) (source destination total : ℕ) (bytes : List ℕ) → c.addresses ≡ V4 source destination
+    → source < 4294967296 → destination < 4294967296 → total ≤ 65515 → Ranges c total bytes
+    → opened (drop 28 (take (48 + total) (closed c total bytes))) ≡ some (record {
+        addresses = V4 source destination; protocol = c.protocol; start = 20; end = 20 + total })
+opens4 c source destination total bytes is s_fits d_fits fits ranges =
+    ap (λ a. opened (drop 28 (take (48 + total) (Rattle.fragments.specs.Slot.put (start a) (whole_head c a total) bytes)))) is
+    ∙ ap opened (slice-closed (ipv4.encode h) bytes 28 20 total refl refl ranges.room)
+    ∙ ap open4 (ipv4_lemmas.decode-encode h (joined total bytes)
+        (record { no_options = refl; holds_header = omega; offset_fits = omega })
+        (record { traffic_class = ranges.traffic_class; total_len = omega fits; identification = omega; ttl = ranges.hop_limit;
+            protocol = ranges.protocol; source = s_fits; destination = d_fits })
+        (omega (joined-length total bytes ranges.room)))
+  where
+    h : ipv4-Header
+    h = record {
+      header_len = 20; traffic_class = c.traffic_class; total_len = 20 + total; identification = c.ident % 65536;
+      dont_fragment = false; more_fragments = false; fragment_offset = 0; ttl = c.hop_limit; protocol = c.protocol;
+      source = source; destination = destination }
+
+pub opens6 : (c : Common) (source destination : List ℕ) (total : ℕ) (bytes : List ℕ) → c.addresses ≡ V6 source destination
+    → length source ≡ 16 → length destination ≡ 16 → total ≤ 65535 → Ranges c total bytes
+    → opened (drop 8 (take (48 + total) (closed c total bytes))) ≡ some (record {
+        addresses = V6 source destination; protocol = c.protocol; start = 40; end = 40 + total })
+opens6 c source destination total bytes is s_len d_len fits ranges =
+    ap (λ a. opened (drop 8 (take (48 + total) (Rattle.fragments.specs.Slot.put (start a) (whole_head c a total) bytes)))) is
+    ∙ ap opened (slice-closed (ipv6.encode h) bytes 8 40 total head_len refl ranges.room)
+    ∙ ap₂ (λ v o. cond v (open4 (ipv4.decode packet)) (open6 o)) not4 (ipv6_lemmas.decode-encode h (joined total bytes)
+        (record { flow_label_fits = omega })
+        (record { traffic_class = ranges.traffic_class; payload_len = omega fits; source = s_len; destination = d_len })
+        (omega (joined-length total bytes ranges.room)))
+  where
+    h : ipv6-Header
+    h = record { traffic_class = c.traffic_class; flow_label = 0; payload_len = total; next_header = c.protocol; hop_limit = c.hop_limit;
+        source = source; destination = destination }
+    packet : List ℕ
+    packet = ipv6.encode h ++ joined total bytes
+    head_len : length (ipv6.encode h) ≡ 40
+    head_len = omega (length-append source destination, s_len, d_len)
+    not4 : eqb (ipv4.u8_at packet 0 / 16) 4 ≡ false
+    not4 = let a = ranges.traffic_class in let e : (96 + c.traffic_class / 16) / 16 ≡ 6 = omega a in grind_qf only e
+
+-- And its payload is what the fragments had.
+pub payload-is : (c : Common) (s n total : ℕ) (bytes : List ℕ) (o : Opened) → start c.addresses ≡ s
+    → length (whole_head c c.addresses total) ≡ n → s + n ≡ 48 → 48 + total ≤ length bytes → o.start ≡ n → o.end ≡ n + total
+    → payload (drop s (take (48 + total) (closed c total bytes))) o ≡ joined total bytes
+payload-is c s n total bytes o at size is fits from to =
+    let h = whole_head c c.addresses total in
+    ap₂ (λ i j. drop i (take j (drop s (take (48 + total) (closed c total bytes))))) from to
+    ∙ ap (λ i. drop n (take (n + total) (drop s (take (48 + total) (Rattle.fragments.specs.Slot.put i h bytes))))) at
+    ∙ ap (λ t. drop n (take (n + total) t)) (slice-closed h bytes s n total size is fits)
+    ∙ ap (drop n) (take_of_length-le (h ++ joined total bytes) (omega (length-append h (joined total bytes), size, joined-length total bytes fits)))
+    ∙ drop-front h (joined total bytes) n size

@@ -1,17 +1,36 @@
 -- SPDX-License-Identifier: MIT
 
 from Prim.Native.Nat use ℕ
-from Rattle.link.specs.Host use Hears, Receives
+from Rattle.link.specs.Host use Direct, Hears, Receives, Unusual
 from Rattle.link.types use host-Heard as Heard, host-Host as Host
-from Rattle.link.types.host-Heard use Echo, Ignored, Ip, Pong, Report
+from Rattle.link.types.host-Heard use Echo, Ignored, Ip, Part, Pong, Report
 from Rattle.net.specs.Interface use Receives as Interface-receives
-from Rattle.net.types.interface-Received use Other
+from Rattle.net.types.datagrams-Arrival use Unowned
+from Rattle.net.types.interface-Received use Broken, Other, Udp
+from RattleGenerated.Prelude use inl, inr
+from std.Bool use Bool, false, true
 from std.List use List
+from std.Path use refl, subst, sym, ◌≡◌
 
 pub other : (h h' : Host) (now random : ℕ) (bytes : List ℕ) (heard : Heard) → Interface-receives h.ip h.ip now random bytes Other
-    → Hears h h' bytes heard → Receives h h' now random bytes heard
+    → Hears h h' bytes heard → Direct h h' now random bytes heard
 other h h' now random bytes (Ip _) is hears = absurd hears
+other h h' now random bytes (Part _) is hears = absurd hears
 other h h' now random bytes (Echo _) is hears = (is, hears)
 other h h' now random bytes (Pong _) is hears = (is, hears)
 other h h' now random bytes (Report _) is hears = (is, hears)
 other h h' now random bytes Ignored is hears = (is, hears)
+
+-- What came of a packet that `net` has no use for.
+pub unusual-other : (h h' : Host) (now random : ℕ) (bytes : List ℕ) (heard : Heard) → Interface-receives h.ip h.ip now random bytes Other
+    → Unusual h h' now random false bytes heard → Receives h h' now random bytes heard
+unusual-other h h' now random bytes heard is (inl gathers) = inl gathers
+unusual-other h h' now random bytes heard is (inr (none, inl (broken, _, _))) = absurd (grind_qf only broken)
+unusual-other h h' now random bytes heard is (inr (none, inr (_, hears))) = inr (inr none, other h h' now random bytes heard is hears)
+
+pub unusual-broken : (h h' : Host) (now random : ℕ) (bytes : List ℕ) (heard : Heard) → Interface-receives h.ip h.ip now random bytes Broken
+    → Unusual h h' now random true bytes heard → Receives h h' now random bytes heard
+unusual-broken h h' now random bytes heard is (inl gathers) = inl gathers
+unusual-broken h h' now random bytes heard is (inr (none, inr (whole, _))) = absurd (grind_qf only whole)
+unusual-broken h h' now random bytes heard is (inr (none, inl (_, same, result))) =
+    subst (Receives h h' now random bytes) (sym result) (inr (inr none, (h, refl, is, inl (same, λ no. grind_qf only no))))
