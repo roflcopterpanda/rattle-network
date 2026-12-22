@@ -273,6 +273,9 @@ fn bench() {
 
 fn main() {
     let what = std::env::args().nth(1);
+    if what.as_deref() == Some("attacks") {
+        return endpoint::attacks::show(std::env::args().nth(2).as_deref());
+    }
     if what.as_deref() == Some("loss") {
         return endpoint::loss();
     }

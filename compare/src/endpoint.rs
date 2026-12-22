@@ -13,6 +13,7 @@
 //! * The offered window grows only by half of the ring or a whole segment, also on a segment that is sent
 //!   anyway. An update goes out by itself only if the peer has at most half of the ring left.
 
+pub mod attacks;
 mod sack;
 
 use crate::transport::{Pair, addresses};
@@ -229,7 +230,7 @@ fn write_seg(s: &Seg, is_v6: bool, pair: &Pair, ports: (u16, u16)) -> Vec<u8> {
         options.extend([2, 4, (mss >> 8) as u8, mss as u8]);
     }
     if let Some(scale) = s.scale {
-        options.extend([3, 3, scale, 0]);
+        options.extend([1, 3, 3, scale]);
     }
     if let Some((value, echo)) = s.times {
         options.extend([1, 1, 8, 10]);
