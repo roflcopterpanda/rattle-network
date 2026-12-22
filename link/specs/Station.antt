@@ -159,13 +159,26 @@ abbrev pub MayMeet : (s s' : Station) → (now : ℕ) → (is_near_us : Bool) �
 MayMeet s s' now true hop mac = (is_new : Bool) × Meets s.neighbors s'.neighbors now hop mac is_new × IsTold s s' is_new
 MayMeet s s' now false hop mac = (s'.neighbors ≡ s.neighbors) × (s'.is_released ≡ s.is_released)
 
--- A packet of ARP for an address of ours: an answer may be learnt, and a question is answered.
+-- "?Am I the target protocol address? Yes: ... ?Is the opcode ares_op$REQUEST? ... Swap hardware and protocol fields,
+-- putting the local hardware and protocol addresses in the sender fields. ... Send the packet to the (new) target
+-- hardware address on the same hardware on which the request was received." (RFC 826)
+-- We answer a neighbor, and him who looks whether the address is free, and so has none (RFC 5227, 2.1.1: "The 'sender IP
+-- address' field MUST be set to all zeroes"). Nobody else has a reason to ask, and his address may be a broadcast's.
+abbrev pub heeds4 : Station → Packet → Bool
+heeds4 s p = has s.host.ip.routes.four.own p.target && (eqb p.operation 2
+    || (eqb p.operation 1 && is_station p.source_mac && (eqb p.source 0 || is_near s.host.ip.routes.four p.source)))
+
+abbrev pub IsNoPacket : Station → Option Packet → Type 0
+IsNoPacket s none = ⊤
+IsNoPacket s (some p) = heeds4 s p ≡ false
+
+-- A packet of ARP for an address of ours: an answer may be learnt, and a question is answered. All others change nothing.
 abbrev pub Resolves : (s s' : Station) → (now : ℕ) → (bytes : List ℕ) → Type 0
-Resolves s s' now bytes = (s' ≡ s)
+Resolves s s' now bytes = (IsNoPacket s (arp.decode bytes) × (s' ≡ s))
     ⊎ ((p : Packet) × (arp.decode bytes ≡ some p) × (has s.host.ip.routes.four.own p.target ≡ true) × SameButLink s s'
       × (((p.operation ≡ 2) × (s'.answers ≡ s.answers)
           × (is_new : Bool) × Learns s.neighbors s'.neighbors now (hop4 p.source) p.source_mac true is_new × IsTold s s' is_new)
-        ⊎ ((p.operation ≡ 1) × (is_station p.source_mac ≡ true) × (is_ours s.host.ip.routes (V4 p.source) ≡ false)
+        ⊎ ((p.operation ≡ 1) × (heeds4 s p ≡ true)
           × MayMeet s s' now (is_near s.host.ip.routes.four p.source) (hop4 p.source) p.source_mac
           × Queues s.answers s'.answers (reply s.mac p))))
 
@@ -215,10 +228,27 @@ abbrev pub sender : (from : List ℕ) → Option (List ℕ) → List ℕ
 sender from none = from
 sender from (some mac) = mac
 
+-- What we heed: an answer that says that it is one ("Solicited flag. When set, the S-bit indicates that the advertisement
+-- was sent in response to a Neighbor Solicitation", RFC 4861, 4.4), and a question for an address of ours by somebody who
+-- can be answered. "If the IP source address is the unspecified address, there is no source link-layer address option in
+-- the message" (7.1.1).
+abbrev pub can_answer : (from : List ℕ) → Discovery → Bool
+can_answer from d = cond (eqb (of_big_endian d.source) 0) (not (is_some d.neighbor.options.source_mac))
+    (is_station (sender from d.neighbor.options.source_mac))
+
+abbrev pub heeds6 : Station → (from : List ℕ) → Discovery → Bool
+heeds6 s from d = cond (eqb d.header.kind 136)
+    (is_solicited d.header && is_some d.neighbor.options.target_mac)
+    (has s.host.ip.routes.six.own (of_big_endian d.neighbor.target) && can_answer from d)
+
+abbrev pub IsNoWord : Station → (from : List ℕ) → Option Discovery → Type 0
+IsNoWord s from none = ⊤
+IsNoWord s from (some d) = heeds6 s from d ≡ false
+
 -- An answer goes to who asked, or to all nodes if he has no address yet.
 abbrev pub Advertises : (s s' : Station) → (now : ℕ) → (from : List ℕ) → Discovery → Type 0
-Advertises s s' now from d = (s' ≡ s)
-    ⊎ ((of_big_endian d.source ≡ 0)
+Advertises s s' now from d =
+    ((of_big_endian d.source ≡ 0)
         × Answers s s' (advertisement s.mac [ 51, 51, 0, 0, 0, 1 ] [ 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 ] 8192 d.neighbor.target))
     ⊎ (let to = sender from d.neighbor.options.source_mac in
         (is_station to ≡ true) × SameButLink s s'
@@ -226,13 +256,13 @@ Advertises s s' now from d = (s' ≡ s)
         × Queues s.answers s'.answers (advertisement s.mac to d.source 24576 d.neighbor.target))
 
 abbrev pub Discovers : (s s' : Station) → (now : ℕ) → (from bytes : List ℕ) → Type 0
-Discovers s s' now from bytes = (s' ≡ s)
+Discovers s s' now from bytes = (IsNoWord s from (open_discovery bytes) × (s' ≡ s))
     ⊎ ((d : Discovery) × (open_discovery bytes ≡ some d)
       × (((d.header.kind ≡ 136) × (is_solicited d.header ≡ true) × SameButLink s s' × (s'.answers ≡ s.answers)
           × (mac : List ℕ) × (d.neighbor.options.target_mac ≡ some mac)
           × (is_new : Bool) × Learns s.neighbors s'.neighbors now (hop6 d.neighbor.target) mac (is_override d.header) is_new
           × IsTold s s' is_new)
-        ⊎ ((has s.host.ip.routes.six.own (of_big_endian d.neighbor.target) ≡ true) × Advertises s s' now from d)))
+        ⊎ ((heeds6 s from d ≡ true) × ((d.header.kind ≡ 136) → ⊥) × Advertises s s' now from d)))
 
 -- ---- All that comes
 

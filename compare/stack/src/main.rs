@@ -5,6 +5,8 @@
 //! `../rattle/src/stack.rt`. Both do the same work: IP headers and addresses, finding the socket, and serving sockets in turn. All checksums are computed and checked. The clock is virtual, so no time is spent
 //! waiting or reading it, and a time here is the work of both hosts.
 
+#[cfg(feature = "frames")]
+mod frames;
 mod tests;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -467,6 +469,10 @@ fn compare(name: String, case: Case, calls: Option<Calls>) {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("test") {
         return tests::run();
+    }
+    #[cfg(feature = "frames")]
+    if std::env::args().nth(1).as_deref() == Some("frames") {
+        return frames::run();
     }
     let calls = Calls::load();
     let ours = if calls.is_some() || std::env::var("RATTLE_WHOLE").is_ok() { "ours" } else { "" };

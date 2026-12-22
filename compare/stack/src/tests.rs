@@ -24,38 +24,38 @@ impl Random {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
         z ^ (z >> 31)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
-    fn bytes(&mut self, len: usize) -> Vec<u8> {
+    pub fn bytes(&mut self, len: usize) -> Vec<u8> {
         (0..len).map(|_| self.next() as u8).collect()
     }
 }
 
 // ---- Our side
 
-type Raw = *mut c_void;
+pub type Raw = *mut c_void;
 
 #[derive(Clone, Copy)]
-struct Calls {
-    open: unsafe extern "C" fn(*const u8, usize, usize, *const [usize; 6]) -> Raw,
-    close: unsafe extern "C" fn(Raw),
-    receive: unsafe extern "C" fn(Raw, u64, u64, *const u8, usize) -> usize,
-    transmit: unsafe extern "C" fn(Raw, u64, *mut u8, usize) -> usize,
-    deadline: unsafe extern "C" fn(Raw) -> u64,
-    bind: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16) -> u32,
-    unbind: unsafe extern "C" fn(Raw, usize),
-    send: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16, *const u8, usize, bool) -> u32,
-    take: unsafe extern "C" fn(Raw, usize, bool, *mut u8, usize, *mut [u8; 36]) -> usize,
-    hops: unsafe extern "C" fn(Raw, usize, u8),
-    dropped: unsafe extern "C" fn(Raw, usize) -> u64,
-    port: unsafe extern "C" fn(Raw, *const u8, usize, u16, u64) -> u16,
-    listen: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16) -> u32,
-    connect: unsafe extern "C" fn(Raw, u64, *const u8, usize, u16, u16, u64) -> usize,
-    write: unsafe extern "C" fn(Raw, usize, *const u8, usize) -> usize,
-    read: unsafe extern "C" fn(Raw, usize, *mut u8, usize) -> usize,
-    end: unsafe extern "C" fn(Raw, usize, u32) -> bool,
-    state: unsafe extern "C" fn(Raw, usize) -> u32,
+pub struct Calls {
+    pub open: unsafe extern "C" fn(*const u8, usize, usize, *const [usize; 6]) -> Raw,
+    pub close: unsafe extern "C" fn(Raw),
+    pub receive: unsafe extern "C" fn(Raw, u64, u64, *const u8, usize) -> usize,
+    pub transmit: unsafe extern "C" fn(Raw, u64, *mut u8, usize) -> usize,
+    pub deadline: unsafe extern "C" fn(Raw) -> u64,
+    pub bind: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16) -> u32,
+    pub unbind: unsafe extern "C" fn(Raw, usize),
+    pub send: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16, *const u8, usize, bool) -> u32,
+    pub take: unsafe extern "C" fn(Raw, usize, bool, *mut u8, usize, *mut [u8; 36]) -> usize,
+    pub hops: unsafe extern "C" fn(Raw, usize, u8),
+    pub dropped: unsafe extern "C" fn(Raw, usize) -> u64,
+    pub port: unsafe extern "C" fn(Raw, *const u8, usize, u16, u64) -> u16,
+    pub listen: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16) -> u32,
+    pub connect: unsafe extern "C" fn(Raw, u64, *const u8, usize, u16, u16, u64) -> usize,
+    pub write: unsafe extern "C" fn(Raw, usize, *const u8, usize) -> usize,
+    pub read: unsafe extern "C" fn(Raw, usize, *mut u8, usize) -> usize,
+    pub end: unsafe extern "C" fn(Raw, usize, u32) -> bool,
+    pub state: unsafe extern "C" fn(Raw, usize) -> u32,
 }
 
 unsafe extern "C" {
@@ -64,15 +64,16 @@ unsafe extern "C" {
 }
 
 impl Calls {
-    fn load() -> Calls {
+    pub fn find(name: &str) -> Raw {
         let path = CString::new(std::env::var("RATTLE_SO").expect("RATTLE_SO names our library")).unwrap();
         let library = unsafe { dlopen(path.as_ptr(), 2) };
         assert!(!library.is_null(), "RATTLE_SO can't be loaded");
-        let find = |name: &str| {
-            let function = unsafe { dlsym(library, CString::new(format!("rattle_host_{name}")).unwrap().as_ptr()) };
-            assert!(!function.is_null(), "no {name}");
-            function
-        };
+        let function = unsafe { dlsym(library, CString::new(name).unwrap().as_ptr()) };
+        assert!(!function.is_null(), "no {name}");
+        function
+    }
+    pub fn load() -> Calls {
+        let find = |name: &str| Calls::find(&format!("rattle_host_{name}"));
         unsafe {
             Calls {
                 open: transmute(find("open")),
@@ -163,7 +164,7 @@ impl Host {
 
 // ---- Packets by hand
 
-fn sum(parts: &[&[u8]]) -> u16 {
+pub fn sum(parts: &[&[u8]]) -> u16 {
     let all = parts.concat();
     let total: u64 = all.chunks(2).map(|c| u64::from(c[0]) * 256 + c.get(1).map_or(0, |&b| u64::from(b))).sum();
     let mut total = total;
@@ -173,11 +174,11 @@ fn sum(parts: &[&[u8]]) -> u16 {
     total as u16
 }
 
-fn address(v6: bool, n: u8) -> Vec<u8> {
+pub fn address(v6: bool, n: u8) -> Vec<u8> {
     if v6 { [&[0xfd][..], &[0; 14], &[n]].concat() } else { vec![10, 0, 0, n] }
 }
 
-fn ip(from: &[u8], to: &[u8], protocol: u8, options: &[u8], payload: &[u8]) -> Vec<u8> {
+pub fn ip(from: &[u8], to: &[u8], protocol: u8, options: &[u8], payload: &[u8]) -> Vec<u8> {
     if from.len() == 16 {
         let mut head = vec![0x60, 0, 0, 0, (payload.len() >> 8) as u8, payload.len() as u8, protocol, 64];
         head.extend(from);
@@ -193,7 +194,7 @@ fn ip(from: &[u8], to: &[u8], protocol: u8, options: &[u8], payload: &[u8]) -> V
     [&head, payload].concat()
 }
 
-fn fix_ip(packet: &mut [u8]) {
+pub fn fix_ip(packet: &mut [u8]) {
     let len = usize::from(packet[0] % 16) * 4;
     packet[10..12].fill(0);
     let sum = 65535 - sum(&[&packet[..len]]);
@@ -201,7 +202,7 @@ fn fix_ip(packet: &mut [u8]) {
 }
 
 /// `at` is where the checksum goes.
-fn sealed(from: &[u8], to: &[u8], protocol: u8, mut bytes: Vec<u8>, at: usize) -> Vec<u8> {
+pub fn sealed(from: &[u8], to: &[u8], protocol: u8, mut bytes: Vec<u8>, at: usize) -> Vec<u8> {
     let len = (bytes.len() as u32).to_be_bytes();
     let mut value = 65535 - sum(&[from, to, &len, &[0, 0, 0, protocol], &bytes]);
     if value == 0 && protocol == 17 {
@@ -211,13 +212,13 @@ fn sealed(from: &[u8], to: &[u8], protocol: u8, mut bytes: Vec<u8>, at: usize) -
     bytes
 }
 
-fn datagram(from: &[u8], from_port: u16, to: &[u8], port: u16, text: &[u8]) -> Vec<u8> {
+pub fn datagram(from: &[u8], from_port: u16, to: &[u8], port: u16, text: &[u8]) -> Vec<u8> {
     let len = 8 + text.len() as u16;
     let head = [from_port, port, len, 0].map(u16::to_be_bytes).concat();
     ip(from, to, 17, &[], &sealed(from, to, 17, [&head, text].concat(), 6))
 }
 
-fn segment(from: &[u8], from_port: u16, to: &[u8], port: u16, numbers: [u32; 2], flags: u8, text: &[u8]) -> Vec<u8> {
+pub fn segment(from: &[u8], from_port: u16, to: &[u8], port: u16, numbers: [u32; 2], flags: u8, text: &[u8]) -> Vec<u8> {
     let mut head = [from_port, port].map(u16::to_be_bytes).concat();
     head.extend(numbers.map(u32::to_be_bytes).concat());
     head.extend([0x50, flags, 0x10, 0, 0, 0, 0, 0]);
@@ -238,8 +239,8 @@ struct Queues {
     mtu: usize,
 }
 
-struct Rx(Vec<u8>);
-struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
+pub struct Rx(pub Vec<u8>);
+pub struct Tx<'a>(pub &'a mut VecDeque<Vec<u8>>);
 
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, read: F) -> R {
@@ -283,7 +284,7 @@ struct Other {
     streams: HashMap<u16, usize>,
 }
 
-fn to_ip(bytes: &[u8]) -> IpAddress {
+pub fn to_ip(bytes: &[u8]) -> IpAddress {
     match <[u8; 4]>::try_from(bytes) {
         Ok(v4) => IpAddress::Ipv4(v4.into()),
         Err(_) => IpAddress::Ipv6(<[u8; 16]>::try_from(bytes).unwrap().into()),

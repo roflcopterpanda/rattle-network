@@ -25,4 +25,5 @@ cargo run --release -- "$@"
 if [ "${1:-}" = test ]; then
   cd stack
   cargo run --release -- test
+  cargo run --release --features frames -- frames
 fi

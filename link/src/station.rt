@@ -172,6 +172,19 @@ fn is_near(family: &Family, address: u128) -> bool
     }
 }
 
+/// Whether somebody who asks says who he is, and whether his station can be one.
+fn can_answer(from: &[u8; 6], it: &Discovery) -> bool
+    ensures { result ≡ spec.can_answer from.now it.now }
+{
+    if u128::from_be_bytes(it.source) == 0 {
+        return it.neighbor.options.source_mac.is_none();
+    }
+    match it.neighbor.options.source_mac {
+        Some(mac) => is_station(&mac),
+        None => is_station(from),
+    }
+}
+
 /// Which version the packet is of, as Ethernet writes it.
 #[inline(always)]
 fn ether_type(packet: &[u8]) -> u16
@@ -283,8 +296,12 @@ impl Station {
         if it.operation == arp::REPLY {
             let is_new = self.neighbors.learn(now, &hop, &it.source_mac, true);
             self.is_released = self.is_released || is_new;
-        } else if it.operation == arp::REQUEST && is_station(&it.source_mac) && !self.host.ip.routes.is_ours(&Address::V4(it.source)) {
-            if is_near(&self.host.ip.routes.four, it.source as u128) {
+        } else if it.operation == arp::REQUEST && is_station(&it.source_mac) {
+            let is_near = is_near(&self.host.ip.routes.four, it.source as u128);
+            if it.source != 0 && !is_near {
+                return;
+            }
+            if is_near {
                 let is_new = self.neighbors.meet(now, &hop, &it.source_mac);
                 self.is_released = self.is_released || is_new;
             }
@@ -307,27 +324,35 @@ impl Station {
         let target = u128::from_be_bytes(it.neighbor.target);
         if it.header.kind == icmp::NEIGHBOR_ADVERTISEMENT {
             // "Solicited flag", and "override flag" (RFC 4861, 4.4).
-            if it.header.first / 16384 % 2 == 1 && let Some(mac) = it.neighbor.options.target_mac {
-                let is_new = self.neighbors.learn(now, &Hop { is_v6: true, address: target }, &mac, it.header.first / 8192 % 2 == 1);
-                self.is_released = self.is_released || is_new;
+            if it.header.first / 16384 % 2 != 1 {
+                return;
             }
-        } else if self.host.ip.routes.six.has(target) {
-            self.advertise(now, from, &it);
+            let Some(mac) = it.neighbor.options.target_mac else {
+                return;
+            };
+            let is_new = self.neighbors.learn(now, &Hop { is_v6: true, address: target }, &mac, it.header.first / 8192 % 2 == 1);
+            self.is_released = self.is_released || is_new;
+            return;
         }
+        if !self.host.ip.routes.six.has(target) {
+            return;
+        }
+        if !can_answer(from, &it) {
+            return;
+        }
+        self.advertise(now, from, &it);
     }
 
     /// Answers a solicitation for our address.
     fn advertise(&mut self, now: u64, from: &[u8; 6], it: &Discovery)
         requires { spec.Sound self.old }
+        requires { spec.can_answer from.now it.now ≡ true }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Advertises self.old self.new now from.now it.now }
     {
         let peer = u128::from_be_bytes(it.source);
         if peer == 0 {
             // Somebody wants to know whether he may have the address (RFC 4862, 5.4). All shall hear that he may not.
-            if it.neighbor.options.source_mac.is_some() {
-                return;
-            }
             self.answer(&frames::neighbor(&Words {
                 to: ALL_MAC, from: self.mac, source: it.neighbor.target, destination: ALL, kind: icmp::NEIGHBOR_ADVERTISEMENT,
                 flags: 8192, target: it.neighbor.target, option: ndp::TARGET,
@@ -338,9 +363,6 @@ impl Station {
             Some(mac) => mac,
             None => *from,
         };
-        if !is_station(&to) {
-            return;
-        }
         if it.neighbor.options.source_mac.is_some() && is_near(&self.host.ip.routes.six, peer) {
             let is_new = self.neighbors.meet(now, &Hop { is_v6: true, address: peer }, &to);
             self.is_released = self.is_released || is_new;
