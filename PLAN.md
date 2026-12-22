@@ -615,7 +615,9 @@ turn them on. Both are on in the examples, as they are by default in Linux.
 - Blocks go only with ACKs that have no text. If text goes first, the ACK stays due.
 
 **What we make of the peer's.**
-- The scoreboard has 16 ranges, relative to SND.UNA. One that doesn't fit is forgotten, which costs a segment sent twice.
+- The scoreboard has 16 ranges, relative to SND.UNA. One that doesn't fit is forgotten, so what it had goes out again. Up
+  to 17 holes in one window cost nothing. More do: with 128 separate losses in about 500 segments, 319 segments go out
+  that the peer has, and it takes a timeout and 2.9 to 3.2 s (`attacks holes` in `compare`). Without SACK that takes 6.4 s.
 - Blocks outside of the flight, and those upside down, are ignored. A block frees no data, as the peer may take it back
   (RFC 2018, 8), and a timeout clears the scoreboard.
 - A segment is lost by RFC 6675's `IsLost`: three ranges, or more than two segments' worth, are above it. All that the
@@ -625,31 +627,48 @@ turn them on. Both are on in the examples, as they are by default in Linux.
 **CUBIC (RFC 9438)** counts in integers, and `tcp/specs/Cubic.antt` bounds how far it may be from the real formula. In the
 tests it is at most 0.043 % off the formula in floating point. It has fast convergence and the Reno-friendly region.
 
+**What makes cwnd grow, and how far** (`Acknowledges`, `Notes`, `Measures` and `Times` in the specs).
+- An ACK of new data makes cwnd grow only if it was used, and then it has to, in slow start and after it, with NewReno and
+  CUBIC (RFC 9438, 5.8). It is used if it had no room for one more full segment when there was last nothing more to send.
+  So Nagle's algorithm and rounding to segments don't slow a bulk transfer down. Neither the application nor the peer's
+  window can make it grow without that. CUBIC's time stands still meanwhile, and its curve goes on where it was.
+- cwnd doesn't shrink then, but for RFC 5681's restart after an idle time: what was once used may still go out at once.
+- CUBIC's round trip is what our own clock says about segments that we sent once. The timestamps that the peer echoes go
+  only into the retransmission timeout, since a peer that echoes old ones would otherwise get CUBIC to aim as far ahead as
+  it likes. As long as nothing is measured, CUBIC aims at where its curve is now, which is slower.
+- By Karn's algorithm, no time is taken of a segment that went out twice, nor of one that was in flight when another did.
+- After a timeout, ssthresh comes from the flight or from cwnd, whichever is less. RFC 5681 defines FlightSize by what isn't
+  acknowledged yet, and that also has all that the peer holds behind a gap: one segment that was lost twice gave an ssthresh
+  of ten times cwnd. In NewReno's recovery ssthresh takes the place of cwnd, which each duplicate ACK inflates there.
+
 **Goodput** in Mbit/s, simulated: a link of 100 Mbit/s with a queue of one round trip, 60 s, the mean of five runs, a
 retransmission timeout of at least 1 s. Loss is random. `tools/compare.sh loss` gives the table.
 
 | Round trip, loss | NewReno | SACK, NewReno | SACK, CUBIC | smoltcp, Reno | smoltcp, CUBIC |
 |---|---|---|---|---|---|
-| 10 ms, 0 | 94.0 | 95.4 | 95.4 | 68.9 | 50.5 |
-| 10 ms, 0.1 % | 40.3 | 42.3 | 47.5 | 32.3 | 32.9 |
-| 10 ms, 1 % | 10.6 | 11.3 | 14.0 | 7.8 | 11.1 |
-| 10 ms, 5 % | 1.2 | 2.1 | 1.9 | 0.5 | 0.8 |
-| 50 ms, 0 | 0.7 | 93.7 | 90.8 | 69.7 | 28.0 |
-| 50 ms, 0.1 % | 9.4 | 9.9 | 11.5 | 7.6 | 9.7 |
-| 50 ms, 1 % | 2.6 | 2.5 | 3.2 | 2.0 | 2.9 |
-| 50 ms, 5 % | 0.7 | 0.8 | 1.0 | 0.4 | 0.5 |
-| 100 ms, 0 | 1.1 | 91.2 | 86.5 | 27.7 | 26.8 |
-| 100 ms, 0.1 % | 5.0 | 5.1 | 5.6 | 3.9 | 6.2 |
-| 100 ms, 1 % | 1.4 | 1.3 | 1.7 | 1.1 | 1.7 |
+| 10 ms, 0 | 94.0 | 95.3 | 95.4 | 68.9 | 50.5 |
+| 10 ms, 0.1 % | 43.7 | 43.0 | 47.7 | 32.3 | 32.9 |
+| 10 ms, 1 % | 8.5 | 11.2 | 13.5 | 7.8 | 11.1 |
+| 10 ms, 5 % | 1.2 | 1.9 | 2.1 | 0.5 | 0.8 |
+| 50 ms, 0 | 0.7 | 92.6 | 93.7 | 69.7 | 28.0 |
+| 50 ms, 0.1 % | 9.3 | 9.6 | 11.4 | 7.6 | 9.7 |
+| 50 ms, 1 % | 2.6 | 2.5 | 3.0 | 2.0 | 2.9 |
+| 50 ms, 5 % | 0.7 | 0.8 | 0.9 | 0.4 | 0.5 |
+| 100 ms, 0 | 1.1 | 86.9 | 91.0 | 27.7 | 26.8 |
+| 100 ms, 0.1 % | 5.0 | 4.8 | 5.6 | 3.9 | 6.2 |
+| 100 ms, 1 % | 1.3 | 1.3 | 1.6 | 1.1 | 1.7 |
 | 100 ms, 5 % | 0.4 | 0.4 | 0.5 | 0.3 | 0.4 |
 
 - At 100 ms and 0.1 %, smoltcp's CUBIC is ahead of ours. We don't know why yet.
+- Five runs are few at 0.1 and 1 %. Over 40 runs, ssthresh from the lesser of flight and cwnd costs 1 to 3 % at 1 % loss,
+  where timeouts are frequent, and nothing measurable at 0.1 %. The other rules cost nothing.
 - NewReno without SACK crawls at 50 and 100 ms: slow start overruns the queue, many segments of one window are lost, and
   it repairs one hole each round trip. A peer without SACK gets this. RFC 6582 has no better.
 
 **What it costs without loss.** `compare/whole` with SACK and CUBIC off, against the code before them, in alternating
 runs: round trips take 4 to 6 % longer (64 bytes: 189 ns, was 180), and bulk transfers are 1 to 4 % slower at MTU 1500
-and 64 KB. Most of it is what each segment now carries for the blocks, and the check for text that came twice.
+and 64 KB. Most of it is what each segment now carries for the blocks, and the check for text that came twice. To look at
+whether cwnd is used costs round trips another 2 to 3 %, and bulk transfers nothing that can be measured.
 
 **Tail loss.** If the last segment of a short message is lost, only the retransmission timeout notices, so the message
 takes 1 s longer, with smoltcp too. With a minimum of 200 ms, like Linux's, it takes 200 ms longer.
@@ -673,5 +692,5 @@ takes 1 s longer, with smoltcp too. With a minimum of 200 ms, like Linux's, it t
   timeout does their work.
 - **HyStart++ (RFC 9406)** would end slow start before it overruns the queue.
 - **Undoing a spurious timeout** (RFC 5682, 4015). Timestamps would tell.
-- **RFC 7661**, how much of cwnd still counts after a time in which the application sent little.
+- **RFC 7661** would also make cwnd smaller after a time in which the application sent little. Ours only stops growing.
 - The specs don't say that text is told as a repeat if its segment has the FIN that closes the peer's side.
