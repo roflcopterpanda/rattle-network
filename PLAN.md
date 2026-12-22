@@ -521,7 +521,7 @@ can be joined at a time and wait to be split, and nothing is allocated after tha
   sender, with the same limit and rules as other errors: none about an ICMP error, none to who can't be answered.
 - **Floods.** A fragment of a new datagram always gets a slot. It is a free one if there is one, or else the oldest of
   the same source, and only if that source has none, the oldest of all (`fairness`). So a source can't push out others by sending
-  more, once it has a slot. Who sends from many addresses can push out all. Then a datagram still comes through if its fragments
+  more, once it has a slot. Datagrams are numbered as they begin, so there is an oldest even if many came at one time. Who sends from many addresses can push out all. Then a datagram still comes through if its fragments
   come before as many new datagrams of others as there are slots. A slot is found by looking through all, so have tens of
   them and not thousands.
 - A datagram joins at most 128 fragments, or 187 KB at an MTU of 1500, so this only refuses fragments that are needlessly small.
@@ -539,7 +539,7 @@ can be joined at a time and wait to be split, and nothing is allocated after tha
   at a time, or use IPv6.
 - That `give_up` finds the first fragment readable that it wrote itself. The contract allows it to send no error if it isn't. The lemmas
   `read4` and `read6` say that it is, but aren't used there.
-- Which of several slots is taken that are equally old. It is the first.
+- Which of several free slots is taken. It is the first.
 - That the queue for long datagrams isn't filled by one socket. It is one for all sockets and ICMP, and who finds it full gets `Full`.
 
 **Where we had to choose.**
@@ -574,8 +574,8 @@ program byte for byte with and without all this, and over Ethernet the best time
 **A bug in smoltcp 0.14.0** that the tests showed: for an ICMP message that it sends in fragments it sums its whole buffer,
 with what longer packets left there, so the checksum is wrong.
 
-**Can the contracts be fooled?** A script broke the code in 229 ways, one at a time, and tried to prove it again: 147 early returns of
-a result that does nothing, at once and behind a rare condition, 30 calls left out, and 52 bugs made by hand, such as
+**Can the contracts be fooled?** A script broke the code in 234 ways, one at a time, and tried to prove it again: 147 early returns of
+a result that does nothing, at once and behind a rare condition, 30 calls left out, and 57 bugs made by hand, such as
 those behind teardrop and the ping of death. All but one are refused. That one refuses protocol 77 in a first fragment, which we don't
 speak, so it is the same program. For about a third the prover only said that an answer in `proofs/` didn't fit any more. For
 these we read the contracts, which give the new state as an equation, and say when each result may happen.

@@ -18,7 +18,7 @@ from Rattle.fragments.crate.needs use
     reassembly-impl-Reassembly-receive-returns-clause-done-goal, reassembly-impl-Reassembly-receive-returns-clause-sound-goal, reassembly-impl-Reassembly-receive-returns-clause-is_sound-goal, reassembly-impl-Reassembly-expire-returns-clause-is_sound-goal,
     reassembly-victim-loop-i-preserved-goal
 from Rattle.fragments.specs.Lemmas.Reassembly use drop-at, each-at, ended-sound, kept-sound, sound-set, swapped-sound, each-set, find-le, goes-same, goes-sound, late-le, places-in, set-same
-from Rattle.fragments.specs.Reassembly use Goes, Joins, Places, Sound, best_of, earliest, earliest_of, find, first_late, is_alone, until, victim, with_slot
+from Rattle.fragments.specs.Reassembly use Goes, Joins, Places, Sound, best_of, counted, earliest, earliest_of, find, first_late, is_alone, until, victim, with_slot
 from Rattle.fragments.specs.Piece use is_right
 from Rattle.fragments.specs.Slot use Takes, opened
 from Rattle.fragments.types.slot-Taken use Again, Ended, Kept
@@ -34,7 +34,7 @@ use Rattle.fragments.specs.Slot as slot
 abbrev free : Slot
 free = record {
   common = record { addresses = V4 0 0; protocol = 0; traffic_class = 0; hop_limit = 0; ident = 0 };
-  until = 0; is_dead = false; first = 0; total = 0; have = 0; top = 0; count = 0; ranges = []; bytes = [] }
+  until = 0; began = 0; is_dead = false; first = 0; total = 0; have = 0; top = 0; count = 0; ranges = []; bytes = [] }
 
 pub reassembly-find-returns-then-matches {𝓁} : reassembly-find-returns-then-matches-goal {𝓁}
 reassembly-find-returns-then-matches known =
@@ -100,7 +100,7 @@ reassembly-impl-Reassembly-place-returns-then-i-len known =
   let is : i ≡ find known.args.now known.args.piece.now r.slots =
     known.find-i.ensures.value ∙ ap (find known.args.now known.args.piece.now) known.deref.ensures.value in
   (get_or r.slots i free, (get_or r.slots i free, at, inl (is, refl)),
-    known.end-self ∙ ap (λ l. record r { slots = l }) (sym (set-same r.slots i _ at)))
+    known.end-self ∙ rw known.wrapping_add-taken.ensures.value refl ∙ ap (λ l. record (counted r) { slots = l }) (sym (set-same r.slots i _ at)))
 
 pub reassembly-impl-Reassembly-place-returns {𝓁} : reassembly-impl-Reassembly-place-returns-goal {𝓁}
 reassembly-impl-Reassembly-place-returns known =
@@ -113,10 +113,10 @@ reassembly-impl-Reassembly-place-returns known =
   let none_has : find now p r.slots ≡ length r.slots = omega (find-le now p r.slots,
       known.find-i.ensures.value ∙ ap (find now p) known.deref.ensures.value, known.if-i-len.is, known.len.ensures.value) in
   let time : known.saturating_add.result ≡ until now = grind_qf only (known.saturating_add.ensures.value) in
-  let s : known.borrow-open.new ≡ opened y p (until now) = known.open.ensures.value ∙ ap (opened y p) time in
-  (opened y p (until now),
+  let s : known.borrow-open.new ≡ opened y p (until now) r.taken = known.open.ensures.value ∙ ap (λ t. opened y p t r.taken) time in
+  (opened y p (until now) r.taken,
     (y, at, inr (none_has, known.victim-i.ensures.value ∙ ap (victim now p) known.deref-2.ensures.value, refl)),
-    known.end-self ∙ ap (λ l. record r { slots = l })
+    known.end-self ∙ rw known.wrapping_add-taken.ensures.value refl ∙ ap (λ l. record (counted r) { slots = l })
       (sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l i known.borrow-open.new) known.deref_mut.ensures.before
         ∙ ap (set r.slots i) s))
 
@@ -169,19 +169,21 @@ reassembly-join-returns-clause-sound known = λ size sound len.
 
 -- What `place` leaves, and the slot that `receive` takes from it.
 record Placed (r r' : Reassembly) (i : ℕ) (it : Slot) (now : ℕ) (p : Piece) : Type 0 where
-  goes : Goes r.slots now p i it
+  goes : Goes r.slots r.taken now p i it
   slots : (s : Slot) → set r'.slots i s ≡ set r.slots i s
   whole : r'.whole ≡ r.whole
+  taken : r'.taken ≡ (counted r).taken
 
 placed : (r r' : Reassembly) (i : ℕ) (it : Slot) (now : ℕ) (p : Piece) → Places r r' now p i → get_elem? r'.slots i ≡ some it → Placed r r' i it now p
 placed r r' i it now p (s, goes, new) at =
     let at' : get_elem? (set r.slots i s) i ≡ some it = ap (λ r. get_elem? r.slots i) (sym new) ∙ at in
-    let one = at_set_same r.slots i s (places-in r.slots now i p s goes) in
+    let one = at_set_same r.slots i s (places-in r.slots r.taken now i p s goes) in
     let same : s ≡ it = grind_qf only (at', one) in
     record {
-      goes = subst (Goes r.slots now p i) same goes;
+      goes = subst (Goes r.slots r.taken now p i) same goes;
       slots = λ y. ap (λ r. set r.slots i y) new ∙ set-set r.slots i s y;
-      whole = ap (λ r. r.whole) new }
+      whole = ap (λ r. r.whole) new;
+      taken = ap (λ r. r.taken) new }
 
 pub reassembly-impl-Reassembly-receive-in_bounds-value {𝓁} : reassembly-impl-Reassembly-receive-in_bounds-value-goal {𝓁}
 reassembly-impl-Reassembly-receive-in_bounds-value known =
@@ -190,7 +192,7 @@ reassembly-impl-Reassembly-receive-in_bounds-value known =
   let i = known.place-i.result in
   let len : length known.deref_mut-2.result.old ≡ length r.slots =
     ap length known.deref_mut-2.ensures.before ∙ ap (λ r. length r.slots) new ∙ length-set r.slots i s in
-  omega (places-in r.slots known.args.now i known.args.piece.now s goes, len)
+  omega (places-in r.slots r.taken known.args.now i known.args.piece.now s goes, len)
 
 pub reassembly-impl-Reassembly-receive-join-heard-requires-clause-sound {𝓁} : reassembly-impl-Reassembly-receive-join-heard-requires-clause-sound-goal {𝓁}
 reassembly-impl-Reassembly-receive-join-heard-requires-clause-sound known =
@@ -199,7 +201,7 @@ reassembly-impl-Reassembly-receive-join-heard-requires-clause-sound known =
   let (size, sound) = known.requires.sound in
   let at = ap (λ l. get_elem? l i) (sym known.deref_mut-2.ensures.before) ∙ known.element-value.is in
   let it = placed r known.borrow-place.new i known.element-value.value known.args.now known.args.piece.now known.place-i.ensures.value at in
-  (size, goes-sound size r.slots known.args.now i known.args.piece.now known.element-value.value sound.each it.goes)
+  (size, goes-sound size r.slots r.taken known.args.now i known.args.piece.now known.element-value.value sound.each it.goes)
 
 pub reassembly-impl-Reassembly-receive-join-heard-requires-clause-kind {𝓁} : reassembly-impl-Reassembly-receive-join-heard-requires-clause-kind-goal {𝓁}
 reassembly-impl-Reassembly-receive-join-heard-requires-clause-kind known =
@@ -207,7 +209,7 @@ reassembly-impl-Reassembly-receive-join-heard-requires-clause-kind known =
   let i = known.place-i.result in
   let at = ap (λ l. get_elem? l i) (sym known.deref_mut-2.ensures.before) ∙ known.element-value.is in
   let it = placed r known.borrow-place.new i known.element-value.value known.args.now known.args.piece.now known.place-i.ensures.value at in
-  goes-same r.slots known.args.now i known.args.piece.now known.element-value.value it.goes
+  goes-same r.slots r.taken known.args.now i known.args.piece.now known.element-value.value it.goes
 
 pub reassembly-impl-Reassembly-receive-returns-clause-done {𝓁} : reassembly-impl-Reassembly-receive-returns-clause-done-goal {𝓁}
 reassembly-impl-Reassembly-receive-returns-clause-done known =
@@ -230,7 +232,7 @@ reassembly-impl-Reassembly-receive-returns-clause-done known =
     joins = subst (λ w. Joins known.element-value.value known.borrow-join.new w known.borrow-join-2.new p (piece.text known.args.packet.now p) known.join-heard.result) it.whole
         (subst (λ t. Joins known.element-value.value known.borrow-join.new known.borrow-place.new.whole known.borrow-join-2.new p t known.join-heard.result)
           known.index-text.ensures.value known.join-heard.ensures.done);
-    new_is = known.end-self ∙ rw (slots, wake) refl })
+    new_is = known.end-self ∙ rw (slots, wake, it.taken) refl })
 
 pub reassembly-impl-Reassembly-receive-returns-clause-sound {𝓁} : reassembly-impl-Reassembly-receive-returns-clause-sound-goal {𝓁}
 reassembly-impl-Reassembly-receive-returns-clause-sound known = λ size sound.
@@ -243,10 +245,12 @@ reassembly-impl-Reassembly-receive-returns-clause-sound known = λ size sound.
       ∙ ap (λ l. set l i known.borrow-join.new) known.deref_mut-2.ensures.before ∙ it.slots known.borrow-join.new in
   let wake : known.earliest-wake.result ≡ earliest (set r.slots i known.borrow-join.new) =
     known.earliest-wake.ensures.value ∙ ap earliest (known.deref.ensures.value ∙ slots) in
-  let (one, len) = known.join-heard.ensures.sound size (goes-sound size r.slots known.args.now i p known.element-value.value sound.each it.goes)
+  let (one, len) = known.join-heard.ensures.sound size (goes-sound size r.slots r.taken known.args.now i p known.element-value.value sound.each it.goes)
       (ap length it.whole ∙ sound.whole) in
-  let is : known.args.self.new ≡ with_slot r i known.borrow-join.new known.borrow-join-2.new = known.end-self ∙ rw (slots, wake) refl in
-  rw is (sound-set size i r known.borrow-join.new known.borrow-join-2.new sound one len)
+  let is : known.args.self.new ≡ with_slot (counted r) i known.borrow-join.new known.borrow-join-2.new = known.end-self ∙ rw (slots, wake, it.taken) refl in
+  let counted-sound : Sound size (counted r) = record
+    { size_fits = sound.size_fits; some_slot = sound.some_slot; each = sound.each; whole = sound.whole; wake = sound.wake } in
+  rw is (sound-set size i (counted r) known.borrow-join.new known.borrow-join-2.new counted-sound one len)
 
 pub reassembly-impl-Reassembly-expire-quit-quote-requires {𝓁} : reassembly-impl-Reassembly-expire-quit-quote-requires-goal {𝓁}
 reassembly-impl-Reassembly-expire-quit-quote-requires known =

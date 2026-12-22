@@ -25,6 +25,8 @@ pub struct Reassembly {
     pub whole: Vec<u8>,
     /// The earliest deadline of a slot that has something.
     pub wake: u64,
+    /// How many fragments a slot was looked for. It says which datagram began first.
+    pub taken: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -86,9 +88,9 @@ fn rank(it: &Slot, now: u64, piece: &Piece) -> u128
     if it.until <= now {
         0
     } else if is_same_source(&it.common.addresses, &piece.addresses) {
-        it.until as u128
+        1 + it.began as u128
     } else {
-        18446744073709551616 + it.until as u128
+        18446744073709551617 + it.began as u128
     }
 }
 
@@ -193,7 +195,7 @@ impl Reassembly {
         ensures slots { result.slots ≡ slots }
     {
         let wake = earliest(&slots);
-        Reassembly { slots, whole: vec![0; FRONT + size], wake }
+        Reassembly { slots, whole: vec![0; FRONT + size], wake, taken: 0 }
     }
 
     /// The slot of a fragment's datagram. If it has none yet, it gets one.
@@ -201,12 +203,14 @@ impl Reassembly {
         requires { 0 < length self.old.slots }
         ensures { spec.Places self.old self.new now piece.now result }
     {
+        let began = self.taken;
+        self.taken = began.wrapping_add(1);
         let i = find(&self.slots, now, piece);
         if i < self.slots.len() {
             return i;
         }
         let i = victim(&self.slots, now, piece);
-        self.slots[i].open(piece, now.saturating_add(PATIENCE));
+        self.slots[i].open(piece, now.saturating_add(PATIENCE), began);
         i
     }
 

@@ -10,7 +10,7 @@
 -- reassembly timeout value SHOULD be a fixed value, not set from the remaining TTL. It is recommended that the value lie between 60
 -- seconds and 120 seconds" (RFC 1122, 3.3.2). No fragment that comes at the deadline or later joins those before it.
 --
--- What a flood can do, which `Fairness` in the lemmas proves:
+-- What a flood can do, which `fairness` in the lemmas proves:
 --
 -- * A new datagram always gets a slot.
 -- * It takes one from another source only if no slot is free, and its own source has none. Then it is the oldest of all.
@@ -58,7 +58,7 @@ matches now p s = ltb now s.until && eqb s.common.ident p.ident && is_same s.com
 
 abbrev pub rank : (now : ℕ) → Piece → Slot → ℕ
 rank now p s = cond (leb s.until now) 0
-    (cond (is_same_source s.common.addresses p.addresses) s.until (18446744073709551616 + s.until))
+    (cond (is_same_source s.common.addresses p.addresses) (1 + s.began) (18446744073709551617 + s.began))
 
 abbrev pub find : (now : ℕ) → Piece → List Slot → ℕ
 find now p [] = 0
@@ -109,13 +109,18 @@ abbrev pub is_alone : Piece → Bool
 is_alone p = eqb p.at 0 && cond p.more false true
 
 -- The slot that its datagram has, or gets now, before the fragment is taken.
-abbrev pub Goes : (slots : List Slot) (now : ℕ) → Piece → (i : ℕ) → Slot → Type 0
-Goes slots now p i s = (y : Slot) × (get_elem? slots i ≡ some y)
+abbrev pub Goes : (slots : List Slot) (taken now : ℕ) → Piece → (i : ℕ) → Slot → Type 0
+Goes slots taken now p i s = (y : Slot) × (get_elem? slots i ≡ some y)
     × (((i ≡ find now p slots) × (s ≡ y))
-      ⊎ ((find now p slots ≡ length slots) × (i ≡ victim now p slots) × (s ≡ opened y p (until now))))
+      ⊎ ((find now p slots ≡ length slots) × (i ≡ victim now p slots) × (s ≡ opened y p (until now) taken)))
+
+-- One more was taken. This number is how old a slot is: the later a datagram began, the higher is its own. It has 64 bits,
+-- so it doesn't begin again.
+abbrev pub counted : Reassembly → Reassembly
+counted r = record r { taken = (r.taken + 1) % 18446744073709551616 }
 
 abbrev pub Places : (old new : Reassembly) (now : ℕ) → Piece → (i : ℕ) → Type 0
-Places old new now p i = (s : Slot) × Goes old.slots now p i s × (new ≡ record old { slots = set old.slots i s })
+Places old new now p i = (s : Slot) × Goes old.slots old.taken now p i s × (new ≡ record (counted old) { slots = set old.slots i s })
 
 -- What the slot has after a fragment that makes the datagram whole. The buffers change places.
 abbrev pub emptied : Slot → (buffer : List ℕ) → Slot
@@ -132,7 +137,7 @@ Joins old new whole whole' p text Refused = ⊥
 
 -- One slot changes, and nothing else but the deadline.
 abbrev pub with_slot : Reassembly → (i : ℕ) → Slot → (whole : List ℕ) → Reassembly
-with_slot old i s whole = record { slots = set old.slots i s; whole = whole; wake = earliest (set old.slots i s) }
+with_slot old i s whole = record { slots = set old.slots i s; whole = whole; wake = earliest (set old.slots i s); taken = old.taken }
 
 pub record Stores (old new : Reassembly) (now : ℕ) (p : Piece) (text : List ℕ) (heard : Heard) : Type 0 where
   pub i : ℕ
@@ -140,9 +145,9 @@ pub record Stores (old new : Reassembly) (now : ℕ) (p : Piece) (text : List �
   pub after : Slot
   pub whole : List ℕ
   pub parts : is_alone p ≡ false
-  pub goes : Goes old.slots now p i before
+  pub goes : Goes old.slots old.taken now p i before
   pub joins : Joins before after old.whole whole p text heard
-  pub new_is : new ≡ with_slot old i after whole
+  pub new_is : new ≡ with_slot (counted old) i after whole
 
 abbrev pub Hears : (old new : Reassembly) (now : ℕ) → Piece → (text : List ℕ) → Heard → Type 0
 Hears old new now p text heard =

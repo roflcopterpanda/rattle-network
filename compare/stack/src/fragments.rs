@@ -661,6 +661,20 @@ fn attacks(calls: Parts) {
         }
         assert_eq!(host.receive(&fragment(&other, &us, 17, 1, 32, false, &theirs[32..])), TAKEN);
         assert_eq!(host.take(), Some(vec![9; 92]));
+        // In a flood within one microsecond the slots are taken in turn: with 4 of them, of the last four datagrams each
+        // can still become whole, and of those before none can.
+        let mut host = new();
+        for n in 0..100u32 {
+            let from = address(v6, 10 + n as u8);
+            let bytes = udp_payload(&from, &us, &[9; 92]);
+            assert_eq!(host.receive(&fragment(&from, &us, 17, n, 0, true, &bytes[..32])), KEPT);
+        }
+        for n in (96..100u32).chain([95]) {
+            let from = address(v6, 10 + n as u8);
+            let bytes = udp_payload(&from, &us, &[9; 92]);
+            let code = host.receive(&fragment(&from, &us, 17, n, 32, false, &bytes[32..]));
+            assert_eq!((code, host.take()), if n == 95 { (KEPT, None) } else { (TAKEN, Some(vec![9; 92])) }, "{n}");
+        }
         // Many sources can take all, but a datagram that comes at once then still gets through, and a minute later all is
         // free again.
         for n in 0..1000u32 {

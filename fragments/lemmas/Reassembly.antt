@@ -70,13 +70,13 @@ same-itself (V4 _ _) = grind_qf
 same-itself (V6 _ _) = grind_qf
 
 -- A slot's fragments all have the addresses of its first.
-pub goes-same : (slots : List Slot) (now i : ℕ) (p : Piece) (s : Slot) → Goes slots now p i s → is_same s.common.addresses p.addresses ≡ true
-goes-same slots now i p s (y, at, inl (is, same)) =
+pub goes-same : (slots : List Slot) (taken now i : ℕ) (p : Piece) (s : Slot) → Goes slots taken now p i s → is_same s.common.addresses p.addresses ≡ true
+goes-same slots taken now i p s (y, at, inl (is, same)) =
     rw same (matches-same now p y (matches-at-find now p slots y (ap (get_elem? slots) (sym is) ∙ at)))
-goes-same slots now i p s (y, at, inr (_, _, new)) = rw new (same-itself p.addresses)
+goes-same slots taken now i p s (y, at, inr (_, _, new)) = rw new (same-itself p.addresses)
 
-pub open-sound : (size : ℕ) (s : Slot) (p : Piece) (t : ℕ) → slot.Sound size s → slot.Sound size (opened s p t)
-open-sound size s p t sound = record {
+pub open-sound : (size : ℕ) (s : Slot) (p : Piece) (t n : ℕ) → slot.Sound size s → slot.Sound size (opened s p t n)
+open-sound size s p t n sound = record {
   size_fits = sound.size_fits; bytes = sound.bytes; ranges = sound.ranges; count = omega; inside = omega; top = omega;
   counted = λ n le. none_hit n; ends = inl refl; total = omega; first = omega; total_fits = grind_qf; first_fits = grind_qf }
   where
@@ -84,9 +84,9 @@ open-sound size s p t sound = record {
     none_hit zero = refl
     none_hit (suc n) = omega (none_hit n)
 
-pub goes-sound : (size : ℕ) (slots : List Slot) (now i : ℕ) (p : Piece) (s : Slot) → EachSound size slots → Goes slots now p i s → slot.Sound size s
-goes-sound size slots now i p s each (y, at, inl (is, same)) = rw same (each-at size slots i y each at)
-goes-sound size slots now i p s each (y, at, inr (_, _, new)) = rw new (open-sound size y p (until now) (each-at size slots i y each at))
+pub goes-sound : (size : ℕ) (slots : List Slot) (taken now i : ℕ) (p : Piece) (s : Slot) → EachSound size slots → Goes slots taken now p i s → slot.Sound size s
+goes-sound size slots taken now i p s each (y, at, inl (is, same)) = rw same (each-at size slots i y each at)
+goes-sound size slots taken now i p s each (y, at, inr (_, _, new)) = rw new (open-sound size y p (until now) taken (each-at size slots i y each at))
 
 pub find-le : (now : ℕ) (p : Piece) (slots : List Slot) → find now p slots ≤ length slots
 find-le now p [] = omega
@@ -120,8 +120,8 @@ sound-set size i r s whole sound one len = record {
   size_fits = sound.size_fits; some_slot = rw (length-set r.slots i s) sound.some_slot; each = each-set size r.slots i s sound.each one;
   whole = len; wake = refl }
 
-pub places-in : (slots : List Slot) (now i : ℕ) (p : Piece) (s : Slot) → Goes slots now p i s → i < length slots
-places-in slots now i p s (y, at, _) = at_bound slots i at
+pub places-in : (slots : List Slot) (taken now i : ℕ) (p : Piece) (s : Slot) → Goes slots taken now p i s → i < length slots
+places-in slots taken now i p s (y, at, _) = at_bound slots i at
 
 -- ---- Fairness
 
@@ -193,10 +193,10 @@ pub record Fair (now : ℕ) (p : Piece) (slots : List Slot) (v : Slot) : Type 0 
       → (j : ℕ) (y : Slot) → get_elem? slots j ≡ some y → is_same_source y.common.addresses p.addresses ≡ false
   -- The oldest goes, of the source's own or of all.
   pub oldest : now < v.until → (j : ℕ) (y : Slot) → get_elem? slots j ≡ some y
-      → is_same_source y.common.addresses p.addresses ≡ is_same_source v.common.addresses p.addresses → v.until ≤ y.until
+      → is_same_source y.common.addresses p.addresses ≡ is_same_source v.common.addresses p.addresses → v.began ≤ y.began
 
 pub fairness : (now : ℕ) (p : Piece) (slots : List Slot) (v : Slot) → get_elem? slots (victim now p slots) ≡ some v
-    → v.until < 18446744073709551616 → ((j : ℕ) (y : Slot) → get_elem? slots j ≡ some y → y.until < 18446744073709551616)
+    → v.began < 18446744073709551616 → ((j : ℕ) (y : Slot) → get_elem? slots j ≡ some y → y.began < 18446744073709551616)
     → Fair now p slots v
 fairness now p slots v at small_v small = record {
   free_first = λ used j y at_y. let r = victim-least now p slots v at j y at_y in grind only (r, used);
