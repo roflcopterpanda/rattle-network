@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a packet to a group is.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.multicast.specs.Address use number
+from Rattle.multicast.specs.Interface use Is
+from Rattle.multicast.types use interface-Interface as Interface, look-Asked as Asked, look-Data as Data, look-Seen as Seen
+from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data as Datagram, Other, Unjoined
+from Rattle.net.specs.Key use IsUnicast, destination
+from Rattle.net.specs.Packet use opened, payload
+from Rattle.net.types use packet-Opened as Opened
+from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.specs.Alert use is_in4, message6
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use membership-Query as Query, pseudo-Address as Address, pseudo-Addresses as Addresses, udp-Header
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.wire.specs.Membership as membership
+use Rattle.wire.specs.Udp as udp
+
+abbrev pub source : Addresses → Address
+source (Both4 s _) = V4 s
+source (Both6 s _) = V6 s
+
+-- ---- Questions
+
+-- "General Queries are sent with an IP destination address of 224.0.0.1, the all-systems multicast address. Group Specific
+-- and Group-and-Source Specific Queries are sent with an IP destination address equal to the multicast address of
+-- interest" (RFC 9776, 4.1.12). It also says that "a system MUST accept and process any Query whose IP Destination Address
+-- field contains any of the addresses (unicast or multicast) assigned to the interface". We don't do that: routers ask
+-- all, and only a forged question has a reason to come to one host alone.
+abbrev pub is_there : Option Address → Address → Bool
+is_there (some group) to = eqb (number group) (number to)
+is_there none (V4 to) = eqb to 3758096385
+is_there none (V6 to) = eqb (of_big_endian to) 338963523518870617245727861364146307073
+
+-- An IGMPv1 query's group address is "ignored when received" (RFC 1112, appendix I).
+abbrev pub group_of : Query → Option Address
+group_of q = cond (eqb q.version 1) none q.group
+
+abbrev pub asks4 : (options : List ℕ) (to : Address) → Option Query → Option Asked
+asks4 options to none = none
+asks4 options to (some q) =
+    cond ((eqb q.version 1 || is_in4 options) && is_there (group_of q) to)
+      (some record { is_v6 = false; version = q.version; wait = q.wait; group = group_of q }) none
+
+abbrev pub asks6 : (to : Address) → Option Query → Option Asked
+asks6 to none = none
+asks6 to (some q) = cond (is_there q.group to) (some record { is_v6 = true; version = q.version; wait = q.wait; group = q.group }) none
+
+abbrev pub behind : Addresses → List ℕ → Option ℕ → Option Asked
+behind a text none = none
+behind a text (some start) = asks6 (destination a) (membership.decode a (drop start text))
+
+-- Every IGMP message has a TTL of 1, so that no router passes it on, and the Router Alert option, but for those of version
+-- 1. An MLD message has both too, and "if a node (router or host) receives a Query Message with the IPv6 Source Address
+-- set to the unspecified address (::), or any other address that is not a valid IPv6 link-local address, it MUST silently
+-- discard the message" (RFC 9777, 5.1.14). Link-local is fe80::/10. So nobody from outside of the link can ask.
+abbrev pub asked : List ℕ → Opened → Option Asked
+asked packet record { addresses = Both4 s d; protocol = protocol; start = start; end = end } =
+    cond (eqb protocol 2 && eqb (u8_at packet 8) 1 && leb 20 start)
+      (asks4 (drop 20 (take start packet)) (V4 d) (membership.decode (Both4 s d) (drop start (take end packet)))) none
+asked packet record { addresses = Both6 s d; protocol = protocol; start = start; end = end } =
+    cond (eqb protocol 0 && eqb (u8_at packet 7) 1 && eqb (u8_at s 0) 254 && eqb (u8_at s 1 / 64) 2)
+      (behind (Both6 s d) (drop start (take end packet)) (message6 (drop start (take end packet)))) none
+
+-- ---- Datagrams
+
+pub record IsUdp (packet : List ℕ) (o : Opened) : Type 0 where
+  pub opens : opened packet ≡ some o
+  pub protocol : o.protocol ≡ 17
+
+pub record IsData (n : Interface) (packet : List ℕ) (d : Data) : Type 0 where
+  pub opened_as : Opened
+  pub header : udp-Header
+  pub is : IsUdp packet opened_as
+  -- This exact group, since 32 of them have the same Ethernet address.
+  pub slot : Is n d.slot (destination opened_as.addresses)
+  -- A group can't have sent it (RFC 1112, 6.1).
+  pub source_is : (d.source ≡ number (source opened_as.addresses)) × IsUnicast (source opened_as.addresses)
+  pub right : udp.decode opened_as.addresses (payload packet opened_as) ≡ some header
+  pub path_is : d.path ≡ record { addresses = opened_as.addresses; source_port = header.source_port; destination_port = header.destination_port }
+  pub place : (d.start ≡ opened_as.start + 8) × (d.end ≡ opened_as.start + header.len) × (d.start ≤ d.end) × (d.end ≤ length packet)
+
+pub record IsUnjoined (n : Interface) (packet : List ℕ) : Type 0 where
+  pub opened_as : Opened
+  pub is : IsUdp packet opened_as
+  pub nobody : (i : ℕ) → ¬ Is n i (destination opened_as.addresses)
+
+pub record IsBroken (n : Interface) (packet : List ℕ) : Type 0 where
+  pub opened_as : Opened
+  pub is : IsUdp packet opened_as
+  pub wrong : udp.decode opened_as.addresses (payload packet opened_as) ≡ none
+
+pub record IsQuestion (packet : List ℕ) (q : Asked) : Type 0 where
+  pub opened_as : Opened
+  pub opens : opened packet ≡ some opened_as
+  pub protocol : opened_as.protocol ≢ 17
+  pub is : asked packet opened_as ≡ some q
+
+-- Why a packet is none of these.
+pub data IsOther (packet : List ℕ) : Type 0 where
+  is_no_packet : opened packet ≡ none → IsOther packet
+  is_strange : (o : Opened) → opened packet ≡ some o → o.protocol ≢ 17 → asked packet o ≡ none → IsOther packet
+  has_no_source : (o : Opened) → IsUdp packet o → ¬ IsUnicast (source o.addresses) → IsOther packet
+
+abbrev pub Looks : Interface → List ℕ → Seen → Type 0
+Looks n packet (Datagram d) = IsData n packet d
+Looks n packet (Question q) = IsQuestion packet q
+Looks n packet Unjoined = IsUnjoined n packet
+Looks n packet Broken = IsBroken n packet
+Looks n packet Other = IsOther packet

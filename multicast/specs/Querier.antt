@@ -1,0 +1,63 @@
+-- SPDX-License-Identifier: MIT
+
+-- What we know of the routers that ask.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.multicast.specs.Group use never
+from Rattle.multicast.types use querier-Querier as Querier
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.Bool use ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub is_oldest : Querier → (now : ℕ) → Bool
+is_oldest q now = ltb now q.oldest_until
+
+abbrev pub is_old : Querier → (now : ℕ) → Bool
+is_old q now = ltb now q.old_until || ltb now q.oldest_until
+
+-- Either nothing is to be answered, or it has a time that
+-- is kept if we are asked for a frame at `general_at`.
+pub record Sound (q : Querier) : Type 0 where
+  pub times : ((q.general_at ≡ never) × (q.general_until ≡ never)) ⊎ ((q.general_at ≤ q.general_until) × (q.general_until < 2 ^ 63 + 2 ^ 43))
+
+pub record IsNew (q : Querier) : Type 0 where
+  pub sound : Sound q
+  pub new_mode : (now : ℕ) → is_old q now ≡ false
+  pub nothing : q.general_at ≡ never
+
+-- "IGMPv1-Querier-Present Timer is set to [Older Version Querier Present Interval] seconds whenever an IGMPv1 Membership
+-- Query is received. IGMPv2-Querier-Present Timer is set to [Older Version Querier Present Interval] seconds whenever an
+-- IGMPv2 General Query is received" (RFC 9776, 7.2.1). It "SHOULD be [Robustness Variable] times [Query Interval] plus
+-- (10 times the Max Response Time in the last received Query Message)" (8.12), with the defaults of 2 and 125 seconds. RFC
+-- 9777, 9.12, has one response interval in it and not ten. We take the longer time for both.
+pub record Modes (old new : Querier) (now version most : ℕ) : Type 0 where
+  pub oldest : version ≡ 1 → new.oldest_until ≡ now + 250000000 + 10 * most
+  pub older : version ≡ 2 → new.old_until ≡ now + 250000000 + 10 * most
+  pub others : (version ≢ 1 → new.oldest_until ≡ old.oldest_until) × (version ≢ 2 → new.old_until ≡ old.old_until)
+
+-- "When a Query with the Router Alert option arrives on an interface, provided the system has state to report, a delay for a
+-- response is randomly selected in the range (0, [Max Response Time])" (RFC 9776, 5.2). An answer that is planned already
+-- goes first if it is sooner.
+pub record Hears (old new : Querier) (now version most : ℕ) : Type 0 where
+  pub modes : Modes old new now version most
+  pub from : new.general_from ≡ old.general_from
+  pub in_time : (new.general_at ≤ new.general_until) × (new.general_until ≤ now + most)
+  pub no_later : (new.general_at ≤ old.general_at) × (new.general_until ≤ old.general_until)
+  -- However often we are asked, an answer begins no sooner than `general_from`, unless a clock that went back would make
+  -- that later than the longest time.
+  pub not_more : (new.general_at ≡ old.general_at) ⊎ (old.general_from ≤ new.general_at) ⊎ (new.general_at ≡ now + most)
+
+pub record Fired (old new : Querier) (now spread : ℕ) : Type 0 where
+  pub due : old.general_at ≤ now
+  -- All groups answer until the time that was promised, or at once if that is over.
+  pub in_time : (spread ≡ 0) ⊎ (now + spread ≡ old.general_until)
+  pub nothing : (new.general_at ≡ never) × (new.general_until ≡ never)
+  pub pause : new.general_from ≡ now + 100000
+  pub modes : (new.old_until ≡ old.old_until) × (new.oldest_until ≡ old.oldest_until)
+  pub short : now + spread < 2 ^ 64
+
+abbrev pub Fires : (old new : Querier) (now : ℕ) → Option ℕ → Type 0
+Fires old new now none = (new ≡ old) × (now < old.general_at)
+Fires old new now (some spread) = Fired old new now spread

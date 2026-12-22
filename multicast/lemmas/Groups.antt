@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.multicast.specs.Groups use
+    AllFit, Fits, IsDue, IsReport, IsReportTime, ReportsNew, Reports, SameButInterface, Sound, Stirs, TransmitsReport, to_routers, with_interface, with_outgoing, with_sockets
+from Rattle.multicast.specs.Interface use at
+from Rattle.multicast.specs.Lemmas.Sockets use socket-at, sound-each
+from Rattle.multicast.specs.Message use front
+from Rattle.multicast.specs.Round use Packed, encode_all
+from Rattle.multicast.specs.Sockets use AllSound
+from Rattle.multicast.specs.Sockets use Sound as Socket-is-sound
+from Rattle.multicast.specs.Sockets use no_socket
+from Rattle.multicast.specs.Sockets use at as socket_at
+from Rattle.multicast.types use groups-Groups as Groups, interface-Interface as Interface, querier-Querier as Querier, sockets-Socket as Socket
+from Rattle.net.specs.Packet use head_len
+from Rattle.udp.specs.Queue use Datagram, waiting
+from Rattle.udp.specs.Queue use Sound as Queue-is-sound
+from Rattle.udp.types use queue-Queue as Queue
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use inl, inr, ⊤, ◌≢◌, ◌⊎◌
+from native.List use drop, drop-take, get_elem?, length, length-append, length-set, length-take, set, set-get_or, take, take-append_of_le
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Sockets
+
+pub socket-is : (l other : List Socket) (i : ℕ) (s : Socket) → other ≡ l → get_elem? other i ≡ some s → socket_at l i ≡ s
+socket-is l other i s same is = socket-at l i s (subst (λ l. get_elem? l i ≡ some s) same is)
+
+pub set-same-socket : (l : List Socket) (i : ℕ) (s : Socket) → socket_at l i ≡ s → set l i s ≡ l
+set-same-socket l i s is = ap (set l i) (sym is) ∙ set-get_or l i no_socket
+
+pub self-sockets : (old new : Groups) (l : List Socket) → new ≡ with_sockets old l → new ≡ with_sockets old new.sockets
+self-sockets old new l is = is ∙ ap (with_sockets old) (sym (ap (λ g. g.sockets) is))
+
+pub sockets-sound : (old new : Groups) (l : List Socket) → Sound old → new ≡ with_sockets old l → AllSound l → length l ≡ length old.sockets → Sound new
+sockets-sound old new l s is all size = rw is record
+  { interface = s.interface; sockets = all; few = rw size s.few; mtu = s.mtu; outgoing = s.outgoing; fit = s.fit; queriers = s.queriers }
+
+pub one-sound : (old new : Groups) (i : ℕ) (x : Socket) → Sound old → i < length old.sockets → new ≡ with_sockets old (set old.sockets i x) → Socket-is-sound x → Sound new
+one-sound old new i x s lt is right =
+  sockets-sound old new (set old.sockets i x) s is (sound-each old.sockets i x lt right s.sockets) (length-set old.sockets i x)
+
+-- ---- What waits to be sent
+
+pub fit-more : (mtu : ℕ) (l : List Datagram) (x : Datagram) → AllFit mtu l → Fits mtu x → AllFit mtu (l ++ [ x ])
+fit-more mtu [] x fit here = (here, tt)
+fit-more mtu (y ∷ l) x fit here = (fit.0, fit-more mtu l x fit.1 here)
+
+pub outgoing-sound : (g : Groups) (q : Queue) → Sound g → Queue-is-sound q → AllFit g.mtu (waiting q) → Sound (with_outgoing g q)
+outgoing-sound g q s right fit = record
+  { interface = s.interface; sockets = s.sockets; few = s.few; mtu = s.mtu; outgoing = right; fit = fit; queriers = s.queriers }
+
+pub set-one : (l : List ℕ) (x : ℕ) → length l ≡ 1 → set l 0 x ≡ [ x ]
+set-one [] x size = absurd (omega size)
+set-one (y ∷ []) x size = refl
+set-one (y ∷ z ∷ l) x size = absurd (omega size)
+
+pub first-rest : (l : List ℕ) (x : ℕ) → get_elem? l 0 ≡ some x → l ≡ x ∷ drop 1 l
+first-rest [] x is = absurd (grind only is)
+first-rest (y ∷ l) x is = grind_qf only is
+
+-- ---- Reports
+
+pub due-now : (n : Interface) (four six : Querier) (t now : ℕ) → IsReportTime n four six t → t ≤ now → (n.wake ≤ now) ⊎ (four.general_at ≤ now) ⊎ (six.general_at ≤ now)
+due-now n four six t now is le = elim is.exact [
+    | inl a ↦ inl (omega (a, le))
+    | inr rest ↦ elim rest [ | inl b ↦ inr (inl (omega (b, le))) | inr c ↦ inr (inr (omega (c, le))) ]
+  ]
+
+pub not-due : (n : Interface) (four six : Querier) (t now : ℕ) → IsReportTime n four six t → now < t → ¬ ((n.wake ≤ now) ⊎ (four.general_at ≤ now) ⊎ (six.general_at ≤ now))
+not-due n four six t now is lt due =
+  let low = is.low in
+  elim due [ | inl a ↦ omega (a, low, lt) | inr rest ↦ elim rest [ | inl b ↦ omega (b, low, lt) | inr c ↦ omega (c, low, lt) ] ]
+
+pub reports-out : (old new : Groups) (six : Bool) (now len : ℕ) (out rest : List ℕ) → length out ≡ old.mtu
+    → Reports old new six now out (some len) → Reports old new six now (out ++ rest) (some len)
+reports-out old new six now len out rest size r = record
+  { rest = r.rest
+  ; newest = λ is. let a = r.newest is in let le = a.len_is in record { records = a.records; some_records = a.some_records; packs = a.packs; len_is = a.len_is; text = take-append_of_le len out rest (omega (le, size)) ∙ a.text }
+  ; older = λ is. let a = r.older is in let le = a.len_is in record { slot = a.slot; is_leave = a.is_leave; one = a.one; len_is = a.len_is; text = take-append_of_le len out rest (omega (le, size)) ∙ a.text }
+  }
+
+pub packed-inside : (before after body : List ℕ) (start end : ℕ) → take end after ≡ take start before ++ body → end ≡ start + length body → start ≤ length before
+    → length after ≡ length before → end ≤ length before
+packed-inside before after body start end text is fits size =
+  omega (ap length text, length-append (take start before) body, length-take start before, length-take end after, is, fits, size)
+
+pub behind-front : (before after body : List ℕ) (start end : ℕ) → take end after ≡ take start before ++ body → start ≤ length before → drop start (take end after) ≡ body
+behind-front before after body start end text fits = ap (drop start) text ∙ drop-front (take start before) body start (length-take start before ∙ omega fits)
+
+pub nothing-behind : (l : List ℕ) (n : ℕ) → drop n (take n l) ≡ []
+nothing-behind l n = let none_left : n - n ≡ 0 = omega in drop-take n n l ∙ ap (λ m. take m (drop n l)) none_left
+
+pub body-between : (out f body tail : List ℕ) (start size : ℕ) → out ≡ f ++ (body ++ tail) → length f ≡ start → length body ≡ size → drop start (take (start + size) out) ≡ body
+body-between out f body tail start size is a b =
+  let left : start + size - start ≡ size = omega in
+  drop-take start (start + size) out ∙ ap (λ m. take m (drop start out)) left ∙ ap (λ l. take size (drop start l)) is
+  ∙ ap (take size) (drop-front f (body ++ tail) start a) ∙ take-front body tail size b
+
+pub head-small : (a : Addresses) → head_len a ≤ 40
+head-small (Both4 _ _) = omega
+head-small (Both6 _ _) = omega
+
+pub front-small : (a : Addresses) → front a ≤ 56
+front-small (Both4 _ _) = omega
+front-small (Both6 _ _) = omega
+
+stir-mtu : (old new : Groups) (six : Bool) (now : ℕ) → Stirs old new six now → (new.mtu ≡ old.mtu) × (new.outgoing ≡ old.outgoing)
+stir-mtu old new false now s = elim s [ | inl same ↦ (ap (λ g. g.mtu) same.0, ap (λ g. g.outgoing) same.0) | inr t ↦ (ap (λ g. g.mtu) t.rest, ap (λ g. g.outgoing) t.rest) ]
+stir-mtu old new true now s = elim s [ | inl same ↦ (ap (λ g. g.mtu) same.0, ap (λ g. g.outgoing) same.0) | inr t ↦ (ap (λ g. g.mtu) t.rest, ap (λ g. g.outgoing) t.rest) ]
+
+pub mtu-same : (old mid new : Groups) (now : ℕ) → Stirs old mid false now → Stirs mid new true now → new.mtu ≡ old.mtu
+mtu-same old mid new now a b = (stir-mtu mid new true now b).0 ∙ (stir-mtu old mid false now a).0
+
+pub outgoing-same : (old new : Groups) (now : ℕ) (out : List ℕ) → TransmitsReport old new now out none → new.outgoing ≡ old.outgoing
+outgoing-same old new now out t =
+  let (mid, last, o, a, b, c, _) = t.reports in
+  ap (λ g. g.outgoing) c ∙ ap (λ g. g.outgoing) b.rest ∙ ap (λ g. g.outgoing) a.rest
+  ∙ (stir-mtu t.first t.second true now t.stirs.1).1 ∙ (stir-mtu old t.first false now t.stirs.0).1

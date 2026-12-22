@@ -1,0 +1,309 @@
+-- SPDX-License-Identifier: MIT
+
+-- The groups of one interface, for all its sockets.
+--
+-- In short:
+-- * A datagram for a group goes to each socket that is in the group for its source, and has its port, once, or that socket
+--   counts that it has no room for it. Nobody else notices it (`Receives`, by `Delivers`).
+-- * What routers ask changes only when we answer (`Receives`, by `HearsAsked`), and nothing else that comes changes
+--   anything. So only sockets change what the interface is in.
+-- * What is due is told when `transmit` is called at `deadline`, and an answer by the time that the question gave
+--   (`lemmas/Owed.antt`).
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.multicast.specs.Address use is_group, number
+from Rattle.multicast.specs.Interface use Clears, Is, Others, at
+from Rattle.multicast.specs.Interface use Sound as Interface-is-sound
+from Rattle.multicast.specs.Look use Looks, source
+from Rattle.multicast.specs.Message use front, packet
+from Rattle.multicast.specs.Querier use Fired, Hears, is_old, is_oldest
+from Rattle.multicast.specs.Querier use Sound as Querier-is-sound
+from Rattle.multicast.specs.Report use Asked as Group-asked
+from Rattle.multicast.specs.Report use Record
+from Rattle.multicast.specs.Round use AskedAll, IsTheirs, OldNone, OldOne, Packs, Rests, encode_all
+from Rattle.multicast.specs.Sockets use AllSound, Delivers
+from Rattle.multicast.specs.Sockets use Receives as Socket-receives
+from Rattle.multicast.specs.Sockets use at as socket_at
+from Rattle.multicast.types use
+    groups-Groups as Groups, groups-SendError as SendError, interface-Interface as Interface, look-Asked as Asked, look-Seen as Seen,
+    querier-Querier as Querier, sockets-Socket as Socket
+from Rattle.multicast.types.groups-SendError use Full, NoGroup, NoPort, TooLong
+from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other, Unjoined
+from Rattle.net.specs.Key use destination
+from Rattle.net.specs.Packet use head_len, udp_packet
+from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
+from Rattle.udp.specs.Queue use Sound as Queue-is-sound
+from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
+from Rattle.wire.types use icmp-Header as Header, pseudo-Address as Address, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
+from native.List use drop, length, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Its parts
+
+abbrev pub with_interface : Groups → Interface → Groups
+with_interface g n = record {
+  interface = n; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = g.outgoing; had_report = g.had_report }
+
+abbrev pub with_sockets : Groups → List Socket → Groups
+with_sockets g sockets = record {
+  interface = g.interface; sockets = sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = g.outgoing; had_report = g.had_report }
+
+abbrev pub with_querier : Groups → (six : Bool) → Querier → Groups
+with_querier g false q = record {
+  interface = g.interface; sockets = g.sockets; four = q; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = g.outgoing; had_report = g.had_report }
+with_querier g true q = record {
+  interface = g.interface; sockets = g.sockets; four = g.four; six = q; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = g.outgoing; had_report = g.had_report }
+
+abbrev pub with_outgoing : Groups → Queue → Groups
+with_outgoing g q = record {
+  interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = q; had_report = g.had_report }
+
+abbrev pub with_turn : Groups → (had_report : Bool) → Groups
+with_turn g had = record {
+  interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = g.outgoing; had_report = had }
+
+abbrev pub querier : Groups → (six : Bool) → Querier
+querier g false = g.four
+querier g true = g.six
+
+abbrev pub SameButInterface : (old new : Groups) → Type 0
+SameButInterface old new = new ≡ with_interface old new.interface
+
+-- ---- What is well formed
+
+-- In the queue, the hop limit is before the payload, and all fits a packet.
+pub record Fits (mtu : ℕ) (x : Datagram) : Type 0 where
+  pub some_hop : 1 ≤ length x.payload
+  pub short : head_len x.path.addresses + 7 + length x.payload ≤ mtu
+
+abbrev pub AllFit : (mtu : ℕ) → List Datagram → Type 0
+AllFit mtu [] = ⊤
+AllFit mtu (x ∷ rest) = Fits mtu x × AllFit mtu rest
+
+pub record Sound (g : Groups) : Type 0 where
+  pub interface : Interface-is-sound g.interface
+  pub sockets : AllSound g.sockets
+  pub few : length g.sockets ≤ 1073741824
+  pub mtu : (1280 ≤ g.mtu) × (g.mtu ≤ 65535)
+  pub outgoing : Queue-is-sound g.outgoing
+  pub fit : AllFit g.mtu (waiting g.outgoing)
+  pub queriers : Querier-is-sound g.four × Querier-is-sound g.six
+
+-- ---- What comes
+
+-- The time that a question gives, in microseconds. We take a tenth of a second at least, which is also how long we pause
+-- between two answers.
+abbrev pub most : (wait : ℕ) → ℕ
+most wait = max 100000 (wait * 1000)
+
+pub record AsksOne (old new : Groups) (now : ℕ) (group : Address) (wait : ℕ) : Type 0 where
+  pub slot : ℕ
+  pub is : Is old.interface slot group
+  pub others : Others old.interface new.interface slot
+  pub time : ℕ
+  pub in_time : (now ≤ time) × (time ≤ now + most wait)
+  pub asked : Group-asked (at old.interface slot) (at new.interface slot) time
+  pub rest : SameButInterface old new
+
+abbrev pub AsksAbout : (old new : Groups) (now : ℕ) → Asked → Option Address → Type 0
+AsksAbout old new now q none =
+    (new ≡ with_querier old q.is_v6 (querier new q.is_v6)) × Hears (querier old q.is_v6) (querier new q.is_v6) now q.version (most q.wait)
+AsksAbout old new now q (some group) =
+    AsksOne old new now group q.wait ⊎ ((new ≡ old) × ((i : ℕ) → ¬ Is old.interface i group))
+
+abbrev pub HearsAsked : (old new : Groups) (now : ℕ) → Asked → Type 0
+HearsAsked old new now q = AsksAbout old new now q q.group
+
+abbrev pub Does : (old new : Groups) (now time : ℕ) (packet : List ℕ) → Seen → Type 0
+Does old new now time packet (Data d) =
+    (new ≡ with_sockets old new.sockets)
+    × Delivers old.sockets new.sockets (at old.interface d.slot) d.source d.path time (drop d.start (take d.end packet))
+Does old new now time packet (Question q) = HearsAsked old new now q
+Does old new now time packet Unjoined = new ≡ old
+Does old new now time packet Broken = new ≡ old
+Does old new now time packet Other = new ≡ old
+
+pub record Receives (old new : Groups) (now time : ℕ) (packet : List ℕ) (seen : Seen) : Type 0 where
+  pub looks : Looks old.interface packet seen
+  pub does : Does old new now time packet seen
+
+-- ---- For the application
+
+-- Only this socket changes.
+pub record Sets (old new : List Socket) (i : ℕ) (s : Socket) : Type 0 where
+  pub is : new ≡ set old i s
+
+abbrev pub Binds : (old new : Groups) (socket port : ℕ) → Bool → Type 0
+Binds old new socket port true =
+    (port ≢ 0) × ((socket_at old.sockets socket).port ≡ 0) × (new ≡ with_sockets old new.sockets)
+    × Sets old.sockets new.sockets socket record {
+        port = port; hop_limit = (socket_at old.sockets socket).hop_limit; loops = (socket_at old.sockets socket).loops;
+        incoming = (socket_at old.sockets socket).incoming; dropped = (socket_at old.sockets socket).dropped }
+Binds old new socket port false = (new ≡ old) × ((port ≡ 0) ⊎ ((socket_at old.sockets socket).port ≢ 0))
+
+pub record Closes (old new : Groups) (now socket : ℕ) : Type 0 where
+  pub rest : new ≡ with_sockets (with_interface old new.interface) new.sockets
+  pub left : Clears old.interface new.interface now socket
+  pub is : Socket
+  pub sets : Sets old.sockets new.sockets socket is
+  pub closed : (is.port ≡ 0) × (waiting is.incoming ≡ []) × (is.hop_limit ≡ (socket_at old.sockets socket).hop_limit)
+      × (is.loops ≡ (socket_at old.sockets socket).loops) × (is.dropped ≡ (socket_at old.sockets socket).dropped)
+
+pub record Takes (old new : Groups) (socket : ℕ) (result : Option (Path × ℕ × List ℕ)) : Type 0 where
+  pub rest : new ≡ with_sockets old new.sockets
+  pub is : Socket
+  pub sets : Sets old.sockets new.sockets socket is
+  pub receives : Socket-receives (socket_at old.sockets socket) is result
+
+-- What we send comes to our own sockets as if it had come from outside.
+pub record EchoesTo (old new : Groups) (now : ℕ) (path : Path) (payload : List ℕ) : Type 0 where
+  pub slot : ℕ
+  pub is : Is old.interface slot (destination path.addresses)
+  pub delivers : Delivers old.sockets new.sockets (at old.interface slot) (number (source path.addresses)) path now payload
+  pub rest : new ≡ with_sockets old new.sockets
+
+abbrev pub Echoes : (old new : Groups) (now : ℕ) (path : Path) (payload : List ℕ) → Type 0
+Echoes old new now path payload =
+    EchoesTo old new now path payload ⊎ ((new ≡ old) × ((i : ℕ) → ¬ Is old.interface i (destination path.addresses)))
+
+pub record Queued (old new : Groups) (now socket : ℕ) (path : Path) (payload : List ℕ) : Type 0 where
+  pub mid : Queue
+  pub waits : waiting mid ≡ waiting old.outgoing ++ [ datagram path ((socket_at old.sockets socket).hop_limit ∷ payload) ]
+  pub quiet : (socket_at old.sockets socket).loops ≡ false → new ≡ with_outgoing old mid
+  pub loops : (socket_at old.sockets socket).loops ≡ true → Echoes (with_outgoing old mid) new now path payload
+
+abbrev pub Sends : (old new : Groups) (now socket : ℕ) → Addresses → (port : ℕ) → (payload : List ℕ) → Result ⊤ SendError → Type 0
+Sends old new now socket a port payload (Ok _) =
+    ((socket_at old.sockets socket).port ≢ 0) × (port ≢ 0) × (is_group (destination a) ≡ true)
+    × Queued old new now socket record { addresses = a; source_port = (socket_at old.sockets socket).port; destination_port = port } payload
+Sends old new now socket a port payload (Err NoPort) = (new ≡ old) × (((socket_at old.sockets socket).port ≡ 0) ⊎ (port ≡ 0))
+Sends old new now socket a port payload (Err NoGroup) = (new ≡ old) × (is_group (destination a) ≡ false)
+Sends old new now socket a port payload (Err TooLong) = (new ≡ old) × (old.mtu < head_len a + 8 + length payload)
+Sends old new now socket a port payload (Err Full) = (new ≡ old) × IsFull old.outgoing (1 + length payload)
+
+-- ---- What goes out
+
+-- The time has come to answer about all groups of an IP version.
+pub record Stirred (old new : Groups) (six : Bool) (now : ℕ) : Type 0 where
+  pub spread : ℕ
+  pub fired : Fired (querier old six) (querier new six) now spread
+  pub asked : AskedAll (length old.interface.groups) old.interface new.interface six now spread
+  pub rest : new ≡ with_interface (with_querier old six (querier new six)) new.interface
+
+abbrev pub Stirs : (old new : Groups) (six : Bool) (now : ℕ) → Type 0
+Stirs old new six now = ((new ≡ old) × (now < (querier old six).general_at)) ⊎ Stirred old new six now
+
+-- "Version 3 Reports are sent with an IP destination address of 224.0.0.22, to which all IGMPv3-capable multicast routers
+-- listen" (RFC 9776, 4.2.15), and MLDv2's to ff02::16 (RFC 9777, 5.2.14).
+abbrev pub to_routers : (six : Bool) (own4 : ℕ) (own6 : List ℕ) → Addresses
+to_routers false own4 own6 = Both4 own4 3758096406
+to_routers true own4 own6 = Both6 own6 [ 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22 ]
+
+-- "Type = 0x22, Reserved, Checksum, Reserved, Number of Group Records" (RFC 9776, 4.2), and 143 for MLDv2 (RFC 9777, 5.2).
+abbrev pub report_header : (six : Bool) (count : ℕ) → Header
+report_header six count = record { kind = cond six 143 34; code = 0; first = 0; second = count }
+
+pub record IsReport (old new : Groups) (six : Bool) (now : ℕ) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub records : List Record
+  pub some_records : length records ≢ 0
+  pub packs : Packs (at old.interface) (at new.interface) six now (front (to_routers six old.own4 old.own6)) old.mtu
+      (length old.interface.groups) records
+  pub len_is : len ≤ old.mtu
+  pub text : take len out ≡ packet (to_routers six old.own4 old.own6) (report_header six (length records)) (encode_all records)
+
+abbrev pub ReportsNew : (old new : Groups) (six : Bool) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+ReportsNew old new six now out none =
+    (i : ℕ) → i < length old.interface.groups → ¬ IsTheirs six now (at old.interface i) × (at new.interface i ≡ at old.interface i)
+ReportsNew old new six now out (some len) = IsReport old new six now out len
+
+-- The old messages are "0x12 = Version 1 Membership Report", "0x16 = Version 2 Membership Report" and "0x17 = Leave Group"
+-- (RFC 2236, 2.1). A report goes "to the group being reported", and a leave to 224.0.0.2 (9). MLDv1's are 131 and 132, and
+-- the second goes to ff02::2 (RFC 2710, 3).
+abbrev pub old_packet : Address → (is_leave oldest : Bool) (own4 : ℕ) (own6 : List ℕ) → List ℕ
+old_packet (V4 group) is_leave oldest own4 own6 =
+    packet (Both4 own4 (cond is_leave 3758096386 group))
+      record { kind = cond is_leave 23 (cond oldest 18 22); code = 0; first = group / 65536; second = group % 65536 } []
+old_packet (V6 group) is_leave oldest own4 own6 =
+    packet (Both6 own6 (cond is_leave [ 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 ] group))
+      record { kind = cond is_leave 132 131; code = 0; first = 0; second = 0 } group
+
+pub record IsOldReport (old new : Groups) (six oldest : Bool) (now : ℕ) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub slot : ℕ
+  pub is_leave : Bool
+  pub one : OldOne old.interface new.interface six oldest now slot is_leave
+  pub len_is : len ≤ old.mtu
+  pub text : take len out ≡ old_packet (at old.interface slot).address is_leave oldest old.own4 old.own6
+
+abbrev pub OldPacket : (old new : Groups) (six oldest : Bool) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+OldPacket old new six oldest now out none = OldNone (length old.interface.groups) old.interface new.interface six oldest now
+OldPacket old new six oldest now out (some len) = IsOldReport old new six oldest now out len
+
+pub record ReportsOld (old new : Groups) (six oldest : Bool) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub rest : SameButInterface old new
+  pub does : OldPacket old new six oldest now out result
+
+pub record Reports (old new : Groups) (six : Bool) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub rest : SameButInterface old new
+  pub newest : is_old (querier old six) now ≡ false → ReportsNew old new six now out result
+  pub older : is_old (querier old six) now ≡ true → OldPacket old new six (is_oldest (querier old six) now) now out result
+
+-- IPv4 is first. If neither has anything to tell, the next time is found.
+abbrev pub ReportsFrom : (old new : Groups) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+ReportsFrom old new now out none =
+    (mid : Groups) × (last : Groups) × (o : List ℕ) × Reports old mid false now o none × Reports mid last true now o none
+      × SameButInterface last new × Rests last.interface new.interface
+ReportsFrom old new now out (some len) =
+    Reports old new false now out (some len)
+    ⊎ ((mid : Groups) × (o : List ℕ) × Reports old mid false now o none × Reports mid new true now out (some len))
+
+pub record TransmitsReport (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub first : Groups
+  pub second : Groups
+  pub stirs : Stirs old first false now × Stirs first second true now
+  pub reports : ReportsFrom second new now out result
+
+pub record TransmitsDatagram (old new : Groups) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub path : Path
+  pub hop_limit : ℕ
+  pub payload : List ℕ
+  pub is_first : waiting old.outgoing ≡ datagram path (hop_limit ∷ payload) ∷ waiting new.outgoing
+  pub text : take len out ≡ udp_packet path hop_limit payload
+  pub len_is : (len ≡ head_len path.addresses + (8 + length payload)) × (len ≤ old.mtu)
+  pub rest : new ≡ with_outgoing old new.outgoing
+
+-- When something of this is due at the earliest.
+pub record IsReportTime (n : Interface) (four six : Querier) (time : ℕ) : Type 0 where
+  pub low : (time ≤ n.wake) × (time ≤ four.general_at) × (time ≤ six.general_at)
+  pub exact : (time ≡ n.wake) ⊎ (time ≡ four.general_at) ⊎ (time ≡ six.general_at)
+
+abbrev pub IsDue : Groups → (now : ℕ) → Type 0
+IsDue g now = (g.interface.wake ≤ now) ⊎ (g.four.general_at ≤ now) ⊎ (g.six.general_at ≤ now)
+
+-- Reports go first, but if there was one just now, a datagram does.
+pub data Sent (old new : Groups) (now : ℕ) (out : List ℕ) (len : ℕ) : Type 0 where
+  by_turn : old.had_report ≡ true → TransmitsDatagram (with_turn old false) new out len → Sent old new now out len
+  report : (mid : Groups) → IsDue old now → TransmitsReport old mid now out (some len) → new ≡ with_turn mid true → Sent old new now out len
+  nothing_due : ¬ IsDue old now → TransmitsDatagram old new out len → Sent old new now out len
+  nothing_told : (mid : Groups) (o : List ℕ) → IsDue old now → TransmitsReport old mid now o none → TransmitsDatagram mid new out len
+    → Sent old new now out len
+
+abbrev pub Transmits : (old new : Groups) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+Transmits old new now out none =
+    (old.outgoing.count ≡ 0) × (((new ≡ old) × ¬ IsDue old now) ⊎ TransmitsReport old new now out none)
+Transmits old new now out (some len) = Sent old new now out len
+
+pub record IsDeadline (g : Groups) (time : ℕ) : Type 0 where
+  pub now : g.outgoing.count ≢ 0 → time ≡ 0
+  pub later : g.outgoing.count ≡ 0 → IsReportTime g.interface g.four g.six time

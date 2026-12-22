@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+
+//! What we know of the routers that ask, for one IP version.
+
+use crate::group::{NEVER, PAUSE};
+use crate::report::delay;
+
+ghost { use Rattle.multicast.specs.Querier as spec };
+
+/// For how long we believe that an old router is still there, without 10 times the longest time to its answer: twice the
+/// 125 seconds between its queries.
+pub const PRESENT: u64 = 250_000_000;
+
+#[derive(Clone, Copy)]
+pub struct Querier {
+    /// Until then we talk as IGMPv2, or as MLDv1.
+    pub old_until: u64,
+    /// Until then we talk as IGMPv1.
+    pub oldest_until: u64,
+    /// When we answer the question about all groups, or `NEVER`.
+    pub general_at: u64,
+    /// The last group may answer it then.
+    pub general_until: u64,
+    /// No answer to such a question begins earlier.
+    pub general_from: u64,
+}
+
+impl Querier {
+    pub fn new() -> Querier
+        ensures { spec.IsNew result }
+    {
+        Querier { old_until: 0, oldest_until: 0, general_at: NEVER, general_until: NEVER, general_from: 0 }
+    }
+
+    #[inline(always)]
+    pub fn is_oldest(&self, now: u64) -> bool
+        ensures { result ≡ spec.is_oldest self.now now }
+    {
+        now < self.oldest_until
+    }
+
+    #[inline(always)]
+    pub fn is_old(&self, now: u64) -> bool
+        ensures { result ≡ spec.is_old self.now now }
+    {
+        now < self.old_until || now < self.oldest_until
+    }
+
+    /// Somebody asks about all groups, and wants the answers within `most` microseconds.
+    pub fn hears(&mut self, now: u64, version: u8, most: u64, random: u64)
+        requires time { (now < 2 ^ 63) × (100000 ≤ most) × (most < 2 ^ 43) }
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures { spec.Hears self.old self.new now version most }
+    {
+        let until = now + PRESENT + 10 * most;
+        if version == 1 {
+            self.oldest_until = until;
+        } else if version == 2 {
+            self.old_until = until;
+        }
+        // Old messages are about one group each, so they need time to spread.
+        let first = if self.is_old(now) { most / 2 } else { most };
+        let mut at = now + delay(random, first);
+        if at < self.general_from {
+            at = if self.general_from < now + most { self.general_from } else { now + most };
+        }
+        if at < self.general_at {
+            self.general_at = at;
+        }
+        if now + most < self.general_until {
+            self.general_until = now + most;
+        }
+    }
+
+    /// Whether all groups have to be asked now, and if so, within which time they answer.
+    #[inline(always)]
+    pub fn fires(&mut self, now: u64) -> Option<u64>
+        requires time { now < 2 ^ 63 }
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures { spec.Fires self.old self.new now result }
+    {
+        if now < self.general_at {
+            return None;
+        }
+        let spread = if self.is_old(now) && now < self.general_until { self.general_until - now } else { 0 };
+        self.general_at = NEVER;
+        self.general_until = NEVER;
+        self.general_from = now + PAUSE;
+        Some(spread)
+    }
+}

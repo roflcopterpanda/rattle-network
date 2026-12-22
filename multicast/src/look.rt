@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT
+
+//! What a packet to a group is.
+
+use crate::address::number;
+use crate::interface::Interface;
+use net::key::is_unicast;
+use net::owners::destination;
+use net::packet::{self, Opened, UDP};
+use udp::queue::Path;
+use wire::alert::{self, HOP_BY_HOP, IGMP};
+use wire::membership::{self, Query};
+use wire::pseudo::{Address, Addresses};
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Interface as interface_spec };
+ghost { use Rattle.multicast.specs.Look as spec };
+ghost { from Rattle.wire.specs.Ipv4 use u8_at };
+
+/// A datagram for a group that we are in.
+#[derive(Clone, Copy)]
+pub struct Data {
+    /// The group's slot, until somebody joins or leaves a group.
+    pub slot: usize,
+    pub source: u128,
+    pub path: Path,
+    /// The payload is from `start` to `end` of the packet.
+    pub start: usize,
+    pub end: usize,
+}
+
+/// What a router asks.
+#[derive(Clone, Copy)]
+pub struct Asked {
+    pub is_v6: bool,
+    pub version: u8,
+    /// The longest time to the answer, in milliseconds.
+    pub wait: u32,
+    /// The group that it is about, or else all.
+    pub group: Option<Address>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Seen {
+    Data(Data),
+    Asked(Asked),
+    /// Nobody is in the group that it is for.
+    Unjoined,
+    /// Its length or checksum is wrong.
+    Broken,
+    /// A fragment, another protocol, a source that can't be one, a report of others, or a question that isn't right.
+    Other,
+}
+
+#[inline(always)]
+pub fn source(addresses: &Addresses) -> Address
+    ensures { result ≡ spec.source addresses.now }
+{
+    match addresses {
+        Addresses::V4(source, _) => Address::V4(*source),
+        Addresses::V6(source, _) => Address::V6(*source),
+    }
+}
+
+/// Whether a question went to where it belongs: about a group to the group, and about all to all systems.
+fn is_there(group: &Option<Address>, to: &Address) -> bool
+    ensures { result ≡ spec.is_there group.now to.now }
+{
+    match group {
+        Some(group) => number(group) == number(to),
+        None => match to {
+            Address::V4(to) => *to == 3758096385,
+            Address::V6(to) => u128::from_be_bytes(*to) == 338963523518870617245727861364146307073,
+        },
+    }
+}
+
+/// A byte, or 0 if there is none.
+#[inline(always)]
+fn byte(bytes: &[u8], i: usize) -> u8
+    ensures { result ≡ u8_at bytes.now i }
+{
+    if i < bytes.len() {
+        return bytes[i];
+    }
+    0
+}
+
+fn asked4(options: &[u8], to: &Address, q: Option<Query>) -> Option<Asked>
+    ensures { result ≡ spec.asks4 options.now to.now q }
+{
+    let q = q?;
+    let group = if q.version == 1 { None } else { q.group };
+    let is_right = q.version == 1 || alert::is_in4(options);
+    if !is_right || !is_there(&group, to) {
+        return None;
+    }
+    Some(Asked { is_v6: false, version: q.version, wait: q.wait, group })
+}
+
+fn asked6(to: &Address, q: Option<Query>) -> Option<Asked>
+    ensures { result ≡ spec.asks6 to.now q }
+{
+    let q = q?;
+    if !is_there(&q.group, to) {
+        return None;
+    }
+    Some(Asked { is_v6: true, version: q.version, wait: q.wait, group: q.group })
+}
+
+/// Reads a question, if it is one that we may answer.
+#[inline(never)]
+fn asked(packet: &[u8], it: &Opened) -> Option<Asked>
+    requires inside { (it.now.start ≤ it.now.end) × (it.now.end ≤ length packet.now) }
+    ensures { result ≡ spec.asked packet.now it.now }
+{
+    let payload = &packet[it.start..it.end];
+    let to = destination(&it.addresses);
+    match &it.addresses {
+        Addresses::V4(_, _) => {
+            if it.protocol != IGMP || byte(packet, 8) != 1 || it.start < 20 {
+                return None;
+            }
+            asked4(&packet[20..it.start], &to, membership::parse(&it.addresses, payload))
+        }
+        Addresses::V6(source, _) => {
+            if it.protocol != HOP_BY_HOP || byte(packet, 7) != 1 || byte(source, 0) != 254 || byte(source, 1) / 64 != 2 {
+                return None;
+            }
+            let at = alert::message6(payload)?;
+            asked6(&to, membership::parse(&it.addresses, &payload[at..]))
+        }
+    }
+}
+
+impl Interface {
+    /// Says what a packet is, and reads no more of it than it has to.
+    #[inline(always)]
+    pub fn look(&self, packet: &[u8]) -> Seen
+        requires { interface_spec.Sound self.now }
+        ensures { spec.Looks self.now packet.now result }
+    {
+        let Some(it) = packet::open(packet) else {
+            return Seen::Other;
+        };
+        if it.protocol != UDP {
+            return match asked(packet, &it) {
+                Some(asked) => Seen::Asked(asked),
+                None => Seen::Other,
+            };
+        }
+        let Some(slot) = self.find(&destination(&it.addresses)) else {
+            return Seen::Unjoined;
+        };
+        let from = source(&it.addresses);
+        if !is_unicast(&from) {
+            return Seen::Other;
+        }
+        let Some(header) = wire::udp::parse(&it.addresses, &packet[it.start..it.end]) else {
+            return Seen::Broken;
+        };
+        let path = Path { addresses: it.addresses, source_port: header.source_port, destination_port: header.destination_port };
+        Seen::Data(Data { slot, source: number(&from), path, start: it.start + 8, end: it.start + header.len as usize })
+    }
+}
