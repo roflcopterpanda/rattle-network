@@ -804,7 +804,7 @@ the contract itself forbids each. Receiving isn't slower than before it: 59 agai
 **A security review** then broke `setup` and the constructors in seven ways that the contracts accepted: a stack that never answers, or that has no room, still passed. It also
 found that one packet from the internet could switch the mode for minutes, that under many old questions high slots and all of IPv6 were never told, that a change could be repeated after 1 us,
 and that a full table refused a new group for up to a second after a leave. All of it is fixed as said above, first in the contracts. 49 bugs by hand
-against the new clauses, the seven among them, gave: 29 refused, and for 20 an answer in `proofs/` didn't fit any more. For 19 of these the contract has
+against the new clauses, the seven among them, gave: 26 refused, and for 23 an answer in `proofs/` didn't fit any more. For 22 of these the contract has
 a line that forbids it. The other is a cap of 65 members in place of 64, which no proved caller can meet, and which a test finds.
 `tools/compare.sh test` has the attacks as tests now (`compare/stack/src/groups/attacks.rs`).
 
