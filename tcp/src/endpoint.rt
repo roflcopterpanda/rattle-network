@@ -810,6 +810,7 @@ impl Endpoint {
 
     /// What to send again now, or new text once that is done.
     fn lost(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)>
+        requires soon { now < timer_spec.latest }
         requires sound { (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
         requires open { (self.old.connection.syn_acked ≡ true) × (self.old.connection.state ≢ types.state-State.Closed) }
         ensures picks { parts.Pick config.now self.old self.new result }
@@ -829,7 +830,7 @@ impl Endpoint {
         if self.resend {
             self.resend = false;
             if flight != 0 && window != 0 {
-                self.timer.resent_early();
+                self.timer.resent_early(now);
                 let count = min(min(self.send.sent, window), mss);
                 let fin = self.connection.fin_sent && count == self.send.sent && count < window;
                 return Some((0, count, fin));
