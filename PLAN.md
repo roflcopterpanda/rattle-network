@@ -237,7 +237,8 @@ room, and nothing is allocated after that.
 
 **What is accepted.** A packet has to be whole, with a right IPv4 header checksum, a total length that fits (bytes after
 it are ignored, as Ethernet pads short frames), and our own address as its destination. Its source has to be a unicast
-address. Fragments are dropped until M4b, and so are broadcast and multicast until M8. An IPv6 extension header is a
+address. Fragments are dropped until M4b, and so is multicast until M8. Of what goes to an
+IPv4 broadcast address, only datagrams are taken. An IPv6 extension header is a
 protocol that nobody here speaks. `receive` says what came of it:
 
 | `Received` | Meaning | For whom it is there |
