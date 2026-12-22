@@ -1,0 +1,247 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.net.specs.Ready use Pops, Pushes, Sound, Waits, at, one_if, trues
+from Rattle.net.types use ready-Ready as Ready
+from Rattle.udp.specs.Lemmas.Queue use wrap-first, wrap-lt, wrap-ne
+from Rattle.udp.specs.Queue use wrap
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub trues-le : (l : List Bool) → trues l ≤ length l
+trues-le [] = omega
+trues-le (true ∷ l) = omega (trues-le l)
+trues-le (false ∷ l) = omega (trues-le l)
+
+pub trues-lt : (l : List Bool) (i : ℕ) → i < length l → get_or l i false ≡ false → trues l < length l
+trues-lt [] i lt off = absurd (omega lt)
+trues-lt (true ∷ l) zero lt off = absurd (grind_qf only off)
+trues-lt (false ∷ l) zero lt off = omega (trues-le l)
+trues-lt (true ∷ l) (suc i) lt off = omega (trues-lt l i (omega lt) off)
+trues-lt (false ∷ l) (suc i) lt off = omega (trues-lt l i (omega lt) off)
+
+pub trues-more : (l : List Bool) (i : ℕ) → i < length l → get_or l i false ≡ false → trues (set l i true) ≡ trues l + 1
+trues-more [] i lt off = absurd (omega lt)
+trues-more (true ∷ l) zero lt off = absurd (grind_qf only off)
+trues-more (false ∷ l) zero lt off = omega
+trues-more (b ∷ l) (suc i) lt off = omega (trues-more l i (omega lt) off)
+
+pub trues-less : (l : List Bool) (i : ℕ) → get_or l i false ≡ true → trues (set l i false) + 1 ≡ trues l
+trues-less [] i on = absurd (grind_qf only on)
+trues-less (false ∷ l) zero on = absurd (grind_qf only on)
+trues-less (true ∷ l) zero on = omega
+trues-less (b ∷ l) (suc i) on = omega (trues-less l i on)
+
+trues-none : (l : List Bool) → ((i : ℕ) → i < length l → get_or l i false ≡ false) → trues l ≡ 0
+trues-none [] off = refl
+trues-none (true ∷ l) off = absurd (grind_qf only (off 0 omega))
+trues-none (false ∷ l) off = omega (trues-none l λ i lt. off (suc i) (omega lt))
+
+never-on : (l : List Bool) → ((i : ℕ) → i < length l → get_or l i false ≡ false) → (i : ℕ) → get_or l i false ≢ true
+never-on [] off i on = grind_qf only on
+never-on (b ∷ l) off zero on = grind_qf only (on, off 0 omega)
+never-on (b ∷ l) off (suc i) on = never-on l (λ i lt. off (suc i) (omega lt)) i on
+
+pub empty : (is_in : List Bool) (line : List ℕ) → length line ≡ length is_in → length line ≤ 1073741824
+    → ((i : ℕ) → i < length is_in → get_or is_in i false ≡ false)
+    → Sound (length is_in) record { is_in = is_in; line = line; first = 0; count = 0 }
+empty is_in line same small off = record
+  { size = omega (same, small)
+  ; flags = refl
+  ; line = same
+  ; first = λ lt. lt
+  ; count = sym (trues-none is_in off)
+  ; inside = λ k lt. absurd (omega lt)
+  ; flagged = λ k lt. absurd (omega lt)
+  ; apart = λ j k _ lt. absurd (omega lt)
+  ; every = λ socket on. absurd (never-on is_in off socket on)
+  }
+
+pub same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+-- ---- One more
+
+pub record Pushed (old new : Ready) (socket : ℕ) : Type 0 where
+  pub is_in : new.is_in ≡ set old.is_in socket true
+  pub line : new.line ≡ set old.line (wrap (length old.line) (old.first + old.count)) socket
+  pub first : new.first ≡ old.first
+  pub count : new.count ≡ old.count + 1
+
+mod _ (sockets : ℕ) (old new : Ready) (socket : ℕ) (sound : Sound sockets old) (inside : socket < sockets)
+    (free : get_or old.is_in socket false ≡ false) (pushed : Pushed old new socket) where
+  low : old.count < sockets
+  low = omega (trues-lt old.is_in socket (omega (inside, sound.flags)) free, sound.count, sound.flags)
+
+  last : ℕ
+  last = wrap (length old.line) (old.first + old.count)
+
+  size : length new.line ≡ length old.line
+  size = ap length pushed.line ∙ length-set old.line (wrap (length old.line) (old.first + old.count)) socket
+
+  place : (k : ℕ) → at new k ≡ get_or new.line (wrap (length old.line) (old.first + k)) 0
+  place k = grind_qf only (size, pushed.first)
+
+  kept : (k : ℕ) → k < old.count → at new k ≡ at old k
+  kept k lt = place k ∙ ap (λ l. get_or l (wrap (length old.line) (old.first + k)) 0) pushed.line
+      ∙ get_or-set-ne old.line (wrap (length old.line) (old.first + old.count)) (wrap (length old.line) (old.first + k)) socket 0
+          (λ same. wrap-ne (length old.line) old.first k old.count (omega (sound.first (omega inside), sound.line)) lt
+            (omega (low, sound.line)) (sym same))
+
+  added : at new old.count ≡ socket
+  added = place old.count ∙ ap (λ l. get_or l (wrap (length old.line) (old.first + old.count)) 0) pushed.line
+      ∙ get_or-set_same old.line (wrap (length old.line) (old.first + old.count)) socket 0
+          (wrap-lt (length old.line) (old.first + old.count) (omega (sound.first (omega inside), low, sound.line)))
+
+  either : (k : ℕ) → k < new.count → (k < old.count) ⊎ (k ≡ old.count)
+  either k lt = omega (lt, pushed.count)
+
+  flag-new : get_or new.is_in socket false ≡ true
+  flag-new = ap (λ l. get_or l socket false) pushed.is_in ∙ get_or-set_same old.is_in socket true false (omega (inside, sound.flags))
+
+  flag-other : (other : ℕ) → socket ≢ other → get_or new.is_in other false ≡ get_or old.is_in other false
+  flag-other other ne = ap (λ l. get_or l other false) pushed.is_in ∙ get_or-set-ne old.is_in socket other true false ne
+
+  flag-stays : (other : ℕ) → get_or old.is_in other false ≡ true → get_or new.is_in other false ≡ true
+  flag-stays other on = flag-other other (λ same. grind_qf only (on, free, same)) ∙ on
+
+  -- The socket wasn't in the line.
+  off-other : (k : ℕ) → k < old.count → at old k ≢ socket
+  off-other k lt same = grind_qf only (sound.flagged k lt, same, free)
+
+  stays : (other k : ℕ) → Waits old other k → Waits new other k
+  stays other k w = record { inside = omega (w.inside, pushed.count); here = kept k w.inside ∙ w.here }
+
+  pub pushes : Pushes sockets old new socket
+  pushes = record
+    { sound = record
+        { size = sound.size
+        ; flags = ap length pushed.is_in ∙ length-set old.is_in socket true ∙ sound.flags
+        ; line = size ∙ sound.line
+        ; first = λ positive. grind_qf only (pushed.first, sound.first positive)
+        ; count = pushed.count ∙ sym (ap trues pushed.is_in ∙ trues-more old.is_in socket (omega (inside, sound.flags)) free
+            ∙ ap (λ n. n + 1) (sym sound.count))
+        ; inside = λ k lt. elim (either k lt) [
+            | inl less ↦ grind_qf only (kept k less, sound.inside k less)
+            | inr is ↦ grind_qf only (is, added, inside)
+          ]
+        ; flagged = λ k lt. elim (either k lt) [
+            | inl less ↦ ap (λ s. get_or new.is_in s false) (kept k less) ∙ flag-stays (at old k) (sound.flagged k less)
+            | inr is ↦ ap (λ s. get_or new.is_in s false) (ap (at new) is ∙ added) ∙ flag-new
+          ]
+        ; apart = λ j k less lt same. elim (either k lt) [
+            | inl under ↦ sound.apart j k less under (sym (kept j (omega (less, under))) ∙ same ∙ kept k under)
+            | inr is ↦ off-other j (omega (less, is)) (sym (kept j (omega (less, is))) ∙ same ∙ ap (at new) is ∙ added)
+          ]
+        ; every = λ other on. elim (same_or_not socket other) [
+            | inl same ↦ (old.count, record { inside = omega pushed.count; here = added ∙ same })
+            | inr ne ↦
+                let (k, w) = sound.every other (sym (flag-other other ne) ∙ on) in
+                (k, stays other k w)
+          ]
+        }
+    ; stay = stays
+    ; waits = (old.count, record { inside = omega pushed.count; here = added })
+    ; only = λ other k w. elim (either k w.inside) [
+        | inl less ↦ inl record { inside = less; here = sym (kept k less) ∙ w.here }
+        | inr is ↦ inr (sym w.here ∙ ap (at new) is ∙ added, is)
+      ]
+    ; count = omega pushed.count
+    }
+
+-- It was there already.
+pub pushes-none : (sockets : ℕ) (r : Ready) (socket : ℕ) → Sound sockets r → get_or r.is_in socket false ≡ true
+    → Pushes sockets r r socket
+pushes-none sockets r socket sound on = record
+  { sound = sound
+  ; stay = λ other k w. w
+  ; waits = sound.every socket on
+  ; only = λ other k w. inl w
+  ; count = omega
+  }
+
+-- ---- One less
+
+pub record Popped (old new : Ready) (socket : ℕ) : Type 0 where
+  pub socket_is : socket ≡ get_or old.line old.first 0
+  pub is_in : new.is_in ≡ set old.is_in socket false
+  pub line : new.line ≡ old.line
+  pub first : new.first ≡ wrap (length old.line) (old.first + 1)
+  pub count : new.count + 1 ≡ old.count
+
+pub some-size : (sockets : ℕ) (r : Ready) → Sound sockets r → 0 < r.count → 0 < sockets
+some-size sockets r sound positive = omega (sound.inside 0 positive)
+
+pub first-is : (sockets : ℕ) (r : Ready) → Sound sockets r → 0 < r.count → at r 0 ≡ get_or r.line r.first 0
+first-is sockets r sound positive =
+  let start : r.first < length r.line = omega (sound.first (some-size sockets r sound positive), sound.line) in
+  grind_qf only start
+
+mod _ (sockets : ℕ) (old new : Ready) (socket : ℕ) (sound : Sound sockets old) (popped : Popped old new socket) where
+  positive : 0 < old.count
+  positive = omega popped.count
+
+  start : old.first < length old.line
+  start = omega (sound.first (some-size sockets old sound positive), sound.line)
+
+  front : at old 0 ≡ socket
+  front = first-is sockets old sound positive ∙ sym popped.socket_is
+
+  most : old.count ≤ sockets
+  most = omega (trues-le old.is_in, sound.count, sound.flags)
+
+  next : (k : ℕ) → k < new.count → at new k ≡ at old (k + 1)
+  next k lt = ap (λ l. get_or l (wrap (length l) (new.first + k)) 0) popped.line
+      ∙ ap (λ i. get_or old.line i 0) (ap (λ i. wrap (length old.line) (i + k)) popped.first
+        ∙ wrap-first (length old.line) old.first k start (omega (lt, popped.count, most, sound.line)))
+
+  flag-same : (other : ℕ) → socket ≢ other → get_or new.is_in other false ≡ get_or old.is_in other false
+  flag-same other ne = ap (λ l. get_or l other false) popped.is_in ∙ get_or-set-ne old.is_in socket other false false ne
+
+  in-bounds : socket < length old.is_in
+  in-bounds = grind_qf only (sound.inside 0 positive, front, sound.flags)
+
+  flag-off : get_or new.is_in socket false ≡ false
+  flag-off = ap (λ l. get_or l socket false) popped.is_in ∙ get_or-set_same old.is_in socket false false in-bounds
+
+  flag-was : get_or old.is_in socket false ≡ true
+  flag-was = ap (λ s. get_or old.is_in s false) (sym front) ∙ sound.flagged 0 positive
+
+  pub pops : Pops sockets old new socket
+  pops = record
+    { sound = record
+        { size = sound.size
+        ; flags = ap length popped.is_in ∙ length-set old.is_in socket false ∙ sound.flags
+        ; line = ap length popped.line ∙ sound.line
+        ; first = λ _. grind_qf only (popped.first, sound.line, wrap-lt (length old.line) (old.first + 1) (omega start))
+        ; count = omega (popped.count, sound.count, trues-less old.is_in socket flag-was, ap trues popped.is_in)
+        ; inside = λ k lt. grind_qf only (next k lt, sound.inside (k + 1) (omega (lt, popped.count)))
+        ; flagged = λ k lt. ap (λ s. get_or new.is_in s false) (next k lt)
+            ∙ flag-same (at old (k + 1)) (λ same. sound.apart 0 (k + 1) omega (omega (lt, popped.count)) (front ∙ same))
+            ∙ sound.flagged (k + 1) (omega (lt, popped.count))
+        ; apart = λ j k less lt same. sound.apart (j + 1) (k + 1) (omega less) (omega (lt, popped.count))
+            (sym (next j (omega (less, lt))) ∙ same ∙ next k lt)
+        ; every = λ other on. elim (same_or_not socket other) [
+            | inl same ↦ absurd (grind_qf only (on, same, flag-off))
+            | inr ne ↦
+                let (k, w) = sound.every other (sym (flag-same other ne) ∙ on) in
+                every-other other ne k w
+          ]
+        }
+    ; first = record { inside = positive; here = front }
+    ; inside = grind_qf only (sound.inside 0 positive, front)
+    ; count = popped.count
+    ; further = goes
+    ; only = λ other k w. record { inside = omega (w.inside, popped.count); here = sym (next k w.inside) ∙ w.here }
+    }
+    where
+      goes : (other k : ℕ) → Waits old other (k + 1) → Waits new other k
+      goes other k w =
+        let lt : k < new.count = omega (w.inside, popped.count) in
+        record { inside = lt; here = next k lt ∙ w.here }
+      every-other : (other : ℕ) → socket ≢ other → (k : ℕ) → Waits old other k → (j : ℕ) × Waits new other j
+      every-other other ne zero w = absurd (ne (sym front ∙ w.here))
+      every-other other ne (suc k) w = (k, goes other k record { inside = omega w.inside; here = ap (at old) omega ∙ w.here })

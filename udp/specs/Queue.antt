@@ -2,15 +2,15 @@
 
 -- A queue of whole datagrams.
 --
--- `Holds q waiting` says that the queue has exactly these datagrams, in this order. All else about it, such as where
--- their bytes are, only matters to `Sound`.
+-- `waiting` are the datagrams that a queue has, and the calls are said by it. All else about a queue, such as where the
+-- bytes are, only matters to `Sound`.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use ◌⊎◌
 from Rattle.udp.types use queue-Entry as Entry, queue-Path as Path, queue-Queue as Queue
 from Rattle.wire.types use V4
 from native.Bool use leb
-from native.List use get_or, length
+from native.List use drop, get_or, length, take
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -44,14 +44,17 @@ end q k = (entry q k).at + (entry q k).len
 
 -- ---- What the queue has
 
-pub record IsAt (bytes : List ℕ) (at : ℕ) (payload : List ℕ) : Type 0 where
-  pub same : (i : ℕ) → i < length payload → get_or bytes (at + i) 0 ≡ get_or payload i 0
+abbrev pub item : Queue → ℕ → Datagram
+item q k = record { path = (entry q k).path; payload = take (entry q k).len (drop (entry q k).at q.bytes) }
 
-pub record Holds (q : Queue) (waiting : List Datagram) : Type 0 where
-  pub count : length waiting ≡ q.count
-  pub path : (k : ℕ) → k < q.count → (entry q k).path ≡ (get_or waiting k no_datagram).path
-  pub len : (k : ℕ) → k < q.count → (entry q k).len ≡ length (get_or waiting k no_datagram).payload
-  pub bytes : (k : ℕ) → k < q.count → IsAt q.bytes (start q k) (get_or waiting k no_datagram).payload
+-- `n` datagrams, of which the first has `k` before it.
+abbrev pub items : Queue → (k n : ℕ) → List Datagram
+items q k zero = []
+items q k (suc n) = item q k ∷ items q (k + 1) n
+
+-- The datagrams that wait, in order.
+abbrev pub waiting : Queue → List Datagram
+waiting q = items q 0 q.count
 
 -- ---- What is well formed: no two datagrams share a byte, and where the free ones are is known.
 
@@ -102,28 +105,28 @@ pub record Lends (old new : Queue) (at len : ℕ) (text : List ℕ) : Type 0 whe
   pub sound : Sound new
   pub size : SameSize old new
   pub free : IsFree new at len
-  pub whole : length text ≡ len
-  pub written : IsAt new.bytes at text
-  pub holds : (waiting : List Datagram) → Holds old waiting → Holds new waiting
+  pub text_is : take len (drop at new.bytes) ≡ text
+  pub same : waiting new ≡ waiting old
+  pub count : new.count ≡ old.count
 
 pub record Commits (old new : Queue) (path : Path) (at len : ℕ) : Type 0 where
   pub sound : Sound new
   pub size : SameSize old new
-  pub holds : (waiting : List Datagram) (payload : List ℕ) → length payload ≡ len → IsAt old.bytes at payload
-    → Holds old waiting → Holds new (waiting ++ [ datagram path payload ])
+  pub more : waiting new ≡ waiting old ++ [ datagram path (take len (drop at old.bytes)) ]
+  pub count : new.count ≡ old.count + 1
 
 -- A datagram is taken whole, or else nothing changes.
 pub record Pushes (old new : Queue) (path : Path) (payload : List ℕ) (result : Bool) : Type 0 where
   pub sound : Sound new
   pub size : SameSize old new
-  pub taken : result ≡ true → (waiting : List Datagram) → Holds old waiting → Holds new (waiting ++ [ datagram path payload ])
+  pub taken : result ≡ true → (waiting new ≡ waiting old ++ [ datagram path payload ]) × (new.count ≡ old.count + 1)
   pub left : result ≡ false → (new ≡ old) × IsFull old (length payload)
 
 abbrev pub IsFirst : Queue → Path → List ℕ → Type 0
-IsFirst q path payload =
-    (waiting : List Datagram) → Holds q waiting → (rest : List Datagram) × (waiting ≡ datagram path payload ∷ rest)
+IsFirst q path payload = (rest : List Datagram) × (waiting q ≡ datagram path payload ∷ rest)
 
 pub record Pops (old new : Queue) : Type 0 where
   pub sound : Sound new
   pub size : SameSize old new
-  pub holds : (first : Datagram) (rest : List Datagram) → Holds old (first ∷ rest) → Holds new rest
+  pub rest : (first : Datagram) × (waiting old ≡ first ∷ waiting new)
+  pub count : new.count + 1 ≡ old.count

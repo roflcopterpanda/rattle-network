@@ -5,6 +5,9 @@
 use crate::queue::{Path, Queue};
 use wire::pseudo::Address;
 
+ghost { use Rattle.udp.specs.Queue as queue_spec };
+ghost { use Rattle.udp.specs.Socket as spec };
+
 #[derive(Drop)]
 pub struct Socket {
     /// The address that datagrams have to be for, or any.
@@ -19,13 +22,21 @@ pub struct Socket {
 }
 
 impl Socket {
-    pub fn new(incoming: Queue, outgoing: Queue) -> Socket {
+    pub fn new(incoming: Queue, outgoing: Queue) -> Socket
+        requires incoming { queue_spec.Sound incoming }
+        requires outgoing { queue_spec.Sound outgoing }
+        ensures sound { spec.Sound result }
+        ensures value { (result.port ≡ 0) × (result.incoming ≡ incoming) × (result.outgoing ≡ outgoing) }
+    {
         Socket { local: None, port: 0, hop_limit: 64, incoming, outgoing, dropped: 0 }
     }
 
     /// A datagram for this socket has come. If there is no room for all of it, it is dropped and counted.
     #[inline(always)]
-    pub fn arrives(&mut self, path: &Path, payload: &[u8]) -> bool {
+    pub fn arrives(&mut self, path: &Path, payload: &[u8]) -> bool
+        requires { spec.Sound self.old }
+        ensures { spec.Arrives self.old self.new path.now payload.now result }
+    {
         let is_taken = self.incoming.push(path, payload);
         if !is_taken {
             self.dropped = self.dropped.wrapping_add(1);

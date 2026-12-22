@@ -2,6 +2,9 @@
 
 //! The sockets that may have something to send, in the order in which they get their turns.
 
+ghost { use Rattle.net.specs.Ready as spec };
+ghost { from native.List use get_or };
+
 #[derive(Drop)]
 pub struct Ready {
     /// Which sockets are waiting.
@@ -14,13 +17,23 @@ pub struct Ready {
 
 impl Ready {
     /// Both have one element for each socket, and `is_in` has false in all.
-    pub fn new(is_in: Vec<bool>, line: Vec<u32>) -> Ready {
+    pub fn new(is_in: Vec<bool>, line: Vec<u32>) -> Ready
+        requires size { (length line ≡ length is_in) × (length line ≤ 1073741824) }
+        requires empty { (i : ℕ) → i < length is_in → get_or is_in i false ≡ false }
+        ensures sound { spec.Sound (length is_in) result }
+        ensures nobody { result.count ≡ 0 }
+    {
         Ready { is_in, line, first: 0, count: 0 }
     }
 
     /// Puts a socket at the end, unless it is waiting already.
     #[inline(always)]
-    pub fn push(&mut self, socket: u32) {
+    pub fn push(&mut self, socket: u32)
+        ghost sockets: { ℕ }
+        requires sound { spec.Sound sockets self.old }
+        requires inside { socket < sockets }
+        ensures { spec.Pushes sockets self.old self.new socket }
+    {
         if self.is_in[socket as usize] {
             return;
         }
@@ -33,7 +46,12 @@ impl Ready {
 
     /// Takes the first.
     #[inline(always)]
-    pub fn pop(&mut self) -> u32 {
+    pub fn pop(&mut self) -> u32
+        ghost sockets: { ℕ }
+        requires sound { spec.Sound sockets self.old }
+        requires some { 0 < self.old.count }
+        ensures { spec.Pops sockets self.old self.new result }
+    {
         let socket = self.line[self.first];
         self.is_in[socket as usize] = false;
         self.first = if self.first + 1 == self.line.len() { 0 } else { self.first + 1 };
