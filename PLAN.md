@@ -15,7 +15,7 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 |---|---|
 | `wire/`: checksum, IPv4, IPv6, UDP and TCP headers | Proved, and tested against smoltcp 0.14.0 |
 | `tcp/`: sequence numbers, send buffer, receive buffer with reassembly, connection states | Proved, and tested against smoltcp 0.14.0 |
-| `tcp/`: timers and retransmission, congestion control (NewReno) | Proved, and tested in smoltcp's scenarios and over a simulated network with loss |
+| `tcp/`: timers and retransmission, congestion control (NewReno and CUBIC), selective acknowledgments both ways | Proved, and tested in smoltcp's scenarios and over a simulated network with loss |
 | `tcp/`: `endpoint`, the step that joins it all | Proved, up to two endpoints and a lossy network between them. Tested in smoltcp's scenarios, and against itself and smoltcp over a simulated network |
 | `udp/`: queues of whole datagrams, and the socket | Proved, and tested in smoltcp's scenarios and by random operations next to its queue |
 | `net/`: the interface over raw IPv4 and IPv6 packets, with UDP sockets, TCP connections and listeners, and the hash table that finds them | Proved, and tested by random packets given to it and smoltcp, and by streams and datagrams at once over a simulated bad network, with itself and with smoltcp |
@@ -95,8 +95,8 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M3** (done, before M2) | UDP sockets, the interface over IP packets, and finding the socket | P8 proved. A UDP echo server answers `nc -u` |
 | **M4** (started before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
 | **M4b** (done) | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200). Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
-| **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
-| **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
+| **M5** (done) | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
+| **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC (done) | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
 | **M8** | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast |
 
@@ -105,7 +105,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | Feature of smoltcp | Here |
 |---|---|
 | TCP and UDP over IPv4 and IPv6, window scaling, delayed ACKs, Nagle, keep-alive, probes, Reno | Proved |
-| CUBIC | M6 |
+| CUBIC | Proved: the window stays within a stated error of RFC 9438's formula |
 | Ethernet, ARP with a cache, neighbor discovery, echo replies, "port unreachable", an echo client | Proved |
 | ICMP errors for an unknown protocol or option | Not yet. RFC 1122 (3.2.2.1) and RFC 8200 (4) want them |
 | Duplicate address detection, unsolicited neighbor advertisements, router discovery | Not planned: the host's own kernel configures the network |
@@ -118,7 +118,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | IEEE 802.15.4, 6LoWPAN, RPL (low-power radio), IPsec headers | Not planned |
 | Bare-metal and other processors than x86-64 | Impossible with Rattle today |
 
-Planned here, and not in smoltcp: SACK, TCP timestamps, silly window avoidance, batches of packets, and the proofs.
+Here, and not in smoltcp: SACK as a sender and with all of its blocks (smoltcp tells one), limited transmit, TCP timestamps, silly window avoidance, batches of packets, and the proofs.
 
 ## 5. Test strategy
 
@@ -178,7 +178,7 @@ and what the options agreed on. SND.WL2, ISS and IRS are only in the spec, since
 | `send` (done) | The send buffer, and what an ACK frees, by `seq::acked`. The caller says how much to send next | SND.UNA ≤ SND.NXT, both inside the buffer. Every segment carries the application's bytes for its sequence numbers |
 | `receive` (done) | The receive buffer and reassembly, with a fixed number of gaps. `seq::part` says what to copy and where | P6: what the application gets is a prefix of the peer's stream (`gets-prefix`). P7: nothing is stored beyond the window, whose end never moves back |
 | `timer` (done) | RTO (RFC 6298), zero-window probes, delayed ACKs, TIME-WAIT, keep-alive, the user timeout, and a limit on challenge ACKs | P9: while anything is in flight, or waits for a window, a timer runs and expires within a minute (`kept` in `tcp/lemmas/Timer.antt`). RTO stays between its bounds, and no text waits 500 ms for its ACK |
-| `congestion` (done) | Slow start, congestion avoidance, fast retransmit and NewReno's fast recovery, or none of its limits. What to send again after a timeout | Each rule of RFC 5681 and 6582 as they give it. It never widens what the peer's window allows, and cwnd is never less than one segment |
+| `congestion` (done) | Slow start, congestion avoidance (Reno's or CUBIC's), fast retransmit, NewReno's fast recovery or RFC 6675's with SACK, or none of its limits. What to send again after a timeout | Each rule of RFC 5681 and 6582 as they give it. It never widens what the peer's window allows, and cwnd is never less than one segment |
 | `endpoint` (done) | The steps, which call the others: what to send and when, silly windows and Nagle's algorithm, duplicate ACKs, timestamps and PAWS | `Sound` in `tcp/specs/Endpoint.antt` ties the parts' numbers together and holds after every step. P5, P6, P7 and P9 for a whole endpoint, and `delivered` in `tcp/lemmas/Network.antt` for two of them |
 
 **The spec.** `tcp/specs` has a relation for the step, since the RFC leaves choices open (when to acknowledge, how much to send). It
@@ -200,7 +200,7 @@ scenarios (§5.7) before the next starts.
 the connection (MUST-7). It ignores MSS, window scale and SACK-permitted without SYN, and caps a window scale at 14.
 
 **Also decided.** We send no data on a SYN, and neither keep nor acknowledge what a peer sends on one, so it sends
-that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary data, and the urgent pointer is ignored.
+that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgent pointer is ignored.
 
 **Where `state` had to choose.** `tcp/specs/State.antt` has a rule for each case, and these are not the RFC's only way:
 - Malformed options reset a connection only at exactly RCV.NXT, like a RST. Elsewhere in the window they get a challenge ACK.
@@ -219,7 +219,7 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - With a user timeout, a handshake ends after it or after 180 s, whichever is longer (RFC 9293, 3.8.3 wants at least 180 s
   for a SYN). Without one it goes on, until a listener needs its place.
 - The defaults are smoltcp's: no user timeout, no keep-alive, 10 s of TIME-WAIT, ACKs delayed by 10 ms.
-- Limited transmit (RFC 3042), SACK and undoing a spurious timeout are still missing.
+- SACK, CUBIC and what is left out of both: see section 11.
 
 **Where `endpoint` had to choose.**
 - `next` settles the timers, so `deadline` holds once `next` has given `None`.
@@ -601,3 +601,77 @@ a result that does nothing, at once and behind a rare condition, 30 calls left o
 those behind teardrop and the ping of death. All but one are refused. That one refuses protocol 77 in a first fragment, which we don't
 speak, so it is the same program. For about a third the prover only said that an answer in `proofs/` didn't fit any more. For
 these we read the contracts, which give the new state as an equation, and say when each result may happen.
+
+## 11. Design: selective acknowledgments and CUBIC (M5, M6)
+
+**Parts.** `tcp/src/blocks.rt` writes the blocks that we tell, `scoreboard.rt` keeps those that the peer tells, `cubic.rt`
+is the window's curve, and `congestion.rt` decides with these what to send again. `Config::sack` and `Config::is_cubic`
+turn them on. Both are on in the examples, as they are by default in Linux.
+
+**What we tell (RFC 2018, 2883).**
+- `receive` keeps 16 runs of text behind a gap, the latest first, so the first block is the one that the last segment
+  went into. There are up to four blocks, or three beside timestamps.
+- Text that came twice is told once, as the first block (DSACK). One such range is kept, and a newer one replaces it.
+- Blocks go only with ACKs that have no text. If text goes first, the ACK stays due.
+
+**What we make of the peer's.**
+- The scoreboard has 16 ranges, relative to SND.UNA. One that doesn't fit is forgotten, which costs a segment sent twice.
+- Blocks outside of the flight, and those upside down, are ignored. A block frees no data, as the peer may take it back
+  (RFC 2018, 8), and a timeout clears the scoreboard.
+- A segment is lost by RFC 6675's `IsLost`: three ranges, or more than two segments' worth, are above it. All that the
+  peer lacks before the last such place counts as lost. `flight - credit` is its `pipe`.
+- Limited transmit (RFC 3042) works with SACK and without.
+
+**CUBIC (RFC 9438)** counts in integers, and `tcp/specs/Cubic.antt` bounds how far it may be from the real formula. In the
+tests it is at most 0.043 % off the formula in floating point. It has fast convergence and the Reno-friendly region.
+
+**Goodput** in Mbit/s, simulated: a link of 100 Mbit/s with a queue of one round trip, 60 s, the mean of five runs, a
+retransmission timeout of at least 1 s. Loss is random. `tools/compare.sh loss` gives the table.
+
+| Round trip, loss | NewReno | SACK, NewReno | SACK, CUBIC | smoltcp, Reno | smoltcp, CUBIC |
+|---|---|---|---|---|---|
+| 10 ms, 0 | 94.0 | 95.4 | 95.4 | 68.9 | 50.5 |
+| 10 ms, 0.1 % | 40.3 | 42.3 | 47.5 | 32.3 | 32.9 |
+| 10 ms, 1 % | 10.6 | 11.3 | 14.0 | 7.8 | 11.1 |
+| 10 ms, 5 % | 1.2 | 2.1 | 1.9 | 0.5 | 0.8 |
+| 50 ms, 0 | 0.7 | 93.7 | 90.8 | 69.7 | 28.0 |
+| 50 ms, 0.1 % | 9.4 | 9.9 | 11.5 | 7.6 | 9.7 |
+| 50 ms, 1 % | 2.6 | 2.5 | 3.2 | 2.0 | 2.9 |
+| 50 ms, 5 % | 0.7 | 0.8 | 1.0 | 0.4 | 0.5 |
+| 100 ms, 0 | 1.1 | 91.2 | 86.5 | 27.7 | 26.8 |
+| 100 ms, 0.1 % | 5.0 | 5.1 | 5.6 | 3.9 | 6.2 |
+| 100 ms, 1 % | 1.4 | 1.3 | 1.7 | 1.1 | 1.7 |
+| 100 ms, 5 % | 0.4 | 0.4 | 0.5 | 0.3 | 0.4 |
+
+- At 100 ms and 0.1 %, smoltcp's CUBIC is ahead of ours. We don't know why yet.
+- NewReno without SACK crawls at 50 and 100 ms: slow start overruns the queue, many segments of one window are lost, and
+  it repairs one hole each round trip. A peer without SACK gets this. RFC 6582 has no better.
+
+**What it costs without loss.** `compare/whole` with SACK and CUBIC off, against the code before them, in alternating
+runs: round trips take 4 to 6 % longer (64 bytes: 189 ns, was 180), and bulk transfers are 1 to 4 % slower at MTU 1500
+and 64 KB. Most of it is what each segment now carries for the blocks, and the check for text that came twice.
+
+**Tail loss.** If the last segment of a short message is lost, only the retransmission timeout notices, so the message
+takes 1 s longer, with smoltcp too. With a minimum of 200 ms, like Linux's, it takes 200 ms longer.
+
+**Left out, and why.**
+- **A tail loss probe (RFC 8985, 7)** would bring that to about two round trips. It needs:
+  - from the timers: a deadline at 2 SRTT, later if one segment is in flight (its ACK may be delayed), never after the
+    retransmission timeout, and 1 s without an estimate. New text and an ACK of new data start it, except in recovery or
+    while the scoreboard has ranges. `Wait` gets one more case, and `IsCalm` has to know of it;
+  - one number, `TLP.end_seq`, and one flag, whether the probe was sent before. There is at most one probe in flight, and
+    none before the round trip was measured again;
+  - from the sender: a segment of new text, or else the *last* segment of the flight. Today we only send again from
+    SND.UNA or a hole;
+  - from the scoreboard: that a block for the probe marks what is before it as lost, although fewer than three ranges are
+    above. RACK does that by time, and `IsLost` can't;
+  - from `selective`: the peer's DSACK, which we ignore today. It tells a needless probe from one that repaired a loss, and
+    the latter has to make cwnd smaller.
+- **RACK (RFC 8985)** needs the time at which each segment was sent, so a list as long as the flight.
+- **PRR (RFC 9937)** paces recovery. We follow RFC 6675, which halves at once and then sends as `pipe` allows.
+- **RFC 6675's rules 3 and 4 of `NextSeg`** (segments not yet known to be lost, and the rescue retransmission). The
+  timeout does their work.
+- **HyStart++ (RFC 9406)** would end slow start before it overruns the queue.
+- **Undoing a spurious timeout** (RFC 5682, 4015). Timestamps would tell.
+- **RFC 7661**, how much of cwnd still counts after a time in which the application sent little.
+- The specs don't say that text is told as a repeat if its segment has the FIN that closes the peer's side.
