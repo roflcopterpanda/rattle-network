@@ -6,6 +6,7 @@ use crate::packet;
 use tcp::endpoint::{Config, Endpoint, Segment};
 use tcp::state::State;
 use tcp::timer::NEVER;
+use wire::checksum;
 use wire::pseudo::Addresses;
 use wire::tcp::{self as header, Header};
 
@@ -85,11 +86,21 @@ impl Connection {
     pub fn new(end: Endpoint, incoming: Vec<u8>, outgoing: Vec<u8>) -> Connection
         requires sizes { endpoint_spec.IsSize (length incoming) × endpoint_spec.IsSize (length outgoing) }
         ensures { spec.IsFree result }
+        ensures rings { (result.incoming ≡ incoming) × (result.outgoing ≡ outgoing) }
     {
         Connection {
             end, is_used: false, is_known: false, is_new: false, is_left: false, leave_at: NEVER, reason: None, began_at: 0,
             addresses: Addresses::V4(0, 0), port: 0, remote_port: 0, incoming, outgoing,
         }
+    }
+
+    /// Whether it only waits for the end of TIME-WAIT, and the application has let go of it.
+    #[inline(always)]
+    pub fn is_spent(&self) -> bool
+        ensures yes { result ≡ true → spec.IsSpent self.now }
+        ensures no { result ≡ false → ¬ spec.IsSpent self.now }
+    {
+        self.is_left && self.is_known && matches!(self.end.connection.state, State::TimeWait)
     }
 
     /// When `next` may have something to do, if nothing else happens before.
@@ -129,6 +140,39 @@ impl Connection {
         ensures sound { spec.Sound config.now self.new }
         ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
     {
+        if self.end.is_our_answer(header) {
+            self.starts_over(config, now);
+        }
+        self.takes(config, now, header, text);
+    }
+
+    /// The SYN that came was somebody else's, and now comes the answer to ours.
+    #[inline(never)]
+    fn starts_over(&mut self, config: &Config, now: u64)
+        requires config { endpoint_spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires sound { spec.Sound config.now self.old }
+        requires used { self.old.is_used ≡ true }
+        requires state { self.old.end.connection.state ≡ tcp_types.state-State.SynReceived }
+        ensures sound { spec.Sound config.now self.new }
+        ensures same { self.new ≡ record self.old { end = self.new.end } }
+        ensures ready { self.new.end.connection.state ≡ tcp_types.state-State.SynSent }
+        ensures does { endpoint_spec.StartsOver config.now (length self.old.incoming) self.old.end self.new.end }
+    {
+        self.end.start_over(config, now, self.incoming.len());
+    }
+
+    #[inline(always)]
+    fn takes(&mut self, config: &Config, now: u64, header: &Header, text: &[u8])
+        requires config { endpoint_spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires sound { spec.Sound config.now self.old }
+        requires used { self.old.is_used ≡ true }
+        requires ready { endpoint_spec.is_our_answer self.old.end header.now ≡ false }
+        ensures sound { spec.Sound config.now self.new }
+        ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
+    {
         let size = self.outgoing.len();
         let notices = self.end.arrives(config, now, size, &mut self.incoming, header, text);
         if notices.connected {
@@ -153,6 +197,14 @@ impl Connection {
         ensures hears { result ≡ true → spec.Hears config.now now header.now text.now self.old self.new }
         ensures refuses { result ≡ false → spec.SameButFree self.old self.new }
     {
+        if header.syn {
+            // It isn't text that comes next.
+            if !checksum::is_right(front, checksum::sum(text)) {
+                return false;
+            }
+            self.arrives(config, now, header, text);
+            return true;
+        }
         let size = self.outgoing.len();
         let Some(notices) = self.end.arrives_unread(config, now, size, &mut self.incoming, header, text, front) else {
             return false;

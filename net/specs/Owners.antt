@@ -2,7 +2,7 @@
 
 -- Which socket a packet is for. UDP's sockets and TCP's listeners are bound to a port, and maybe to an address.
 
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
 from Rattle.net.specs.Key use IsAddress, any_key, bound_key, destination
 from Rattle.net.specs.Table use Has
 from Rattle.net.specs.Table use Sound as Table-is-sound
@@ -54,3 +54,11 @@ pub record Keeps (t : Table) (count : ℕ) (bindings : ℕ → Binding) : Type 0
   pub known : (i : ℕ) → i < count → (bindings i).port ≢ 0 → Has t (binding_key (bindings i)) i
   pub only : (key : Key) (i : ℕ) → Has t key i → (i < count) × ((bindings i).port ≢ 0) × (key ≡ binding_key (bindings i))
   pub valid : (i : ℕ) → i < count → ((bindings i).port < 65536) × IsLocal (bindings i).local
+
+-- RFC 6056, 3.3.1: "next_ephemeral = min_ephemeral + (random() % num_ephemeral)", and then one after the other until one is
+-- free. So the port is as hard to guess as `random` is.
+pub record IsFirstFree (random : ℕ) (IsFree : ℕ → Type 0) (port : ℕ) : Type 0 where
+  pub n : ℕ
+  pub near : n < 16384
+  pub is : port ≡ 49152 + (random % 16384 + n) % 16384
+  pub before : (m : ℕ) → m < n → ¬ IsFree (49152 + (random % 16384 + m) % 16384)

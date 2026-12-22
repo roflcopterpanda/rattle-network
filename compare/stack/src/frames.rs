@@ -13,6 +13,9 @@ use smoltcp::wire::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::transmute;
 
+#[path = "strangers_link.rs"]
+pub mod strangers_link;
+
 type Mac = [u8; 6];
 const OURS: Mac = [2, 0, 0, 0, 0, 1];
 const PEER: Mac = [2, 0, 0, 0, 0, 2];
@@ -90,9 +93,12 @@ impl Station {
         unsafe { (self.calls.route)(self.it, net.as_ptr(), net.len(), bits, gateway.as_ptr()) }
     }
     fn receive(&mut self, frame: &[u8]) -> usize {
+        self.receive_with(99, frame)
+    }
+    fn receive_with(&mut self, random: u64, frame: &[u8]) -> usize {
         // Exactly as long as the frame, so that a read past its end would be past the allocation's.
         let frame = frame.to_vec().into_boxed_slice();
-        unsafe { (self.calls.receive)(self.it, self.now, 99, frame.as_ptr(), frame.len(), &mut self.more) }
+        unsafe { (self.calls.receive)(self.it, self.now, random, frame.as_ptr(), frame.len(), &mut self.more) }
     }
     fn next(&mut self) -> Option<Vec<u8>> {
         let mut out = vec![0xee; 1514];
@@ -370,14 +376,17 @@ fn neighbors(calls: Frames) {
         assert_eq!(knows(&mut it, 2, v6), Some(PEER));
         it.receive(&tells(&address(v6, 2), OTHER));
         assert_eq!(knows(&mut it, 2, v6), Some(OTHER));
-        // test_evict: the one who goes is the one whose address is right for the shortest time.
+        // test_evict: the one who goes is the one whose address is right for the shortest time, of those that we have sent
+        // something of our own. One who only told us where he is goes before them.
         let mut it = new(3);
         for (n, at) in [(3, 50_000), (2, 100_000), (4, 200_000)] {
             it.now = at;
             it.meet(n, v6, [2, 0, 0, 0, 0, n]);
         }
         it.now = SECOND;
-        assert_eq!(knows(&mut it, 3, v6), Some([2, 0, 0, 0, 0, 3]));
+        for n in [3, 2, 4] {
+            assert_eq!(knows(&mut it, n, v6), Some([2, 0, 0, 0, 0, n]));
+        }
         assert_eq!(knows(&mut it, 5, v6), None);
         it.receive(&tells(&address(v6, 5), [2, 0, 0, 0, 0, 5]));
         assert_eq!(knows(&mut it, 5, v6), Some([2, 0, 0, 0, 0, 5]));
@@ -424,11 +433,12 @@ fn neighbors(calls: Frames) {
         assert_eq!(knows(&mut it, 5, v6), None);
         it.receive(&tells(&address(v6, 5), PEER));
         assert_eq!(knows(&mut it, 5, v6), Some(PEER));
-        // Nor do those that never answer.
+        // Nor do those that never answer, once they have had a second for it.
         let mut it = new(3);
         for n in 10..20 {
             assert_eq!(knows(&mut it, n, v6), None);
         }
+        it.now = SECOND;
         assert_eq!(knows(&mut it, 5, v6), None);
         it.now = 3 * SECOND;
         let asked = it.all();
@@ -900,5 +910,5 @@ pub fn run() {
         let names = [if v6 { "IPv6" } else { "IPv4" }, if we_connect { "we connect" } else { "smoltcp connects" }];
         println!("bad Ethernet, {}, {}: 30 runs, {frames} frames, {pongs} pings answered, {time} ms", names[0], names[1]);
     }
-
+    strangers_link::test(calls);
 }

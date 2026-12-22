@@ -12,14 +12,15 @@ from Rattle.link.crate.needs use
 from Prim.Native.Nat use suc, ◌<◌
 from Rattle.link.specs.Host use Receives as Host-receives
 from Rattle.link.specs.Host use Transmits as Host-transmits
-from Rattle.link.specs.Neighbors use Knows
-from Rattle.link.specs.Station use Carries, Discovers, IsPart, IsTo, Quiet, Resolves, Steps, ether_type, way
+from Rattle.link.specs.Neighbors use Knows, Wants
+from Rattle.link.specs.Waiting use Keeps
+from Rattle.link.specs.Station use Carries, Discovers, IsPart, IsTo, Quiet, Resolves, Steps, ether_type, is_answer, way
 use Rattle.wire.specs.Ethernet as ethernet
 from Rattle.link.types.station-Way use Everyone, Nowhere, Via
 from Rattle.net.specs.Lemmas.Lists use item-is
 from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
 from native.List use drop, length, length-take_of_le, take
-from RattleGenerated.Prelude use inl, inr
+from RattleGenerated.Prelude use inl, inr, not
 from std.List use ◌++◌
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -68,10 +69,12 @@ station-impl-Station-send-returns-else-resolve-clause-done known =
   let sends = subst (Host-transmits known.args.now known.args.self.old.host known.borrow-transmit.new out) known.in-Some.is (rw known.end-value known.transmit-len.ensures.done) in
   let on_way : way known.args.self.old.host.ip.routes (take known.in-Some.field-0 out) ≡ Via known.in-Via.field-0 =
       rw packet_is (rw (sym known.transmit-len.ensures.setup.1) (sym known.way.ensures.value ∙ known.in-Via.is)) in
+  let ours : known.is_ours.result ≡ not (is_answer (take known.in-Some.field-0 out)) = rw packet_is (grind_qf only (known.is_ours.is, known.is_answer.ensures.value)) in
   rw known.end-self (inr ( record { mac = refl; answers = refl; released = refl; had = refl }, out, known.in-Some.field-0, sends
     , inl (known.in-Via.field-0, known.keep.result, on_way
         , subst (Knows known.args.self.old.neighbors known.args.now known.in-Via.field-0) known.in-None-resolve.is known.resolve-mac.ensures.known
-        , known.resolve-mac.ensures.done, rw packet_is known.keep.ensures.done, refl)))
+        , subst (λ o. Wants known.args.self.old.neighbors known.borrow-resolve.new known.args.now o known.in-Via.field-0) ours known.resolve-mac.ensures.done
+        , rw packet_is (subst (λ o. Keeps known.args.self.old.waiting known.borrow-keep.new known.args.now known.in-Via.field-0 o known.index-packet.result.now known.keep.result) (ours ∙ ap (λ p. not (is_answer p)) packet_is) known.keep.ensures.done), refl)))
 
 pub station-impl-Station-send-returns-in-Nowhere-clause-done {𝓁} : station-impl-Station-send-returns-in-Nowhere-clause-done-goal {𝓁}
 station-impl-Station-send-returns-in-Nowhere-clause-done known =

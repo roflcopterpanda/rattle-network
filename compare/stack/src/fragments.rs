@@ -143,7 +143,7 @@ fn ident4(ident: u32) -> [u8; 2] {
 }
 
 /// `text` at `at` of the payload of a packet with this number. Its length needn't be right.
-fn fragment(from: &[u8], to: &[u8], protocol: u8, ident: u32, at: usize, more: bool, text: &[u8]) -> Vec<u8> {
+pub fn fragment(from: &[u8], to: &[u8], protocol: u8, ident: u32, at: usize, more: bool, text: &[u8]) -> Vec<u8> {
     assert!(at % 8 == 0);
     if from.len() == 4 {
         let mut packet = ip(from, to, protocol, &[], text);

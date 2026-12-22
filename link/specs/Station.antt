@@ -337,11 +337,35 @@ pub record SameButHostAndNeighbors (s s' : Station) : Type 0 where
   -- After this an answer may go out again.
   pub had : s'.had_answer ≡ false
 
+-- What strangers can make us send, and to whom they like: ICMP's but for a ping of our own, a RST, or a SYN-ACK. Of a packet
+-- in fragments only the first says what it is, and the others go the same way. It has the ports' or the message's start at
+-- 20 in IPv4, as we send no options, and in IPv6 at 40, or behind the header of 8 bytes that says that it is a fragment.
+-- What an application answers to a datagram is its own, so it has to see to it itself that it doesn't answer everybody.
+abbrev pub answers : (flags : ℕ) → Bool
+answers flags = eqb (flags / 4 % 2) 1 || (eqb (flags / 2 % 2) 1 && eqb (flags / 16 % 2) 1)
+
+abbrev pub is_answer4 : (packet : List ℕ) → Bool
+is_answer4 packet =
+    let is_first = eqb (u8_at packet 6 % 32) 0 && eqb (u8_at packet 7) 0 in
+    cond (eqb (u8_at packet 9) 1) (not (is_first && eqb (u8_at packet 20) 8))
+      (eqb (u8_at packet 9) 6 && is_first && leb 34 (length packet) && answers (u8_at packet 33))
+
+abbrev pub is_answer6 : (packet : List ℕ) → Bool
+is_answer6 packet = cond (eqb (u8_at packet 6) 58) (not (eqb (u8_at packet 40) 128))
+    (cond (eqb (u8_at packet 6) 44 && eqb (u8_at packet 40) 58)
+      (not (eqb (u8_at packet 42) 0 && ltb (u8_at packet 43) 8 && ltb 48 (length packet) && eqb (u8_at packet 48) 128))
+      (eqb (u8_at packet 6) 6 && leb 54 (length packet) && answers (u8_at packet 53)))
+
+abbrev pub is_answer : (packet : List ℕ) → Bool
+is_answer packet = cond (leb 28 (length packet) && eqb (u8_at packet 0 / 16) 4) (is_answer4 packet)
+    (cond (leb 48 (length packet) && eqb (u8_at packet 0 / 16) 6) (is_answer6 packet) false)
+
 -- A packet that can't go now: nobody is known for its next hop, who is then asked for, or it has none.
 abbrev pub Holds : (now : ℕ) (s s' : Station) (packet : List ℕ) → Type 0
 Holds now s s' packet =
     ((next : Hop) × (is_kept : Bool) × (way s.host.ip.routes packet ≡ Via next) × Knows s.neighbors now next none
-      × Wants s.neighbors s'.neighbors now next × Keeps s.waiting s'.waiting now next packet is_kept × (s'.lost ≡ s.lost))
+      × Wants s.neighbors s'.neighbors now (not (is_answer packet)) next
+      × Keeps s.waiting s'.waiting now next (not (is_answer packet)) packet is_kept × (s'.lost ≡ s.lost))
     ⊎ ((way s.host.ip.routes packet ≡ Nowhere) × (s'.neighbors ≡ s.neighbors) × (s'.waiting ≡ s.waiting)
       × (s'.lost ≡ min (s.lost + 1) 18446744073709551615))
 

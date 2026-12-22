@@ -9,7 +9,7 @@ from Rattle.link.crate.needs use
     waiting-impl-Waiting-release-returns-clause-done-goal,
     waiting-impl-Waiting-release-returns-else-found-clause-done-goal
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
-from Rattle.link.specs.Lemmas.Neighbors use others-set, place-oldest, place-own
+from Rattle.link.specs.Lemmas.Neighbors use least-place, others-set
 from Rattle.link.specs.Neighbors use Knows
 from Rattle.link.specs.Waiting use IsPlace, MayGo
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
@@ -26,7 +26,7 @@ waiting-impl-Waiting-keep-returns-clause-done known =
   let i = known.in-Some.field-0 in
   let s = known.borrow-it.new in
   let packet = known.args.packet.now in
-  let place = subst (IsPlace old known.args.now known.args.hop.now) known.in-Some.is known.place-i.ensures.value in
+  let place = subst (IsPlace old known.args.now known.args.hop.now known.args.is_ours) known.in-Some.is known.place-i.ensures.value in
   let lt = place.0 in
   let is : new.slots ≡ set old.slots i s = grind_qf in
   (i, place, others-set old new i s lt is, s, ap (λ l. get_elem? l i) is ∙ at_set_same old.slots i s lt,
@@ -34,7 +34,7 @@ waiting-impl-Waiting-keep-returns-clause-done known =
       text = ap (λ s. take s.len s.bytes) known.end-it
           ∙ ap (take known.len-len.result) (let e : known.borrow-deref_mut-2.new ≡ packet ++ drop known.len-3.result known.element-value-2.value.bytes = grind_qf in e)
           ∙ take-front packet (drop known.len-3.result known.element-value-2.value.bytes) known.len-len.result (sym known.len-len.ensures.value) },
-    grind_qf)
+    grind_qf, grind_qf)
 
 pub waiting-impl-Waiting-release-returns-clause-done {𝓁} : waiting-impl-Waiting-release-returns-clause-done-goal {𝓁}
 waiting-impl-Waiting-release-returns-clause-done known =
@@ -75,16 +75,10 @@ waiting-impl-Waiting-release-returns-else-found-clause-done known =
 
 pub waiting-impl-Waiting-place-returns {𝓁} : waiting-impl-Waiting-place-returns-goal {𝓁}
 waiting-impl-Waiting-place-returns known =
-  let w = known.args.self.now in
-  let now = known.args.now in
-  let hop = known.args.hop.now in
-  let placed = known.loop-i.invariant in
-  let past : length w.slots ≤ known.loop-i.i = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
-  elim known.if-is_some.branch [
-    | inl way ↦
-        let one : ¬ (known.loop-i.own ≡ none) = grind_qf only (way.if-is_some.is, known.is_some.ensures.value) in
-        rw way.value-is (place-own w now hop known.loop-i.i known.loop-i.oldest known.loop-i.least known.loop-i.own known.loop-i.own_least placed past one)
-    | inr way ↦
-        let is_no : known.loop-i.own ≡ none = grind_qf only (way.if-is_some.is, known.is_some.ensures.value) in
-        rw way.value-is (place-oldest w now hop known.loop-i.i known.loop-i.oldest known.loop-i.least known.loop-i.own known.loop-i.own_least placed past is_no)
+  let past : length known.args.self.now.slots ≤ known.loop-i.i = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
+  let which = least-place known.args.self.now known.args.now known.args.hop.now known.args.is_ours known.loop-i.i known.loop-i.best known.loop-i.least.0 known.loop-i.least.1
+      omega known.loop-i.invariant past in
+  elim known.if-least-ge5.branch [
+    | inl way ↦ rw way.value-is (which.0 way.if-least-ge5.is)
+    | inr way ↦ rw way.value-is (which.1 way.if-least-ge5.is)
   ]

@@ -232,7 +232,10 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 
 **Where `state` had to choose.** `tcp/specs/State.antt` has a rule for each case, and these are not the RFC's only way:
 - Malformed options reset a connection only at exactly RCV.NXT, like a RST. Elsewhere in the window they get a challenge ACK.
-- A SYN in SYN-RECEIVED gets a challenge ACK, and never sends a passive connection back to LISTEN.
+- A SYN in SYN-RECEIVED gets a challenge ACK, and never sends a passive connection back to LISTEN. But a SYN-ACK that has our
+  ISS is the answer to our SYN, and the SYN that came before it was maybe somebody else's. So it is taken as in SYN-SENT, with its
+  own number, options and window (`is_our_answer`). Peers that open simultaneously notice nothing of this. A forged SYN
+  can still end an attempt of ours whose own SYN was lost: the listener answers our SYN-ACK with a RST.
 - A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - A FIN behind a gap isn't remembered, so the peer sends it again. smoltcp does the same.
@@ -243,9 +246,14 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - SND.NXT never moves back. A fast retransmit sends one segment from SND.UNA. After a timeout, `congestion` goes through
   the flight once more from SND.UNA, as cwnd allows, and what the peer acknowledges meanwhile is skipped.
 - A window of 0 is probed on the persist timer also while something is in flight.
-- The user timeout counts from the peer's last progress, or its last answer to a probe. An idle connection has none.
+- When the window opens or shuts, whatever is due keeps its time or comes earlier. If it began anew, a peer that did this
+  all day would get neither a retransmission nor a probe.
+- The user timeout counts from the last time that the peer acknowledged something new, or that text began to wait. While
+  the window stays 0, each answer also counts, since the connection has to stay open then (RFC 9293, 3.8.6.1, MUST-37). A
+  window that opened, took nothing and shut again doesn't count any more. An idle connection has no user timeout.
 - With a user timeout, a handshake ends after it or after 180 s, whichever is longer (RFC 9293, 3.8.3 wants at least 180 s
-  for a SYN). Without one it goes on, until a listener needs its place.
+  for a SYN). Without one ours goes on, and one that a peer began ends after 180 s, with 8 SYN-ACKs at most
+  (`no-more-tries`), or before that if a listener needs its place.
 - The defaults are smoltcp's: no user timeout, no keep-alive, 10 s of TIME-WAIT, ACKs delayed by 10 ms.
 - Limited transmit (RFC 3042), SACK and undoing a spurious timeout are still missing.
 
@@ -254,6 +262,7 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - Nagle's algorithm is a setting. A segment also goes out if it fills half of the peer's largest window.
 - The window's edge never moves back but by rounding: with window scaling a header can't say the last few bytes.
 - A segment without the agreed timestamps is dropped, but for a RST. An old one gets an ACK, at most one a second.
+- An old segment that a peer may send because our ACK was lost gets an ACK, at most 10 a second.
 - TS.Recent also comes from a segment that ends at Last.ACK.sent, so that a segment sent again has its time echoed.
 - What waits behind a gap is forgotten when a FIN arrives, since nothing can come after that.
 - A sender waits at most 200 ms for a window that is large enough (3.8.6.2.1's override timeout), and then sends what fits.
@@ -282,7 +291,7 @@ protocol that nobody here speaks. `receive` says what came of it:
 |---|---|---|
 | `Udp(Taken)`, `Udp(Dropped)` | A socket has the datagram, or had no room and counted it | The application |
 | `Udp(Unowned)` | No socket has that port | ICMP's "port unreachable" |
-| `Tcp(event)` | A connection changed or began, or nobody was there and a RST waits in the one place for it | The application |
+| `Tcp(event)` | A connection changed or began, or nobody was there and a RST waits for it | The application |
 | `Other` | It is for us, and of another protocol | ICMP and ICMPv6 |
 | `Foreign` | It is for another address | Broadcast, multicast |
 | `Broken` | A malformed packet, or a fragment | `link::host`, which joins fragments |
@@ -296,11 +305,31 @@ is that a removal leaves no trace, so a table is as fast after a million connect
 at the first empty slot, and `remove` moves back what would be cut off. Shortcuts that change only the speed aren't
 promised either: `is_usual` in `endpoint.rt` may send any call the long way, and `copying.rt` reads ahead for the cache.
 
+**The start.** An invariant also holds for a stack that never says a word: with a limit that is used up already, a time far in the
+future, a window of nothing or queues of size 0. So what makes something promises each of its sizes and start values, apart from
+`Sound`: `HasRoom` and `IsQuiet` here, `Untouched`, `IsOffer` and `HasAgreed` for a TCP connection, and the clauses of
+`link::setup`.
+
 **Turns.** Whoever may have something to send is in a line (`ready.rt`), once. `transmit` asks the first and puts it at
 the end again if it sent. UDP and TCP have a line each and take turns. Proved: everybody in a line is asked after at
 most as many packets of that line as it has others, a connection that is touched gets into line, and none leaves it
-before it has nothing to send. So a call costs the same with one connection as with thousands. All timers are looked
-through only when the earliest one is due.
+before it has nothing to send. So the packets of others don't cost more with thousands of
+connections. But all timers are looked through when the earliest one is due, and a new connection looks through all
+places for a free one. That is little up to some hundred places (a SYN 0.7 us with 64, a segment 0.4 us) and too much
+with thousands (81 us and 135 us with 16,384), where strangers could keep us busy. It needs a list of free places and a
+heap of deadlines. Until then have at most about 1000 places.
+
+**What strangers can still do.** The tests in `compare/stack/src/strangers.rs` say what they can't.
+- **SYN floods.** A SYN always finds a place, for the oldest half-open connection gives way. So a client gets through if fewer SYNs
+  than there are places come during its round trip. With more, only far clients are kept out. SYN cookies (RFC 4987, 3.6) would
+  help, and would need the time and a hash in the ISS, and to give up the options that don't fit.
+- **Connections that stand still.** A peer whose window is 0 and who answers the probes has to be kept (MUST-37), and one that is
+  silent on an idle connection is only noticed with keep-alive. Without a user timeout, also one that never takes our text.
+  Nothing says yet which connection had no progress for longest. An application that wants to end those has to note itself
+  when each last read or wrote something.
+- **Neighbors.** A packet that we want to send may take the slot of any neighbor. So an application that answers every datagram,
+  as an echo server does, lets whoever forges sources on its net push out others.
+- **Guesses by time.** That a place was taken, or a RST had to wait, still changes how long some answers take.
 
 **UDP.** `Queue` in `udp/src/queue.rt` keeps datagrams in one ring of bytes and one of entries, each in one piece. The
 specification is by the list of datagrams that wait. A datagram that finds no room is dropped whole and counted. One
@@ -318,8 +347,10 @@ the application can write and read in place.
 - `close` is half a close, without a limit, as the peer may send on (RFC 9293, 3.6). `release` is for an application that is
   done: it closes too, and aborts after a time that the caller gives (`PATIENCE` is a minute), whatever the peer does.
 - `ended` tells the application once of each connection that is over, and why. Its place stays taken until `release`.
-- One RST waits at most, and a newer one replaces it. After it a connection has its turn, so strangers get at most every
-  other packet.
+- One RST waits a- 32 RSTs wait at most. Every segment that comes takes a place, also one for a connection, and so a RST is lost after 32
+  others have come, whatever became of those (`others-leave-it`). With a place for RSTs only, whoever forged a segment
+  right after one of his own saw in his RST whether the other was for a connection, and so found others' ports.
+  After a RST a connection has its turn, so strangers get at most every other packet.
 - Free ports come from 49152 to 65535, by RFC 6056's algorithm 1. One is found if there is any.
 
 **What the caller has to do.**
@@ -419,7 +450,9 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
   answer always gets one, but if the queue is full or the reply is too long for the link.
 - An error goes out only for a datagram to an address of ours, from a source that is one host and not ours. So there is
   none about broadcasts, groups, fragments or ICMP messages. At most 100 go out, and then none until a second after the first.
-  One that is due and has room is always queued.
+  How many exactly is random twice, for a stranger whose own errors are fewer could tell from it what others got, and so
+  which ports are open (CVE-2020-25705). Now one second says that with probability 0.53, where 0.5 is a guess, so he needs
+  about a quarter of an hour for 20 ports instead of a second for 100. One that is due and has room is always queued.
 - ICMP and the sockets take turns, and so do our answers to ARP and all the rest: after one of them the others are asked.
 - A frame changes nothing, and is called `Foreign`, only if it isn't Ethernet or is for none of the host, ARP and neighbor
   discovery, each of which has one condition in `Station.antt`. One that is for the host always reaches it.
@@ -568,14 +601,16 @@ can be joined at a time and wait to be split, and nothing is allocated after tha
 - Every call that sends a fragment sends some of the first datagram that waits (`goes-down`). So each goes out to its last
   fragment, and all fragments of one have the same number.
 - Fragments and all other packets take turns, one each. So a long datagram delays an ordinary packet by one packet.
-- The numbers go through a permutation, so one comes again only after 65,536 (IPv4) or 2,147,483,648 (IPv6) datagrams that were split.
+- The numbers go through a permutation, so one comes again only after 49,152 (IPv4) or 2,147,483,647 (IPv6) other datagrams that
+  were split. IPv4's permutation changes after each 16,384, since whoever has seen all 65,536 would know the rest for ever.
+  Even so, somebody who has seen them all has 1 chance in 16,384 to guess the next one.
 
 **What isn't proved.** These are tested, or only meant so:
 
 - That nobody can guess the next number. The permutation is Feistel's with secret keys and rounds of the generator "Squares", which
   is no cipher. Our test found that a first version, with one multiplication, was too regular.
 - That IPv4's numbers don't repeat while old fragments may still be on their way (RFC 6864, 4.3). They do if we split more than
-  65,536 datagrams in two minutes, which at 8 KB each is 35 Mbit/s. The checksum of UDP then has to notice (RFC 4963). Send less
+  49,152 datagrams in two minutes, which at 8 KB each is 26 Mbit/s. The checksum of UDP then has to notice (RFC 4963). Send less
   at a time, or use IPv6.
 - That `give_up` finds the first fragment readable that it wrote itself. The contract allows it to send no error if it isn't. The lemmas
   `read4` and `read6` say that it is, but aren't used there.

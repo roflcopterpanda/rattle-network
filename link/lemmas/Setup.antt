@@ -22,6 +22,16 @@ pub record Fit (s : Sizes) : Type 0 where
   pub parts : (0 < s.parts) × (s.part_bytes < 65536)
   pub long : (0 < s.long) × (s.long ≤ 1073741824) × (s.long_bytes ≤ 1073741824)
 
+-- No datagram waits for fragments, so all slots can be taken.
+abbrev pub AllWait : List PartSlot → Type 0
+AllWait slots = (i : ℕ) (s : PartSlot) → get_elem? slots i ≡ some s → s.until ≡ 0
+
+pub wait-pushed : (slots : List PartSlot) (x : PartSlot) → AllWait slots → x.until ≡ 0 → AllWait (slots ++ [ x ])
+wait-pushed [] x all free zero s at = grind_qf
+wait-pushed [] x all free (suc i) s at = absurd (grind_qf only at)
+wait-pushed (y ∷ rest) x all free zero s at = all 0 s at
+wait-pushed (y ∷ rest) x all free (suc i) s at = wait-pushed rest x (λ i. all (suc i)) free i s at
+
 pub all-pushed : (mtu : ℕ) (slots : List Slot) (x : Slot) → AllNew mtu slots → x.len ≡ 0 → length x.bytes ≡ mtu → AllNew mtu (slots ++ [ x ])
 all-pushed mtu [] x all free room zero s at = (grind_qf, grind_qf)
 all-pushed mtu [] x all free room (suc i) s at = absurd (grind_qf only at)

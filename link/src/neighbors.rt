@@ -41,10 +41,15 @@ pub struct Neighbor {
     /// How often we still want to ask, and the time before which we may not.
     pub tries: u8,
     pub ask_at: u64,
+    /// Whether we have something of our own for it. If not, we only want to answer somebody, who may be anybody.
+    pub is_ours: bool,
+    /// It has had its time to answer after this. It counts from our first question since we last knew it.
+    pub waits_until: u64,
 }
 
 pub const NOBODY: Neighbor = Neighbor {
     is_used: false, hop: Hop { is_v6: false, address: 0 }, mac: [0, 0, 0, 0, 0, 0], until: 0, asked_until: 0, tries: 0, ask_at: 0,
+    is_ours: false, waits_until: 0,
 };
 
 #[derive(Drop)]
@@ -78,17 +83,47 @@ pub fn later(now: u64, by: u64) -> u64
     now.saturating_add(by)
 }
 
-/// The lowest goes first: an empty slot, then the ones without a right address, by the tries that they have left.
-fn rank(now: u64, it: &Neighbor) -> u64
-    ensures { result ≡ spec.rank now it.now }
+/// Whether it is still to be asked, or was asked so lately that the answer may be on its way.
+fn has_time(now: u64, it: &Neighbor) -> bool
+    ensures { result ≡ spec.has_time now it.now }
+{
+    now < it.waits_until || (it.asked_until == 0 && it.tries != 0)
+}
+
+/// The order in which slots are given to somebody new, whom we want something of our own of, or not. `spec.rank` says why.
+fn rank(now: u64, is_ours: bool, it: &Neighbor) -> (u8, u64)
+    ensures value { spec.worth result ≡ spec.rank now is_ours it.now }
+    ensures small { result.0 ≤ 6 }
 {
     if !it.is_used {
-        0
-    } else if it.until <= now {
-        1 + it.tries as u64
+        (0, 0)
+    } else if now < it.until {
+        (if it.is_ours { 5 } else { 2 }, it.until)
+    } else if it.tries == 0 && it.asked_until <= now {
+        (0, 0)
+    } else if !it.is_ours {
+        (if is_ours || !has_time(now, it) { 1 } else { 3 }, it.waits_until)
     } else {
-        it.until.saturating_add(256)
+        (if is_ours && !has_time(now, it) { 4 } else { 6 }, it.waits_until)
     }
+}
+
+/// The entry of somebody that we have, now that something is to go to him.
+fn wanted(now: u64, is_ours: bool, it: &Neighbor) -> Neighbor
+    ensures { result ≡ spec.wanted now is_ours it.now }
+{
+    let is_unknown = it.until <= now;
+    let mut new = *it;
+    if is_unknown {
+        new.tries = TRIES;
+        if is_ours && !it.is_ours && it.asked_until == 0 && now < it.ask_at {
+            new.ask_at = now;
+        }
+    } else if it.until - now <= RENEWAL && it.tries == 0 && it.ask_at <= now {
+        new.tries = 1;
+    }
+    new.is_ours = it.is_ours || is_ours;
+    new
 }
 
 impl Neighbors {
@@ -129,40 +164,31 @@ impl Neighbors {
         None
     }
 
-    /// Like `lookup`, but it makes us ask for an address that we don't know, or that we soon won't.
+    /// Like `lookup`, but it makes us ask for an address that we don't know, or that we soon won't. `is_ours` says that it is
+    /// for something of our own, and not only for an answer to somebody.
     #[inline(always)]
-    pub fn resolve(&mut self, now: u64, hop: &Hop) -> Option<[u8; 6]>
+    pub fn resolve(&mut self, now: u64, hop: &Hop, is_ours: bool) -> Option<[u8; 6]>
         requires { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
         ensures known { spec.Knows self.old now hop.now result }
-        ensures done { spec.Wants self.old self.new now hop.now }
+        ensures done { spec.Wants self.old self.new now is_ours hop.now }
     {
         let mut i = 0;
         while i < self.all.len() {
             let it = &self.all[i];
             if it.is_used && it.hop.is(hop) && now < it.until {
                 let mac = it.mac;
-                if it.until - now <= RENEWAL && it.tries == 0 && it.ask_at <= now {
-                    self.ask(i, 1);
+                let renews = it.until - now <= RENEWAL && it.tries == 0 && it.ask_at <= now;
+                if renews || (is_ours && !it.is_ours) {
+                    let wanted = wanted(now, is_ours, it);
+                    self.set(i, wanted);
                 }
                 return Some(mac);
             }
             i += 1;
         }
-        self.want(now, hop);
+        self.want(now, hop, is_ours);
         None
-    }
-
-    /// We want to ask neighbor `i` this often.
-    fn ask(&mut self, i: usize, tries: u8)
-        requires sound { spec.Sound self.old }
-        requires inside { i < length self.old.all }
-        ensures sound { spec.Sound self.new }
-        ensures done { spec.Asks self.old self.new i tries }
-    {
-        let mut it = self.all[i];
-        it.tries = tries;
-        self.set(i, it);
     }
 
     fn set(&mut self, i: usize, it: Neighbor)
@@ -178,53 +204,54 @@ impl Neighbors {
     }
 
     #[inline(never)]
-    fn want(&mut self, now: u64, hop: &Hop)
+    fn want(&mut self, now: u64, hop: &Hop, is_ours: bool)
         requires sound { spec.Sound self.old }
         requires unknown { spec.Knows self.old now hop.now None }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Wants self.old self.new now hop.now }
+        ensures done { spec.Wants self.old self.new now is_ours hop.now }
     {
         if let Some(i) = self.find(hop) {
-            self.ask(i, TRIES);
+            let wanted = wanted(now, is_ours, &self.all[i]);
+            self.set(i, wanted);
             return;
         }
-        let Some(i) = self.victim(now) else {
+        let Some(i) = self.victim(now, is_ours) else {
             return;
         };
-        let at = self.all[i].ask_at;
+        let it = &self.all[i];
+        let ask_at = if now < it.ask_at && (it.is_ours || !is_ours) { it.ask_at } else { now };
         self.set(i, Neighbor {
-            is_used: true, hop: *hop, mac: [0, 0, 0, 0, 0, 0], until: 0, asked_until: 0, tries: TRIES,
-            ask_at: if now < at { at } else { now },
+            is_used: true, hop: *hop, mac: [0, 0, 0, 0, 0, 0], until: 0, asked_until: 0, tries: TRIES, ask_at, is_ours,
+            waits_until: 0,
         });
     }
 
-    /// Who loses his slot to somebody that we want to reach: one that we know nothing right about, if there is one, and
-    /// else the one whose address is right for the shortest time. So those that nobody finds can't fill all slots, nor
-    /// do they take the slot of one that we know while they have others.
-    fn victim(&self, now: u64) -> Option<usize>
-        ensures { spec.IsVictim self.now now result }
+    /// Who loses his slot to somebody that we want to reach, if anybody has to.
+    fn victim(&self, now: u64, is_ours: bool) -> Option<usize>
+        ensures { spec.IsVictim self.now now is_ours result }
     {
-        let mut best: Option<usize> = None;
-        let mut least = NEVER;
+        let mut best: usize = 0;
+        let mut least: (u8, u64) = (7, 0);
         let mut i = 0;
         while i < self.all.len() {
-            let rank = rank(now, &self.all[i]);
-            if best.is_none() || rank < least {
+            let rank = rank(now, is_ours, &self.all[i]);
+            if rank.0 < least.0 || (rank.0 == least.0 && rank.1 < least.1) {
                 least = rank;
-                best = Some(i);
+                best = i;
             }
             i += 1;
         }
-        best
+        if least.0 == 3 || least.0 >= 6 { None } else { Some(best) }
     }
 
-    /// A slot that nobody needs.
+    /// A slot that nobody needs, but maybe for an answer to somebody else.
     fn free(&self, now: u64) -> Option<usize>
         ensures { spec.IsFree self.now now result }
     {
         let mut i = 0;
         while i < self.all.len() {
-            if !self.all[i].is_used || (self.all[i].tries == 0 && self.all[i].until <= now && self.all[i].asked_until <= now) {
+            let it = &self.all[i];
+            if !it.is_used || (it.until <= now && (!it.is_ours || (it.tries == 0 && it.asked_until <= now))) {
                 return Some(i);
             }
             i += 1;
@@ -260,6 +287,9 @@ impl Neighbors {
         let it = &mut self.all[i];
         it.tries -= 1;
         it.ask_at = next;
+        if it.asked_until == 0 {
+            it.waits_until = next;
+        }
         it.asked_until = later(now, PATIENCE);
         self.wake = if next < wake { next } else { wake };
         Some(self.all[i].hop)
@@ -279,7 +309,7 @@ impl Neighbors {
         if now >= it.asked_until || !is_station(mac) || (!is_override && now < it.until && !same(&it.mac, mac)) {
             return false;
         }
-        self.put(i, now, hop, mac);
+        self.put(i, now, hop, mac, it.is_ours);
         true
     }
 
@@ -293,33 +323,34 @@ impl Neighbors {
         if !is_station(mac) {
             return false;
         }
-        let i = match self.find(hop) {
+        let (i, is_ours) = match self.find(hop) {
             Some(i) => {
                 if now < self.all[i].until {
                     return false;
                 }
-                i
+                (i, self.all[i].is_ours)
             }
             None => {
                 let Some(i) = self.free(now) else {
                     return false;
                 };
-                i
+                (i, false)
             }
         };
-        self.put(i, now, hop, mac);
+        self.put(i, now, hop, mac, is_ours);
         true
     }
 
-    fn put(&mut self, i: usize, now: u64, hop: &Hop, mac: &[u8; 6])
+    fn put(&mut self, i: usize, now: u64, hop: &Hop, mac: &[u8; 6], is_ours: bool)
         requires sound { spec.Sound self.old }
         requires inside { i < length self.old.all }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Puts self.old self.new i now hop.now mac.now }
+        ensures done { spec.Puts self.old self.new i now hop.now mac.now is_ours }
     {
         let ask_at = self.all[i].ask_at;
         self.set(i, Neighbor {
             is_used: true, hop: *hop, mac: *mac, until: later(now, LIFETIME), asked_until: 0, tries: 0, ask_at,
+            is_ours, waits_until: 0,
         });
     }
 }

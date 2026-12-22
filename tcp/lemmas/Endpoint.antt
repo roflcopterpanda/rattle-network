@@ -8,20 +8,21 @@ from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.tcp.specs.Lemmas.Receive use still-holds
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, is_repeating, largest_flight
 from Rattle.tcp.specs.Endpoint use
-    Agrees, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
+    Agrees, Connects, IsOffer, IsScaleFor, StartsOver, Untouched, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, is_credible, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, waits_for, text_at, window_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, HoldsSame, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
-from Rattle.tcp.specs.State use Arrives, Near, Becomes, Fills, Frees, Is, Listens, Step, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed, is_receiving,
+from Rattle.tcp.specs.State use Suits, agree, offer, Arrives, Near, Becomes, Fills, Frees, Is, Listens, Step, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed, is_receiving,
     closed-refuses, sent-wrong_ack, sent-reset, sent-reset_without_ack, sent-malformed, sent-synchronized,
     sent-other, not_acceptable, exact_reset, inexact_reset, exact_malformed, inexact_malformed,
     unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds, segment
 from Rattle.tcp.specs.State use Segment as Arrival
-from Rattle.tcp.specs.Timer use Needs, answered, never
+from Rattle.wire.types use tcp-Options as Options
+from Rattle.tcp.specs.Timer use IsDue, Needs, due_of, answered, never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 use Rattle.tcp.types as types
 from Rattle.tcp.types use
-    CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, Loss, Nothing, Open, SynReceived, SynSent, TimeWait,
+    CloseWait, Closed, Closing, Established, FinWait1, Flight, Idle, Linger, Probe, Shut, Small, timer-Wait as Wait, FinWait2, LastAck, Loss, Nothing, Open, SynReceived, SynSent, TimeWait,
     state-State as State, timer-Settings as Settings,
     congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices,
     endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, send-Send as Send, seq-Part as Part, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-Terms as Terms,
@@ -31,7 +32,7 @@ from Rattle.wire.types use tcp-Header as Header
 from std.List use List
 from native.List use length
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Bits use two-pow-le-two-pow
 from native.Bool use eqb, ltb
 from native.Nat use mul-le-mul_right
@@ -51,6 +52,11 @@ SameBuffers old new = (new.send ≡ old.send) × (new.receive ≡ old.receive)
 abbrev pub Keeps : Endpoint → Endpoint → Type 0
 Keeps old new = SameConnection old new × SameBuffers old new × (new.congestion ≡ old.congestion)
     × (new.stamps.is_on ≡ old.stamps.is_on) × (new.edge ≡ old.edge)
+
+-- What the first segments leave alone if they aren't the peer's SYN.
+abbrev pub KeepsBuffers : Endpoint → Endpoint → Type 0
+KeepsBuffers old new = SameBuffers old new × (new.congestion ≡ old.congestion) × (new.stamps ≡ old.stamps) × (new.edge ≡ old.edge)
+    × (new.resend ≡ old.resend)
 
 -- ---- Pieces of `arrives`
 
@@ -144,7 +150,7 @@ pub record MayCount (c : Config) (outgoing : ℕ) (x : Endpoint) (count acked : 
 
 pub record Progresses (c : Config) (outgoing : ℕ) (old new : Endpoint) (count acked : ℕ) : Type 0 where
   pub same : SameConnection old new × (new.receive ≡ old.receive) × (new.stamps ≡ old.stamps)
-  pub acks : (new.timer.ack_at ≡ old.timer.ack_at) × (new.timer.challenge_at ≡ old.timer.challenge_at)
+  pub acks : (new.timer.ack_at ≡ old.timer.ack_at) × (new.timer.limits ≡ old.timer.limits)
       × (new.timer.wait ≡ old.timer.wait)
   pub send : FreesSend outgoing old.send new.send acked
   pub timer : IsSoundTimer c.timers new.timer
@@ -866,6 +872,50 @@ moved t g t' out valid (wrong_ack passes has state wrong same_t is) = grind
 moved t g t' out valid (finished passes has state ok ends does is) = grind
 moved t g t' out valid (proceeds passes has right ok u lives does receives ignores told) = grind
 
+-- A segment that is dropped moves nothing.
+pub unmoved : (t : Tcb) (g : Arrival) (u : Tcb) (out : Outcome) → Step t g u out → is_credible out ≡ false → out.closed ≡ false
+    → (u ≡ t) × (out.peer_closed ≡ false) × (out.time_wait ≡ false) × (out.part.keep ≡ 0) × (out.heard ≡ false)
+unmoved t g t' out (closed-refuses state same_t is) dropped live = grind
+unmoved t g t' out (sent-wrong_ack state has wrong same_t is) dropped live = grind
+unmoved t g t' out (sent-reset state has right rst same_t is) dropped live = grind
+unmoved t g t' out (sent-reset_without_ack state has rst same_t is) dropped live = grind
+unmoved t g t' out (sent-malformed state right rst is_syn bad same_t is) dropped live = grind
+unmoved t g t' out (sent-synchronized options state right rst is_syn good does is) dropped live = grind
+unmoved t g t' out (sent-other state right rst no_syn same_t is) dropped live = grind
+unmoved t g t' out (not_acceptable sync out_of no_rst same_t is) dropped live = grind
+unmoved t g t' out (exact_reset sync rst next same_t is) dropped live = grind
+unmoved t g t' out (inexact_reset sync ok rst next same_t is) dropped live = grind
+unmoved t g t' out (exact_malformed passes bad next same_t is) dropped live = grind
+unmoved t g t' out (inexact_malformed passes bad next same_t is) dropped live = grind
+unmoved t g t' out (unexpected_syn passes good is_syn same_t is) dropped live = grind
+unmoved t g t' out (no_ack passes no_flag same_t is) dropped live = grind
+unmoved t g t' out (received-wrong_ack passes has state wrong same_t is) dropped live = grind
+unmoved t g t' out (wrong_ack passes has state wrong same_t is) dropped live = grind
+unmoved t g t' out (finished passes has state ok ends does is) dropped live = grind
+unmoved t g t' out (proceeds passes has right ok u lives does receives ignores told) dropped live = grind
+
+-- What looks like a duplicate ACK has passed the checks.
+pub duplicate-heard : (t : Tcb) (g : Arrival) (u : Tcb) (out : Outcome) → Step t g u out → t.state ≢ SynSent → g.has_ack ≡ true
+    → g.syn ≡ false → g.rst ≡ false → out.reply ≡ types.state-Reply.NoReply → out.heard ≡ true
+duplicate-heard t g t' out (closed-refuses state same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (sent-wrong_ack state has wrong same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (sent-reset state has right rst same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (sent-reset_without_ack state has rst same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (sent-malformed state right rst is_syn bad same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (sent-synchronized options state right rst is_syn good does is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (sent-other state right rst no_syn same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (not_acceptable sync out_of no_rst same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (exact_reset sync rst next same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (inexact_reset sync ok rst next same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (exact_malformed passes bad next same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (inexact_malformed passes bad next same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (unexpected_syn passes good is_syn same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (no_ack passes no_flag same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (received-wrong_ack passes has state wrong same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (wrong_ack passes has state wrong same_t is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (finished passes has state ok ends does is) later acks not_syn not_rst none_ = grind
+duplicate-heard t g t' out (proceeds passes has right ok u lives does receives ignores told) later acks not_syn not_rst none_ = grind
+
 -- The endpoint once the state machine has seen the segment, after a peer's SYN and the end of what waits behind a FIN.
 abbrev pub with_arrived : Endpoint → Connection → Receive → Endpoint
 with_arrived = with_received
@@ -1306,6 +1356,18 @@ abbrev pub Settles : Config → (incoming outgoing : ℕ) → (e x : Endpoint) �
 Settles c incoming outgoing e x ring ring' h text out more =
     (now : Case c incoming outgoing e h) → After c incoming e x ring ring' h text out more now.tcb now.seq now.ack
 
+pub decide-new : (s : State) → (s ≡ SynSent) ⊎ (s ≢ SynSent)
+decide-new SynSent = inl refl
+decide-new SynReceived = inr grind
+decide-new Established = inr grind
+decide-new FinWait1 = inr grind
+decide-new FinWait2 = inr grind
+decide-new CloseWait = inr grind
+decide-new Closing = inr grind
+decide-new LastAck = inr grind
+decide-new TimeWait = inr grind
+decide-new Closed = inr grind
+
 pub decide-state : (s : State) → ((s ≡ SynSent) ⊎ (s ≡ Closed)) ⊎ ((s ≢ SynSent) × (s ≢ Closed))
 decide-state SynSent = inl (inl refl)
 decide-state Closed = inl (inr refl)
@@ -1483,21 +1545,22 @@ keeps-both z y w first later =
 
 -- The answers count from the timers that the segment found. Only a segment from the peer may have moved them since.
 pub replied : (c : Config) (now : ℕ) (m m' : Timer) (e : Endpoint) (out : Outcome) → Replies c now m e out
-    → m.ack_at ≡ m'.ack_at → m.challenge_at ≡ m'.challenge_at → m.wait ≡ m'.wait → (out.heard ≡ false → m ≡ m')
+    → m.ack_at ≡ m'.ack_at → m.limits ≡ m'.limits → m.wait ≡ m'.wait → (out.heard ≡ false → m ≡ m')
     → Replies c now m' e out
 replied c now m m' e out is acks challenges waits quiet_ = record {
   unheard = λ silent. rw (quiet_ silent) at is.unheard silent; heard = λ alive. rw waits at is.heard alive;
-  limit = λ reply. rw (acks, challenges) at is.limit reply; at_once = is.at_once; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
+  limit = λ reply. rw (acks, challenges) at is.limit reply; at_once = is.at_once;
+  again = λ reply silent. rw challenges at is.again reply silent; enough = λ reply silent. rw (acks, challenges) at is.enough reply silent; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
   sooner = rw acks at is.sooner; syn = is.syn; reset = is.reset; linger = is.linger;
 }
 
 pub counts-same : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count acked : ℕ) → Counts c outgoing x z count acked
-    → (z.stamps ≡ x.stamps) × (z.timer.ack_at ≡ x.timer.ack_at) × (z.timer.challenge_at ≡ x.timer.challenge_at)
+    → (z.stamps ≡ x.stamps) × (z.timer.ack_at ≡ x.timer.ack_at) × (z.timer.limits ≡ x.timer.limits)
       × (z.timer.wait ≡ x.timer.wait) × (count ≡ 0 → z.timer ≡ x.timer)
 counts-same c outgoing x z count acked (progressed busy makes) =
   (makes.same.2, makes.acks.0, makes.acks.1, makes.acks.2, λ none. absurd (omega (none, busy)))
 counts-same c outgoing x z count acked (heard_again none_new repeats) =
-  (repeats.same.3, ap (λ m. m.ack_at) repeats.same.2, ap (λ m. m.challenge_at) repeats.same.2, ap (λ m. m.wait) repeats.same.2,
+  (repeats.same.3, ap (λ m. m.ack_at) repeats.same.2, ap (λ m. m.limits) repeats.same.2, ap (λ m. m.wait) repeats.same.2,
     λ _. repeats.same.2)
 counts-same c outgoing x z count acked (neither none_new same_x) = rw same_x (refl, refl, refl, refl, λ _. refl)
 
@@ -1505,23 +1568,91 @@ span : (acked sequence w : ℕ) → (w + sequence) % 4294967296 ≡ acked % 4294
     → sequence < 4294967296 → w ≡ (acked + 4294967296 - sequence) % 4294967296
 span acked sequence w low fits small small_too = omega
 
-pub remembers-it : (s : Stamps) (now : ℕ) (h : Header) (len w : ℕ) (reply : Reply) → s.is_on ≡ true
+pub remembers-it : (s : Stamps) (now : ℕ) (h : Header) (len w : ℕ) (out : Outcome) → s.is_on ≡ true
     → (w + h.sequence) % 4294967296 ≡ s.acked % 4294967296 → w < 4294967296 → w ≤ len → s.acked < 4294967296
-    → h.sequence < 4294967296 → taken s now h reply ≡ remembered s now h len reply
-remembers-it s now h len w reply on low fits within small small_too =
+    → h.sequence < 4294967296 → taken s now h out ≡ remembered s now h len out
+remembers-it s now h len w out on low fits within small small_too =
   grind only (span s.acked h.sequence w low fits small small_too, on, within)
 
-pub keeps-it : (s : Stamps) (now : ℕ) (h : Header) (len w : ℕ) (reply : Reply)
+pub keeps-it : (s : Stamps) (now : ℕ) (h : Header) (len w : ℕ) (out : Outcome)
     → (w + h.sequence) % 4294967296 ≡ s.acked % 4294967296 → w < 4294967296 → len < w → s.acked < 4294967296
-    → h.sequence < 4294967296 → s ≡ remembered s now h len reply
-keeps-it s now h len w reply low fits beyond small small_too =
+    → h.sequence < 4294967296 → s ≡ remembered s now h len out
+keeps-it s now h len w out low fits beyond small small_too =
   grind only (span s.acked h.sequence w low fits small small_too, beyond)
 
-pub keeps-it-off : (s : Stamps) (now : ℕ) (h : Header) (len : ℕ) (reply : Reply) → s.is_on ≡ false → s ≡ remembered s now h len reply
-keeps-it-off s now h len reply off = grind only (off)
+pub keeps-it-off : (s : Stamps) (now : ℕ) (h : Header) (len : ℕ) (out : Outcome) → s.is_on ≡ false → s ≡ remembered s now h len out
+keeps-it-off s now h len out off = grind only (off)
 
 pub counts-connection : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count acked : ℕ) → Counts c outgoing x z count acked
     → z.connection ≡ x.connection
 counts-connection c outgoing x z count acked (progressed busy makes) = makes.same.0
 counts-connection c outgoing x z count acked (heard_again none_new repeats) = repeats.same.0
 counts-connection c outgoing x z count acked (neither none_new same_x) = rw same_x refl
+
+pub probes-shut : (t : Timer) (now : ℕ) → IsDue t now Probe → t.wait ≡ Shut
+probes-shut t now due = shuts t.wait due.1
+  where
+    shuts : (w : Wait) → due_of w ≡ Probe → w ≡ Shut
+    shuts Shut is = refl
+    shuts Idle is = absurd (grind_qf only is)
+    shuts Flight is = absurd (grind_qf only is)
+    shuts Small is = absurd (grind_qf only is)
+    shuts Linger is = absurd (grind_qf only is)
+
+pub shut-window : (e : Endpoint) → waits_for e ≡ Shut → e.connection.send_window ≡ 0
+shut-window e is = grind only is
+
+-- The text's place comes from numbers that stay.
+over_at : (t u : Tcb) → u.iss ≡ t.iss → u.una ≡ t.una → u.nxt ≡ t.nxt → u.fin_sent ≡ t.fin_sent → text_at u ≡ text_at t
+over_at t u iss una nxt fin = rw (iss, una, nxt, fin) refl
+
+pub starts-over : (c : Config) (incoming : ℕ) (e e' first : Endpoint) → IsSize incoming → e.connection.state ≡ SynReceived
+    → Connects c incoming e.connection.unacked e.stamps.base first → IsOffer c incoming first.connection.terms → Untouched c first
+    → e' ≡ record first { send = e.send; timer = e.timer; answer = e.answer; resend = e.resend } → StartsOver c incoming e e'
+starts-over c incoming e e' first size state connects offers untouched is = rw is record
+  { opened = (first, connects, refl)
+  ; offers = offers
+  ; untouched = (first, untouched, refl)
+  ; does = λ outgoing t sound.
+      let suits : Suits SynReceived t = subst (λ s. Suits s t) (sym sound.is.state ∙ state) sound.is.valid.suits in
+      let (u, begins, iss, sent, rcv) = connects.1 t.iss sound.is.valid.starts.0 (ap (λ n. n % 4294967296) (sym suits.0) ∙ sound.is.una) in
+      let s = begins.sound 1 (omega, omega) in
+      let new : Suits SynSent u = subst (λ s. Suits s u) sent s.is.valid.suits in
+      let una : u.una ≡ t.una = begins.iss.0 ∙ iss ∙ sym suits.0 in
+      let nxt : u.nxt ≡ t.nxt = begins.iss.1 ∙ ap (λ n. n + 1) iss ∙ sym suits.1 in
+      let fin : u.fin_sent ≡ t.fin_sent = new.2 ∙ sym suits.2 in
+      let same = over_at t u iss una nxt fin in
+      (u, record
+        { is = s.is
+        ; send = sound.send
+        ; sent = nxt ∙ sound.sent ∙ sym (ap₂ (λ (at : ℕ) (f : Bool). at + e.send.sent + one f) same fin)
+        ; last = λ is. sound.last (sym fin ∙ is)
+        ; receive = s.receive
+        ; early = s.early
+        ; room = s.room
+        ; wide = s.wide
+        ; waiting = s.waiting
+        ; congestion = s.congestion
+        ; mss = s.mss
+        ; recover = s.recover
+        ; opening = s.opening
+        ; timer = sound.timer
+        ; stamps = s.stamps
+        }, sent, iss, una, nxt, λ stream ring speaks. subst (λ at. HoldsSent stream at e.send ring) (sym same) speaks)
+  }
+
+pub min-is : (n most : ℕ) → n ≤ most → min n most ≡ n
+min-is n most le = grind_qf le
+
+pub offered : (c : Config) (size incoming : ℕ) (terms : Terms) → size ≡ incoming → IsOffer c size terms → IsOffer c incoming (offer terms)
+offered c size incoming terms is ours = record
+  { mss = ours.mss
+  ; scales = (subst (λ n. IsScaleFor n (min terms.receive_scale 14)) is
+        (subst (IsScaleFor size) (sym (min-is terms.receive_scale 14 ours.scales.0.0)) ours.scales.0), refl)
+  ; timestamps = ours.timestamps
+  ; sack = ours.sack
+  }
+
+pub agreed : (window : ℕ) (terms : Terms) (at : ℕ) (g : Arrival) (c : Connection) → Listens window terms at g (Ok c)
+    → (options : Options) × (g.options ≡ some options) × (c.terms ≡ agree (offer terms) options)
+agreed window terms at g c (accepts options t may syn there is made) = (options, there, is.terms ∙ made.terms)

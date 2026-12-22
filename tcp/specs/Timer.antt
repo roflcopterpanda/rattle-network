@@ -3,13 +3,13 @@
 -- The timers, by RFC 6298 (retransmission), RFC 9293, 3.8 (probes, delayed ACKs, keep-alive and the user timeout) and
 -- RFC 5681, 4.2 (delayed ACKs). Times are microseconds.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use ◌≢◌, ⊤, ◌⊎◌
 from Rattle.tcp.types use
     Close, Flight, GiveUp, Idle, KeepAlive, Linger, NotYet, Override, Probe, Resend, SendAck, Shut, Small,
-    timer-Due as Due, timer-Estimate as Estimate, timer-Settings as Settings, timer-Timer as Timer, timer-Wait as Wait
+    timer-Due as Due, timer-Limits as Limits, timer-Estimate as Estimate, timer-Settings as Settings, timer-Timer as Timer, timer-Wait as Wait
 from native.Bool use ltb
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -111,7 +111,7 @@ abbrev pub SameWait : Timer → Timer → Type 0
 SameWait old new = (new.wait ≡ old.wait) × (new.at ≡ old.at) × (new.give_up_at ≡ old.give_up_at)
 
 abbrev pub SameRest : Timer → Timer → Type 0
-SameRest old new = (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.challenge_at ≡ old.challenge_at)
+SameRest old new = (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut)
 
 -- ---- The events
 
@@ -135,7 +135,9 @@ pub record Starts (s : Settings) (t : Timer) : Type 0 where
   pub idle : (t.wait ≡ Idle) × (t.at ≡ never) × (t.give_up_at ≡ never) × (t.ack_at ≡ never) × (t.unanswered ≡ 0)
   -- 2.1: "the sender SHOULD set RTO <- 1 second".
   pub timeout : t.timeout ≡ max s.min_timeout 1000000
-  pub fresh : (t.is_timing ≡ false) × (t.estimate.is_measured ≡ false) × (t.syn_resent ≡ false)
+  pub fresh : (t.is_timing ≡ false) × (t.estimate.is_measured ≡ false) × (t.syn_resent ≡ false) × (t.was_shut ≡ false)
+  -- No limit is used up yet, and none waits for a time to come.
+  pub limits : t.limits ≡ record { challenge_at = 0; repeats_until = 0; repeats = 0; }
 
 -- RFC 9293, 3.8.6.2.1: "The override timeout should be in the range 0.1 - 1.0 seconds."
 abbrev pub override : ℕ
@@ -146,9 +148,23 @@ override = 200000
 abbrev pub opening : ℕ
 opening = 180000000
 
--- When a handshake is given up. Without a user timeout it is never, as for all that we send.
-abbrev pub opening_end : Settings → (now : ℕ) → ℕ
-opening_end s now = elim s.user_timeout [ none ↦ never | some delay ↦ now + max opening delay ]
+-- When a handshake is given up. A listener's always comes to an end, for nobody asked for it, and the SYN may have been
+-- anyone's. In SYN-RECEIVED we send to an address that a stranger may have chosen. So it takes these 3 minutes, or
+-- the user timeout if that is longer, and no more than `most_tries` SYN-ACKs. Without a user timeout one that the
+-- application asked for lasts until it is done or aborted, as all that we send does.
+abbrev pub opening_end : Settings → (is_ours : Bool) → (now : ℕ) → ℕ
+opening_end s is_ours now = elim s.user_timeout [ none ↦ cond is_ours never (now + opening) | some delay ↦ now + max opening delay ]
+
+-- RFC 6298, 5.5: "RTO <- RTO * 2", with the maximum of (2.5). `tries_at timeout n` is how long after the first of all that
+-- are the same the one after `n` others goes out, at the earliest.
+abbrev pub tries_at : (timeout n : ℕ) → ℕ
+tries_at timeout zero = 0
+tries_at timeout (suc n) = timeout + tries_at (min (2 * timeout) max_timeout) n
+
+-- After 0, 1, 3, 7, 15, 31, 63 and 123 seconds with the first RTO of a second, and less often with a larger one. The next
+-- would come after the 3 minutes (`Lemmas.Timer.no-more-tries`).
+abbrev pub most_tries : ℕ
+most_tries = 8
 
 -- What smoltcp 0.14.0 does unless it is told otherwise.
 pub record IsUsual (s : Settings) : Type 0 where
@@ -175,23 +191,61 @@ give_up_of s now Shut = after now s.user_timeout
 give_up_of s now Small = never
 give_up_of s now Linger = never
 
+-- Something is unfinished in these. The user timeout doesn't start anew when one follows another, for else a peer could put
+-- it off for ever: it counts from when something new was acknowledged, or from when we began to wait.
+abbrev pub is_unfinished : Wait → Bool
+is_unfinished Idle = false
+is_unfinished Flight = true
+is_unfinished Shut = true
+is_unfinished Small = true
+is_unfinished Linger = false
+
+abbrev pub ends_of : Settings → Timer → (now : ℕ) → Wait → ℕ
+ends_of s t now w = cond (is_unfinished t.wait && is_unfinished w && ltb t.give_up_at never) t.give_up_at (give_up_of s now w)
+
+-- Only the peer's window has changed, and we wait for the same text. All that is in flight was sent before.
+abbrev pub only_window : (old new : Wait) → Bool
+only_window Idle w = false
+only_window Flight Shut = true
+only_window Flight Idle = false
+only_window Flight Flight = false
+only_window Flight Small = false
+only_window Flight Linger = false
+only_window Shut w = is_unfinished w
+only_window Small Shut = true
+only_window Small Idle = false
+only_window Small Flight = false
+only_window Small Small = false
+only_window Small Linger = false
+only_window Linger w = false
+
+-- So what is due then stays due, or comes earlier. The peer can open and shut its window as often as it likes.
+abbrev pub starts_at : Settings → Timer → (now : ℕ) → Wait → ℕ
+starts_at s t now w = cond (only_window t.wait w) (min t.at (deadline_of s now t.timeout w)) (deadline_of s now t.timeout w)
+
+abbrev pub is_shut : Wait → Bool
+is_shut Shut = true
+is_shut Idle = false
+is_shut Flight = false
+is_shut Small = false
+is_shut Linger = false
+
 pub record StartsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : Timer) : Type 0 where
   pub sound : Sound s new
   pub wait : new.wait ≡ w
-  pub at : new.at ≡ deadline_of s now old.timeout w
-  pub give_up_at : new.give_up_at ≡ give_up_of s now w
+  pub at : new.at ≡ starts_at s old now w
+  pub give_up_at : new.give_up_at ≡ ends_of s old now w
+  pub was_shut : new.was_shut ≡ (old.was_shut || is_shut old.wait && is_unfinished w)
   pub probe_delay : new.wait ≡ Shut → new.probe_delay ≡ old.timeout
   pub same : SameRtt old new × SameTiming old new × SameAck old new × (new.sent_at ≡ old.sent_at)
-      × (new.challenge_at ≡ old.challenge_at)
+      × (new.limits ≡ old.limits)
 
--- With a user timeout a handshake comes to an end. Without one a half-open connection lasts until its place is needed
--- (`Evicts` in net), so nobody can fill all places for good in either case.
-pub record OpensFor (s : Settings) (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
+pub record OpensFor (s : Settings) (is_ours : Bool) (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
   pub sound : Sound s new
   pub wait : new.wait ≡ Flight
-  pub at : new.at ≡ now + old.timeout
-  pub ends : new.give_up_at ≡ opening_end s now
-  pub rest : (new.ack_at ≡ old.ack_at) × (new.challenge_at ≡ old.challenge_at) × (new.is_timing ≡ old.is_timing)
+  pub at : (new.at ≡ now + old.timeout) × (new.timeout ≡ old.timeout)
+  pub ends : new.give_up_at ≡ opening_end s is_ours now
+  pub rest : (new.ack_at ≡ old.ack_at) × (new.limits ≡ old.limits) × (new.is_timing ≡ old.is_timing)
 
 -- A timer that is running for the same reason goes on, so that nothing can put a deadline off for ever.
 pub record WaitsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : Timer) : Type 0 where
@@ -205,7 +259,7 @@ pub record Sends (old : Timer) (now end : ℕ) (new : Timer) : Type 0 where
   pub starts : old.is_timing ≡ false → (new.is_timing ≡ true) × (new.timed_end ≡ end) × (new.timed_at ≡ now)
   pub goes_on : old.is_timing ≡ true → SameTiming old new
   pub same : SameRtt old new × SameAck old new × SameWait old new × (new.probe_delay ≡ old.probe_delay)
-      × (new.sent_at ≡ now) × (new.challenge_at ≡ old.challenge_at)
+      × (new.sent_at ≡ now) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut)
   pub sound : (s : Settings) → Sound s old → Sound s new
 
 -- The round trip that an ACK shows, if any. Timestamps go first. Otherwise it is the timed segment's, if the
@@ -234,13 +288,18 @@ pub record Acknowledges (s : Settings) (old : Timer) (now ack : ℕ) (echoed : O
   pub flight : old.wait ≡ Flight → (new.at ≡ now + new.timeout) × (new.give_up_at ≡ after now s.user_timeout)
   pub shut : old.wait ≡ Shut → (new.at ≡ old.at) × (new.give_up_at ≡ after now s.user_timeout)
   pub other : old.wait ≢ Flight → old.wait ≢ Shut → SameWait old new
-  pub same : (new.wait ≡ old.wait) × SameAck old new × SameRest old new
+  pub was_shut : new.was_shut ≡ false
+  pub same : (new.wait ≡ old.wait) × SameAck old new × (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.limits ≡ old.limits)
   pub sound : Sound s new
 
--- "The probe is answered, so the connection has to stay open" (3.8.6.1), and keep-alive starts over (3.8.4).
+-- 3.8.6.1, MUST-37: "As long as the receiving TCP peer continues to send acknowledgments in response to the probe segments,
+-- the sending TCP peer MUST allow the connection to stay open." That is for a window that stays 0. One that has opened
+-- since something was last acknowledged (`was_shut`) took nothing of what we sent then, and so the user timeout goes on.
+-- And keep-alive starts over (3.8.4).
 pub record Hears (s : Settings) (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
   pub idle : old.wait ≡ Idle → (new.at ≡ after now s.keep_alive) × (new.give_up_at ≡ never)
-  pub shut : old.wait ≡ Shut → (new.at ≡ old.at) × (new.give_up_at ≡ after now s.user_timeout)
+  pub shut : old.wait ≡ Shut → old.was_shut ≡ false → (new.at ≡ old.at) × (new.give_up_at ≡ after now s.user_timeout)
+  pub opened : old.wait ≡ Shut → old.was_shut ≡ true → new ≡ old
   pub other : old.wait ≢ Idle → old.wait ≢ Shut → new ≡ old
   pub same : (new.wait ≡ old.wait) × SameRtt old new × SameTiming old new × SameAck old new
       × SameRest old new
@@ -263,7 +322,7 @@ pub record Probes (s : Settings) (old : Timer) (now : ℕ) (new : Timer) : Type 
   pub at : new.at ≡ now + new.probe_delay
   pub untimed : new.is_timing ≡ false
   pub same : (new.wait ≡ old.wait) × (new.give_up_at ≡ old.give_up_at) × SameRtt old new × SameAck old new
-      × (new.sent_at ≡ old.sent_at) × (new.challenge_at ≡ old.challenge_at)
+      × (new.sent_at ≡ old.sent_at) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut)
   pub sound : Sound s new
 
 -- The user timeout starts with the first keep-alive that has no answer.
@@ -299,7 +358,7 @@ with_ack_at t ack_at = record {
   wait = t.wait; at = t.at; give_up_at = t.give_up_at; ack_at = ack_at; unanswered = t.unanswered;
   timeout = t.timeout; probe_delay = t.probe_delay; is_timing = t.is_timing; timed_end = t.timed_end;
   timed_at = t.timed_at; syn_resent = t.syn_resent; estimate = t.estimate;
-  sent_at = t.sent_at; challenge_at = t.challenge_at;
+  sent_at = t.sent_at; limits = t.limits; was_shut = t.was_shut;
 }
 
 -- Everything that came is acknowledged.
@@ -308,7 +367,7 @@ answered t = record {
   wait = t.wait; at = t.at; give_up_at = t.give_up_at; ack_at = never; unanswered = 0;
   timeout = t.timeout; probe_delay = t.probe_delay; is_timing = t.is_timing; timed_end = t.timed_end;
   timed_at = t.timed_at; syn_resent = t.syn_resent; estimate = t.estimate;
-  sent_at = t.sent_at; challenge_at = t.challenge_at;
+  sent_at = t.sent_at; limits = t.limits; was_shut = t.was_shut;
 }
 
 -- RFC 5681, 4.1: "if the TCP has not sent data in an interval exceeding the retransmission timeout".
@@ -317,10 +376,31 @@ is_stale t now = ltb t.timeout (now - t.sent_at)
 
 -- RFC 5961, 7: a limit on challenge ACKs, here one a second.
 pub record Challenges (old : Timer) (now : ℕ) (new : Timer) (may : Bool) : Type 0 where
-  pub yes : old.challenge_at ≤ now → (may ≡ true) × (new.challenge_at ≡ now + 1000000)
-  pub no : now < old.challenge_at → (may ≡ false) × (new ≡ old)
+  pub yes : old.limits.challenge_at ≤ now → (may ≡ true) × (new.limits ≡ record old.limits { challenge_at = now + 1000000 })
+  pub no : now < old.limits.challenge_at → (may ≡ false) × (new ≡ old)
   pub same : SameRtt old new × SameTiming old new × SameAck old new × SameWait old new
-      × (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at)
+      × (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.was_shut ≡ old.was_shut)
+
+-- Text or a FIN that came before is acknowledged again, since our ACK may have been lost, and then the peer goes on only
+-- with this one. But whoever sends the same segment again and again shouldn't get an ACK for each, nor should two hosts
+-- that take each other's ACKs for old ones answer for ever. So at most 10 go out in a second, of which a peer that waits
+-- for RTO before it sends again needs one for each RTO. With an RTO of 200 ms or more it
+-- always gets its answer, unless a stranger who knows the numbers uses up the 10.
+abbrev pub most_repeats : ℕ
+most_repeats = 10
+
+abbrev pub is_owed : Limits → (now : ℕ) → Bool
+is_owed l now = not (ltb now l.repeats_until) || ltb l.repeats most_repeats
+
+abbrev pub counted : Limits → (now : ℕ) → Limits
+counted l now = cond (ltb now l.repeats_until) (record l { repeats = l.repeats + 1 }) (record l { repeats_until = now + 1000000; repeats = 1 })
+
+pub record Repeats (old : Timer) (now : ℕ) (new : Timer) (is_yes : Bool) : Type 0 where
+  pub may : is_yes ≡ is_owed old.limits now
+  pub yes : is_owed old.limits now ≡ true → new.limits ≡ counted old.limits now
+  pub no : is_owed old.limits now ≡ false → new ≡ old
+  pub same : SameRtt old new × SameTiming old new × SameAck old new × SameWait old new
+      × (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.was_shut ≡ old.was_shut)
 
 -- ---- What is due
 

@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+
+//! The RSTs that wait to be sent, for segments that no connection takes.
+//!
+//! Each segment that comes takes the next place, whether it is refused or not, and so a RST can wait until as many others as
+//! there are places have come. If only those that are refused took one, then whoever had a RST to come could see whether
+//! the segments that he forged meanwhile were refused, and so which connections there are.
+
+use tcp::endpoint::Segment;
+use wire::pseudo::Addresses;
+
+ghost { from Rattle.tcp.specs.Endpoint use IsReset };
+ghost { use Rattle.net.specs.Refusals as spec };
+
+pub const PLACES: usize = 32;
+
+/// A RST for a segment that nobody waits for.
+#[derive(Clone, Copy)]
+pub struct Refusal {
+    pub addresses: Addresses,
+    pub port: u16,
+    pub remote_port: u16,
+    pub segment: Segment,
+}
+
+#[derive(Drop)]
+pub struct Refusals {
+    pub places: [Option<Refusal>; 32],
+    /// The next segment's place, which is that of the oldest.
+    pub next: usize,
+    /// How many RSTs wait.
+    pub count: usize,
+}
+
+impl Refusals {
+    pub fn new() -> Refusals
+        ensures { spec.Sound result × (result.count ≡ 0) }
+    {
+        Refusals { places: [None; 32], next: 0, count: 0 }
+    }
+
+    /// A segment has come, and this is the RST for it, if there is any.
+    pub fn take(&mut self, refusal: Option<Refusal>)
+        requires sound { spec.Sound self.old }
+        requires reset { spec.AreResets refusal }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.taking self.old refusal }
+    {
+        let at = self.next;
+        if self.places[at].is_some() {
+            self.count -= 1;
+        }
+        if refusal.is_some() {
+            self.count += 1;
+        }
+        self.places[at] = refusal;
+        self.next = if at + 1 == PLACES { 0 } else { at + 1 };
+    }
+
+    /// The same for a segment that needs no RST, which most don't.
+    #[inline(always)]
+    pub fn pass(&mut self)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.taking self.old None }
+    {
+        if self.count != 0 {
+            self.take(None);
+            return;
+        }
+        self.next = if self.next == PLACES - 1 { 0 } else { self.next + 1 };
+    }
+
+    /// The segment that came last is refused.
+    pub fn put(&mut self, refusal: Refusal)
+        requires sound { spec.Sound self.old }
+        requires reset { IsReset refusal.segment }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.putting self.old (Some refusal) }
+    {
+        let at = if self.next == 0 { PLACES - 1 } else { self.next - 1 };
+        if self.places[at].is_none() {
+            self.count += 1;
+        }
+        self.places[at] = Some(refusal);
+    }
+
+    /// Takes the oldest out.
+    pub fn first(&mut self) -> Option<Refusal>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Gives self.old self.new result }
+    {
+        if self.count == 0 {
+            return None;
+        }
+        for i in 0..PLACES {
+            let at = (self.next + i) % PLACES;
+            let refusal = self.places[at];
+            if refusal.is_some() {
+                self.places[at] = None;
+                self.count -= 1;
+                return refusal;
+            }
+        }
+        None
+    }
+}

@@ -6,17 +6,18 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.net.crate.given use
     routes-add-given, routes-impl-Family-has-given, routes-impl-Family-hop-given, routes-impl-Family-is_net_broadcast-given,
     routes-impl-Family-choose-given, routes-impl-Family-first-given, setup-connections-given, setup-repeat-given, setup-sockets-given,
-    datagrams-impl-Datagrams-free_port-given, streams-impl-Streams-free_port-given, streams-impl-Streams-free-given, streams-impl-Streams-oldest-given, streams-impl-Streams-ended-given,
-    streams-impl-Streams-serve-given, streams-impl-Streams-wake_up-given,
+    datagrams-impl-Datagrams-free_port-given, streams-impl-Streams-free_port-given, streams-impl-Streams-place-given, streams-impl-Streams-ended-given,
+    refusals-impl-Refusals-first-given, streams-impl-Streams-serve-given, streams-impl-Streams-wake_up-given,
     table-impl-Table-close-given, table-impl-Table-has_more-given, table-impl-Table-find-given, table-impl-Table-insert-given, table-impl-Table-remove-given
-from Rattle.net.specs.Connection use swapped
+from Rattle.net.specs.Connection use IsHalfOpen, IsSpent, swapped
 from Rattle.net.specs.Datagrams use IsTaken
 from Rattle.net.specs.Lemmas.Lists use Tried
+from Rattle.net.specs.Lemmas.Refusals use Seen
 from Rattle.net.specs.Lemmas.Setup use AreAll, AreFree, AreFresh
-from Rattle.net.specs.Lemmas.Streams use IsOldestOf, Served, Told, Waking
+from Rattle.net.specs.Lemmas.Streams use IsFirstOf, Served, Told, Waking
 from Rattle.net.specs.Lemmas.Table use Closing, Crowded, NoneYet, Passed
 from Rattle.net.specs.Routes use by_route, choose, directly, has, is_net_broadcast, way
-from Rattle.net.specs.Streams use Nobody, conn
+from Rattle.net.specs.Streams use Nobody, began, conn, waits_until
 from Rattle.net.types use connection-Connection as Connection
 from Rattle.net.types use routes-Choice as Choice
 from Rattle.net.specs.Streams use Sound as Streams-are-sound
@@ -59,10 +60,10 @@ abbrev pub setup-repeat {𝓁} : (generics : _) → setup-repeat-given {𝓁, _}
 setup-repeat generics = record { loop-all = λ now. AreAll now.args.value now.all × (length now.all ≡ now.for-counter) }
 
 abbrev pub setup-sockets {𝓁} : setup-sockets-given {𝓁, _}
-setup-sockets = record { loop-sizes = λ now. AreFresh now.all × (length now.all ≡ now.for-counter) }
+setup-sockets = record { loop-sizes = λ now. AreFresh now.args.sizes.now now.all × (length now.all ≡ now.for-counter) }
 
 abbrev pub setup-connections {𝓁} : setup-connections-given {𝓁, _}
-setup-connections = record { loop-sizes = λ now. AreFree now.all × (length now.all ≡ now.for-counter) }
+setup-connections = record { loop-sizes = λ now. AreFree now.args.sizes.now now.all × (length now.all ≡ now.for-counter) }
 
 abbrev pub routes-add {𝓁} : (generics : _) → routes-add-given {𝓁, _} generics
 routes-add generics = record {
@@ -95,13 +96,15 @@ routes-impl-Family-first = record {
         ≡ choose (drop now.args.from now.self.now.own) near to best);
   loop-i-measure = λ now. length now.self.own - now.i }
 
--- All connections so far are in use.
-abbrev pub streams-impl-Streams-free {𝓁} : streams-impl-Streams-free-given {𝓁, _}
-streams-impl-Streams-free = record
-  { loop-i = λ now. (j : ℕ) (c : Connection) → conn now.self.now j ≡ some c → j < now.i → c.is_used ≡ true }
-
-abbrev pub streams-impl-Streams-oldest {𝓁} : streams-impl-Streams-oldest-given {𝓁, _}
-streams-impl-Streams-oldest = record { loop-i = λ now. IsOldestOf now.self.now now.i now.first now.oldest }
+-- All connections so far are in use, and these are the first of those that give way.
+abbrev pub streams-impl-Streams-place {𝓁} : streams-impl-Streams-place-given {𝓁, _}
+streams-impl-Streams-place = record { loop-i = λ now.
+  ((j : ℕ) (c : Connection) → conn now.self.now j ≡ some c → j < now.i → c.is_used ≡ true)
+    × IsFirstOf IsSpent waits_until now.self.now now.i now.until now.spent
+    × IsFirstOf IsHalfOpen began now.self.now now.i now.began now.open }
 
 abbrev pub streams-impl-Streams-ended {𝓁} : streams-impl-Streams-ended-given {𝓁, _}
 streams-impl-Streams-ended = record { loop-_n = λ now. Told now._n now.args.self.old now.self.old.over }
+
+abbrev pub refusals-impl-Refusals-first {𝓁} : refusals-impl-Refusals-first-given {𝓁, _}
+refusals-impl-Refusals-first = record { loop-i = λ now. Seen now.args.self.old now.i }
