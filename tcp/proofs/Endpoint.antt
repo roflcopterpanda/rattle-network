@@ -49,7 +49,7 @@ from Rattle.tcp.specs.State use is_time_wait
 from Rattle.tcp.specs.Endpoint use Answers, Arrived, GrowsWell, HasStamps, Hastens, Urges, is_outdated, remembered
 from Rattle.tcp.specs.Lemmas.Endpoint use
     Case, Counts, Forgotten, keeps-it, keeps-it-off, remembers-it, Keeps, Learnt, Prepares, Settles, counts-connection, counts-same, arrives, counts-timer, drops-old, goes_on, heard_again,
-    keeps-both, may-count, may-take, some-injective, neither, opens_maybe, replied, prepares, progressed, settles,
+    keeps-both, silent, may-count, may-take, some-injective, neither, opens_maybe, replied, prepares, progressed, settles,
     settles-none, some-case
 from Rattle.tcp.specs.Lemmas.Endpoint use IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
 from Rattle.tcp.specs.Endpoint use Accepts, IsReset, is_following, same
@@ -859,7 +859,22 @@ endpoint-impl-Endpoint-arrives-returns known = λ t was seq ack near_seq near_ac
   let answers : Answers c now b known.args.self.new h (length text) out = record {
     replies = replied c now y.timer b.timer known.args.self.new out known.answers.ensures.replies
       (grind only (remembers.1, same_z, same_x, known.heeds-out.ensures.same))
-      (grind only (remembers.1, same_z, same_x, known.heeds-out.ensures.same));
+      (grind only (remembers.1, same_z, same_x, known.heeds-out.ensures.same))
+      (grind only (remembers.1, same_z, same_x, known.heeds-out.ensures.same))
+      (λ unheard.
+        let none_new = silent c incoming outgoing b x ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable count
+            (record { tcb = t; sound = rw passes.0 was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) settled
+            known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range unheard in
+        remembers.1 ∙ same_z.4 none_new ∙ same_x.1 ∙ known.heeds-out.ensures.same.0);
+    restarts = λ _ moved_ flies no_wait.
+      let moves : count ≢ 0 = λ none. moved_ (omega (known.wrapping_sub-count.ensures.low_bits, none, ap (λ d. d.unacked) conn, passes.0, known.ranges.self-connection-unacked, known.ranges-returned-self.self-connection-unacked)) in
+      let flies_x : x.timer.wait ≡ types.timer-Wait.Flight = grind only (same_x, known.heeds-out.ensures.same, flies) in
+      let at_z : z.timer.at ≡ now + z.timer.timeout = elim known.if-count-ne0.branch [
+          | inl way ↦ rw way.self-is (way.progress.ensures.restarts flies_x)
+          | inr way ↦ absurd (moves way.if-count-ne0.is)
+        ] in
+      let kept = known.answers.ensures.flies (grind only (remembers.1, same_z, flies_x)) no_wait in
+      grind only (remembers.1, at_z, kept);
     stamps = λ old. known.answers.ensures.same.1 ∙ stamps
       ∙ ap (λ s. remembered s now h (length text) out.reply) (same_x.0 ∙ (known.heeds-out.ensures.same.1 old).0);
     hastens = hastens;

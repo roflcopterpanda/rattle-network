@@ -28,6 +28,10 @@ max a b = cond (ltb a b) b a
 abbrev pub one : Bool → ℕ
 one b = cond b 1 0
 
+abbrev pub is_some {ℓ} : {A : Type ℓ} → Option A → Bool
+is_some none = false
+is_some (some _) = true
+
 -- The largest window, 65535 * 2 ^ 14 (RFC 7323, 2.2).
 abbrev pub largest_window : ℕ
 largest_window = 1073725440
@@ -118,9 +122,12 @@ pub record Valid (t : Tcb) : Type 0 where
   -- So at most 2 ^ 30 of ours are in flight.
   pub in_flight : t.nxt ≤ t.una + largest_window + 1
   pub windows : (t.wnd ≤ t.max_wnd) × (t.max_wnd ≤ largest_window) × (t.rcv_wnd ≤ largest_window)
-  -- The segment that set the window was in the receive window, and not long ago. It acknowledged nothing new.
-  pub updated : (t.wl1 ≤ t.rcv + t.rcv_wnd) × (t.rcv ≤ t.wl1 + longest_text + 1) × (t.wl2 ≤ t.una)
+  -- The segment that set the window was in the receive window or just behind it, and not long ago. It acknowledged
+  -- nothing new.
+  pub updated : (t.wl1 ≤ t.rcv + t.rcv_wnd + 1) × (t.rcv ≤ t.wl1 + longest_text + 1) × (t.wl2 ≤ t.una)
   pub scales : (t.terms.send_scale ≤ 14) × (t.terms.receive_scale ≤ 14)
+  -- Only the SYN is sent before it is acknowledged, whatever the user has done since.
+  pub opening : t.una ≡ t.iss → t.nxt ≡ t.iss + 1
   pub suits : Suits t.state t
 
 -- `c` holds the positions of `t` modulo 2 ^ 32. It has no SND.WL2 and no ISS, since neither ever makes a difference
@@ -172,6 +179,7 @@ only again reply = record {
   reset = false;
   closed = false;
   time_wait = again;
+  heard = false;
 }
 
 abbrev pub closes : (told : Bool) → Reply → Outcome
@@ -184,6 +192,7 @@ closes told reply = record {
   reset = told;
   closed = true;
   time_wait = false;
+  heard = false;
 }
 
 -- Our FIN was the last thing that had to be acknowledged, with this text.
@@ -197,6 +206,7 @@ finishes acked = record {
   reset = false;
   closed = true;
   time_wait = false;
+  heard = true;
 }
 
 abbrev pub closed : Tcb → Tcb
@@ -245,20 +255,38 @@ is_acceptable t g =
       (cond (eqb t.rcv_wnd 0) (eqb g.seq t.rcv) (in_window t g.seq))
       (not (eqb t.rcv_wnd 0) && (in_window t g.seq || in_window t (g.seq + size g - 1)))
 
--- "If an incoming segment is not acceptable, an acknowledgment should be sent in reply (unless the RST bit is set)".
--- A challenge ACK may be left out if there were too many of them (RFC 5961, 7). That is wrong for a segment that
--- the peer repeats because it lost our ACK.
-abbrev pub unacceptable_reply_of : (rst syn : Bool) → (size : ℕ) → Reply
-unacceptable_reply_of rst syn size = cond rst NoReply (cond (not syn && ltb 0 size) Ack Challenge)
-
-abbrev pub unacceptable_reply : Segment → Reply
-unacceptable_reply g = unacceptable_reply_of g.rst g.syn (size g)
-
--- 3.10.7.4, fifth: the ACK.
-
 -- RFC 5961, 5: (SND.UNA - MAX.SND.WND) =< SEG.ACK =< SND.NXT
 abbrev pub is_ack_acceptable : Tcb → Segment → Bool
 is_ack_acceptable t g = leb t.una (g.ack + t.max_wnd) && leb g.ack t.nxt
+
+-- "If the RCV.WND is zero, no segments will be acceptable, but special allowance should be made to accept valid ACKs,
+-- URGs, and RSTs." And 3.4: "it is possible for a TCP implementation to maintain a zero receive window while
+-- transmitting data and receiving ACKs."
+--
+-- So an ACK counts too if it comes with SEG.SEQ just behind the window: its sender has filled our window, and maybe sent
+-- one byte more to probe it. The same goes for a window that isn't zero, since a segment before its end may be lost.
+-- Nothing else of such a segment is taken. The fifth check still has to accept its ACK.
+abbrev pub is_only_ack : Tcb → Segment → Bool
+is_only_ack t g =
+    not g.rst && (not g.syn && (is_some g.options && (g.has_ack && (ltb t.iss t.una
+      && (leb t.rcv g.seq && leb g.seq (t.rcv + t.rcv_wnd + 1))))))
+
+-- What gets past the first check.
+abbrev pub is_admitted : Tcb → Segment → Bool
+is_admitted t g = is_acceptable t g || is_only_ack t g
+
+-- "If an incoming segment is not acceptable, an acknowledgment should be sent in reply (unless the RST bit is set)".
+-- A challenge ACK may be left out if there were too many of them (RFC 5961, 7). That is wrong for a segment that
+-- the peer repeats because it lost our ACK, and for a keep-alive, whose <SEQ=SND.NXT-1> is the last number that we have
+-- (3.8.4). Both have a good ACK, and whoever has to guess our numbers has none.
+abbrev pub is_repeat : Tcb → Segment → Bool
+is_repeat t g =
+    not g.syn && (g.has_ack && (ltb t.iss t.una && (is_ack_acceptable t g && (ltb 0 (size g) || eqb (g.seq + 1) t.rcv))))
+
+abbrev pub unacceptable_reply : Tcb → Segment → Reply
+unacceptable_reply t g = cond g.rst NoReply (cond (is_repeat t g) Ack Challenge)
+
+-- 3.10.7.4, fifth: the ACK.
 
 -- SEG.WND, shifted by Snd.Wind.Shift (RFC 7323, 2.3).
 abbrev pub window_of : Tcb → Segment → ℕ
@@ -374,9 +402,10 @@ abbrev pub is_close_wait : State → Bool
 is_close_wait CloseWait = true
 is_close_wait _ = false
 
--- "Acknowledge it, and restart the 2 MSL timeout."
+-- "The only thing that can arrive in this state is a retransmission of the remote FIN. Acknowledge it, and restart the
+-- 2 MSL timeout." That FIN has the last number before RCV.NXT, and no other FIN restarts anything.
 abbrev pub is_again : Tcb → Segment → Bool
-is_again t g = is_time_wait t.state && (g.fin && not g.rst)
+is_again t g = is_time_wait t.state && (g.fin && (not g.rst && (not g.syn && eqb (g.seq + size g) t.rcv)))
 
 -- What our user gets to know once the ACK, the text and the FIN are done.
 pub record Told (t : Tcb) (g : Segment) (u v : Tcb) (out : Outcome) : Type 0 where
@@ -384,7 +413,8 @@ pub record Told (t : Tcb) (g : Segment) (u v : Tcb) (out : Outcome) : Type 0 whe
   pub peer_closed : out.peer_closed ≡ (is_receiving u.state && takes_fin u g)
   pub reset : out.reset ≡ false
   pub closed : out.closed ≡ false
-  pub time_wait : out.time_wait ≡ (is_time_wait v.state && (g.fin || not (is_time_wait t.state)))
+  pub time_wait : out.time_wait ≡ (is_time_wait v.state && not (is_time_wait t.state))
+  pub heard : out.heard ≡ true
 
 -- 3.10.7.2 and 3.10.7.3: the SYN.
 
@@ -396,9 +426,6 @@ abbrev pub scale_of : Option ℕ → ℕ
 scale_of none = 0
 scale_of (some scale) = min scale 14
 
-abbrev pub is_some {ℓ} : {A : Type ℓ} → Option A → Bool
-is_some none = false
-is_some (some _) = true
 
 -- What `ours`, which we offer, and the options of the peer's SYN agree on. `ours` has the MSS to assume without an
 -- option (3.7.1). Windows are scaled only if both SYNs say so (RFC 7323, 2.2), by at most 14 (2.3).
@@ -431,12 +458,13 @@ connects has_ack = record {
   reset = false;
   closed = false;
   time_wait = false;
+  heard = true;
 }
 
 -- In a synchronized state, the segments that get as far as the fourth check and the fifth.
 pub record Passes (t : Tcb) (g : Segment) : Type 0 where
   pub synchronized : is_synchronized t.state ≡ true
-  pub acceptable : is_acceptable t g ≡ true
+  pub acceptable : is_admitted t g ≡ true
   pub not_reset : g.rst ≡ false
 
 pub record PassesSyn (t : Tcb) (g : Segment) : Type 0 where
@@ -471,10 +499,12 @@ pub data Step (t : Tcb) (g : Segment) (t' : Tcb) (out : Outcome) : Type 0 where
     → t' ≡ t → out ≡ only false NoReply → Step t g t' out
 
   -- 3.10.7.4, the synchronized states. First: the sequence number.
-  not_acceptable : is_synchronized t.state ≡ true → is_acceptable t g ≡ false
-    → t' ≡ t → out ≡ only (is_again t g) (unacceptable_reply g) → Step t g t' out
-  -- Second: a RST counts only if it is exactly the next one. Another in the window gets a challenge ACK.
-  exact_reset : is_synchronized t.state ≡ true → is_acceptable t g ≡ true → g.rst ≡ true → g.seq ≡ t.rcv
+  not_acceptable : is_synchronized t.state ≡ true → is_admitted t g ≡ false → (g.rst ≡ true → g.seq ≢ t.rcv)
+    → t' ≡ t → out ≡ only (is_again t g) (unacceptable_reply t g) → Step t g t' out
+  -- Second: a RST counts only if it is exactly the next one, and then always, also with text for which there is no room:
+  -- "A TCP receiver MUST process the RST and URG fields of all incoming segments, even when the receive window is zero"
+  -- (3.4, MUST-66). Another in the window gets a challenge ACK.
+  exact_reset : is_synchronized t.state ≡ true → g.rst ≡ true → g.seq ≡ t.rcv
     → t' ≡ closed t → out ≡ closes (is_told t.state) NoReply → Step t g t' out
   inexact_reset : is_synchronized t.state ≡ true → is_acceptable t g ≡ true → g.rst ≡ true → g.seq ≢ t.rcv
     → t' ≡ t → out ≡ only false Challenge → Step t g t' out
@@ -489,18 +519,20 @@ pub data Step (t : Tcb) (g : Segment) (t' : Tcb) (out : Outcome) : Type 0 where
   -- Fifth: "if the ACK bit is off, drop the segment".
   no_ack : PassesSyn t g → g.has_ack ≡ false
     → t' ≡ t → out ≡ only false NoReply → Step t g t' out
-  -- SYN-RECEIVED: "if SND.UNA < SEG.ACK =< SND.NXT, then enter ESTABLISHED", and otherwise a reset.
-  received-wrong_ack : PassesSyn t g → g.has_ack ≡ true → t.state ≡ SynReceived → g.ack ≢ t.nxt
+  -- SYN-RECEIVED: "if SND.UNA < SEG.ACK =< SND.NXT, then enter ESTABLISHED", and otherwise a reset. Our SYN is all that
+  -- was sent then, so this is one number of 2 ^ 32. It is as much in FIN-WAIT-1, if the user has closed before the ACK of
+  -- our SYN: until then, nothing shows that the peer is who it says.
+  received-wrong_ack : PassesSyn t g → g.has_ack ≡ true → t.una ≡ t.iss → g.ack ≢ t.nxt
     → t' ≡ t → out ≡ only false (Reset (g.ack % 4294967296)) → Step t g t' out
-  -- The other states, with the lower bound of RFC 5961, 5.
-  wrong_ack : PassesSyn t g → g.has_ack ≡ true → t.state ≢ SynReceived → is_ack_acceptable t g ≡ false
+  -- Once our SYN is acknowledged, with the lower bound of RFC 5961, 5.
+  wrong_ack : PassesSyn t g → g.has_ack ≡ true → t.iss < t.una → is_ack_acceptable t g ≡ false
     → t' ≡ t → out ≡ only false Challenge → Step t g t' out
   -- LAST-ACK: "if our FIN is now acknowledged, delete the TCB, enter the CLOSED state, and return".
   finished : PassesSyn t g → g.has_ack ≡ true → t.state ≡ LastAck → is_ack_acceptable t g ≡ true
     → t'.state ≡ Closed → Acknowledged t g t' out.acked → out ≡ finishes out.acked → Step t g t' out
   -- Seventh and eighth: the text and the FIN.
   proceeds : PassesSyn t g → g.has_ack ≡ true
-    → (t.state ≡ SynReceived → g.ack ≡ t.nxt) → is_ack_acceptable t g ≡ true
+    → (t.una ≡ t.iss → g.ack ≡ t.nxt) → is_ack_acceptable t g ≡ true
     → (u : Tcb) → u.state ≢ Closed → Acknowledged t g u out.acked
     → (is_receiving u.state ≡ true → Received u g t' out.part out.reply)
     → (is_receiving u.state ≡ false → Ignored u g t' out.part out.reply)

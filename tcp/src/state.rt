@@ -108,6 +108,8 @@ pub struct Outcome {
     pub closed: bool,
     /// The wait of TIME-WAIT starts, maybe again.
     pub time_wait: bool,
+    /// The segment was from the peer, as far as its numbers can show: it passed all checks.
+    pub heard: bool,
 }
 
 const NOTHING: Part = Part { skip: 0, at: 0, keep: 0 };
@@ -125,6 +127,7 @@ fn only(again: bool, reply: Reply) -> Outcome
         reset: false,
         closed: false,
         time_wait: again,
+        heard: false,
     }
 }
 
@@ -378,6 +381,7 @@ impl Connection {
         let mut out = only(false, if len == 0 { Reply::NoReply } else { Reply::Later });
         out.acked = acked;
         out.part.keep = len;
+        out.heard = true;
         out
     }
 
@@ -420,6 +424,7 @@ impl Connection {
         };
         self.synchronize(header, options);
         let mut out = only(false, Reply::SynAck);
+        out.heard = true;
         if header.ack {
             out.reply = Reply::Ack;
             out.connected = true;
@@ -451,17 +456,27 @@ impl Connection {
         ensures { spec.Arrives self.old header.now len self.new result }
     {
         let size = len + header.syn as u32 + header.fin as u32;
-        if !is_acceptable(self.expected, self.receive_window, header.sequence, size) {
-            let again = header.fin && !header.rst && is_time_wait(self.state);
-            return only(again, unacceptable_reply(header, size));
+        let is_exact = header.sequence == self.expected;
+        if header.rst && is_exact {
+            let told = is_told(self.state);
+            self.state = State::Closed;
+            return closes(told, Reply::NoReply);
         }
-        if header.rst || header.options.is_none() {
-            if header.sequence != self.expected {
+        if !is_acceptable(self.expected, self.receive_window, header.sequence, size) && !self.is_only_ack(header) {
+            let again = header.fin && !header.rst && !header.syn && is_time_wait(self.state)
+                && header.sequence.wrapping_add(size) == self.expected;
+            return only(again, self.unacceptable_reply(header, size));
+        }
+        if header.rst {
+            return only(false, Reply::Challenge);
+        }
+        if header.options.is_none() {
+            if !is_exact {
                 return only(false, Reply::Challenge);
             }
             let told = is_told(self.state);
             self.state = State::Closed;
-            return closes(told, if header.rst { Reply::NoReply } else { Reply::Reset(self.next) });
+            return closes(told, Reply::Reset(self.next));
         }
         if header.syn {
             return only(false, Reply::Challenge);
@@ -469,7 +484,7 @@ impl Connection {
         if !header.ack {
             return only(false, Reply::NoReply);
         }
-        if let State::SynReceived = self.state {
+        if !self.syn_acked {
             if header.acknowledgment != self.next {
                 return only(false, Reply::Reset(header.acknowledgment));
             }
@@ -477,6 +492,36 @@ impl Connection {
             return only(false, Reply::Challenge);
         }
         self.proceed(header, len)
+    }
+
+    /// Whether a segment from just behind the window may still bring an ACK.
+    fn is_only_ack(&self, header: &Header) -> bool
+        ensures { parts.ChecksOnlyAck self.now header.now result }
+    {
+        !header.rst
+            && !header.syn
+            && header.options.is_some()
+            && header.ack
+            && self.syn_acked
+            && header.sequence.wrapping_sub(self.expected) <= self.receive_window.saturating_add(1)
+    }
+
+    /// The reply to a segment that isn't acceptable, where `size` is SEG.LEN.
+    fn unacceptable_reply(&self, header: &Header, size: u32) -> Reply
+        ensures { parts.RepliesToOther self.now header.now size result }
+    {
+        if header.rst {
+            Reply::NoReply
+        } else if !header.syn
+            && header.ack
+            && self.syn_acked
+            && self.is_ack_acceptable(header.acknowledgment)
+            && (size != 0 || header.sequence.wrapping_add(1) == self.expected)
+        {
+            Reply::Ack
+        } else {
+            Reply::Challenge
+        }
     }
 
     /// RFC 5961, 5.
@@ -498,6 +543,7 @@ impl Connection {
         self.update_window(header.sequence, header.window, current);
         let mut out = only(false, Reply::NoReply);
         out.acked = bytes;
+        out.heard = true;
         if let State::Closed = self.state {
             out.closed = true;
             return out;
@@ -511,7 +557,7 @@ impl Connection {
         } else if len != 0 || header.fin {
             out.reply = Reply::Ack;
         }
-        out.time_wait = is_time_wait(self.state) && (header.fin || !waited);
+        out.time_wait = is_time_wait(self.state) && !waited;
         out
     }
 
@@ -575,17 +621,6 @@ impl Connection {
     }
 }
 
-fn unacceptable_reply(header: &Header, size: u32) -> Reply
-    ensures { result ≡ spec.unacceptable_reply_of header.now.rst header.now.syn size }
-{
-    if header.rst {
-        Reply::NoReply
-    } else if !header.syn && size != 0 {
-        Reply::Ack
-    } else {
-        Reply::Challenge
-    }
-}
 
 #[inline(always)]
 fn is_time_wait(state: State) -> bool

@@ -537,6 +537,7 @@ impl Endpoint {
             was_opening ≡ false → self.old.congestion.phase ≡ types.congestion-Phase.Recovery → count < self.old.congestion.recover
             → self.new.resend ≡ true
         }
+        ensures restarts { self.old.timer.wait ≡ types.timer-Wait.Flight → self.new.timer.at ≡ now + self.new.timer.timeout }
     {
         self.send.free(outgoing, acked);
         let echoed = if self.timer.is_timing || !self.stamps.is_on { None } else { self.echoed(now, header) };
@@ -587,8 +588,14 @@ impl Endpoint {
         ensures same { parts.Keeps self.old self.new × (self.new.stamps ≡ self.old.stamps) × (self.new.resend ≡ self.old.resend) }
         ensures timer { timer_spec.Sound config.now.timers self.new.timer }
         ensures replies { spec.Replies config.now now self.old.timer self.new out.now }
+        ensures flies {
+            self.old.timer.wait ≡ types.timer-Wait.Flight → out.now.time_wait ≡ false
+            → (self.new.timer.at ≡ self.old.timer.at) × (self.new.timer.timeout ≡ self.old.timer.timeout)
+        }
     {
-        self.timer.heard(now, &config.timers);
+        if out.heard {
+            self.timer.heard(now, &config.timers);
+        }
         match out.reply {
             Reply::NoReply => {}
             Reply::Later => {

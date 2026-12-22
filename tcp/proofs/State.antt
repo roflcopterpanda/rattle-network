@@ -11,18 +11,24 @@ from Rattle.tcp.types use Closed
 from Rattle.tcp.crate.needs use
     state-impl-Connection-answered-returns-goal, state-impl-Connection-answered-returns-then-ack-goal,
     state-impl-Connection-answered-returns-then-ack-2-goal,
-    state-impl-Connection-synchronized-returns-then-not-is_acceptable-goal,
-    state-impl-Connection-synchronized-returns-then-sequence-expected-goal,
+    state-impl-Connection-is_only_ack-returns-goal, state-impl-Connection-unacceptable_reply-returns-goal,
+    state-impl-Connection-synchronized-returns-then-is_exact-goal,
+    state-impl-Connection-synchronized-returns-then-not-is_only_ack-goal,
+    state-impl-Connection-synchronized-returns-then-rst-goal,
+    state-impl-Connection-synchronized-returns-then-not-is_exact-goal,
     state-impl-Connection-synchronized-returns-then-is_none-goal,
+    state-impl-Connection-synchronized-returns-then-not-ack-goal,
+    state-impl-Connection-synchronized-returns-then-acknowledgment-next-goal,
+    state-impl-Connection-synchronized-returns-then-not-is_ack_acceptable-goal,
     state-impl-Connection-proceed-returns-goal, state-impl-Connection-proceed-returns-in-Closed-goal,
     state-impl-Connection-receive-returns-goal, state-impl-Connection-acknowledge-returns-goal,
     state-impl-Connection-update_window-returns-goal,
     state-impl-Connection-close-returns-goal, state-impl-Connection-time_wait_over-returns-goal, state-impl-Connection-sent-returns-goal, state-impl-Connection-filled-returns-goal, state-impl-Connection-freed-returns-goal, state-impl-Connection-in_order-returns-goal,
     state-listen-returns-goal, state-listen-returns-then-ack-goal, state-listen-returns-then-not-syn-goal,
     state-listen-returns-else-options-goal
-from Rattle.tcp.specs.Lemmas.State use acceptable-is, acked-none, acked-some, is-acknowledged, newer-is, window-fits, with_window, with_ack, with_syn, with_text, bytes_of
+from Rattle.tcp.specs.Lemmas.State use acceptable-is, beyond-is, acked-none, acked-some, is-acknowledged, newer-is, window-fits, with_window, with_ack, with_syn, with_text, bytes_of
 from Rattle.tcp.specs.Seq use min
-from Rattle.tcp.specs.State use Acknowledged, Is, accepts, after_close, after_wait, drops, largest_window, max, one, opened, refuses, closed, finished, is_acceptable, longest_text, proceeds, segment, size, after_text, takes_fin, not_acceptable, sent-synchronized, inexact_reset, inexact_malformed, exact_reset, exact_malformed
+from Rattle.tcp.specs.State use PassesSyn, no_ack, received-wrong_ack, wrong_ack, Acknowledged, Is, accepts, after_close, after_wait, drops, largest_window, max, one, opened, refuses, closed, finished, is_acceptable, is_admitted, is_only_ack, longest_text, proceeds, segment, size, after_text, takes_fin, not_acceptable, sent-synchronized, inexact_reset, inexact_malformed, exact_reset, exact_malformed
 from native.Bool use eqb, leb, ltb
 from std.Bool use ◌&&◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -43,33 +49,56 @@ state-impl-Connection-answered-returns known t is seq ack at_seq at_ack =
     , sent-synchronized options grind good grind grind grind grind grind
     )
 
-pub state-impl-Connection-synchronized-returns-then-not-is_acceptable {𝓁} : state-impl-Connection-synchronized-returns-then-not-is_acceptable-goal {𝓁}
-state-impl-Connection-synchronized-returns-then-not-is_acceptable known t is seq ack at_seq at_ack =
-    let g = segment known.args.header.now known.args.len seq ack in
-    let table = acceptable-is t.rcv t.rcv_wnd known.args.self.old.expected known.args.header.now.sequence seq (size g)
-      is.rcv at_seq is.valid.windows.2 grind in
-    ( t
-    , grind
-    , not_acceptable (grind only (known.requires, is.state)) grind refl grind
-    )
+pub state-impl-Connection-is_only_ack-returns {𝓁} : state-impl-Connection-is_only_ack-returns-goal {𝓁}
+state-impl-Connection-is_only_ack-returns known t is len seq ack at_seq =
+    let there = beyond-is t.rcv t.rcv_wnd known.args.self.now.expected known.args.header.now.sequence seq is.rcv at_seq
+      is.valid.windows.2 in
+    grind
 
-pub state-impl-Connection-synchronized-returns-then-sequence-expected {𝓁} : state-impl-Connection-synchronized-returns-then-sequence-expected-goal {𝓁}
-state-impl-Connection-synchronized-returns-then-sequence-expected known t is seq ack at_seq at_ack =
+pub state-impl-Connection-unacceptable_reply-returns {𝓁} : state-impl-Connection-unacceptable_reply-returns-goal {𝓁}
+state-impl-Connection-unacceptable_reply-returns known t is len seq ack at_seq at_ack is_size =
+    grind
+
+pub state-impl-Connection-synchronized-returns-then-is_exact {𝓁} : state-impl-Connection-synchronized-returns-then-is_exact-goal {𝓁}
+state-impl-Connection-synchronized-returns-then-is_exact known t is seq ack at_seq at_ack =
+    (closed t, grind, exact_reset (grind only (known.requires, is.state)) known.if-rst.is grind refl grind)
+
+pub state-impl-Connection-synchronized-returns-then-not-is_only_ack {𝓁} : state-impl-Connection-synchronized-returns-then-not-is_only_ack-goal {𝓁}
+state-impl-Connection-synchronized-returns-then-not-is_only_ack known t is seq ack at_seq at_ack =
     let g = segment known.args.header.now known.args.len seq ack in
     let table = acceptable-is t.rcv t.rcv_wnd known.args.self.old.expected known.args.header.now.sequence seq (size g)
       is.rcv at_seq is.valid.windows.2 grind in
-    let acceptable : is_acceptable t g ≡ true = grind in
+    let only = known.is_only_ack.ensures.value t is known.args.len seq ack at_seq in
+    let reply = known.unacceptable_reply.ensures.value t is known.args.len seq ack at_seq at_ack grind in
+    (t, grind, not_acceptable (grind only (known.requires, is.state)) grind grind refl grind)
+
+pub state-impl-Connection-synchronized-returns-then-rst {𝓁} : state-impl-Connection-synchronized-returns-then-rst-goal {𝓁}
+state-impl-Connection-synchronized-returns-then-rst known t is seq ack at_seq at_ack =
+    let g = segment known.args.header.now known.args.len seq ack in
+    let table = acceptable-is t.rcv t.rcv_wnd known.args.self.old.expected known.args.header.now.sequence seq (size g)
+      is.rcv at_seq is.valid.windows.2 grind in
+    let acceptable : is_acceptable t g ≡ true = elim known.not-then-not-is_acceptable.branch [
+        | inl way ↦ grind only (way, table, known.is_acceptable.ensures.value, known.size.is, is.rcv, is.rcv_wnd)
+        | inr way ↦ grind only (way, way.is_only_ack.ensures.value t is known.args.len seq ack at_seq, known.if-rst-2.is)
+      ] in
+    (t, grind, inexact_reset (grind only (known.requires, is.state)) acceptable known.if-rst-2.is grind refl grind)
+
+pub state-impl-Connection-synchronized-returns-then-not-is_exact {𝓁} : state-impl-Connection-synchronized-returns-then-not-is_exact-goal {𝓁}
+state-impl-Connection-synchronized-returns-then-not-is_exact known t is seq ack at_seq at_ack =
+    let g = segment known.args.header.now known.args.len seq ack in
+    let table = acceptable-is t.rcv t.rcv_wnd known.args.self.old.expected known.args.header.now.sequence seq (size g)
+      is.rcv at_seq is.valid.windows.2 grind in
+    let admitted : is_admitted t g ≡ true = elim known.not-then-not-is_acceptable.branch [
+        | inl way ↦ grind only (way, table, known.is_acceptable.ensures.value, known.size.is, is.rcv, is.rcv_wnd)
+        | inr way ↦ grind only (way, way.is_only_ack.ensures.value t is known.args.len seq ack at_seq)
+      ] in
     ( t
     , grind
-    , elim known.after-if-rst-2.branch [
-        | inl way ↦ inexact_reset (grind only (known.requires, is.state)) acceptable way.if-rst.is grind refl
-            known.only-then-sequence-expected.ensures.value
-        | inr way ↦ inexact_malformed (record {
-              synchronized = grind only (known.requires, is.state);
-              acceptable = acceptable;
-              not_reset = way.if-rst.is;
-            }) (grind only (way)) grind refl known.only-then-sequence-expected.ensures.value
-      ]
+    , inexact_malformed (record {
+          synchronized = grind only (known.requires, is.state);
+          acceptable = admitted;
+          not_reset = known.if-rst-2.is;
+        }) grind grind refl known.only-then-not-is_exact.ensures.value
     )
 
 pub state-impl-Connection-acknowledge-returns {𝓁} : state-impl-Connection-acknowledge-returns-goal {𝓁}
@@ -90,20 +119,78 @@ state-impl-Connection-synchronized-returns-then-is_none known t is seq ack at_se
     let g = segment known.args.header.now known.args.len seq ack in
     let table = acceptable-is t.rcv t.rcv_wnd known.args.self.old.expected known.args.header.now.sequence seq (size g)
       is.rcv at_seq is.valid.windows.2 grind in
-    let acceptable : is_acceptable t g ≡ true = grind in
-    let next : seq ≡ t.rcv = grind in
+    let admitted : is_admitted t g ≡ true = elim known.not-then-not-is_acceptable.branch [
+        | inl way ↦ grind only (way, table, known.is_acceptable.ensures.value, known.size.is, is.rcv, is.rcv_wnd)
+        | inr way ↦ grind only (way, way.is_only_ack.ensures.value t is known.args.len seq ack at_seq)
+      ] in
     ( closed t
     , grind
-    , elim known.if-rst-then-is_none.branch [
-        | inl way ↦ exact_reset (grind only (known.requires, is.state)) acceptable way.if-rst-then-is_none.is next refl
-            (grind)
-        | inr way ↦ exact_malformed (record {
-              synchronized = grind only (known.requires, is.state);
-              acceptable = acceptable;
-              not_reset = way.if-rst-then-is_none.is;
-            }) (grind) next refl (grind)
-      ]
+    , exact_malformed (record {
+          synchronized = grind only (known.requires, is.state);
+          acceptable = admitted;
+          not_reset = known.if-rst-2.is;
+        }) grind grind refl grind
     )
+
+pub state-impl-Connection-synchronized-returns-then-not-ack {𝓁} : state-impl-Connection-synchronized-returns-then-not-ack-goal {𝓁}
+state-impl-Connection-synchronized-returns-then-not-ack known t is seq ack at_seq at_ack =
+    let g = segment known.args.header.now known.args.len seq ack in
+    let table = acceptable-is t.rcv t.rcv_wnd known.args.self.old.expected known.args.header.now.sequence seq (size g)
+      is.rcv at_seq is.valid.windows.2 grind in
+    let admitted : is_admitted t g ≡ true = elim known.not-then-not-is_acceptable.branch [
+        | inl way ↦ grind only (way, table, known.is_acceptable.ensures.value, known.size.is, is.rcv, is.rcv_wnd)
+        | inr way ↦ grind only (way, way.is_only_ack.ensures.value t is known.args.len seq ack at_seq)
+      ] in
+    let passes : PassesSyn t g = record {
+        before = record {
+          synchronized = grind only (known.requires, is.state);
+          acceptable = admitted;
+          not_reset = known.if-rst-2.is;
+        };
+        well_formed = grind only (known.is_none.ensures.value, known.if-is_none.is);
+        not_syn = known.if-syn.is;
+      } in
+    (t, grind, no_ack passes known.if-not-ack.is refl grind)
+
+pub state-impl-Connection-synchronized-returns-then-acknowledgment-next {𝓁} : state-impl-Connection-synchronized-returns-then-acknowledgment-next-goal {𝓁}
+state-impl-Connection-synchronized-returns-then-acknowledgment-next known t is seq ack at_seq at_ack =
+    let g = segment known.args.header.now known.args.len seq ack in
+    let table = acceptable-is t.rcv t.rcv_wnd known.args.self.old.expected known.args.header.now.sequence seq (size g)
+      is.rcv at_seq is.valid.windows.2 grind in
+    let admitted : is_admitted t g ≡ true = elim known.not-then-not-is_acceptable.branch [
+        | inl way ↦ grind only (way, table, known.is_acceptable.ensures.value, known.size.is, is.rcv, is.rcv_wnd)
+        | inr way ↦ grind only (way, way.is_only_ack.ensures.value t is known.args.len seq ack at_seq)
+      ] in
+    let passes : PassesSyn t g = record {
+        before = record {
+          synchronized = grind only (known.requires, is.state);
+          acceptable = admitted;
+          not_reset = known.if-rst-2.is;
+        };
+        well_formed = grind only (known.is_none.ensures.value, known.if-is_none.is);
+        not_syn = known.if-syn.is;
+      } in
+    (t, grind, received-wrong_ack passes known.if-not-ack.is grind grind refl grind)
+
+pub state-impl-Connection-synchronized-returns-then-not-is_ack_acceptable {𝓁} : state-impl-Connection-synchronized-returns-then-not-is_ack_acceptable-goal {𝓁}
+state-impl-Connection-synchronized-returns-then-not-is_ack_acceptable known t is seq ack at_seq at_ack =
+    let g = segment known.args.header.now known.args.len seq ack in
+    let table = acceptable-is t.rcv t.rcv_wnd known.args.self.old.expected known.args.header.now.sequence seq (size g)
+      is.rcv at_seq is.valid.windows.2 grind in
+    let admitted : is_admitted t g ≡ true = elim known.not-then-not-is_acceptable.branch [
+        | inl way ↦ grind only (way, table, known.is_acceptable.ensures.value, known.size.is, is.rcv, is.rcv_wnd)
+        | inr way ↦ grind only (way, way.is_only_ack.ensures.value t is known.args.len seq ack at_seq)
+      ] in
+    let passes : PassesSyn t g = record {
+        before = record {
+          synchronized = grind only (known.requires, is.state);
+          acceptable = admitted;
+          not_reset = known.if-rst-2.is;
+        };
+        well_formed = grind only (known.is_none.ensures.value, known.if-is_none.is);
+        not_syn = known.if-syn.is;
+      } in
+    (t, grind, wrong_ack passes known.if-not-ack.is grind grind refl known.only-then-not-is_ack_acceptable.ensures.value)
 
 pub state-impl-Connection-receive-returns {𝓁} : state-impl-Connection-receive-returns-goal {𝓁}
 state-impl-Connection-receive-returns known u is seq ack at_seq acceptable not_syn older =
@@ -123,7 +210,7 @@ state-impl-Connection-proceed-returns-in-Closed known t is seq ack at_seq at_ack
     let before = passes.before.before in
     let covered = known.acknowledge-bytes.ensures.value t is ack at_ack (grind only (passes.acceptable))
       before.synchronized passes.exact in
-    let near : (seq ≤ t.rcv + t.rcv_wnd) × (t.rcv ≤ seq + longest_text + 1)
+    let near : (seq ≤ t.rcv + t.rcv_wnd + 1) × (t.rcv ≤ seq + longest_text + 1)
       = grind only (before.acceptable, passes.before.not_syn, known.requires) in
     let updated = known.update_window.ensures.value (with_ack t ack) covered.0 seq ack at_seq near.0 near.1 grind in
     let bytes = known.acknowledge-bytes.result.0 in
@@ -139,7 +226,7 @@ state-impl-Connection-proceed-returns known t is seq ack at_seq at_ack passes =
     let before = passes.before.before in
     let covered = known.acknowledge-bytes.ensures.value t is ack at_ack (grind only (passes.acceptable))
       before.synchronized passes.exact in
-    let near : (seq ≤ t.rcv + t.rcv_wnd) × (t.rcv ≤ seq + longest_text + 1)
+    let near : (seq ≤ t.rcv + t.rcv_wnd + 1) × (t.rcv ≤ seq + longest_text + 1)
       = grind only (before.acceptable, passes.before.not_syn, known.requires) in
     let updated = known.update_window.ensures.value (with_ack t ack) covered.0 seq ack at_seq near.0 near.1 grind in
     let bytes = known.acknowledge-bytes.result.0 in
@@ -149,7 +236,8 @@ state-impl-Connection-proceed-returns known t is seq ack at_seq at_ack passes =
     let alive : u.state ≢ Closed = grind in
     elim known.if-is_receiving.branch [
       | inl way ↦
-          let got = way.receive-part.ensures.value u is_u seq ack at_seq before.acceptable passes.before.not_syn grind in
+          let admitted : is_admitted u g ≡ true = grind only (before.acceptable, does.una, does.same) in
+          let got = way.receive-part.ensures.value u is_u seq ack at_seq admitted passes.before.not_syn grind in
           ( with_text u g
           , grind
           , proceeds passes.before passes.has_ack passes.exact passes.acceptable u alive does grind grind grind

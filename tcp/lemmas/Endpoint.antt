@@ -111,6 +111,7 @@ pub record MayCount (c : Config) (outgoing : ℕ) (x : Endpoint) (count acked : 
 pub record Progresses (c : Config) (outgoing : ℕ) (old new : Endpoint) (count acked : ℕ) : Type 0 where
   pub same : SameConnection old new × (new.receive ≡ old.receive) × (new.stamps ≡ old.stamps)
   pub acks : (new.timer.ack_at ≡ old.timer.ack_at) × (new.timer.challenge_at ≡ old.timer.challenge_at)
+      × (new.timer.wait ≡ old.timer.wait)
   pub send : FreesSend outgoing old.send new.send acked
   pub timer : IsSoundTimer c.timers new.timer
   pub congestion : IsSoundCongestion new.congestion × (new.congestion.mss ≡ old.congestion.mss)
@@ -712,7 +713,7 @@ nexts-none c incoming outgoing e m t u is rests = record {
 abbrev pub Texts : (t t' : Tcb) → Outcome → Type 0
 Texts t t' out =
     (text_at t + out.acked ≡ text_at t') × (t.una ≤ t'.una) × (t'.una ≤ t'.nxt) × (t'.nxt ≡ t.nxt) × (t'.iss ≡ t.iss)
-      × (t'.fin_sent ≡ t.fin_sent)
+      × (t'.fin_sent ≡ t.fin_sent) × (out.heard ≡ false → t'.una ≡ t.una)
 
 pub texts : (t : Tcb) (g : Arrival) (t' : Tcb) (out : Outcome) → Valid t → Step t g t' out
     → Texts t t' out
@@ -723,8 +724,8 @@ texts t g t' out valid (sent-reset_without_ack state has rst same_t is) = grind
 texts t g t' out valid (sent-malformed state right rst is_syn bad same_t is) = grind
 texts t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
 texts t g t' out valid (sent-other state right rst no_syn same_t is) = grind
-texts t g t' out valid (not_acceptable sync out_of same_t is) = grind
-texts t g t' out valid (exact_reset sync ok rst next same_t is) = grind
+texts t g t' out valid (not_acceptable sync out_of no_rst same_t is) = grind
+texts t g t' out valid (exact_reset sync rst next same_t is) = grind
 texts t g t' out valid (inexact_reset sync ok rst next same_t is) = grind
 texts t g t' out valid (exact_malformed passes bad next same_t is) = grind
 texts t g t' out valid (inexact_malformed passes bad next same_t is) = grind
@@ -765,8 +766,8 @@ moved t g t' out valid (sent-reset_without_ack state has rst same_t is) = grind
 moved t g t' out valid (sent-malformed state right rst is_syn bad same_t is) = grind
 moved t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
 moved t g t' out valid (sent-other state right rst no_syn same_t is) = grind
-moved t g t' out valid (not_acceptable sync out_of same_t is) = grind
-moved t g t' out valid (exact_reset sync ok rst next same_t is) = grind
+moved t g t' out valid (not_acceptable sync out_of no_rst same_t is) = grind
+moved t g t' out valid (exact_reset sync rst next same_t is) = grind
 moved t g t' out valid (inexact_reset sync ok rst next same_t is) = grind
 moved t g t' out valid (exact_malformed passes bad next same_t is) = grind
 moved t g t' out valid (inexact_malformed passes bad next same_t is) = grind
@@ -874,8 +875,8 @@ opening-step t g t' out valid (sent-reset_without_ack state has rst same_t is) =
 opening-step t g t' out valid (sent-malformed state right rst is_syn bad same_t is) = grind
 opening-step t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
 opening-step t g t' out valid (sent-other state right rst no_syn same_t is) = grind
-opening-step t g t' out valid (not_acceptable sync out_of same_t is) = grind
-opening-step t g t' out valid (exact_reset sync ok rst next same_t is) = grind
+opening-step t g t' out valid (not_acceptable sync out_of no_rst same_t is) = grind
+opening-step t g t' out valid (exact_reset sync rst next same_t is) = grind
 opening-step t g t' out valid (inexact_reset sync ok rst next same_t is) = grind
 opening-step t g t' out valid (exact_malformed passes bad next same_t is) = grind
 opening-step t g t' out valid (inexact_malformed passes bad next same_t is) = grind
@@ -1363,24 +1364,41 @@ counts-timer c incoming outgoing b x z ring ring' h text out more count now sett
   let moves = count-is c incoming b x b.connection now.tcb is.tcb out count now.sound.is heeds low small in
   (counted c incoming outgoing b x z now.tcb is.tcb out count now.sound heeds moves.0 counts).6
 
+-- A segment that isn't the peer's acknowledges nothing.
+pub silent : (c : Config) (incoming outgoing : ℕ) (b x : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
+      (out : Outcome) (more count : ℕ)
+    → Case c incoming outgoing b h → Settles c incoming outgoing b x ring ring' h text out more
+    → (count + b.connection.unacked) % 4294967296 ≡ x.connection.unacked % 4294967296 → count < 4294967296
+    → out.heard ≡ false → count ≡ 0
+silent c incoming outgoing b x ring ring' h text out more count now settled low small unheard =
+  let is = settled now in
+  let heeds = is.stored.heeds in
+  let moves = count-is c incoming b x b.connection now.tcb is.tcb out count now.sound.is heeds low small in
+  grind only (moves.0, heeds.texts, unheard)
+
 pub keeps-both : (z y w : Endpoint) → Keeps z y → Keeps y w → Keeps z w
 keeps-both z y w first later =
   (later.0 ∙ first.0, (later.1.0 ∙ first.1.0, later.1.1 ∙ first.1.1), later.2 ∙ first.2, later.3 ∙ first.3, later.4 ∙ first.4)
 
--- The answers count from the timers that the segment found.
+-- The answers count from the timers that the segment found. Only a segment from the peer may have moved them since.
 pub replied : (c : Config) (now : ℕ) (m m' : Timer) (e : Endpoint) (out : Outcome) → Replies c now m e out
-    → m.ack_at ≡ m'.ack_at → m.challenge_at ≡ m'.challenge_at → Replies c now m' e out
-replied c now m m' e out is acks challenges = record {
+    → m.ack_at ≡ m'.ack_at → m.challenge_at ≡ m'.challenge_at → m.wait ≡ m'.wait → (out.heard ≡ false → m ≡ m')
+    → Replies c now m' e out
+replied c now m m' e out is acks challenges waits quiet_ = record {
+  unheard = λ silent. rw (quiet_ silent) at is.unheard silent; heard = λ alive. rw waits at is.heard alive;
   limit = λ reply. rw (acks, challenges) at is.limit reply; at_once = is.at_once; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
   sooner = rw acks at is.sooner; syn = is.syn; reset = is.reset; linger = is.linger;
 }
 
 pub counts-same : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count acked : ℕ) → Counts c outgoing x z count acked
     → (z.stamps ≡ x.stamps) × (z.timer.ack_at ≡ x.timer.ack_at) × (z.timer.challenge_at ≡ x.timer.challenge_at)
-counts-same c outgoing x z count acked (progressed busy makes) = (makes.same.2, makes.acks.0, makes.acks.1)
+      × (z.timer.wait ≡ x.timer.wait) × (count ≡ 0 → z.timer ≡ x.timer)
+counts-same c outgoing x z count acked (progressed busy makes) =
+  (makes.same.2, makes.acks.0, makes.acks.1, makes.acks.2, λ none. absurd (omega (none, busy)))
 counts-same c outgoing x z count acked (heard_again none_new repeats) =
-  (repeats.same.3, ap (λ m. m.ack_at) repeats.same.2, ap (λ m. m.challenge_at) repeats.same.2)
-counts-same c outgoing x z count acked (neither none_new same_x) = rw same_x (refl, refl, refl)
+  (repeats.same.3, ap (λ m. m.ack_at) repeats.same.2, ap (λ m. m.challenge_at) repeats.same.2, ap (λ m. m.wait) repeats.same.2,
+    λ _. repeats.same.2)
+counts-same c outgoing x z count acked (neither none_new same_x) = rw same_x (refl, refl, refl, refl, λ _. refl)
 
 span : (acked sequence w : ℕ) → (w + sequence) % 4294967296 ≡ acked % 4294967296 → w < 4294967296 → acked < 4294967296
     → sequence < 4294967296 → w ≡ (acked + 4294967296 - sequence) % 4294967296

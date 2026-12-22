@@ -360,8 +360,14 @@ fn syn_received(m: &Machine) {
     s.close();
     let mut early = s.is(FinWait1, 0, 1, 1);
     assert_eq!(early.send_room(), 0);
-    gets!(early, { flags: FIN, ack: Some(0) }, Ack);
-    early.is(Closing, 0, 1, 2);
+    // It has to be acknowledged as exactly as in SYN-RECEIVED, since nothing else shows that the peer got it. smoltcp
+    // takes any acceptable ACK here.
+    gets!(early, { flags: FIN, ack: Some(0) }, Reset(0));
+    gets!(early, { len: 3, ack: Some(1u32.wrapping_sub(200)) }, Reset(1u32.wrapping_sub(200)));
+    gets!(early, { ack: Some(2) }, Reset(2));
+    early.is(FinWait1, 0, 1, 1);
+    gets!(early, { flags: FIN }, Ack);
+    early.is(Closing, 1, 1, 2);
     gets!(s, {}, Nothing);
     assert_eq!(s.acked(), 0);
     s.sent(3, true);
@@ -487,8 +493,14 @@ fn established(m: &Machine) {
     // [established_bad_seq], [responds_to_keep_alive] and [bad_seq_syn_with_data_rate_limited]
     let mut s = m.established();
     gets!(s, { seq: 257 }, Challenge);
-    gets!(s, { seq: 1 + ROOM }, Challenge);
-    gets!(s, { seq: 0 }, Challenge);
+    gets!(s, { seq: 3 + ROOM }, Challenge);
+    // An ACK from a sender that has filled our window, or probes it, is only that (3.10.7.4). smoltcp takes no ACK there.
+    gets!(s, { seq: 1 + ROOM }, Nothing);
+    gets!(s, { seq: 2 + ROOM }, Nothing);
+    // A keep-alive always has its answer, unless its ACK is none of the peer's.
+    gets!(s, { seq: 0 }, Ack);
+    gets!(s, { seq: 0, ack: Some(1000) }, Challenge);
+    gets!(s, { seq: 0, ack: Some(1000), len: 1 }, Challenge);
     gets!(s, { seq: 257, len: 6, flags: SYN }, Challenge);
     gets!(s, { seq: 5, flags: SYN }, Challenge);
     assert_eq!(s.control(), (1, 1, 0b010));
@@ -618,7 +630,10 @@ fn closing(m: &Machine) {
     assert!(s.starts_waiting());
     gets!(s, { seq: 2, ack: Some(2) }, Nothing);
     assert!(!s.starts_waiting());
-    gets!(s, { seq: 1, ack: Some(2) }, Challenge);
+    gets!(s, { seq: 1, ack: Some(2) }, Ack);
+    assert!(!s.starts_waiting());
+    // Any other FIN isn't the peer's.
+    gets!(s, { seq: 9, flags: FIN, ack: Some(2) }, Ack);
     assert!(!s.starts_waiting());
     s.is(TimeWait, 2, 2, 2);
     s.wait_is_over();

@@ -17,10 +17,10 @@ from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
-from Rattle.tcp.specs.Timer use IsAllowed, Needs, latest
+from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameWait, after, latest, never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
-    Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, LastAck, Later, Linger, NoReply, Open, Recovery, Refusal, Reset,
+    Ack, Challenge, Idle, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, LastAck, Later, Linger, NoReply, Open, Recovery, Refusal, Reset,
     ResetAck, SynAck, SynReceived, SynSent, TimeWait,
     endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
     endpoint-Stamps as Stamps, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State
@@ -190,6 +190,12 @@ pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Ou
   pub reset : is_reset out.reply ≡ true → e.answer ≡ Refusal out.reply
   -- RFC 9293, 3.10.7.4: "restart the 2 MSL timeout".
   pub linger : out.time_wait ≡ true → (e.timer.wait ≡ Linger) × (e.timer.at ≡ now + c.timers.time_wait)
+  -- Only a segment that passed the checks shows that the peer is there. Any other says nothing (RFC 5961), and it neither
+  -- puts off the time to give up nor the next keep-alive.
+  pub unheard : out.heard ≡ false → out.time_wait ≡ false → SameWait m e.timer
+  pub heard : out.heard ≡ true → m.wait ≡ Idle → out.time_wait ≡ false
+    → (e.timer.at ≡ after now c.timers.keep_alive) × (e.timer.give_up_at ≡ never)
+
 
 -- A duplicate ACK by RFC 5681, 2: nothing new in it, while something is in flight. `d` is the connection after it.
 pub record IsDuplicate (e : Endpoint) (d : Connection) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
@@ -209,6 +215,10 @@ pub record Answers (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) (len 
   pub replies : Replies c now e.timer e' out
   pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h len out.reply
   pub hastens : e.connection.state ≢ SynSent → Hastens e e' h len out
+  -- RFC 6298, 5.3: "when an ACK is received that acknowledges new data, restart the retransmission timer so that it will
+  -- expire after RTO seconds (for the current value of RTO)".
+  pub restarts : e.connection.state ≢ SynSent → e'.connection.unacked ≢ e.connection.unacked → e.timer.wait ≡ Flight
+    → out.time_wait ≡ false → e'.timer.at ≡ now + e'.timer.timeout
 
 abbrev pub has_times : Header → Bool
 has_times h = elim h.options [ none ↦ false | some o ↦ is_some o.timestamps ]
@@ -219,6 +229,8 @@ pub record Drops (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
   pub silent : has_times h ≡ false → e' ≡ e
   pub limit : now < e.timer.challenge_at → e' ≡ e
   pub asks : has_times h ≡ true → e.timer.challenge_at ≤ now → e'.timer.ack_at ≤ now
+  -- It may be anyone's, so nothing else is put off.
+  pub waits : SameWait e.timer e'.timer
 
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
 -- segment before that.
