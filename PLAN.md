@@ -112,9 +112,20 @@ groups.
 - **To be settled before the driver is written:**
   - Linux must not use our ports, nor answer their segments with a RST. A socket of Linux's that holds each port may do.
   - A later fragment has no port, so the XDP program can't tell whose it is.
-  - Linux and we would both answer IGMP and MLD questions with the same address. Either Linux joins our groups for us, or it
-    has to stay silent about them.
+  - Who joins groups. If Linux does, a change takes a system call and waits for Linux's timers. If we do, our report can be
+    the next frame. But then we have to see the routers' questions, which Linux needs too, and the card has to let the
+    groups' Ethernet addresses in. To be measured both ways.
   - Path MTU: Linux gets the ICMP errors about our connections.
+
+### Changing groups quickly (planned)
+
+A program that changes groups often shouldn't have to wait for the network. Joining takes as long as the switches and routers
+need, whatever we do. So a socket will be able to stay in a group and pause it: the network goes on sending, we drop what
+comes at once, and going on takes effect with the next datagram. The price is the bandwidth of the paused groups.
+To be measured: from the call until the report is sent, and from the call until the first datagram is delivered.
+
+The stack is a library inside the program that uses it, so no other process is between the card and the program. With AF_XDP,
+each program needs a queue of the card of its own, and a frame goes to only one of them.
 
 ### Features, against smoltcp 0.14.0
 
