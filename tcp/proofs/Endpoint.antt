@@ -10,6 +10,7 @@ from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-minds-goal,
     endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-less-goal,
+    endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-urges-goal,
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-minds-goal,
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-rests-goal,
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-less-goal,
@@ -61,17 +62,17 @@ from Rattle.tcp.specs.Lemmas.Endpoint use
     no-news, restarted, with_timer, answered-sound, Case, Counts, Forgotten, keeps-it, keeps-it-off, remembers-it, Keeps, Learnt, Prepares, Settles, counts-connection, counts-same, arrives, counts-timer, drops-old, goes_on, heard_again,
     keeps-both, KeepsBuffers, decide-new, silent, duplicate-heard, unmoved, may-count, may-take, some-injective, neither, opens_maybe, replied, prepares, progressed, settles,
     settles-none, some-case
-from Rattle.tcp.specs.Lemmas.Endpoint use learned-on, IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
+from Rattle.tcp.specs.Lemmas.Endpoint use probes-shut, shut-window, learned-on, IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
 from Rattle.tcp.specs.Lemmas.Endpoint use arrives-same
 from Rattle.tcp.specs.Lemmas.Receive use holds-same, placed
 from Rattle.tcp.specs.Receive use HoldsSame
 from Rattle.wire.specs.Checksum use ones_add, ones_sum
 from native.Bool use eqb
-from Rattle.tcp.specs.Timer use SameRtt, SameTiming, SameWait, never
+from Rattle.tcp.specs.Timer use IsDue, SameRtt, SameTiming, SameWait, never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.specs.Endpoint use is_due, is_refusal, is_pending, spend, waits_for, Accepts, IsReset, is_following, same
 use Rattle.tcp.types as types
-from Rattle.tcp.types use SynSent, Closed, Idle, Loss, endpoint-Segment as Segment
+from Rattle.tcp.types use SynSent, Closed, Idle, Loss, Shut, endpoint-Segment as Segment
 from std.Option use Option, none, some
 from Rattle.tcp.specs.Congestion use place
 from Rattle.tcp.specs.Seq use min
@@ -1230,3 +1231,21 @@ endpoint-impl-Endpoint-next-returns-then-has_news-clause-less known =
     ] in
   λ s is. grind only (rested, settle.same, settle.due, settle.notes, settle.waits, cuts.same, cuts.timer,
     known.segment-then-has_news.ensures.notes, known.segment-then-has_news.ensures.news, known.after-if-ack_at-now-2.branch)
+
+pub endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-urges {𝓁} : endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-urges-goal {𝓁}
+endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-urges known =
+  let e = known.args.self.old in
+  let m = known.borrow-settle.new in
+  let shut : m.timer.wait ≡ Shut = probes-shut m.timer known.args.now (subst (IsDue m.timer known.args.now) known.in-Probe.is known.due.ensures.value) in
+  let window : e.connection.send_window ≡ 0 = shut-window e (sym known.settle.ensures.wait ∙ shut) in
+  record {
+    refuses = grind;
+    syn = grind;
+    again = λ _ _ _ _ _ some. absurd (omega (some, window));
+    early = λ _ _ _ _ _ _ some. absurd (omega (some, window));
+    options = grind;
+    small = λ some. absurd (omega (some, window));
+    idle = grind;
+    stamps = grind;
+    grows = grind;
+  }

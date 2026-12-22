@@ -8,7 +8,7 @@ from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.tcp.specs.Lemmas.Receive use still-holds
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, is_repeating, largest_flight
 from Rattle.tcp.specs.Endpoint use
-    Agrees, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, is_credible, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
+    Agrees, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, is_credible, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, waits_for, text_at, window_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, HoldsSame, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
@@ -17,11 +17,11 @@ from Rattle.tcp.specs.State use Arrives, Near, Becomes, Fills, Frees, Is, Listen
     sent-other, not_acceptable, exact_reset, inexact_reset, exact_malformed, inexact_malformed,
     unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds, segment
 from Rattle.tcp.specs.State use Segment as Arrival
-from Rattle.tcp.specs.Timer use Needs, answered, never
+from Rattle.tcp.specs.Timer use IsDue, Needs, due_of, answered, never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 use Rattle.tcp.types as types
 from Rattle.tcp.types use
-    CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, Loss, Nothing, Open, SynReceived, SynSent, TimeWait,
+    CloseWait, Closed, Closing, Established, FinWait1, Flight, Idle, Linger, Probe, Shut, Small, timer-Wait as Wait, FinWait2, LastAck, Loss, Nothing, Open, SynReceived, SynSent, TimeWait,
     state-State as State, timer-Settings as Settings,
     congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices,
     endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, send-Send as Send, seq-Part as Part, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-Terms as Terms,
@@ -1586,3 +1586,16 @@ pub counts-connection : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count ac
 counts-connection c outgoing x z count acked (progressed busy makes) = makes.same.0
 counts-connection c outgoing x z count acked (heard_again none_new repeats) = repeats.same.0
 counts-connection c outgoing x z count acked (neither none_new same_x) = rw same_x refl
+
+pub probes-shut : (t : Timer) (now : ℕ) → IsDue t now Probe → t.wait ≡ Shut
+probes-shut t now due = shuts t.wait due.1
+  where
+    shuts : (w : Wait) → due_of w ≡ Probe → w ≡ Shut
+    shuts Shut is = refl
+    shuts Idle is = absurd (grind_qf only is)
+    shuts Flight is = absurd (grind_qf only is)
+    shuts Small is = absurd (grind_qf only is)
+    shuts Linger is = absurd (grind_qf only is)
+
+pub shut-window : (e : Endpoint) → waits_for e ≡ Shut → e.connection.send_window ≡ 0
+shut-window e is = grind only is

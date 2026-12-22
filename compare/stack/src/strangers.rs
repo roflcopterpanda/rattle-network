@@ -84,6 +84,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("what we make up is random", test_random),
     ("TIME-WAIT gives way", test_time_wait_gives_way),
     ("a RST doesn't tell of others' connections", test_rst_tells_nothing),
+    ("a window that opens and shuts holds no connection", test_window_play),
 ];
 
 /// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
@@ -234,6 +235,88 @@ fn test_rst_tells_nothing(calls: Calls) {
             assert_eq!(open, closed, "{before} before, {after} after, {} bytes", text.len());
             assert_eq!(open, usize::from(after < 32), "{before} before, {after} after, {} bytes", text.len());
         }
+    }
+}
+
+/// An ACK of the SYN-ACK and of nothing else, with this window.
+fn with_window(from: &[u8], window: u16) -> Vec<u8> {
+    let mut head = [1000u16, 80].map(u16::to_be_bytes).concat();
+    head.extend([6u32, 78].map(u32::to_be_bytes).concat());
+    head.extend([0x50, ACK]);
+    head.extend(window.to_be_bytes());
+    head.extend([0; 4]);
+    ip(from, &HOST, 6, &[], &sealed(from, &HOST, 6, head, 16))
+}
+
+/// 64 clients take all places with a user timeout of a minute, and never acknowledge the text that we send them. Every
+/// `every` microseconds each sends one ACK, with these windows in turn. Gives after how many minutes another client gets a
+/// place, if that is within 6 hours.
+fn holds(calls: Calls, windows: [u16; 2], every: u64) -> Option<u64> {
+    let mut host = listening_with(calls, 64, 60_000_000);
+    let clients: Vec<[u8; 4]> = (0..64).map(|k| [10, 5, 5, k]).collect();
+    for (k, client) in clients.iter().enumerate() {
+        host.receive(1, 77, &segment(client, 1000, &HOST, 80, [5, 0], SYN, b""));
+        drain(&mut host, 1);
+        host.receive(1, 77, &with_window(client, windows[0]));
+        unsafe { (calls.write)(host.it, k, [7u8; 1000].as_ptr(), 1000) };
+    }
+    let (mut now, mut next, mut turn) = (1, every, 0);
+    for minute in 0..360 {
+        while now < minute * 60_000_000 {
+            if now >= next {
+                (turn, next) = (turn + 1, next + every);
+                clients.iter().for_each(|client| _ = host.receive(now, 77, &with_window(client, windows[turn % 2])));
+            }
+            drain(&mut host, now);
+            loop {
+                let i = unsafe { (calls.ended)(host.it) };
+                if i == NONE { break }
+                unsafe { (calls.release)(host.it, now, i % 65536, 60_000_000) };
+            }
+            now = unsafe { (calls.deadline)(host.it) }.min(next).clamp(now + 1, minute * 60_000_000);
+        }
+        if host.receive(now, 77, &segment(&[10, 0, 0, 3], 1, &HOST, 80, [5, 0], SYN, b"")) & BEGAN != 0 {
+            return Some(minute);
+        }
+        drain(&mut host, now);
+    }
+    None
+}
+
+/// Whoever takes nothing can't hold a connection beyond the user timeout with a window that opens and shuts.
+fn test_window_play(calls: Calls) {
+    for every in [100_000, 700_000, 5_000_000, 50_000_000, u64::MAX] {
+        for windows in [[4096, 0], [0, 4096], [1, 0], [0, 1], [4096, 4096]] {
+            let got = holds(calls, windows, every);
+            // The first window may have been 0 for one turn.
+            assert!(got.is_some_and(|minutes| minutes <= 3), "windows {windows:?} every {every} us: {got:?}");
+        }
+    }
+    // RFC 9293, 3.8.6.1, MUST-37: as long as a window of 0 is told again and again, the connection stays.
+    assert_eq!(holds(calls, [0, 0], 50_000_000), None);
+    assert_eq!(holds(calls, [0, 0], u64::MAX), Some(2), "but not if the probes get no answer");
+    // Nor does it stop retransmission.
+    for every in [10_000, 900_000, 5_000_000, 55_000_000] {
+        let mut host = listening(calls, 4);
+        let client = [10, 5, 5, 1];
+        host.receive(1, 77, &segment(&client, 1000, &HOST, 80, [5, 0], SYN, b""));
+        drain(&mut host, 1);
+        host.receive(1, 77, &with_window(&client, 4096));
+        unsafe { (calls.write)(host.it, 0, [7u8; 1000].as_ptr(), 1000) };
+        let (mut now, mut sent) = (1, 0);
+        for turn in 0..3600_000_000 / every {
+            pass_until(&mut host, &mut now, turn * every, &mut sent);
+            host.receive(now, 77, &with_window(&client, if turn % 2 == 0 { 0 } else { 4096 }));
+        }
+        assert!(sent >= 55, "windows that change every {every} us: {sent} segments with text in an hour");
+    }
+}
+
+/// Lets time pass until `end`, and counts the segments with text.
+fn pass_until(host: &mut Host, now: &mut u64, end: u64, sent: &mut u32) {
+    while *now < end {
+        *sent += drain(host, *now).iter().filter(|p| p.len() > 40).count() as u32;
+        *now = unsafe { (host.calls.deadline)(host.it) }.clamp(*now + 1, end);
     }
 }
 

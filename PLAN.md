@@ -215,7 +215,11 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - SND.NXT never moves back. A fast retransmit sends one segment from SND.UNA. After a timeout, `congestion` goes through
   the flight once more from SND.UNA, as cwnd allows, and what the peer acknowledges meanwhile is skipped.
 - A window of 0 is probed on the persist timer also while something is in flight.
-- The user timeout counts from the peer's last progress, or its last answer to a probe. An idle connection has none.
+- When the window opens or shuts, whatever is due keeps its time or comes earlier. If it began anew, a peer that did this
+  all day would get neither a retransmission nor a probe.
+- The user timeout counts from the last time that the peer acknowledged something new, or that text began to wait. While
+  the window stays 0, each answer also counts, since the connection has to stay open then (RFC 9293, 3.8.6.1, MUST-37). A
+  window that opened, took nothing and shut again doesn't count any more. An idle connection has no user timeout.
 - With a user timeout, a handshake ends after it or after 180 s, whichever is longer (RFC 9293, 3.8.3 wants at least 180 s
   for a SYN). Without one ours goes on, and one that a peer began ends after 180 s, with 8 SYN-ACKs at most
   (`no-more-tries`), or before that if a listener needs its place.
@@ -293,8 +297,8 @@ the application can write and read in place.
 - `ended` tells the application once of each connection that is over, and why. Its place stays taken until `release`.
 - One RST waits a- 32 RSTs wait at most. Every segment that comes takes a place, also one for a connection, and so a RST is lost after 32
   others have come, whatever became of those (`others-leave-it`). With a place for RSTs only, whoever forged a segment
-  right after one of his own saw in his RST whether the other was for a connection, and so found others' ports. After it a connection has its turn, so strangers get at most every
-  other packet.
+  right after one of his own saw in his RST whether the other was for a connection, and so found others' ports.
+  After a RST a connection has its turn, so strangers get at most every other packet.
 - Free ports come from 49152 to 65535, by RFC 6056's algorithm 1. One is found if there is any.
 
 **What the caller has to do.**

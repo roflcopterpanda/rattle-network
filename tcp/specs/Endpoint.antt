@@ -611,11 +611,11 @@ pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : O
   pub options : (s : Segment) → result ≡ some s → s.control.syn ≡ true → HasOptions c e.connection s
   -- RFC 9293, 3.7.4 and 3.8.6.2.1: new text waits, unless it fills a segment or half of the largest window so far, or it
   -- is all that there is, with nothing in flight or without Nagle's algorithm, or the FIN is behind it, or it has waited
-  -- for the override timeout. A probe of a window of 0 is another matter.
+  -- for the override timeout, or the window opened a little when a probe was due. A probe of a window of 0 is another matter.
   pub small : 0 < e.connection.send_window → (s : Segment) → result ≡ some s
     → e.send.sent < e'.send.sent → s.fin ≡ false
     → (s.count ≡ e.congestion.mss) ⊎ (e.connection.max_send_window / 2 ≤ s.count)
-      ⊎ (((s.offset ≡ 0) ⊎ (c.nagle ≡ false)) × (e'.send.sent ≡ e'.send.len)) ⊎ ((e.timer.wait ≡ Small) × (e.timer.at ≤ now))
+      ⊎ (((s.offset ≡ 0) ⊎ (c.nagle ≡ false)) × (e'.send.sent ≡ e'.send.len)) ⊎ (((e.timer.wait ≡ Small) ⊎ (e.timer.wait ≡ Shut)) × (e.timer.at ≤ now))
   pub idle : result ≡ none → (e'.send ≡ e.send) × (e'.stamps ≡ e.stamps) × (e'.edge ≡ e.edge)
   pub stamps : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasStamps now e.stamps e'.stamps s
   pub grows : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → GrowsWell c incoming e.edge e'.connection s.window

@@ -103,6 +103,8 @@ pub struct Timer {
     /// When we may challenge the peer again.
     pub challenge_at: u64,
     pub syn_resent: bool,
+    /// Whether the window has opened after it was 0, and nothing new was acknowledged since.
+    pub was_shut: bool,
     pub estimate: Estimate,
 }
 
@@ -155,6 +157,26 @@ pub fn needed(is_lingering: bool, is_in_flight: bool, is_waiting: bool, is_shut:
         Wait::Small
     } else {
         Wait::Idle
+    }
+}
+
+/// Something is still to be sent or to be acknowledged.
+#[inline(always)]
+fn is_unfinished(wait: Wait) -> bool
+    ensures { result ≡ spec.is_unfinished wait }
+{
+    matches!(wait, Wait::Flight | Wait::Shut | Wait::Small)
+}
+
+/// Whether only the peer's window changed, so that nothing new was sent or acknowledged.
+#[inline(always)]
+fn only_window(old: Wait, new: Wait) -> bool
+    ensures { result ≡ spec.only_window old new }
+{
+    match (old, new) {
+        (Wait::Flight | Wait::Small, Wait::Shut) => true,
+        (Wait::Shut, _) => is_unfinished(new),
+        _ => false,
     }
 }
 
@@ -220,6 +242,7 @@ impl Timer {
             timed_at: 0,
             sent_at: 0,
             challenge_at: 0,
+            was_shut: false,
             syn_resent: false,
             estimate: Estimate { smoothed: 0, variation: 0, is_measured: false },
         }
@@ -282,32 +305,33 @@ impl Timer {
         requires allowed { spec.IsAllowed settings.now }
         ensures { spec.StartsFor settings.now self.old now wait self.new }
     {
-        self.wait = wait;
-        self.give_up_at = after(now, settings.user_timeout);
-        match wait {
-            Wait::Idle => {
-                self.at = after(now, settings.keep_alive);
-                self.give_up_at = NEVER;
-            }
-            Wait::Flight => self.at = now + self.timeout as u64,
-            Wait::Shut => {
-                self.probe_delay = self.timeout;
-                self.at = now + self.timeout as u64;
-            }
-            Wait::Small => {
-                self.at = now + OVERRIDE;
-                self.give_up_at = NEVER;
-            }
-            Wait::Linger => {
-                self.at = now + settings.time_wait as u64;
-                self.give_up_at = NEVER;
-            }
+        let goes_on = is_unfinished(self.wait) && is_unfinished(wait);
+        let deadline = match wait {
+            Wait::Idle => after(now, settings.keep_alive),
+            Wait::Flight | Wait::Shut => now + self.timeout as u64,
+            Wait::Small => now + OVERRIDE,
+            Wait::Linger => now + settings.time_wait as u64,
+        };
+        self.at = if only_window(self.wait, wait) { earlier(self.at, deadline) } else { deadline };
+        if !(goes_on && self.give_up_at < NEVER) {
+            self.give_up_at = match wait {
+                Wait::Flight | Wait::Shut => after(now, settings.user_timeout),
+                _ => NEVER,
+            };
         }
+        if let Wait::Shut = self.wait && goes_on {
+            self.was_shut = true;
+        }
+        if let Wait::Shut = wait {
+            self.probe_delay = self.timeout;
+        }
+        self.wait = wait;
     }
 
     /// The SYN or the SYN-ACK is to be sent. If there is a user timeout, its ACK has at least [`OPENING`] to come. Without
     /// one it has that if it is for a stranger's SYN, and no limit if `is_ours`.
     pub fn open(&mut self, now: u64, settings: &Settings, is_ours: bool)
+        requires idle { self.old.wait ≡ types.timer-Wait.Idle }
         requires sound { spec.Sound settings.now self.old }
         requires soon { now < spec.latest }
         requires allowed { spec.IsAllowed settings.now }
@@ -362,6 +386,7 @@ impl Timer {
             self.timeout = max(settings.min_timeout, 3_000_000);
         }
         self.syn_resent = false;
+        self.was_shut = false;
         match self.wait {
             Wait::Flight => {
                 self.at = now + self.timeout as u64;
@@ -385,7 +410,7 @@ impl Timer {
                 self.at = after(now, settings.keep_alive);
                 self.give_up_at = NEVER;
             }
-            Wait::Shut => self.give_up_at = after(now, settings.user_timeout),
+            Wait::Shut if !self.was_shut => self.give_up_at = after(now, settings.user_timeout),
             _ => {}
         }
     }
