@@ -5,7 +5,8 @@ mod Connection ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.net.crate.needs use
-    connection-impl-Connection-arrives-returns-clause-sound-goal,
+    connection-impl-Connection-arrives-returns-clause-sound-goal, connection-impl-Connection-arrives_unread-returns-clause-hears-goal,
+    connection-impl-Connection-arrives_unread-returns-clause-sound-goal,
     connection-impl-Connection-next-next-segment-requires-clause-sound-goal,
     connection-impl-Connection-next-returns-clause-later-goal,
     connection-impl-Connection-next-returns-clause-next-goal,
@@ -41,6 +42,34 @@ connection-impl-Connection-arrives-returns-clause-sound known =
   let (t', arrived) = known.arrives-notices.ensures.value t grind_qf seq ack is_seq is_ack in
   let new = known.args.self.new in
   let is_now : new ≡ record known.args.self.old { end = known.borrow-arrives.new; incoming = known.borrow-deref_mut.new; is_new = new.is_new; reason = new.reason } = grind_qf in
+  rw is_now record
+    { sizes = (grind_qf (known.requires.sound.sizes, arrived.size), known.requires.sound.sizes.1)
+    ; known = known.requires.sound.known
+    ; end = λ _. (t', grind_qf (arrived.sound, arrived.size))
+    }
+
+pub connection-impl-Connection-arrives_unread-returns-clause-hears {𝓁} : connection-impl-Connection-arrives_unread-returns-clause-hears-goal {𝓁}
+connection-impl-Connection-arrives_unread-returns-clause-hears known = λ _.
+  let n = known.in-Some.field-0 in
+  let step = known.arrives_unread-notices.ensures.arrives n known.in-Some.is in
+  record
+    { owner = record { used = grind_qf; addresses = grind_qf; ports = grind_qf; sizes = grind_qf }
+    ; known = grind_qf
+    ; holder = record { left = grind_qf; until = grind_qf }
+    ; outgoing = grind_qf
+    ; step = (n, grind_qf, grind_qf, λ t was seq ack near_seq near_ack. grind_qf (step t grind_qf seq ack near_seq near_ack))
+    }
+
+pub connection-impl-Connection-arrives_unread-returns-clause-sound {𝓁} : connection-impl-Connection-arrives_unread-returns-clause-sound-goal {𝓁}
+connection-impl-Connection-arrives_unread-returns-clause-sound known =
+  let (t, sound) = known.requires.sound.end known.requires.used in
+  let valid = sound.is.valid in
+  let h = known.args.header.now in
+  let (seq, is_seq) = near t.rcv h.sequence (omega valid.starts) known.ranges.header-sequence in
+  let (ack, is_ack) = near t.una h.acknowledgment (omega (valid.starts, valid.sent)) known.ranges.header-acknowledgment in
+  let (t', arrived) = known.arrives_unread-notices.ensures.arrives known.in-Some.field-0 known.in-Some.is t grind_qf seq ack is_seq is_ack in
+  let new = known.args.self.new in
+  let is_now : new ≡ record known.args.self.old { end = known.borrow-arrives_unread.new; incoming = known.borrow-deref_mut.new; is_new = new.is_new; reason = new.reason } = grind_qf in
   rw is_now record
     { sizes = (grind_qf (known.requires.sound.sizes, arrived.size), known.requires.sound.sizes.1)
     ; known = known.requires.sound.known

@@ -440,14 +440,28 @@ impl Case {
 
     /// The same in the proved program `../whole`, which RATTLE_WHOLE names.
     fn proved(self) -> Option<f64> {
+        Some(self.elsewhere(std::process::Command::new(std::env::var("RATTLE_WHOLE").ok()?)))
+    }
+
+    /// smoltcp in a process of its own, as our program is. In this one it would find its memory warm from the last round.
+    fn alone(self) -> f64 {
+        self.elsewhere(std::process::Command::new(std::env::current_exe().unwrap()).arg("one"))
+    }
+
+    /// From what `one` was given.
+    fn read(args: &[String]) -> Case {
+        let n = |i: usize| args[i].parse::<usize>().unwrap();
+        let kind = ["bulk", "tcp", "udp", "rate"].into_iter().find(|kind| *kind == args[0]).unwrap();
+        Case { kind, v6: n(1) == 6, mtu: n(2), buffer: n(3), len: n(4), count: n(5) }
+    }
+
+    /// What a program that takes a case as its arguments measures. It prints thousandths.
+    fn elsewhere(self, mut program: impl std::borrow::BorrowMut<std::process::Command>) -> f64 {
         let numbers = [if self.v6 { 6 } else { 4 }, self.mtu, self.buffer, self.len, self.count];
-        let output = std::process::Command::new(std::env::var("RATTLE_WHOLE").ok()?)
-            .arg(self.kind)
-            .args(numbers.map(|n| n.to_string()))
-            .output()
-            .unwrap();
+        let output =
+            program.borrow_mut().arg(self.kind).args(numbers.map(|n| n.to_string())).output().unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
-        Some(text.trim().parse::<f64>().unwrap_or_else(|_| panic!("{text}")) / 1e3)
+        text.trim().parse::<f64>().unwrap_or_else(|_| panic!("{text}")) / 1e3
     }
 }
 
@@ -459,7 +473,7 @@ fn compare(name: String, case: Case, calls: Option<Calls>) {
     let is_rate = matches!(case.kind, "bulk" | "rate");
     let (mut theirs, mut own) = (vec![], vec![]);
     for _ in 0..ROUNDS {
-        theirs.push(case.smoltcp());
+        theirs.push(if std::env::var("RATTLE_WHOLE").is_ok() { case.alone() } else { case.smoltcp() });
         own.extend(calls.map(|calls| case.ours(calls)).or_else(|| case.proved()));
     }
     let own = if own.is_empty() { String::new() } else { sum_up(own, is_rate) };
@@ -467,6 +481,11 @@ fn compare(name: String, case: Case, calls: Option<Calls>) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("one") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        println!("{}", (Case::read(&args).smoltcp() * 1e3) as u64);
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("test") {
         return tests::run();
     }

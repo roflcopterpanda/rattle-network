@@ -5,7 +5,7 @@
 -- they are. So TCP's theorems hold for each connection by itself.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌
-from Rattle.net.specs.Connection use Goes, Hears, IsHalfOpen, IsNamed, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
+from Rattle.net.specs.Connection use Goes, Hears, IsHalfOpen, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Key use IsUnicast, destination, exact_key
 from Rattle.net.specs.Owners use Binding, Keeps, Owns, unbound
@@ -217,8 +217,18 @@ pub record Refuses (s s' : Streams) (a : Addresses) (h : Header) (len : ℕ) : T
 abbrev pub iss_of : (random : ℕ) → ℕ
 iss_of random = random % 4294967296
 
+-- A long segment's text is stored while it is summed. If the sum is wrong, it is left in free bytes of a buffer, where
+-- nobody reads it.
+pub record Discards (s s' : Streams) : Type 0 where
+  pub i : ℕ
+  pub was : Connection
+  pub now : Connection
+  pub here : conn s i ≡ some was
+  pub same : SameButFree was now
+  pub rest : s' ≡ record s { connections = set s.connections i now }
+
 abbrev pub Arrived : (s s' : Streams) → (now random : ℕ) → Addresses → (bytes : List ℕ) → Event → Type 0
-Arrived s s' now random a bytes Broken = (decode a bytes ≡ none) × (s' ≡ s)
+Arrived s s' now random a bytes Broken = (decode a bytes ≡ none) × ((s' ≡ s) ⊎ Discards s s')
 Arrived s s' now random a bytes (Was_changed i) =
     (h : Header) × (decode a bytes ≡ some h) × (c : Connection) × (c' : Connection) × (conn s i ≡ some c) × (conn s' i ≡ some c')
     × IsFor c a h.source_port h.destination_port × Hears (config_of s c) now h (drop h.header_len bytes) c c' × Others i s s'

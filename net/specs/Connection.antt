@@ -10,6 +10,7 @@ from Rattle.net.types use connection-Connection as Connection, connection-End as
 from Rattle.net.types.connection-End use Done, Reset, TimedOut
 from Rattle.tcp.specs.Endpoint use Arrived, Ends, HeaderOf, IsSize, IsSound, Nexts, Urges, header_len
 from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
+from Rattle.tcp.specs.Receive use HoldsSame
 from Rattle.tcp.specs.Send use Carries
 from Rattle.tcp.specs.State use Near, Tcb, closed
 from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment
@@ -100,6 +101,11 @@ pub record Hears (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (o
     → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
     → (t' : Tcb) × Arrived config now (length old.incoming) (length old.outgoing) old.end new.end old.incoming new.incoming
         h text n t seq ack t')
+
+-- Its room for what arrives may hold other free bytes. All that it can read, and all else, is as it was.
+pub record SameButFree (old new : Connection) : Type 0 where
+  pub holds : HoldsSame old.end.receive old.incoming new.incoming
+  pub rest : new ≡ record old { incoming = new.incoming }
 
 -- An endpoint whose time since `release` is over is aborted, in whatever state, and any other stays.
 abbrev pub Timely : (now : ℕ) (old : Connection) → Endpoint → Type 0

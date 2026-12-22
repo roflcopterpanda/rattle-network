@@ -3,7 +3,7 @@
 //! The TCP header of RFC 9293, with the options of RFC 7323 and RFC 2018.
 
 use crate::checksum::{fold, sum};
-use crate::pseudo::{Addresses, pseudo_total, segment_sum};
+use crate::pseudo::{Addresses, front_sum, pseudo_total, segment_sum};
 
 ghost { use Rattle.wire.specs.Ipv4 as reading };
 ghost { use Rattle.wire.specs.Lemmas.Checksum as plain };
@@ -159,8 +159,34 @@ pub fn parse(addresses: &Addresses, segment: &[u8]) -> Option<Header>
     if segment_sum(addresses, 6, segment) != 65535 {
         return None;
     }
+    Some(read(fixed, header_len, segment))
+}
+
+/// `parse` for a segment whose text is still to be summed. It gives the sum of what is before the text too. The header
+/// counts for nothing until the two sums are right together, see `checksum::is_right`.
+#[inline]
+pub fn peek(addresses: &Addresses, segment: &[u8]) -> Option<(Header, u16)>
+    ensures { spec.Peeks addresses.now segment.now result }
+{
+    let (fixed, _) = segment.split_first_chunk::<20>()?;
+    let header_len = fixed[12] / 16 * 4;
+    if segment.len() > 65535 || header_len < 20 || segment.len() < header_len as usize {
+        return None;
+    }
+    let front = front_sum(addresses, 6, segment.len() as u16, &segment[..header_len as usize]);
+    Some((read(fixed, header_len, segment), front))
+}
+
+/// The fields of a segment that starts with `fixed`.
+#[inline(always)]
+fn read(fixed: &[u8; 20], header_len: u8, segment: &[u8]) -> Header
+    requires starts { fixed.now ≡ take 20 segment.now }
+    requires len { header_len ≡ spec.header_len segment.now }
+    requires inside { (20 ≤ header_len) × (header_len ≤ length segment.now) }
+    ensures { result ≡ spec.fields segment.now }
+{
     let flags = fixed[13];
-    Some(Header {
+    Header {
         source_port: u16::from_be_bytes([fixed[0], fixed[1]]),
         destination_port: u16::from_be_bytes([fixed[2], fixed[3]]),
         sequence: u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
@@ -177,7 +203,7 @@ pub fn parse(addresses: &Addresses, segment: &[u8]) -> Option<Header>
         window: u16::from_be_bytes([fixed[14], fixed[15]]),
         urgent: u16::from_be_bytes([fixed[18], fixed[19]]),
         options: read_options(&segment[20..header_len as usize]),
-    })
+    }
 }
 
 /// Writes `part` at `at`, and gives where it ends.

@@ -33,6 +33,24 @@ pub fn put(ring: &mut [u8], at: usize, text: &[u8])
     }
 }
 
+/// The same, and gives the checksum's sum of the bytes.
+#[inline(always)]
+pub fn put_and_sum(ring: &mut [u8], at: usize, text: &[u8]) -> u16
+    requires start { at < length ring.old }
+    requires room { length text.now ≤ length ring.old }
+    requires short { length text.now ≤ 2 ^ 32 }
+    ensures written { spec.Written ring.old ring.new at text.now }
+    ensures sum { result ≡ sums.ones_sum text.now }
+{
+    let (front, back) = ring.split_at_mut(at);
+    if text.len() <= back.len() {
+        return checksum::copy(back.split_at_mut(text.len()).0, text);
+    }
+    let (first, second) = text.split_at(back.len());
+    let sum = checksum::copy(back, first);
+    checksum::join(sum, first.len(), checksum::copy(front.split_at_mut(second.len()).0, second))
+}
+
 /// The `count` bytes from `at` on, in up to two parts.
 #[inline(always)]
 pub fn parts(ring: &[u8], at: usize, count: usize) -> (&[u8], &[u8])

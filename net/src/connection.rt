@@ -9,6 +9,7 @@ use tcp::timer::NEVER;
 use wire::pseudo::Addresses;
 use wire::tcp::{self as header, Header};
 
+ghost { from native.Bool use eqb };
 ghost { from native.List use length };
 ghost { from native.List use take };
 ghost { use Rattle.net.specs.Connection as spec };
@@ -134,6 +135,33 @@ impl Connection {
         if notices.closed {
             self.ends(if notices.reset { End::Reset } else { End::Done });
         }
+    }
+
+    /// The same, for a segment whose text is still to be summed. `front` is the sum of what is before the text. Gives
+    /// whether the sum is right. If it isn't, nothing happens but that free bytes of the buffer may have changed.
+    #[inline(always)]
+    pub fn arrives_unread(&mut self, config: &Config, now: u64, header: &Header, text: &[u8], front: u16) -> bool
+        requires config { endpoint_spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires sound { spec.Sound config.now self.old }
+        requires used { self.old.is_used ≡ true }
+        ensures sound { spec.Sound config.now self.new }
+        ensures value { result ≡ eqb (sums.ones_add front (sums.ones_sum text.now)) 65535 }
+        ensures hears { result ≡ true → spec.Hears config.now now header.now text.now self.old self.new }
+        ensures refuses { result ≡ false → spec.SameButFree self.old self.new }
+    {
+        let size = self.outgoing.len();
+        let Some(notices) = self.end.arrives_unread(config, now, size, &mut self.incoming, header, text, front) else {
+            return false;
+        };
+        if notices.connected {
+            self.is_new = false;
+        }
+        if notices.closed {
+            self.ends(if notices.reset { End::Reset } else { End::Done });
+        }
+        true
     }
 
     /// The next segment to send. If there is none, a connection that is over is no longer known.

@@ -7,12 +7,13 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.tcp.crate.needs use
     ring-get_and_sum-returns-clause-sum-goal, ring-get_and_sum-returns-then-len-eq0-clause-sum-goal,
-    ring-parts-returns-goal, ring-put-returns-goal
+    ring-parts-returns-goal, ring-put-returns-goal, ring-put_and_sum-returns-clause-sum-goal,
+    ring-put_and_sum-returns-clause-written-goal, ring-put_and_sum-returns-then-len-len-clause-written-goal
 from Rattle.tcp.specs.Lemmas.Ring use around, patched, reads-around, reads-straight, written-around, written-straight
 from Rattle.wire.specs.Checksum use ones_sum
 from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
 from RattleGenerated.Prelude use inl, inr
-from native.List use drop, length, length-append, length-drop, take
+from native.List use drop, length, length-append, length-drop, take, take-append-drop
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
@@ -31,6 +32,36 @@ ring-put-returns known =
         let new : known.args.ring.new ≡ around old at text = grind_qf in
         rw new (written-around old at text known.requires.start known.requires.room grind_qf)
   ]
+
+pub ring-put_and_sum-returns-then-len-len-clause-written {𝓁} : ring-put_and_sum-returns-then-len-len-clause-written-goal {𝓁}
+ring-put_and_sum-returns-then-len-len-clause-written known =
+  let old = known.args.ring.old in
+  let at = known.args.at in
+  let text = known.args.text.now in
+  let rest = length-drop at old in
+  let new : known.args.ring.new ≡ patched old at text = grind_qf in
+  rw new (written-straight old at text known.requires.start grind_qf)
+
+pub ring-put_and_sum-returns-clause-written {𝓁} : ring-put_and_sum-returns-clause-written-goal {𝓁}
+ring-put_and_sum-returns-clause-written known =
+  let old = known.args.ring.old in
+  let at = known.args.at in
+  let text = known.args.text.now in
+  let rest = length-drop at old in
+  let size : known.len-3.result ≡ length old - at = grind_qf in
+  let new : known.args.ring.new ≡ around old at text = grind_qf in
+  rw new (written-around old at text known.requires.start known.requires.room grind_qf)
+
+pub ring-put_and_sum-returns-clause-sum {𝓁} : ring-put_and_sum-returns-clause-sum-goal {𝓁}
+ring-put_and_sum-returns-clause-sum known =
+  let text = known.args.text.now in
+  let first = known.split_at-first.result.0.now in
+  let second = known.split_at-first.result.1.now in
+  known.join.ensures.value first second
+    (Bytes-each first known.split_at-first.range-field-0-items) (Bytes-each second known.split_at-first.range-field-1-items)
+    (sym known.len-4.ensures.value) (sym known.copy-sum.ensures.sum) (sym known.copy-2.ensures.sum)
+  ∙ ap ones_sum (ap₂ (λ (a b : List ℕ). a ++ b) known.split_at-first.ensures.front known.split_at-first.ensures.rest
+      ∙ take-append-drop known.len-3.result text)
 
 pub ring-parts-returns {𝓁} : ring-parts-returns-goal {𝓁}
 ring-parts-returns known =

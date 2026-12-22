@@ -41,16 +41,18 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-unusual-segment-2-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-unusual-segment-in-Probe-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-heeds-returns-clause-prepares-goal,
-    endpoint-impl-Endpoint-arrives-returns-then-not-is_current-goal,
-    endpoint-impl-Endpoint-arrives-answers-requires-clause-timer-goal,
-    endpoint-impl-Endpoint-arrives-returns-goal,
-    endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may-goal,
-    endpoint-impl-Endpoint-arrives-progress-requires-clause-may-goal,
-    endpoint-impl-Endpoint-arrives-repeated-requires-goal,
+    endpoint-impl-Endpoint-hears-returns-then-not-is_current-goal,
+    endpoint-impl-Endpoint-hears-answers-requires-clause-timer-goal,
+    endpoint-impl-Endpoint-hears-returns-goal,
+    endpoint-impl-Endpoint-hears-take-readable-requires-clause-may-goal,
+    endpoint-impl-Endpoint-hears-progress-requires-clause-may-goal,
+    endpoint-impl-Endpoint-hears-repeated-requires-goal,
     endpoint-impl-Endpoint-unusual-returns-in-Close-clause-urges-goal,
     endpoint-impl-Endpoint-lost-returns-then-place-ne0-clause-again-goal,
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-urges-goal,
     endpoint-impl-Endpoint-next-returns-then-has_news-clause-urges-goal,
+    endpoint-impl-Endpoint-arrives_unread-returns-then-not-is_right-clause-refuses-goal,
+    endpoint-impl-Endpoint-arrives_unread-returns-clause-arrives-goal,
     endpoint-window-returns-goal, endpoint-impl-Endpoint-offer-returns-clause-news-goal
 from Rattle.tcp.specs.State use is_time_wait
 from Rattle.tcp.specs.Endpoint use Answers, Arrived, GrowsWell, HasStamps, Hastens, Urges, is_outdated, remembered
@@ -59,6 +61,11 @@ from Rattle.tcp.specs.Lemmas.Endpoint use
     keeps-both, silent, may-count, may-take, some-injective, neither, opens_maybe, replied, prepares, progressed, settles,
     settles-none, some-case
 from Rattle.tcp.specs.Lemmas.Endpoint use learned-on, IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
+from Rattle.tcp.specs.Lemmas.Endpoint use arrives-same
+from Rattle.tcp.specs.Lemmas.Receive use holds-same, placed
+from Rattle.tcp.specs.Receive use HoldsSame
+from Rattle.wire.specs.Checksum use ones_add, ones_sum
+from native.Bool use eqb
 from Rattle.tcp.specs.Timer use never
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.specs.Endpoint use is_due, is_refusal, is_pending, spend, waits_for, Accepts, IsReset, is_following, same
@@ -631,15 +638,15 @@ endpoint-impl-Endpoint-heeds-returns-clause-prepares known = λ incoming outgoin
   rw known.end-self (prepares c incoming outgoing b x d known.if-peer_closed.self-receive known.args.header.now known.args.len
     known.arrives-out.result known.arrives-out.ensures.value learnt forgotten)
 
-pub endpoint-impl-Endpoint-arrives-returns-then-not-is_current {𝓁} : endpoint-impl-Endpoint-arrives-returns-then-not-is_current-goal {𝓁}
-endpoint-impl-Endpoint-arrives-returns-then-not-is_current known = λ t was seq ack _ _.
+pub endpoint-impl-Endpoint-hears-returns-then-not-is_current {𝓁} : endpoint-impl-Endpoint-hears-returns-then-not-is_current-goal {𝓁}
+endpoint-impl-Endpoint-hears-returns-then-not-is_current known = λ t was seq ack _ _.
   rw (known.end-self, known.end-incoming) (t, drops-old known.args.config.now known.args.now (length known.args.incoming.old) known.args.outgoing
     known.args.self.old known.borrow-is_current.new known.args.incoming.old known.args.header.now known.args.text.now t seq ack
     (known.is_current.ensures.old known.if-not-is_current.is) was
     known.is_current.ensures.same (known.is_current.ensures.timer known.args.config.now.timers was.timer))
 
-pub endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may {𝓁} : endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may-goal {𝓁}
-endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may known = 
+pub endpoint-impl-Endpoint-hears-take-readable-requires-clause-may {𝓁} : endpoint-impl-Endpoint-hears-take-readable-requires-clause-may-goal {𝓁}
+endpoint-impl-Endpoint-hears-take-readable-requires-clause-may known = 
   let c = known.args.config.now in
   let e = known.args.self.old in
   let b = known.not-then-is_on.self in
@@ -663,8 +670,8 @@ endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may known =
   let may = may-take c incoming outgoing b known.borrow-heeds.new h text out now prepared (omega known.if-keep-ne0.is) in
   may
 
-pub endpoint-impl-Endpoint-arrives-progress-requires-clause-may {𝓁} : endpoint-impl-Endpoint-arrives-progress-requires-clause-may-goal {𝓁}
-endpoint-impl-Endpoint-arrives-progress-requires-clause-may known = 
+pub endpoint-impl-Endpoint-hears-progress-requires-clause-may {𝓁} : endpoint-impl-Endpoint-hears-progress-requires-clause-may-goal {𝓁}
+endpoint-impl-Endpoint-hears-progress-requires-clause-may known = 
   let c = known.args.config.now in
   let e = known.args.self.old in
   let b = known.not-then-is_on.self in
@@ -699,8 +706,8 @@ endpoint-impl-Endpoint-arrives-progress-requires-clause-may known =
     known.was_opening.result now settled known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range known.was_opening.is in
   may
 
-pub endpoint-impl-Endpoint-arrives-repeated-requires {𝓁} : endpoint-impl-Endpoint-arrives-repeated-requires-goal {𝓁}
-endpoint-impl-Endpoint-arrives-repeated-requires known = 
+pub endpoint-impl-Endpoint-hears-repeated-requires {𝓁} : endpoint-impl-Endpoint-hears-repeated-requires-goal {𝓁}
+endpoint-impl-Endpoint-hears-repeated-requires known = 
   let c = known.args.config.now in
   let e = known.args.self.old in
   let b = known.not-then-is_on.self in
@@ -735,8 +742,8 @@ endpoint-impl-Endpoint-arrives-repeated-requires known =
     known.was_opening.result now settled known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range known.was_opening.is in
   (may.congestion, may.tcb)
 
-pub endpoint-impl-Endpoint-arrives-answers-requires-clause-timer {𝓁} : endpoint-impl-Endpoint-arrives-answers-requires-clause-timer-goal {𝓁}
-endpoint-impl-Endpoint-arrives-answers-requires-clause-timer known = 
+pub endpoint-impl-Endpoint-hears-answers-requires-clause-timer {𝓁} : endpoint-impl-Endpoint-hears-answers-requires-clause-timer-goal {𝓁}
+endpoint-impl-Endpoint-hears-answers-requires-clause-timer known = 
   let c = known.args.config.now in
   let e = known.args.self.old in
   let b = known.not-then-is_on.self in
@@ -783,8 +790,8 @@ endpoint-impl-Endpoint-arrives-answers-requires-clause-timer known =
   rw remembers.1 (counts-timer c incoming outgoing b x z ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable count now settled
     known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range counts)
 
-pub endpoint-impl-Endpoint-arrives-returns {𝓁} : endpoint-impl-Endpoint-arrives-returns-goal {𝓁}
-endpoint-impl-Endpoint-arrives-returns known = λ t was seq ack near_seq near_ack.
+pub endpoint-impl-Endpoint-hears-returns {𝓁} : endpoint-impl-Endpoint-hears-returns-goal {𝓁}
+endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
   let c = known.args.config.now in
   let e = known.args.self.old in
   let b = known.not-then-is_on.self in
@@ -916,6 +923,52 @@ endpoint-impl-Endpoint-arrives-returns known = λ t was seq ack near_seq near_ac
       t (rw passes.0 was) seq ack near_seq near_ack in
   let is' : (t' : Tcb) × Arrived c now incoming outgoing e w ring known.if-keep-ne0.incoming h text _ t seq ack t' = rw passes.0 at is in
   rw known.end-incoming is'
+
+-- ---- Text that is summed while it is stored
+
+pub endpoint-impl-Endpoint-arrives_unread-returns-then-not-is_right-clause-refuses {𝓁} : endpoint-impl-Endpoint-arrives_unread-returns-then-not-is_right-clause-refuses-goal {𝓁}
+endpoint-impl-Endpoint-arrives_unread-returns-then-not-is_right-clause-refuses known = λ _.
+  let e = known.args.self.old in
+  let ring = known.args.incoming.old in
+  let text = known.args.text.now in
+  let alike : HoldsSame e.receive ring known.if-is_next.incoming = elim known.if-is_next.branch [
+      | inl way ↦ elim known.after-match-state.branch [
+          | inl next ↦ rw way.incoming-is (placed e.receive ring way.borrow-put_and_sum.new text known.requires.sound.1.receive
+              next.if-not-has_runs.is (grind only (next.len.ensures.value, next.len-then-sequence-next.ensures.value, next.if-len-len.is))
+              (rw (way.wrap-at.ensures.value, way.len-then-is_next.ensures.value) at way.put_and_sum-sum.ensures.written))
+          | inr other ↦ absurd (grind only (other.is_next-is, way.if-is_next.is))
+        ]
+      | inr way ↦ rw way.incoming-is (holds-same e.receive ring)
+    ] in
+  let sum : known.if-is_next.sum ≡ ones_sum text = elim known.if-is_next.branch [
+      | inl way ↦ way.sum-is ∙ way.put_and_sum-sum.ensures.sum
+      | inr way ↦ way.sum-is ∙ way.sum-sum.ensures.value
+    ] in
+  ( sym (known.is_right.ensures.value ∙ ap (λ n. eqb (ones_add known.args.front n) 65535) sum) ∙ known.if-not-is_right.is
+  , known.end-self
+  , rw known.end-incoming alike )
+
+pub endpoint-impl-Endpoint-arrives_unread-returns-clause-arrives {𝓁} : endpoint-impl-Endpoint-arrives_unread-returns-clause-arrives-goal {𝓁}
+endpoint-impl-Endpoint-arrives_unread-returns-clause-arrives known = λ n n_is t was seq ack near_seq near_ack.
+  let e = known.args.self.old in
+  let ring = known.args.incoming.old in
+  let mid = known.if-is_next.incoming in
+  let text = known.args.text.now in
+  let size : length mid ≡ length ring = known.if-is_next.incoming-keeps_length in
+  let alike : HoldsSame e.receive ring known.if-is_next.incoming = elim known.if-is_next.branch [
+      | inl way ↦ elim known.after-match-state.branch [
+          | inl next ↦ rw way.incoming-is (placed e.receive ring way.borrow-put_and_sum.new text known.requires.sound.1.receive
+              next.if-not-has_runs.is (grind only (next.len.ensures.value, next.len-then-sequence-next.ensures.value, next.if-len-len.is))
+              (rw (way.wrap-at.ensures.value, way.len-then-is_next.ensures.value) at way.put_and_sum-sum.ensures.written))
+          | inr other ↦ absurd (grind only (other.is_next-is, way.if-is_next.is))
+        ]
+      | inr way ↦ rw way.incoming-is (holds-same e.receive ring)
+    ] in
+  let (t', is) = known.hears.ensures.value t (rw size was) seq ack near_seq near_ack in
+  let is' = rw size at is in
+  let mine : known.hears.result ≡ n = grind only (n_is) in
+  rw (sym mine, known.end-incoming) (t', arrives-same known.args.config.now known.args.now (length ring) known.args.outgoing e known.args.self.new
+    ring mid known.borrow-hears-2.new known.args.header.now text known.hears.result t seq ack t' alike is')
 
 -- ---- What has to go out does
 

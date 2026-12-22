@@ -83,6 +83,13 @@ pub record Starts (first : ℕ) (r : Receive) : Type 0 where
   pub sound : (size : ℕ) → 0 < size → size ≤ 1073741824 → Sound size r
   pub holds : (stream : ℕ → ℕ) (ring : List ℕ) → first < 4294967296 → Holds stream first r ring
 
+-- What the buffer holds is as it was: the bytes that can be read, and those that wait behind a gap. The free ones may have
+-- changed, and nobody reads those.
+pub record HoldsSame (r : Receive) (ring ring' : List ℕ) : Type 0 where
+  pub size : length ring' ≡ length ring
+  pub unread : (n : ℕ) → n < r.len → byte ring' (r.start + n) ≡ byte ring (r.start + n)
+  pub waiting : Agree (λ n. byte ring' (r.start + r.len + n)) (λ n. byte ring (r.start + r.len + n)) r.runs
+
 -- The segment's text starts at position `at`, within 2 ^ 31 of the one that is expected.
 abbrev pub Carries : (stream : ℕ → ℕ) (expected at seq : ℕ) → List ℕ → Type 0
 Carries stream expected at seq text =

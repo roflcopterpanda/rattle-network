@@ -8,18 +8,18 @@ mod Transport ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use inl, inr
 from Rattle.wire.crate.needs use
-    ipv6-emit-returns-goal, pseudo-pseudo_total-returns-goal, pseudo-segment_sum-returns-goal, udp-emit-returns-goal
+    ipv6-emit-returns-goal, pseudo-front_sum-returns-clause-joins-goal, pseudo-pseudo_total-returns-goal, pseudo-segment_sum-returns-goal, udp-emit-returns-goal
 from Rattle.wire.specs.Checksum use ones_add, ones_sum
-from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-each, norm
+from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-append, Bytes-each, joins-even, norm
 from Rattle.wire.specs.Ipv6 use before_addresses
 from Rattle.wire.specs.Lemmas.Ipv6 use written
-from Rattle.wire.specs.Lemmas.Pseudo use InRange, pseudo-words-v4, pseudo-words-v6, segment-total
+from Rattle.wire.specs.Lemmas.Pseudo use InRange, pseudo_header-Bytes, pseudo_header-even, pseudo-words-v4, pseudo-words-v6, segment-total
 from Rattle.wire.specs.Lemmas.Udp use Fits, emit-total
 from Rattle.wire.specs.Pseudo use pseudo_header
 from Rattle.wire.specs.Udp use before_checksum, datagram_checksum
 from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses
-from native.List use drop, get_elem?, length, replicate, take
-from std.List use List, [], ◌++◌, ◌∷◌
+from native.List use drop, get_elem?, length, length-append, replicate, take
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use some
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
@@ -60,6 +60,29 @@ pseudo-segment_sum-returns known =
         (omega (known.requires, known.len.ensures.value)) (Bytes-each segment known.ranges.segment-items)
         known.pseudo_total.ensures.value.1
     ∙ ap (λ n. ones_sum (pseudo_header a known.args.protocol n ++ segment)) known.len.ensures.value
+
+pub pseudo-front_sum-returns-clause-joins {𝓁} : pseudo-front_sum-returns-clause-joins-goal {𝓁}
+pseudo-front_sum-returns-clause-joins known = λ rest bytes whole.
+    let a = known.args.addresses.now in
+    let front = known.args.front.now in
+    let first : List ℕ = pseudo_header a known.args.protocol known.args.len in
+    let total : known.fold.result ≡ ones_sum (first ++ front) =
+      known.fold.ensures.value
+      ∙ (λ i. norm (known.pseudo_total.result + known.sum.ensures.value i))
+      ∙ segment-total a known.args.protocol known.args.len known.pseudo_total.result front
+          (known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6) known.ranges.protocol
+          known.ranges.len (Bytes-each front known.ranges.front-items) known.pseudo_total.ensures.value.1 in
+    let in_range : InRange a = known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6 in
+    ap (λ n. ones_add n (ones_sum rest)) total
+    ∙ joins-even (ones_sum (first ++ front)) (length (first ++ front)) (ones_sum rest)
+        (omega (length-append first front, pseudo_header-even a known.args.protocol known.args.len in_range, known.requires.even))
+        (first ++ front) rest
+        (Bytes-append first front
+          (pseudo_header-Bytes a known.args.protocol known.args.len in_range known.ranges.protocol known.ranges.len)
+          (Bytes-each front known.ranges.front-items))
+        bytes refl refl refl
+    ∙ ap ones_sum (append_assoc first front rest)
+    ∙ ap (λ n. ones_sum (pseudo_header a known.args.protocol n ++ (front ++ rest))) (sym (length-append front rest ∙ whole))
 
 pub udp-emit-returns {𝓁} : udp-emit-returns-goal {𝓁}
 udp-emit-returns known payload bytes e sum =

@@ -27,6 +27,8 @@ ghost { use Rattle.tcp.specs.Timer as timer_spec };
 
 /// A minute, for `release`.
 pub const PATIENCE: u64 = 60_000_000;
+/// From how many bytes on a segment's text is summed while it is stored.
+const LONG: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub struct Listener {
@@ -321,6 +323,22 @@ impl Streams {
         ensures done { spec.Arrived self.old self.new now random addresses.now bytes.now result }
         ensures turn { spec.TurnAfter self.old self.new result }
     {
+        if bytes.len() >= LONG && let Some(event) = self.arrives_long(now, addresses, bytes) {
+            return event;
+        }
+        self.arrives_any(now, random, addresses, bytes)
+    }
+
+    /// Any segment for any connection. It is summed first.
+    #[inline(always)]
+    fn arrives_any(&mut self, now: u64, random: u64, addresses: &Addresses, bytes: &[u8]) -> Event
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires short { length bytes.now ≤ 65535 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Arrived self.old self.new now random addresses.now bytes.now result }
+        ensures turn { spec.TurnAfter self.old self.new result }
+    {
         let Some(header) = header::parse(addresses, bytes) else {
             return Event::Broken;
         };
@@ -333,6 +351,32 @@ impl Streams {
         self.connections[i as usize].arrives(config, now, &header, text);
         self.ready.push(i);
         Event::Changed(i as usize)
+    }
+
+    /// A long segment for the same connection as the last one. Its text goes to the buffer while it is summed.
+    /// `None` for any other, to which nothing has happened.
+    #[inline(never)]
+    fn arrives_long(&mut self, now: u64, addresses: &Addresses, bytes: &[u8]) -> Option<Event>
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires short { length bytes.now ≤ 65535 }
+        ensures sound { spec.Sound self.new }
+        ensures other { result ≡ None → self.new ≡ self.old }
+        ensures done { (event : types.streams-Event) → result ≡ Some event → (random : ℕ) → spec.Arrived self.old self.new now random addresses.now bytes.now event }
+        ensures turn { (event : types.streams-Event) → result ≡ Some event → spec.TurnAfter self.old self.new event }
+    {
+        let i = self.last_owner?;
+        let (header, front) = header::peek(addresses, bytes)?;
+        if !self.last.is(&Key::exact(addresses, header.source_port, header.destination_port)) {
+            return None;
+        }
+        let text = &bytes[header.header_len as usize..];
+        let config = family(&self.config4, &self.config6, addresses);
+        if !self.connections[i as usize].arrives_unread(config, now, &header, text, front) {
+            return Some(Event::Broken);
+        }
+        self.ready.push(i);
+        Some(Event::Changed(i as usize))
     }
 
     #[inline(never)]
