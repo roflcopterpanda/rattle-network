@@ -3,18 +3,19 @@
 //! Two hosts, for `compare/stack`, which does the same with smoltcp. Each is an `Interface`, and whole IP packets go
 //! from one to the other in the slots of a wire.
 
+use ::net::connection::Connection;
 use ::net::datagrams::Datagrams;
-use ::net::interface::{Interface, Received};
+use ::net::interface::Interface;
 use ::net::key::Seed;
 use ::net::ready::Ready;
-use ::net::streams::{Connection, Listener, Streams};
+use ::net::streams::{Listener, Streams};
 use ::net::table::{Slot, Table};
 use ::tcp::endpoint::{Config, Endpoint};
 use ::tcp::timer::Settings;
 use ::udp::queue::{Queue, no_entry};
 use ::udp::socket::Socket;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
-use wire::pseudo::{Address, Addresses};
+use wire::pseudo::Address;
 
 #[global_allocator]
 static HEAP: std::alloc::Heap = std::alloc::Heap;
@@ -75,20 +76,16 @@ fn interface(is_v6: bool, side: usize, mtu: usize, size: usize, sockets: usize, 
     let mut room = Vec::new();
     for _ in 0..connections {
         let end = Endpoint::connect(&config4, 0, size, 0, 0);
-        room.push(Connection {
-            end, is_used: false, is_known: false, addresses: Addresses::V4(0, 0), port: 0, remote_port: 0, listener: None,
-            incoming: vec![0; size], outgoing: vec![0; size],
-        });
+        room.push(Connection::new(end, vec![0; size], vec![0; size]));
     }
-    let datagrams = Datagrams::new(all, table(sockets), ready(sockets));
+    let datagrams = Datagrams::new(mtu, all, table(sockets), ready(sockets));
     let listeners = vec![Listener { local: None, port: 0 }; 1];
-    let streams = Streams::new(config4, config6, room, listeners, table(connections), table(1), ready(connections));
-    let mut it = Interface { mtu, own4: None, own6: None, datagrams, streams, is_udp_next: false };
-    match own(is_v6, side) {
-        Address::V4(own) => it.own4 = Some(own),
-        Address::V6(own) => it.own6 = Some(own),
-    }
-    it
+    let streams = Streams::new(mtu, config4, config6, room, listeners, table(connections), table(1), ready(connections));
+    let (own4, own6) = match own(is_v6, side) {
+        Address::V4(own) => (Some(own), None),
+        Address::V6(own) => (None, Some(own)),
+    };
+    Interface::new(mtu, own4, own6, datagrams, streams)
 }
 
 /// Host 0 has `connections` connections to port 80 of host 1, and its socket `i` for UDP is bound to port `1000 + i`.
@@ -104,14 +101,9 @@ pub extern "C" fn rattle_stack_open(is_v6: bool, mtu: usize, size: usize, socket
             let _ = world.sides[side].datagrams.bind(i, None, ((1000 + i) % 65536) as u16);
         }
     }
-    world.sides[1].streams.listen(0, None, 80);
-    let addresses = match (own(is_v6, 0), own(is_v6, 1)) {
-        (Address::V4(a), Address::V4(b)) => Addresses::V4(a, b),
-        (Address::V6(a), Address::V6(b)) => Addresses::V6(a, b),
-        _ => Addresses::V4(0, 0),
-    };
+    let _ = world.sides[1].streams.listen(0, None, 80);
     for i in 0..connections {
-        world.sides[0].streams.connect(0, &addresses, ((50000 + i) % 65536) as u16, 80, 123456);
+        let _ = world.sides[0].connect(0, &own(is_v6, 1), ((50000 + i) % 65536) as u16, 80, 123456);
         for _ in 0..4 {
             poll(world, 0);
             poll(world, 1);

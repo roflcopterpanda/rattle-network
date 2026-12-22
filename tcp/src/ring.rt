@@ -3,6 +3,7 @@
 //! Copies to and from a ring of bytes, whose end is followed by its start.
 
 use wire::checksum;
+use wire::copying::copy;
 
 ghost { use Rattle.tcp.specs.Ring as spec };
 ghost { use Rattle.wire.specs.Checksum as sums };
@@ -24,11 +25,11 @@ pub fn put(ring: &mut [u8], at: usize, text: &[u8])
 {
     let (front, back) = ring.split_at_mut(at);
     if text.len() <= back.len() {
-        back.split_at_mut(text.len()).0.copy_from_slice(text);
+        copy(back.split_at_mut(text.len()).0, text);
     } else {
         let (first, second) = text.split_at(back.len());
-        back.copy_from_slice(first);
-        front.split_at_mut(second.len()).0.copy_from_slice(second);
+        copy(back, first);
+        copy(front.split_at_mut(second.len()).0, second);
     }
 }
 
@@ -56,8 +57,8 @@ pub fn get(ring: &[u8], at: usize, out: &mut [u8])
 {
     let (first, second) = parts(ring, at, out.len());
     let (front, back) = out.split_at_mut(first.len());
-    front.copy_from_slice(first);
-    back.copy_from_slice(second);
+    copy(front, first);
+    copy(back, second);
 }
 
 /// The same, and gives the checksum's sum of the bytes.

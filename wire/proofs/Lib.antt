@@ -15,6 +15,7 @@ from RattleOwnership.References use RefValue
 from Rattle.wire.crate.needs use
     checksum-add_words-returns-goal, checksum-join-returns-goal, checksum-copy-returns-clause-copied-goal,
     checksum-copy-blocks-init-goal, checksum-copy-blocks-preserved-goal, checksum-copy-returns-clause-sum-goal,
+    copying-copy_long-blocks-preserved-goal, copying-copy_long-returns-goal,
     checksum-copy-sum_from-requires-goal, checksum-sum-returns-goal, checksum-sum_from-returns-goal
 from Rattle.wire.specs.Lemmas.Buffers use copied-all, copied-more
 from Rattle.wire.specs.Lemmas.Checksum use
@@ -158,3 +159,32 @@ checksum-sum_from-returns known =
         | inr way ↦ grind (pair, none-left after.rest.now)
       ] in
     rw (← last) (grind_qf)
+
+pub copying-copy_long-blocks-preserved {𝓁} : copying-copy_long-blocks-preserved-goal {𝓁}
+copying-copy_long-blocks-preserved known =
+    let bytes = known.args.bytes.now in
+    let rest = known.blocks.rest.now in
+    let before = known.blocks.invariant in
+    let long : 128 ≤ length rest = omega (known.blocks-test.is, known.len.ensures.value) in
+    let left : known.split_at-block.result.1.now ≡ drop (known.blocks.at + 128) bytes =
+      known.split_at-block.ensures.rest ∙ ap (drop 128) before.2 ∙ drop-drop 128 known.blocks.at bytes in
+    let size : length known.split_at-block.result.0.now ≡ 128 =
+      ap length known.split_at-block.ensures.front ∙ length-take_of_le 128 rest long in
+    let after : length known.split_at-block.result.1.now ≡ length rest - 128 =
+      ap length known.split_at-block.ensures.rest ∙ length-drop 128 rest in
+    let same = copied-more known.blocks.out known.borrow-index.new bytes known.split_at-block.result.0.now known.blocks.at 128
+      (omega (before.0, before.1, long)) size before.3
+      (known.split_at-block.ensures.front ∙ ap (take 128) before.2)
+      (known.index.ensures.value.1 ∙ ap (λ l. (take known.blocks.at (take (known.blocks.at + 128) known.blocks.out) ++ l)
+        ++ drop (known.blocks.at + 128) known.blocks.out) known.copy_from_slice.ensures.value) in
+    rw known.at.is
+      ( known.borrow-index.length ∙ before.0
+      , omega (before.1, long, after)
+      , left, same )
+
+pub copying-copy_long-returns {𝓁} : copying-copy_long-returns-goal {𝓁}
+copying-copy_long-returns known =
+    copied-all known.blocks.out known.args.out.new known.args.bytes.now known.blocks.rest.now known.blocks.at
+      known.blocks.invariant.3 known.blocks.invariant.2
+      (known.end-out ∙ known.index-2.ensures.value.1
+        ∙ ap (λ l. take known.blocks.at known.blocks.out ++ l) known.copy_from_slice-2.ensures.value)
