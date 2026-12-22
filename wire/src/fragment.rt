@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+
+//! IPv6's fragment header, and the way to it past other extension headers (RFC 8200, 4). IPv4 has the same fields in its
+//! own header.
+
+ghost { from native.List use length };
+ghost { use Rattle.wire.specs.Fragment as spec };
+
+/// The number of the fragment header, as a protocol.
+pub const PROTOCOL: u8 = 44;
+pub const HEADER_LEN: usize = 8;
+
+const HOP_BY_HOP: u8 = 0;
+const ROUTING: u8 = 43;
+const DESTINATION: u8 = 60;
+
+#[derive(Clone, Copy)]
+pub struct Header {
+    /// The protocol of what was split.
+    pub next_header: u8,
+    /// In units of eight bytes.
+    pub offset: u16,
+    pub more_fragments: bool,
+    pub identification: u32,
+}
+
+/// Reads the header at the start of `bytes`. The reserved bits aren't looked at.
+#[inline(always)]
+pub fn parse(bytes: &[u8]) -> Option<Header>
+    ensures { result ≡ spec.decode bytes.now }
+{
+    let (fixed, _) = bytes.split_first_chunk::<8>()?;
+    Some(Header {
+        next_header: fixed[0],
+        offset: u16::from_be_bytes([fixed[2], fixed[3]]) / 8,
+        more_fragments: fixed[3] % 2 == 1,
+        identification: u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
+    })
+}
+
+#[inline(always)]
+pub fn emit(header: &Header) -> [u8; 8]
+    requires { spec.Encodes header.now }
+    ensures { result ≡ spec.encode header.now }
+{
+    let mut word = header.offset * 8;
+    if header.more_fragments {
+        word += 1;
+    }
+    let [w0, w1] = word.to_be_bytes();
+    let [i0, i1, i2, i3] = header.identification.to_be_bytes();
+    [header.next_header, 0, w0, w1, i0, i1, i2, i3]
+}
+
+/// Where the fragment header begins in the payload of an IPv6 packet, if it has one behind headers that we can skip.
+/// `next_header` is what the IPv6 header says.
+pub fn locate(next_header: u8, payload: &[u8]) -> Option<usize>
+    ensures value { result ≡ spec.locate next_header payload.now }
+    ensures inside { (at : ℕ) → result ≡ Some at → at + 8 ≤ length payload.now }
+{
+    let mut kind = next_header;
+    let mut at = 0;
+    let mut steps = payload.len();
+    while steps > 0 {
+        let rest = &payload[at..];
+        if rest.len() < 8 {
+            return None;
+        }
+        if kind == PROTOCOL {
+            return Some(at);
+        }
+        if kind != ROUTING && kind != DESTINATION && (kind != HOP_BY_HOP || at != 0) {
+            return None;
+        }
+        let size = (rest[1] as usize + 1) * 8;
+        if size > rest.len() {
+            return None;
+        }
+        kind = rest[0];
+        at += size;
+        steps -= 1;
+    }
+    None
+}
