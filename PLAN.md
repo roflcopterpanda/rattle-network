@@ -21,7 +21,7 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `net/`: the interface over raw IPv4 and IPv6 packets, with UDP sockets, TCP connections and listeners, and the hash table that finds them | Proved, and tested by random packets given to it and smoltcp, and by streams and datagrams at once over a simulated bad network, with itself and with smoltcp |
 | `link/`: Ethernet, ARP, neighbor discovery, ICMP and ICMPv6, and `net`'s routes and several addresses | Proved, and tested by random frames given to it and smoltcp, in smoltcp's scenarios, and with smoltcp over a simulated bad Ethernet |
 | `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
-| IP fragments | Not started |
+| `fragments/`: splitting and joining for IPv4 and IPv6, and `link`'s host with them | Proved (section 10), and tested against smoltcp over IPv4 both ways, against itself over a simulated bad network, against a model with random and hostile fragments, and with Linux over IPv4 |
 | The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Round trips and packet rates are well ahead for whole stacks over IP packets in memory (section 8), and so is bulk TCP at MTU 1500, by best times. At MTU 9000 with buffers of 1 MiB both are level within the noise. At MTU 65535 we are a little behind: by 0 to 10% by best times and by 6 to 9% by medians in the last two runs. So the goal isn't met there yet. Ours is a proved program there. Over Ethernet in memory and over TAP see section 9 |
 
 ## 1. What Rattle gives us, and what it doesn't
@@ -47,6 +47,7 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
                       ARP, neighbor discovery, ICMP, routes
             tcp/      sequence numbers, buffers, states, timers, congestion   total, proved
             udp/      queues of datagrams, the socket                         total, proved
+            fragments/ splitting datagrams, and joining their fragments       total, proved
             wire/     reading and writing headers in &[u8]                    total, proved
   Linux ◀── drivers/  TAP, AF_PACKET, (later) AF_XDP; the epoll loop          unconfined, thin
             ffi/      C ABI exports, so C and Rust can embed the stack        unproved
@@ -93,7 +94,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M2b** (done) | Routes, a default gateway and several addresses per interface | Our stack reaches a host behind a router. Proved: the longest matching route is taken |
 | **M3** (done, before M2) | UDP sockets, the interface over IP packets, and finding the socket | P8 proved. A UDP echo server answers `nc -u` |
 | **M4** (started before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
-| **M4b** | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200). Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any. Until then, the interface drops fragments | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
+| **M4b** (done) | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200). Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
@@ -108,7 +109,8 @@ Each milestone ends with green proofs **and** green interop tests.
 | Ethernet, ARP with a cache, neighbor discovery, echo replies, "port unreachable", an echo client | Proved |
 | ICMP errors for an unknown protocol or option | Not yet. RFC 1122 (3.2.2.1) and RFC 8200 (4) want them |
 | Duplicate address detection, unsolicited neighbor advertisements, router discovery | M8, with SLAAC |
-| IP fragments | M4b |
+| IP fragments, for IPv4 | Proved. For IPv6 too, which smoltcp has only for 6LoWPAN |
+| Path MTU discovery | Neither has it (section 10) |
 | Routes and a default gateway, several addresses | Proved |
 | DHCPv4, DNS, IPv6 autoconfiguration (SLAAC) | M8: needed for a host that configures itself |
 | ICMP and raw sockets, multicast (IGMP, MLD), mDNS, IPv6 extension headers | M8 |
@@ -241,7 +243,7 @@ room, and nothing is allocated after that.
 **What is accepted.** A packet has to be whole, with a right IPv4 header checksum, a total length that fits (bytes after
 it are ignored, as Ethernet pads short frames), and our own address as its destination. The source
 of TCP and UDP has to be another host's: unicast, and neither ours nor a net's broadcast address.
-Fragments are dropped until M4b, and so is multicast until M8. Of what goes to an IPv4 broadcast
+`net` itself drops fragments, which `link::host` joins (section 10), and multicast is dropped until M8. Of what goes to an IPv4 broadcast
 address, only datagrams are taken. An IPv6 extension header is a
 protocol that nobody here speaks. `receive` says what came of it:
 
@@ -252,7 +254,7 @@ protocol that nobody here speaks. `receive` says what came of it:
 | `Tcp(event)` | A connection changed or began, or nobody was there and a RST waits in the one place for it | The application |
 | `Other` | It is for us, and of another protocol | ICMP and ICMPv6 |
 | `Foreign` | It is for another address | Broadcast, multicast |
-| `Broken` | A malformed packet, or a fragment | Reassembly, for `packet::open`'s fragments |
+| `Broken` | A malformed packet, or a fragment | `link::host`, which joins fragments |
 
 **Finding the socket.** One table (`table.rt`, open addressing) has TCP's connections by both addresses and ports, one
 the listeners and one the UDP sockets, both by local address and port or by port alone. The local address goes first.
@@ -271,7 +273,7 @@ through only when the earliest one is due.
 
 **UDP.** `Queue` in `udp/src/queue.rt` keeps datagrams in one ring of bytes and one of entries, each in one piece. The
 specification is by the list of datagrams that wait. A datagram that finds no room is dropped whole and counted. One
-that doesn't fit the MTU is an error, until M4b splits them. `send_with` and `receive` give the queue's own bytes, so
+that doesn't fit the MTU is an error here, and `Host::send` in `link` splits it (section 10). `send_with` and `receive` give the queue's own bytes, so
 the application can write and read in place.
 
 **Where we had to choose.**
@@ -476,3 +478,100 @@ that is sent to it, and has one second between any two questions, where we have 
 
 **The driver.** `drivers/tap` reads and writes one frame a call, and waits with `ppoll` until the station's `deadline`.
 Rattle's library can't attach to a TAP device, so `tools/tap.py` does and passes the descriptor.
+
+## 10. Design: IP fragments (M4b)
+
+**The parts.** `fragments/` knows nothing of sockets, and `link::host::Host` uses it.
+
+| Module | Does |
+|---|---|
+| `wire::fragment` | IPv6's fragment header, and the way to it past other extension headers |
+| `fragments::piece` | Reads a fragment of either version, and says whether it can be part of a packet that we want |
+| `fragments::slot` | One datagram whose fragments are coming: its bytes, which of them came, and until when we wait |
+| `fragments::reassembly` | A fixed number of slots, and who gets one |
+| `fragments::split`, `idents` | Writes fragments, and chooses the numbers that name their datagrams |
+| `fragments::sender` | A queue of what goes out in fragments |
+| `link::parts` | What the host does with them |
+
+An application sends with `Host::send` instead of `host.ip.send`, and gets what was joined from its socket as ever. A ping's
+answer that came in fragments is in `host.parts.whole` (`Pong::is_joined`). `link::setup::Sizes` says how many datagrams
+can be joined at a time and wait to be split, and nothing is allocated after that.
+
+**What is proved.** For every input and with no axioms:
+
+- Splitting a payload and joining the fragments gives the payload again, for each MTU from 68 (IPv4) or 1280 (IPv6),
+  whatever the order and however often each comes (`joined` in `fragments/lemmas/Identity.antt`, with `read4` and
+  `read6`: what we write is read as what it was).
+- A datagram is joined only from fragments with the same addresses, number and, for IPv4, protocol, whose bytes don't overlap,
+  that all came while one slot waited for it, and that cover it up to one end that never changed. Its bytes are theirs at their
+  offsets. So bytes of two datagrams are mixed only if both have the same name within a minute.
+- If a fragment overlaps another, or says something else about the end, nothing of that datagram is delivered, and what still
+  comes of it within its minute is dropped too. A fragment that came before exactly like this changes nothing.
+- Refused, before anything is kept, are: a length that isn't a multiple of 8 but in the last fragment, an empty fragment, an end
+  behind the longest packet, a first fragment without the least header of TCP (20 bytes), UDP or ICMP (8), and a first
+  fragment of any other protocol.
+- A datagram whose fragments all came is delivered in the call that brings the last one, and is heard like a packet that came
+  whole: by UDP, TCP or ICMP, with their own checksums. An IPv6 fragment that is the first and the last is taken by itself.
+- A datagram keeps its slot for 60 seconds at most from its first fragment, and `deadline` asks for a call then. Each call
+  of `transmit` frees one that is due. If its first fragment came and nothing contradicted the datagram, "time exceeded" goes to its
+  sender, with the same limit and rules as other errors: none about an ICMP error, none to who can't be answered.
+- **Floods.** A fragment of a new datagram always gets a slot. It is a free one if there is one, or else the oldest of
+  the same source, and only if that source has none, the oldest of all (`fairness`). So a source can't push out others by sending
+  more, once it has a slot. Who sends from many addresses can push out all. Then a datagram still comes through if its fragments
+  come before as many new datagrams of others as there are slots. A slot is found by looking through all, so have tens of
+  them and not thousands.
+- A datagram joins at most 128 fragments, or 187 KB at an MTU of 1500, so this only refuses fragments that are needlessly small.
+- Every call that sends a fragment sends some of the first datagram that waits (`goes-down`). So each goes out to its last
+  fragment, and all fragments of one have the same number.
+- Fragments and all other packets take turns, one each. So a long datagram delays an ordinary packet by one packet.
+- The numbers go through a permutation, so one comes again only after 65,536 (IPv4) or 2,147,483,648 (IPv6) datagrams that were split.
+
+**What isn't proved.** These are tested, or only meant so:
+
+- That nobody can guess the next number. The permutation is Feistel's with secret keys and rounds of the generator "Squares", which
+  is no cipher. Our test found that a first version, with one multiplication, was too regular.
+- That IPv4's numbers don't repeat while old fragments may still be on their way (RFC 6864, 4.3). They do if we split more than
+  65,536 datagrams in two minutes, which at 8 KB each is 35 Mbit/s. The checksum of UDP then has to notice (RFC 4963). Send less
+  at a time, or use IPv6.
+- That `give_up` finds the first fragment readable that it wrote itself. The contract allows it to send no error if it isn't. The lemmas
+  `read4` and `read6` say that it is, but aren't used there.
+- Which of several slots is taken that are equally old. It is the first.
+- That the queue for long datagrams isn't filled by one socket. It is one for all sockets and ICMP, and who finds it full gets `Full`.
+
+**Where we had to choose.**
+- Overlap with IPv4 drops the whole datagram, as IPv6 has to (RFC 5722, RFC 8200, 4.5). RFC 791 and 815 let the later bytes win.
+  RFC 1858 and 3128 show how that gets past filters, and no honest sender makes overlaps, but for one that repeats a datagram
+  with the same number in other pieces.
+- What we split has DF clear, so routers may split it further. What fits has DF set and the number 0, as before (RFC 6864, 4.1).
+- An MTU below 1280 is no good for IPv6, but isn't refused. `Host` needs 68 at least.
+- A long datagram and a short one from the same socket may change places.
+- Only the first fragment's TTL, class and protocol count. What is joined has no IP options and no extension headers.
+- We don't send "parameter problem" for lengths that RFC 8200 (4.5) names, nor for a missing header (RFC 7112). They are only dropped.
+- Fragments to a broadcast address are taken for UDP, as whole datagrams are. Those that aren't for us, or whose sender
+  can't be answered, take no slot.
+- **Path MTU discovery is left out.** RFC 1191 and 8201 take the word of an ICMP message that anybody can forge (RFC 5927), and
+  one that TCP could check against its sequence numbers can't be checked for UDP. RFC 8899 finds it without ICMP, which is
+  for later. Until then, lower the MTU by hand for a path that needs it. Many paths drop fragments (RFC 8900), so an application
+  does better with datagrams that fit.
+
+**Numbers.** One way over IP packets in memory at an MTU of 1500, the median of 9 rounds in turns, 22 December 2026
+(`cargo run --release --features frames -- fragments-bench` in `compare/stack`, with `RATTLE_SO`). Ours is called through C there:
+
+| UDP over IPv4 | smoltcp | ours |
+|---|---|---|
+| 2000 bytes, 2 fragments | 58.5 Gbit/s | 49.5 Gbit/s |
+| 8000 bytes, 6 fragments | 78.6 | 67.4 |
+| 65507 bytes, 45 fragments | 53.2 | 55.6 |
+
+So we are 15% behind with a few fragments. It is spread over all steps: we look for overlaps, routes and deadlines, which
+smoltcp doesn't, and read each fragment's header twice. Unfragmented packets cost what they did: `compare/whole` is the same
+program byte for byte with and without all this, and over Ethernet the best times differ by no more than they do from run to run.
+
+**A bug in smoltcp 0.14.0** that the tests showed: for an ICMP message that it sends in fragments it sums its whole buffer,
+with what longer packets left there, so the checksum is wrong.
+
+**Can the contracts be fooled?** A script broke the code in 229 ways, one at a time, and tried to prove it again: 147 early returns of
+a result that does nothing, at once and behind a rare condition, 30 calls left out, and 52 bugs made by hand, such as
+those behind teardrop and the ping of death. All but one are refused. That one refuses protocol 77 in a first fragment, which we don't
+speak, so it is the same program. For about a third the prover only said that an answer in `proofs/` didn't fit any more. For
+these we read the contracts, which give the new state as an equation, and say when each result may happen.
