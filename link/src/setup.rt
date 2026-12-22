@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+
+//! A host, or a station on Ethernet, with room of its own from the heap. After this nothing allocates.
+
+use crate::control::Control;
+use crate::host::Host;
+use crate::neighbors::{NOBODY, Neighbors};
+use crate::station::Station;
+use crate::waiting::{Slot, Waiting};
+use net::interface::Interface;
+use net::setup::repeat;
+use udp::queue::{Queue, no_entry};
+
+ghost { from native.List use length };
+ghost { use Rattle.link.specs.Host as host_spec };
+ghost { use Rattle.link.specs.Lemmas.Setup as setup_spec };
+ghost { use Rattle.link.specs.Neighbors as neighbors_spec };
+ghost { use Rattle.link.specs.Station as station_spec };
+ghost { use Rattle.net.specs.Interface as interface_spec };
+ghost { use Rattle.net.specs.Lemmas.Setup as room_spec };
+ghost { use Rattle.udp.specs.Queue as queue_spec };
+
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    /// How many neighbors we know at most.
+    pub neighbors: usize,
+    /// How many packets can wait until their next hop is known. Each has room for the longest packet.
+    pub waiting: usize,
+    /// How many of ICMP's messages can wait, and how many bytes they can have together. ARP's and neighbor discovery's
+    /// answers have the same room again.
+    pub messages: usize,
+    pub message_bytes: usize,
+}
+
+fn queue(sizes: &Sizes) -> Queue
+    requires { setup_spec.Fit sizes.now }
+    ensures { room_spec.IsNewQueue result }
+{
+    Queue::new(vec![no_entry(); sizes.messages], vec![0; sizes.message_bytes])
+}
+
+fn neighbors(count: usize) -> Neighbors
+    ensures { neighbors_spec.Sound result × (length result.all ≡ count) }
+{
+    Neighbors::new(repeat(NOBODY, count))
+}
+
+fn waiting(mtu: usize, count: usize) -> Waiting
+    ensures { length result.slots ≡ count }
+{
+    let mut slots = Vec::new();
+    for _ in 0..count {
+        slots.push(Slot::new(mtu));
+    }
+    Waiting::new(slots)
+}
+
+/// A host on a link that carries IP packets.
+pub fn host(ip: Interface, sizes: &Sizes) -> Host
+    requires ip { interface_spec.Sound ip }
+    requires sizes { setup_spec.Fit sizes.now }
+    ensures sound { host_spec.Sound result }
+    ensures ip { result.ip ≡ ip }
+{
+    let control = Control::new(ip.mtu, queue(sizes));
+    Host::new(ip, control)
+}
+
+/// A host on Ethernet with this address.
+pub fn station(ip: Interface, mac: [u8; 6], sizes: &Sizes) -> Station
+    requires ip { interface_spec.Sound ip }
+    requires sizes { setup_spec.Fit sizes.now }
+    ensures sound { station_spec.Sound result }
+    ensures same { (result.host.ip ≡ ip) × (result.mac ≡ mac) }
+    ensures sizes { (length result.neighbors.all ≡ sizes.now.neighbors) × (length result.waiting.slots ≡ sizes.now.waiting) }
+{
+    let waiting = waiting(ip.mtu, sizes.waiting);
+    Station::new(host(ip, sizes), mac, neighbors(sizes.neighbors), waiting, queue(sizes))
+}

@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: MIT
 
 # Tests and times the wire crate, as Rattle compiles it, against smoltcp. It proves nothing.
-# Usage: tools/compare.sh [test|bench|stack|whole], where stack and whole time whole connections, and whole's side of
-# ours is a proved program. It needs Rattle's compiler (see README.md), Bazel and rustup.
+# Usage: tools/compare.sh [test|bench|stack|whole|ethernet], where the last three time whole connections. In whole and
+# ethernet our side is a proved program, and ethernet's hosts pass Ethernet frames instead of IP packets. It needs Rattle's compiler (see README.md), Bazel and rustup.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ "${1:-}" = whole ]; then
-  bazel build //compare/whole
-  export RATTLE_WHOLE=$PWD/bazel-bin/compare/whole/whole
+if [ "${1:-}" = whole ] || [ "${1:-}" = ethernet ]; then
+  bazel build "//compare/$1"
+  export RATTLE_WHOLE=$PWD/bazel-bin/compare/$1/$1
+  features=$([ "$1" = whole ] || echo --features=ethernet)
   cd compare/stack
-  exec cargo run --release -- "${@:2}"
+  exec cargo run --release $features -- "${@:2}"
 fi
 bazel build //compare/rattle:wire_so
 RATTLE_SO=$(bazel cquery --output=files //compare/rattle:wire_so 2> /dev/null)
