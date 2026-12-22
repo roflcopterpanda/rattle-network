@@ -420,6 +420,7 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures asks { spec.Asks now self.old self.new out.new result }
+        ensures later { result ≡ None → now < self.old.wake → now < self.new.wake }
     {
         let i = self.ready.pop();
         let it = &mut self.connections[i as usize];
@@ -457,6 +458,7 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures serves { spec.Serves now self.old self.new out.new result }
+        ensures later { result ≡ None → now < self.old.wake → now < self.new.wake }
     {
         for _n in 0..self.ready.count {
             if let Some(len) = self.ask(now, out) {
@@ -490,6 +492,8 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits now self.old self.new out.new result }
+        // So whoever waits for the deadline won't find it again.
+        ensures later { result ≡ None → now < self.new.wake }
     {
         if self.refusal.is_some() && !self.was_refusal {
             return self.turn_away(out);

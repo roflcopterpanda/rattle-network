@@ -7,6 +7,7 @@ from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.net.crate.needs use
     connection-impl-Connection-arrives-returns-clause-sound-goal,
     connection-impl-Connection-next-next-segment-requires-clause-sound-goal,
+    connection-impl-Connection-next-returns-clause-later-goal,
     connection-impl-Connection-next-returns-clause-next-goal,
     connection-impl-Connection-next-returns-clause-sound-goal,
     connection-impl-Connection-put-returns-clause-packet-goal,
@@ -16,12 +17,15 @@ from Rattle.net.specs.Lemmas.Connection use over-is, over-not
 from Rattle.net.specs.Lemmas.Connection use fronted
 from Rattle.net.specs.Lemmas.Packet use put
 from Rattle.net.specs.Packet use head
-from Rattle.tcp.specs.Endpoint use Nexts, Urges
+from Rattle.tcp.specs.Endpoint use Nexts, Sending, Urges, gives_up, same, sends, waited
+from Rattle.tcp.types.state-State use Closed
+from RattleGenerated.Prelude use ◌⊎◌
 from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
 from Rattle.tcp.specs.State use Tcb
 from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
 from Rattle.wire.specs.Tcp use Encodes, encode, option_bytes
+from Prim.Native.Nat use ◌<◌
 from native.List use drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop
 from std.Bool use cond
 from std.List use List, [], ◌++◌, append_assoc
@@ -56,6 +60,41 @@ connection-impl-Connection-next-next-segment-requires-clause-sound known =
   let (t, sound) = known.requires.sound.end known.requires.used in
   let (u, sound') = steps (length old.outgoing) t sound in
   (length old.outgoing, rw known.len-size.ensures.value (u, sound'))
+
+-- What is over sends nothing more that would change that.
+stays-over : (t t' : Tcb) → Sending t t' → t.state ≡ Closed → t'.state ≡ Closed
+stays-over t t' (same is) over = rw is over
+stays-over t t' (sends count fin may (_, _, state, _, _)) over = state ∙ over
+stays-over t t' (gives_up is) over = ap (λ t. t.state) is
+stays-over t t' (waited was is) over = ap (λ t. t.state) is
+
+pub connection-impl-Connection-next-returns-clause-later {𝓁} : connection-impl-Connection-next-returns-clause-later-goal {𝓁}
+connection-impl-Connection-next-returns-clause-later known = λ nothing not-over.
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let now = known.args.now in
+  let from = known.after-if-leave_at-now.self-end in
+  let after = known.borrow-next.new in
+  let is-end : new.end ≡ after = grind_qf in
+  let is-leave : new.leave_at ≡ old.leave_at = grind_qf in
+  let (t, sound) = known.requires.sound.end known.requires.used in
+  let steps : (u : Tcb) × Endpoint-is-sound known.args.config.now (length old.incoming) (length old.outgoing) from u
+        × ((now < old.leave_at) ⊎ (u.state ≡ Closed)) = elim known.after-if-leave_at-now.branch [
+      | inl way ↦ let (u, sound', is) = way.abort.ensures.ends.sound known.args.config.now (length old.incoming) (length old.outgoing) t sound in
+          (u, rw way.self-end-is sound', inr (ap (λ t. t.state) is))
+      | inr way ↦ (t, rw way.self-end-is sound, elim way.not-then-leave_at-now.branch [
+          | inl early ↦ inl early.if-leave_at-now.is
+          | inr late ↦ inr (sym sound.is.state ∙ late.is_closed.ensures.value.0 late.if-not-is_closed.is)
+        ])
+    ] in
+  let (u, sound', why) = steps in
+  let (t', nexts) = known.next-segment.ensures.next (length old.outgoing) u (rw known.len-size.ensures.value sound') in
+  let waits = (known.next-segment.ensures.done nothing).waits (rw (sym is-end) not-over) in
+  let left : now < old.leave_at = elim why [
+      | inl early ↦ early
+      | inr over ↦ absurd (not-over (ap (λ e. e.connection.state) is-end ∙ nexts.sound.is.state ∙ stays-over u t' nexts.does over))
+    ] in
+  rw (is-end, is-leave) (left, waits.0, waits.1, waits.2)
 
 pub connection-impl-Connection-next-returns-clause-sound {𝓁} : connection-impl-Connection-next-returns-clause-sound-goal {𝓁}
 connection-impl-Connection-next-returns-clause-sound known =
