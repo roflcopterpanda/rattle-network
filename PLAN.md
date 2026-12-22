@@ -757,3 +757,7 @@ longer than through `link`'s for IPv4, and 4 ns for IPv6.
 What is accepted: `mix` may give 0 for every group (counted twice), and with an old router a general question may use its whole time for the first step, and not half. Both
 change only how evenly answers are spread, and never whether they are in time. For 66 of the calls left out and 20 of the bugs by hand, the prover only said that an answer in `proofs/` didn't fit any more.
 Of those 20, `tools/compare.sh test` finds 9, and for the other 11 we found the line of the contract that forbids it. For the 66 we didn't look one by one.
+
+The setting without old modes came later, with 22 more bugs by hand: the setting is ignored, always or for one version, time or random number; a question
+or an answer turns it on again; only one IP version follows it; old questions are ignored, or answered too often or too late. None is accepted, and
+the contract itself forbids each. Receiving isn't slower than before it: 59 against 60 ns over IPv4, and 64 against 64 over IPv6.
