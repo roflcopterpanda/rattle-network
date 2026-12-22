@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT
+
+//! What is told about a group: the records of IGMPv3 and MLDv2.
+
+use crate::address::{is_silent, is_v6};
+use crate::group::{Change, Group, AGAIN, NEVER, PAUSE};
+use wire::membership::{self, ALLOW, BLOCK, IS_EX, IS_IN, TO_EX, TO_IN};
+use wire::pseudo::Address;
+
+ghost { from native.List use length };
+ghost { from native.List use take };
+ghost { use Rattle.multicast.specs.Address as address_spec };
+ghost { use Rattle.multicast.specs.Group as group_spec };
+ghost { use Rattle.multicast.specs.Report as spec };
+
+/// The most sources in a record.
+pub const WIDTH: usize = 64;
+
+/// Writes `part` to `out` from `at` on, and gives where it ends.
+#[inline(always)]
+fn put(out: &mut [u8], at: usize, part: &[u8]) -> usize
+    requires { at + length part.now ≤ length out.old }
+    ensures end { result ≡ at + length part.now }
+    ensures text { take result out.new ≡ take at out.old ++ part.now }
+{
+    let (_, rest) = out.split_at_mut(at);
+    let (place, _) = rest.split_at_mut(part.len());
+    place.copy_from_slice(part);
+    at + part.len()
+}
+
+fn put_source(out: &mut [u8], at: usize, six: bool, source: u128) -> usize
+    requires room { at + 16 ≤ length out.old }
+    requires small { six ≡ false → source < 2 ^ 32 }
+    ensures end { result ≡ at + length (spec.source_bytes six source) }
+    ensures text { take result out.new ≡ take at out.old ++ spec.source_bytes six source }
+{
+    if six {
+        put(out, at, &source.to_be_bytes())
+    } else {
+        put(out, at, &(source as u32).to_be_bytes())
+    }
+}
+
+fn put_front(out: &mut [u8], at: usize, address: &Address, kind: u8, count: u16) -> usize
+    requires { at + 20 ≤ length out.old }
+    ensures end { result ≡ at + length (spec.front address.now kind count) }
+    ensures text { take result out.new ≡ take at out.old ++ spec.front address.now kind count }
+{
+    match address {
+        Address::V4(a) => put(out, at, &membership::record4(kind, *a, count)),
+        Address::V6(a) => put(out, at, &membership::record6(kind, a, count)),
+    }
+}
+
+fn put_all(out: &mut [u8], at: usize, six: bool, sources: &[u128]) -> usize
+    requires room { at + 16 * length sources.now ≤ length out.old }
+    requires small { six ≡ false → spec.AllSmall sources.now }
+    ensures end { result ≡ at + length (spec.sources_bytes six sources.now) }
+    ensures text { take result out.new ≡ take at out.old ++ spec.sources_bytes six sources.now }
+{
+    let mut end = at;
+    let mut i = 0;
+    while i < sources.len() {
+        end = put_source(out, end, six, sources[i]);
+        i += 1;
+    }
+    end
+}
+
+/// A random time of up to `most` microseconds, but more than none.
+#[inline(always)]
+pub fn delay(random: u64, most: u64) -> u64
+    requires { 0 < most }
+    ensures { (0 < result) × (result ≤ most) }
+{
+    random % most + 1
+}
+
+impl Group {
+    /// Whether a change is to be told now.
+    #[inline(always)]
+    pub fn is_change_due(&self, now: u64) -> bool
+        ensures { result ≡ true ↔ spec.IsChangeDue self.now now }
+    {
+        self.left != 0 && self.change_at <= now
+    }
+
+    /// Whether something is to be told now.
+    #[inline(always)]
+    pub fn is_due(&self, now: u64) -> bool
+        ensures { result ≡ true ↔ spec.IsDue self.now now }
+    {
+        self.is_change_due(now) || self.answer_at <= now
+    }
+
+    /// Whether one of the first `n` members names this source.
+    fn has_before(&self, n: usize, source: u128) -> bool
+        requires sound { group_spec.Sound self.now }
+        requires inside { n ≤ self.now.count }
+        ensures { result ≡ true ↔ spec.Names self.now n source }
+    {
+        let mut i = 0;
+        while i < n {
+            if let Some(other) = self.members[i].source {
+                if other == source {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Lists the sources that members name, each once.
+    fn list(&self, list: &mut [u128; WIDTH]) -> usize
+        requires sound { group_spec.Sound self.now }
+        requires fits { self.now.count ≤ 64 }
+        ensures { (result ≤ 64) × spec.IsList self.now self.now.count (take result list.new) }
+    {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.count {
+            if let Some(source) = self.members[i].source {
+                if !self.has_before(i, source) {
+                    list[n] = source;
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Writes the record that is due.
+    pub fn write(&self, now: u64, out: &mut [u8], at: usize) -> usize
+        requires sound { group_spec.Sound self.now }
+        requires fits { self.now.count ≤ 64 }
+        requires room { at + 1044 ≤ length out.old }
+        ensures { spec.Writes self.now now out.old out.new at result }
+    {
+        let is_change = self.is_change_due(now);
+        if is_change {
+            if let Change::Source(source) = self.change {
+                let is_wanted = self.is_any() || self.lists(source);
+                return put_one(out, at, &self.address, if is_wanted { ALLOW } else { BLOCK }, &[source]);
+            }
+        }
+        if self.is_any() {
+            return put_one(out, at, &self.address, if is_change { TO_EX } else { IS_EX }, &[]);
+        }
+        let mut list = [0; WIDTH];
+        let n = self.list(&mut list);
+        put_one(out, at, &self.address, if is_change { TO_IN } else { IS_IN }, &list[..n])
+    }
+
+    /// It is told. A change is told once more after a while.
+    pub fn settle(&mut self, now: u64, random: u64)
+        requires sound { group_spec.Sound self.old }
+        requires due { spec.IsDue self.old now }
+        requires time { now < 2 ^ 63 }
+        ensures sound { group_spec.Sound self.new }
+        ensures done { spec.Settles self.old self.new now }
+    {
+        if self.is_change_due(now) {
+            self.left -= 1;
+            self.change_at = if self.left == 0 { NEVER } else { now + delay(random, AGAIN) };
+        } else {
+            self.answer_at = NEVER;
+            self.answer_from = now + PAUSE;
+        }
+    }
+
+    /// Somebody asks about the group, and gets an answer at this time, or before.
+    pub fn ask(&mut self, at: u64)
+        requires { group_spec.Sound self.old }
+        ensures sound { group_spec.Sound self.new }
+        ensures done { spec.Asked self.old self.new at }
+    {
+        if self.count == 0 || is_silent(&self.address) {
+            return;
+        }
+        let at = if at < self.answer_from { self.answer_from } else { at };
+        if at < self.answer_at {
+            self.answer_at = at;
+        }
+    }
+}
+
+fn put_one(out: &mut [u8], at: usize, address: &Address, kind: u8, sources: &[u128]) -> usize
+    requires few { length sources.now ≤ 64 }
+    requires room { at + 1044 ≤ length out.old }
+    requires small { address_spec.is_v6 address.now ≡ false → spec.AllSmall sources.now }
+    ensures end { result ≡ at + length (spec.encode record { kind = kind; address = address.now; sources = sources.now }) }
+    ensures text { take result out.new ≡ take at out.old ++ spec.encode record { kind = kind; address = address.now; sources = sources.now } }
+{
+    let end = put_front(out, at, address, kind, sources.len() as u16);
+    put_all(out, end, is_v6(address), sources)
+}

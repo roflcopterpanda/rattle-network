@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: MIT
+
+-- What is told about a group.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.multicast.specs.Address use is_silent, is_v6
+from Rattle.multicast.specs.Group use IsAny, Lists, SameReports, member, never
+from Rattle.multicast.types use group-Group as Group
+from Rattle.multicast.types.group-Change use Source, Whole
+from Rattle.wire.specs.Membership use record4, record6
+from Rattle.wire.types use pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4, V6
+from RattleGenerated.Prelude use ⊤, ◌↔◌, ◌≢◌, ◌⊎◌
+from native.List use length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ---- A record's bytes
+
+pub record Record : Type 0 where
+  pub kind : ℕ
+  pub address : Address
+  pub sources : List ℕ
+
+abbrev pub source_bytes : (six : Bool) → ℕ → List ℕ
+source_bytes true source = big_endian 16 source
+source_bytes false source = big_endian 4 source
+
+abbrev pub sources_bytes : (six : Bool) → List ℕ → List ℕ
+sources_bytes six [] = []
+sources_bytes six (s ∷ rest) = source_bytes six s ++ sources_bytes six rest
+
+abbrev pub front : Address → (kind count : ℕ) → List ℕ
+front (V4 a) kind count = record4 kind a count
+front (V6 a) kind count = record6 kind a count
+
+abbrev pub encode : Record → List ℕ
+encode r = front r.address r.kind (length r.sources) ++ sources_bytes (is_v6 r.address) r.sources
+
+abbrev pub AllSmall : List ℕ → Type 0
+AllSmall [] = ⊤
+AllSmall (s ∷ rest) = (s < 2 ^ 32) × AllSmall rest
+
+-- ---- What is due
+
+pub record IsChangeDue (g : Group) (now : ℕ) : Type 0 where
+  pub some_left : g.left ≢ 0
+  pub time : g.change_at ≤ now
+
+abbrev pub IsDue : Group → (now : ℕ) → Type 0
+IsDue g now = IsChangeDue g now ⊎ (g.answer_at ≤ now)
+
+-- One of the first `n` members names the source.
+pub record Names (g : Group) (n source : ℕ) : Type 0 where
+  pub at : ℕ
+  pub inside : at < n
+  pub is : (member g at).source ≡ some source
+
+abbrev pub Among : ℕ → List ℕ → Type 0
+Among s [] = ⊥
+Among s (x ∷ rest) = (s ≡ x) ⊎ Among s rest
+
+abbrev pub EachOnce : List ℕ → Type 0
+EachOnce [] = ⊤
+EachOnce (x ∷ rest) = ¬ Among x rest × EachOnce rest
+
+-- The sources that the first `n` members name.
+pub record IsList (g : Group) (n : ℕ) (list : List ℕ) : Type 0 where
+  pub all : (s : ℕ) → Among s list ↔ Names g n s
+  pub once : EachOnce list
+
+-- The kinds of records (RFC 9776, 4.2.13, and RFC 9777, 5.2.12): 1 and 2 are the current state, which is INCLUDE with the
+-- sources or EXCLUDE with none, 3 and 4 say that it has changed to that, 5 allows new sources, and 6 blocks old ones.
+--
+-- A change goes before an answer. It is told by what the interface wants when it is told, and not when it changed.
+pub data Says (g : Group) (now : ℕ) : (kind : ℕ) → (sources : List ℕ) → Type 0 where
+  allows : (s : ℕ) → IsChangeDue g now → g.change ≡ Source s → IsAny g ⊎ Lists g s → Says g now 5 [ s ]
+  blocks : (s : ℕ) → IsChangeDue g now → g.change ≡ Source s → ¬ (IsAny g ⊎ Lists g s) → Says g now 6 [ s ]
+  to_any : IsChangeDue g now → g.change ≡ Whole → IsAny g → Says g now 4 []
+  to_some : (list : List ℕ) → IsChangeDue g now → g.change ≡ Whole → ¬ IsAny g → IsList g g.count list → Says g now 3 list
+  is_any : ¬ IsChangeDue g now → IsAny g → Says g now 2 []
+  is_some : (list : List ℕ) → ¬ IsChangeDue g now → ¬ IsAny g → IsList g g.count list → Says g now 1 list
+
+pub record Writes (g : Group) (now : ℕ) (before after : List ℕ) (at end : ℕ) : Type 0 where
+  pub what : Record
+  pub address : what.address ≡ g.address
+  pub says : Says g now what.kind what.sources
+  pub end_is : end ≡ at + length (encode what)
+  pub text : take end after ≡ take at before ++ encode what
+  pub short : length what.sources ≤ 64
+
+-- ---- After it is told
+
+pub record SameMembers (old new : Group) : Type 0 where
+  pub setup : (new.is_used ≡ old.is_used) × (new.address ≡ old.address)
+  pub members : (new.members ≡ old.members) × (new.count ≡ old.count)
+  pub change : new.change ≡ old.change
+
+-- "It is retransmitted [Robustness Variable] - 1 more times, at intervals chosen at random from the range
+-- (0, [Unsolicited Report Interval])" (RFC 9776, 5.1).
+pub record Settles (old new : Group) (now : ℕ) : Type 0 where
+  pub same : SameMembers old new
+  pub change : IsChangeDue old now
+    → (new.left + 1 ≡ old.left) × (new.answer_at ≡ old.answer_at) × (new.answer_from ≡ old.answer_from) × (now < new.change_at)
+      × (new.left ≢ 0 → new.change_at ≤ now + 1000000)
+  pub answer : ¬ IsChangeDue old now
+    → (new.answer_at ≡ never) × (new.answer_from ≡ now + 100000) × (new.left ≡ old.left) × (new.change_at ≡ old.change_at)
+
+-- Somebody asked.
+pub record Asked (old new : Group) (at : ℕ) : Type 0 where
+  pub same : SameMembers old new
+  pub reports : SameReports old new
+  pub answer_from : new.answer_from ≡ old.answer_from
+  -- The answer comes in time, or as soon as the pause after the last one is over. There is none only if nobody is in the
+  -- group, or no report may be about it.
+  pub in_time : 0 < old.count → is_silent old.address ≡ false → (new.answer_at ≤ at) ⊎ (new.answer_at ≤ old.answer_from)
+  -- An answer that is planned already isn't put off, and none comes within the pause.
+  pub no_later : new.answer_at ≤ old.answer_at
+  pub not_more : (new.answer_at ≡ old.answer_at) ⊎ ((at ≤ new.answer_at) × (old.answer_from ≤ new.answer_at))

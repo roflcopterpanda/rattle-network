@@ -3,10 +3,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.multicast.crate.given use
     interface-impl-Interface-clear-given, interface-impl-Interface-idle-given,
-    group-impl-Group-clear-given, group-impl-Group-find-given, group-impl-Group-first_of-given, group-impl-Group-has_clash-given, group-impl-Group-is_any-given, group-impl-Group-lists-given, sockets-deliver-given
+    group-impl-Group-clear-given, group-impl-Group-find-given, group-impl-Group-first_of-given, group-impl-Group-has_clash-given, group-impl-Group-is_any-given, group-impl-Group-lists-given, sockets-deliver-given,
+    report-impl-Group-has_before-given, report-impl-Group-list-given, report-put_all-given
+from Rattle.multicast.specs.Report use IsList, sources_bytes
+from native.List use take
+from std.List use ◌++◌
+from std.Path use ◌≡◌
 from Rattle.multicast.specs.Sockets use AllSound, DeliversTo
 from Rattle.multicast.specs.Group use Clash, member
 from Rattle.multicast.specs.Lemmas.Group use Clearing
@@ -70,4 +75,24 @@ sockets-deliver = record {
   loop-k = λ now. (now.k ≤ now.group.now.count) × AllSound now.sockets.old
       × DeliversTo now.k now.args.sockets.old now.sockets.old now.group.now now.source now.path.now now.time now.payload.now;
   loop-k-measure = λ now. now.group.count - now.k;
+}
+
+abbrev pub report-impl-Group-has_before {𝓁} : report-impl-Group-has_before-given {𝓁, _}
+report-impl-Group-has_before = record {
+  loop-i = λ now. (now.i ≤ now.n) × ((k : ℕ) → k < now.i → (member now.self.now k).source ≢ some now.source);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub report-impl-Group-list {𝓁} : report-impl-Group-list-given {𝓁, _}
+report-impl-Group-list = record {
+  loop-i = λ now. (now.i ≤ now.self.now.count) × (now.n ≤ now.i) × IsList now.self.now now.i (take now.n now.list.old);
+  loop-i-measure = λ now. now.self.count - now.i;
+}
+
+abbrev pub report-put_all {𝓁} : report-put_all-given {𝓁, _}
+report-put_all = record {
+  loop-i = λ now. (now.i ≤ length now.sources.now) × (now.end + 16 * (length now.sources.now - now.i) ≤ length now.args.out.old)
+      × (now.end ≡ now.at + length (sources_bytes now.six (take now.i now.sources.now)))
+      × (take now.end now.out.old ≡ take now.at now.args.out.old ++ sources_bytes now.six (take now.i now.sources.now));
+  loop-i-measure = λ now. length now.sources - now.i;
 }
