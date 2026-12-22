@@ -14,6 +14,7 @@ import heapq
 import os
 import random
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -78,6 +79,7 @@ def main():
     command[1] = str(theirs.fileno())
     options.program = subprocess.Popen(command, pass_fds=[theirs.fileno()])
     theirs.close()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         relay(device, ours, options)
     finally:

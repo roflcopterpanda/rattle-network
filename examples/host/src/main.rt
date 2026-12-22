@@ -112,29 +112,39 @@ fn has_ended(state: &State) -> bool {
 
 // ---- Servers
 
-/// The body of a response, and what `SOURCE` sends: the numbers from 0 to 250 over and over.
-fn fill(task: &mut Task) {
-    let count = task.left.min(PIECE as u64);
-    task.pending.clear();
-    task.at = 0;
-    let mut next = (task.made % 251) as u8;
-    for _ in 0..count {
-        task.pending.push(next);
+/// The numbers from 0 to 250 over and over, which bodies and what `SOURCE` sends are made of.
+fn pattern() -> Vec<u8> {
+    let mut all = Vec::with_capacity(PIECE);
+    let mut next: u8 = 0;
+    for _ in 0..PIECE {
+        all.push(next);
         next = if next >= 250 { 0 } else { next + 1 };
     }
-    task.left -= count;
-    task.made = task.made.wrapping_add(count);
+    all
 }
 
-/// Writes what waits. It says whether all of it was taken.
-fn flush(it: &mut Station, i: usize, task: &mut Task) -> bool
+/// Writes what waits, and then what is left of the body. It says whether all of it was taken.
+fn flush(it: &mut Station, i: usize, task: &mut Task, pattern: &[u8]) -> bool
     requires { spec.Sound it.old }
     ensures { spec.Sound it.new }
 {
     if let Some(rest) = task.pending.get(task.at..) {
         task.at = task.at.saturating_add(write(it, i, rest));
     }
-    task.at >= task.pending.len()
+    if task.at < task.pending.len() {
+        return false;
+    }
+    let from = (task.made % 251) as usize;
+    if task.left != 0 && from < pattern.len() {
+        let count = task.left.min((pattern.len() - from) as u64) as usize;
+        if let Some(piece) = pattern.get(from..from.saturating_add(count)) {
+            let count = write(it, i, piece) as u64;
+            task.made = task.made.wrapping_add(count);
+            task.left = task.left.saturating_sub(count);
+            return count != 0 && task.left == 0;
+        }
+    }
+    task.left == 0
 }
 
 /// `GET /N` gets N bytes, and any other path a greeting.
@@ -157,7 +167,7 @@ fn answer(task: &mut Task) {
 }
 
 #[unconfined]
-fn serve(it: &mut Station, i: usize, task: &mut Task, buffer: &mut [u8])
+fn serve(it: &mut Station, i: usize, task: &mut Task, buffer: &mut [u8], pattern: &[u8])
     requires { spec.Sound it.old }
     ensures { spec.Sound it.new }
 {
@@ -172,14 +182,14 @@ fn serve(it: &mut Station, i: usize, task: &mut Task, buffer: &mut [u8])
         return;
     }
     for _ in 0..16 {
-        if !flush(it, i, task) {
-            return;
-        }
         if port == SOURCE && !task.is_closed {
             task.left = u64::MAX;
         }
-        if task.left != 0 {
-            fill(task);
+        let before = task.made;
+        if !flush(it, i, task, pattern) {
+            if task.made == before {
+                return;
+            }
             continue;
         }
         let count = read(it, i, buffer);
@@ -353,7 +363,8 @@ fn run_servers(tap: &mut Tap, it: &mut Station)
         tasks.push(Task::new());
     }
     let mut buffer: Vec<u8> = vec![0; PIECE];
-    loop {
+    let pattern = pattern();
+    while !tap.is_over {
         turn(tap, it);
         for _ in 0..64 {
             if !echo(it) {
@@ -361,7 +372,7 @@ fn run_servers(tap: &mut Tap, it: &mut Station)
             }
         }
         for (i, task) in tasks.iter_mut().enumerate() {
-            serve(it, i, task, &mut buffer);
+            serve(it, i, task, &mut buffer, &pattern);
         }
     }
 }
@@ -382,9 +393,10 @@ fn fetch(tap: &mut Tap, it: &mut Station, to: &Address, port: u16, request: &str
     task.pending.extend_from_slice(request.as_bytes());
     task.left = count;
     let mut buffer: Vec<u8> = vec![0; PIECE];
+    let pattern = pattern();
     let mut out = std::io::stdout();
     let mut was_open = false;
-    loop {
+    while !tap.is_over {
         turn(tap, it);
         let Some((state, _)) = look(it, i) else {
             return None;
@@ -400,8 +412,11 @@ fn fetch(tap: &mut Tap, it: &mut Station, to: &Address, port: u16, request: &str
                 return None;
             }
         }
-        while was_open && flush(it, i, &mut task) && task.left != 0 {
-            fill(&mut task);
+        while was_open {
+            let before = task.made;
+            if flush(it, i, &mut task, &pattern) || task.made == before {
+                break;
+            }
         }
         if was_open && task.left == 0 && task.at >= task.pending.len() && !task.is_closed && (count != 0 || has_ended(&state)) {
             task.is_closed = true;
@@ -415,6 +430,7 @@ fn fetch(tap: &mut Tap, it: &mut Station, to: &Address, port: u16, request: &str
             _ => {}
         }
     }
+    None
 }
 
 /// Sends `count` echo requests, and checks each answer.

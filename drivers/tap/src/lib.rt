@@ -22,6 +22,7 @@ ghost { use Rattle.tcp.specs.Timer as timer_spec };
 const BATCH: usize = 64;
 /// It sleeps no longer than this, in microseconds.
 const LONGEST: u64 = 1_000_000;
+const POOL: usize = 4096;
 
 #[derive(Drop)]
 pub struct Tap {
@@ -30,13 +31,18 @@ pub struct Tap {
     start: Instant,
     /// How many frames the device didn't take, for example since its queue was full. They are lost, as on any link.
     pub refused: usize,
+    /// The device is gone, so nothing more will come.
+    pub is_over: bool,
+    /// Random bytes, and how many of them are used up. A system call for each frame would cost too much.
+    pool: Vec<u8>,
+    used: usize,
 }
 
 impl Tap {
     /// `device` is the open descriptor, and `mtu` the longest IP packet.
     #[unconfined]
     pub fn new(device: u32, mtu: usize) -> Tap {
-        Tap { device, buffer: vec![0; mtu.saturating_add(14).max(1514)], start: Instant::now(), refused: 0 }
+        Tap { device, buffer: vec![0; mtu.saturating_add(14).max(1514)], start: Instant::now(), refused: 0, is_over: false, pool: vec![0; POOL], used: POOL }
     }
 
     /// Microseconds since `new`.
@@ -53,14 +59,26 @@ impl Tap {
         requires { spec.Sound station.old }
         ensures { spec.Sound station.new }
     {
+        let now = self.now();
         let len = linux::read(self.device, &mut self.buffer);
         if len <= 0 {
+            // Only EAGAIN and EINTR say that something may still come.
+            self.is_over = len != -11 && len != -4;
             return None;
         }
         let Some(frame) = self.buffer.get(..len as usize) else {
             return None;
         };
-        Some(station.receive(self.now(), random(), frame))
+        let mut random: [u8; 8] = [0; 8];
+        if self.used >= POOL && !self.pool.is_empty() {
+            linux::getrandom(&mut self.pool, 0);
+            self.used = 0;
+        }
+        if let Some(next) = self.pool.get(self.used..self.used.saturating_add(8)) {
+            random.copy_from_slice(next);
+        }
+        self.used = self.used.saturating_add(8);
+        Some(station.receive(now, u64::from_le_bytes(random), frame))
     }
 
     /// The bytes of the last frame that came, until something is sent.
