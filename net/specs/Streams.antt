@@ -18,7 +18,7 @@ from Rattle.net.types use
     streams-ConnectError as ConnectError, streams-Event as Event, streams-Listener as Listener, streams-Refusal as Refusal,
     streams-Streams as Streams, table-Table as Table
 from Rattle.net.types.datagrams-BindError use Full as Is_full, InUse, IsBound, NoPort
-from Rattle.net.types.streams-ConnectError use InUse as In_use, NoPort as No_port, NoRoom
+from Rattle.net.types.streams-ConnectError use InUse as In_use, NoAddress, NoPort as No_port, NoRoom
 from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Unowned
 from Rattle.tcp.specs.Endpoint use Accepts, Connects, Ends, IsConfig, IsReset, Reads, Writes, refusal_of
 from Rattle.tcp.specs.Receive use Delivers
@@ -322,6 +322,7 @@ Releases s s' i true = Does s s' i (λ c c'. (c.is_known ≡ false) × (c' ≡ r
 abbrev pub Connected : (s s' : Streams) (addresses : Addresses) (port remote_port iss : ℕ) → Result ℕ ConnectError → Type 0
 Connected s s' a port remote_port iss (Ok i) =
     Begun s s' i a port remote_port (λ incoming e. Connects (family s.config4 s.config6 a) incoming iss e)
+Connected s s' a port remote_port iss (Err NoAddress) = ⊥
 Connected s s' a port remote_port iss (Err No_port) = (s' ≡ s) × ((port ≡ 0) ⊎ (remote_port ≡ 0))
 Connected s s' a port remote_port iss (Err In_use) = (s' ≡ s) × ¬ Nobody s (swapped a) remote_port port
 Connected s s' a port remote_port iss (Err NoRoom) = s' ≡ s
@@ -346,3 +347,7 @@ pub record Unbinds (s s' : Streams) (l : ℕ) : Type 0 where
   pub now : (listeners_of s' l).port ≡ 0
   pub others : (j : ℕ) → j ≢ l → listeners_of s' j ≡ listeners_of s j
   pub connections : s'.connections ≡ s.connections
+
+abbrev pub IsFreePort : Streams → Addresses → (remote_port : ℕ) → Option ℕ → Type 0
+IsFreePort s a remote_port none = (port : ℕ) → 49152 ≤ port → port < 65536 → ¬ Nobody s (swapped a) remote_port port
+IsFreePort s a remote_port (some port) = (49152 ≤ port) × (port < 65536) × Nobody s (swapped a) remote_port port

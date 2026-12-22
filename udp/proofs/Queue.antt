@@ -6,7 +6,7 @@ mod Queue ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.udp.crate.needs use
-    queue-impl-Queue-commit-returns-goal, queue-impl-Queue-peek-index-requires-goal,
+    queue-impl-Queue-add-returns-goal, queue-impl-Queue-commit-returns-goal, queue-impl-Queue-grant-returns-clause-done-goal, queue-impl-Queue-peek-index-requires-goal,
     queue-impl-Queue-peek-overflow_add-result-goal, queue-impl-Queue-peek-returns-goal,
     queue-impl-Queue-place-overflow_sub-start-goal, queue-impl-Queue-place-returns-goal,
     queue-impl-Queue-place-returns-then-upper-count-goal, queue-impl-Queue-pop-returns-goal, queue-impl-Queue-receive-index-requires-goal,
@@ -14,12 +14,13 @@ from Rattle.udp.crate.needs use
     queue-impl-Queue-room-returns-goal
 from Rattle.udp.specs.Lemmas.Queue use
     Added, Removed, commits, first-entry, first-rest, is-first, lends, over, pops, with_bytes
-from Rattle.udp.specs.Queue use datagram, entry, start
+from Rattle.udp.specs.Queue use Commits, IsFree, Places, datagram, entry, start
+from Rattle.udp.types use queue-Queue as Queue
 from RattleGenerated.Prelude use inl, inr
 from native.List use drop, drop-take, length, length-drop, length-take_of_le, take, take-take
 from native.Nat use min-eq_left
-from std.List use append_assoc
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.List use List, [], ◌++◌, ◌∷◌, append_assoc
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub queue-impl-Queue-place-overflow_sub-start {𝓁} : queue-impl-Queue-place-overflow_sub-start-goal {𝓁}
 queue-impl-Queue-place-overflow_sub-start known =
@@ -63,7 +64,11 @@ queue-impl-Queue-room-returns known =
 pub queue-impl-Queue-commit-returns {𝓁} : queue-impl-Queue-commit-returns-goal {𝓁}
 queue-impl-Queue-commit-returns known =
   commits known.args.self.old known.args.self.new known.args.path.now known.args.at known.args.len
-    known.requires.sound known.requires.free record
+    known.requires.sound known.requires.free known.add.ensures.value
+
+pub queue-impl-Queue-add-returns {𝓁} : queue-impl-Queue-add-returns-goal {𝓁}
+queue-impl-Queue-add-returns known =
+  record
       { entries = grind_qf; bytes = grind_qf; first = grind_qf; count = grind_qf; tail = grind_qf; upper = grind_qf }
 
 pub queue-impl-Queue-peek-overflow_add-result {𝓁} : queue-impl-Queue-peek-overflow_add-result-goal {𝓁}
@@ -119,3 +124,43 @@ queue-impl-Queue-receive-returns-clause-first known =
         drop-take e.at (e.at + e.len) known.borrow-pop.new.bytes, span) in
   let (rest, is) = is-first q e known.requires.some first in
   rw known.end-self (rw text (first-rest q known.borrow-pop.new (datagram e.path (take e.len (drop e.at q.bytes))) rest popped is))
+
+pub queue-impl-Queue-grant-returns-clause-done {𝓁} : queue-impl-Queue-grant-returns-clause-done-goal {𝓁}
+queue-impl-Queue-grant-returns-clause-done known =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let at = known.in-Some.field-0 in
+  let len = known.args.len in
+  let text = known.borrow.new in
+  let added = known.add.ensures.value in
+  let sound = known.requires in
+  let free : IsFree old at len = subst (Places old len) known.in-Some.is known.place-at.ensures.value in
+  let span : at + len - at ≡ len = omega in
+  let before : at ≤ at + len = omega in
+  let part : length (drop at (take (at + len) old.bytes)) ≡ len =
+      ap length (drop-take at (at + len) old.bytes)
+      ∙ length-take_of_le (at + len - at) (drop at old.bytes)
+          (grind_qf only (length-drop at old.bytes, free.inside, span))
+      ∙ span in
+  let size : length text ≡ len = grind_qf only (known.deref_mut.ensures, known.index.ensures, known.borrow.length, part, added.bytes) in
+  let bytes : new.bytes ≡ over old.bytes at text =
+      grind_qf only (known.deref_mut.ensures, known.index.ensures, known.end-value, known.end-self, size, added.bytes,
+        take-take at (at + len) old.bytes ∙ ap (λ n. take n old.bytes) (min-eq_left before),
+        append_assoc (take at old.bytes) text (drop (at + len) old.bytes)) in
+  -- It is as if the bytes had been written first, and then the datagram added.
+  let mid : Queue = with_bytes old (over old.bytes at text) in
+  let lent = lends old at len text sound free size in
+  let done : Commits mid new known.args.path.now at len = commits mid new known.args.path.now at len lent.sound lent.free record
+      { entries = ap (λ q. q.entries) known.end-self ∙ added.entries
+      ; bytes = bytes
+      ; first = ap (λ q. q.first) known.end-self ∙ added.first
+      ; count = ap (λ q. q.count) known.end-self ∙ added.count
+      ; tail = ap (λ q. q.tail) known.end-self ∙ added.tail
+      ; upper = rw (ap (λ q. q.upper) known.end-self) added.upper
+      } in
+  record
+    { sound = done.sound
+    ; size = record { entries = done.size.entries; bytes = done.size.bytes ∙ lent.size.bytes }
+    ; taken = λ _. (done.more ∙ ap₂ (λ l t. l ++ [ datagram known.args.path.now t ]) lent.same lent.text_is, done.count)
+    ; left = λ is. absurd (grind_qf only (is))
+    }

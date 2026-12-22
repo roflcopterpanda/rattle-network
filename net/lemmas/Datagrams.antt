@@ -2,10 +2,11 @@
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.net.specs.Datagrams use
-    AllFit, IsFresh, IsLine, LastIsRight, Others, Sound, at, at_list, binding, bindings, no_socket, packet_len, unsent, unsent_count
+    AllFit, IsFresh, IsLine, IsTaken, LastIsRight, Others, Sound, at, at_list, binding, bindings, no_socket, packet_len, unsent, unsent_count
 from Rattle.net.specs.Key use IsAddress, any_key, destination, exact_key
 from Rattle.net.specs.Lemmas.Lists use item-is
-from Rattle.net.specs.Owners use Binding, IsLocal, Keeps, Owns, unbound
+from Rattle.net.specs.Lemmas.Owners use local-same
+from Rattle.net.specs.Owners use Binding, IsLocal, Keeps, Owns, binding_key, local_key, unbound
 from Rattle.net.specs.Ready use Pops, Pushes, Waits
 from Rattle.net.specs.Ready use at as at_ready
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
@@ -26,7 +27,7 @@ from std.Bool use cond
 from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 from Rattle.wire.types.pseudo-Address use V4 as One4, V6 as One6
 
 same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
@@ -285,3 +286,16 @@ pub rebound : (old new : Datagrams) (i : ℕ) (s : Socket) → Sound old → Cha
     → Keeps new.table (length old.sockets) (bindings new) → Sound new
 rebound old new i s sound c incoming outgoing ready last table =
   rebound-empty old new i s sound c (rw incoming (sound.sockets i c.inside).incoming) outgoing ready last table
+
+pub taken : (d : Datagrams) (local : Option Address) (port i : ℕ) → Sound d → IsLocal local → port < 65536 → Has d.table (local_key local port) i
+    → IsTaken d local port
+taken d local port i sound valid small has =
+  let (lt, bound, is) = sound.table.only (local_key local port) i has in
+  let (small', valid') = sound.table.valid i lt in
+  let (address, same) = local-same local (bindings d i).local valid valid' port (bindings d i).port small small' is in
+  (i, lt, ap₂ (λ l p. record { local = l; port = p }) (sym address) (sym same))
+
+pub not-taken : (d : Datagrams) (local : Option Address) (port : ℕ) → Sound d → port ≢ 0 → ((v : ℕ) → ¬ Has d.table (local_key local port) v)
+    → ¬ IsTaken d local port
+not-taken d local port sound some_port missing (i, lt, is) =
+  missing i (subst (λ b. Has d.table (binding_key b) i) is (sound.table.known i lt (λ none_there. some_port (sym (ap (λ b. b.port) is) ∙ none_there))))

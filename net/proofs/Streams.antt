@@ -38,6 +38,9 @@ from Rattle.net.crate.needs use
     streams-impl-Streams-connect-begin-requires-clause-free-goal,
     streams-impl-Streams-connect-in_bounds-value-goal,
     streams-impl-Streams-connect-returns-then-is_some-clause-done-goal,
+    streams-impl-Streams-free_port-loop-n-preserved-goal,
+    streams-impl-Streams-free_port-returns-goal,
+    streams-impl-Streams-free_port-returns-then-is_none-goal,
     streams-impl-Streams-listen-cast-listener-goal,
     streams-impl-Streams-listen-returns-clause-done-goal,
     streams-impl-Streams-listen-returns-clause-sound-goal,
@@ -79,7 +82,7 @@ from Rattle.net.crate.needs use
 from Rattle.net.specs.Connection use ArePair, Goes, Hears, SameOwner, family, forgotten, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Key use exact_key
-from Rattle.net.specs.Lemmas.Lists use item-is, next-is
+from Rattle.net.specs.Lemmas.Lists use item-is, next-is, next-port, tried-all, tried-more
 from Rattle.net.specs.Lemmas.Owners use binds, unbinds
 from Rattle.net.specs.Lemmas.Streams use
     accepts-well, after-waking, again-rests, begun, begun-by, both-setups, changed-since, config-same, conn-of, connects-well, count-few, family-swapped,
@@ -88,7 +91,7 @@ from Rattle.net.specs.Lemmas.Streams use
 from Rattle.net.specs.Owners use Keeps, unbound
 from Rattle.net.specs.Ready use Pushes, Waits
 from Rattle.net.specs.Streams use
-    Asks, Changed, Knows, ListensTo, config_for, config_of, conn, key_of, listener_at, listeners_of, no_listener, refused
+    Asks, Changed, Knows, ListensTo, config_for, config_of, conn, key_of, listener_at, listeners_of, no_listener, refused, Nobody
 from Rattle.net.specs.Table use Finds, Has, Removes
 from Rattle.net.types use connection-Connection as Connection, streams-Listener as Listener
 from Rattle.tcp.specs.Endpoint use Accepts, Reads, Writes, refusal_of
@@ -1240,3 +1243,44 @@ streams-impl-Streams-transmit-returns-clause-done known =
     (elim known.if-wake-now.branch [ | inl way ↦ rw way.self-is way.wake_up.ensures.wakes | inr way ↦ rw way.self-is (not-woken now s way.if-wake-now.is) ])
     known.borrow-serve.new known.serve.result known.in-None.is serves in
   rw known.end-out done
+
+pub streams-impl-Streams-free_port-returns-then-is_none {𝓁} : streams-impl-Streams-free_port-returns-then-is_none-goal {𝓁}
+streams-impl-Streams-free_port-returns-then-is_none known =
+  let s = known.args.self.now in
+  let sound = known.requires in
+  let a = known.args.addresses.now in
+  let from = known.swapped-from.ensures.value in
+  let pair : ArePair (swapped a) = subst ArePair from known.exact.ensures.valid in
+  let port = known.port.result in
+  let small_port : port < 65536 = omega known.port.is in
+  let missing : (v : ℕ) → ¬ Has s.known (exact_key (swapped a) known.args.remote_port port) v =
+      subst (λ k. (v : ℕ) → ¬ Has s.known k v) (known.exact.ensures.value ∙ ap (λ a. exact_key a known.args.remote_port port) from)
+        (subst (λ o. Finds s.known known.exact.result o) (is-nobody known.find.result (sym known.is_none.ensures.value ∙ known.if-is_none.is)) known.find.ensures.value) in
+  (omega known.port.is, small_port, nobody s (swapped a) known.args.remote_port port sound missing)
+
+pub streams-impl-Streams-free_port-loop-n-preserved {𝓁} : streams-impl-Streams-free_port-loop-n-preserved-goal {𝓁}
+streams-impl-Streams-free_port-loop-n-preserved known =
+  let s = known.args.self.now in
+  let sound = known.requires in
+  let a = known.args.addresses.now in
+  let from = known.swapped-from.ensures.value in
+  let pair : ArePair (swapped a) = subst ArePair from known.exact.ensures.valid in
+  let port = known.port.result in
+  let small_port : port < 65536 = omega known.port.is in
+  let (v, some_one) = is-owner known.find.result (sym known.is_none.ensures.value ∙ known.if-is_none.is) in
+  let has : Has s.known (exact_key (swapped a) known.args.remote_port port) v =
+      subst (λ k. Has s.known k v) (known.exact.ensures.value ∙ ap (λ a. exact_key a known.args.remote_port port) from)
+        (subst (λ o. Finds s.known known.exact.result o) some_one known.find.ensures.value) in
+  let Taken : ℕ → Type 0 = λ port. ¬ Nobody s (swapped a) known.args.remote_port port in
+  let here : Taken port = λ none_for. nobody-has s (swapped a) known.args.remote_port port sound pair known.ranges.remote_port small_port none_for v has in
+  let first = known.args.random % 16384 in
+  let port_is : port ≡ 49152 + (first + known.loop-n.n) % 16384 = known.port.is ∙ ap (λ f. 49152 + (f + known.loop-n.n) % 16384) known.first.is in
+  rw (next-port known.loop-n.n known.loop-n-test.is) (tried-more first known.loop-n.n Taken known.loop-n.invariant (subst Taken port_is here))
+
+pub streams-impl-Streams-free_port-returns {𝓁} : streams-impl-Streams-free_port-returns-goal {𝓁}
+streams-impl-Streams-free_port-returns known =
+  let s = known.args.self.now in
+  let sound = known.requires in
+  let a = known.args.addresses.now in
+  let from = known.swapped-from.ensures.value in
+  tried-all (known.args.random % 16384) known.loop-n.n (λ port. ¬ Nobody s (swapped a) known.args.remote_port port) known.loop-n.invariant omega known.loop-n-test.is

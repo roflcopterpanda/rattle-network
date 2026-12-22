@@ -75,6 +75,8 @@ pub enum Event {
 
 #[derive(Clone, Copy)]
 pub enum ConnectError {
+    /// We have no address of that IP version, or the peer's is unspecified.
+    NoAddress,
     /// A port is 0.
     NoPort,
     /// There is such a connection already.
@@ -208,6 +210,22 @@ impl Streams {
         let size = self.connections[i].incoming.len();
         let end = Endpoint::connect(config, now, size, (random % 4294967296) as u32, (random / 4294967296) as u32);
         if self.begin(i, &key, end, addresses, port, remote_port) { Ok(i) } else { Err(ConnectError::NoRoom) }
+    }
+
+    /// A port of ours that has no connection to the peer's yet, by RFC 6056, 3.3.1. `random` should be hard to guess.
+    pub fn free_port(&self, addresses: &Addresses, remote_port: u16, random: u64) -> Option<u16>
+        requires { spec.Sound self.now }
+        ensures { spec.IsFreePort self.now addresses.now remote_port result }
+    {
+        let from = swapped(addresses);
+        let first = (random % 16384) as u16;
+        for n in 0..16384 {
+            let port = 49152 + (first + n) % 16384;
+            if self.known.find(&Key::exact(&from, remote_port, port)).is_none() {
+                return Some(port);
+            }
+        }
+        None
     }
 
     // ---- Coming in

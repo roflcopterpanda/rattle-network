@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: MIT
+
+-- One end of a link that carries IP packets. A packet that is for us goes to UDP or TCP by its protocol, and each of
+-- them does what `Datagrams` and `Streams` say. The packets to send are UDP's and TCP's in turn.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.net.specs.Datagrams use Granted, Queued, unsent
+from Rattle.net.specs.Datagrams use Arrived as Datagram-arrived
+from Rattle.net.specs.Datagrams use Sound as Datagrams-are-sound
+from Rattle.net.specs.Datagrams use Transmits as Datagrams-transmit
+from Rattle.net.specs.Packet use opened, payload
+from Rattle.net.specs.Streams use Connected, IsDeadline, iss_of
+from Rattle.net.specs.Streams use Arrived as Segment-arrived
+from Rattle.net.specs.Streams use Sound as Streams-are-sound
+from Rattle.net.specs.Streams use Transmits as Streams-transmit
+from Rattle.net.types use
+    datagrams-SendError as SendError, interface-Interface as Interface, interface-Received as Received, packet-Opened as Opened,
+    streams-ConnectError as ConnectError
+from Rattle.net.types.datagrams-SendError use NoAddress
+from Rattle.net.types.interface-Received use Broken, Foreign, Other, Tcp, Udp
+from Rattle.net.types.streams-ConnectError use NoAddress as No_address
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use Err, Result, ⊤, ◌≢◌, ◌⊎◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Sound (n : Interface) : Type 0 where
+  pub datagrams : Datagrams-are-sound n.datagrams
+  -- So every endpoint has TCP's own invariant.
+  pub streams : Streams-are-sound n.streams
+  pub mtu : (n.datagrams.mtu ≡ n.mtu) × (n.streams.mtu ≡ n.mtu)
+
+pub record SameSetup (n n' : Interface) : Type 0 where
+  pub mtu : n'.mtu ≡ n.mtu
+  pub own : (n'.own4 ≡ n.own4) × (n'.own6 ≡ n.own6)
+
+-- ---- Coming in
+
+abbrev pub IsOurs : Interface → Addresses → Type 0
+IsOurs n (Both4 _ destination) = n.own4 ≡ some destination
+IsOurs n (Both6 _ destination) = n.own6 ≡ some destination
+
+-- It is a right packet, and for us.
+pub record IsFor (n : Interface) (bytes : List ℕ) (o : Opened) : Type 0 where
+  pub opens : opened bytes ≡ some o
+  pub ours : IsOurs n o.addresses
+
+abbrev pub Receives : (n n' : Interface) → (now random : ℕ) → (bytes : List ℕ) → Received → Type 0
+Receives n n' now random bytes Broken = (opened bytes ≡ none) × (n' ≡ n)
+Receives n n' now random bytes Foreign = (o : Opened) × (opened bytes ≡ some o) × ¬ IsOurs n o.addresses × (n' ≡ n)
+Receives n n' now random bytes Other =
+    (o : Opened) × IsFor n bytes o × (o.protocol ≢ 6) × (o.protocol ≢ 17) × (n' ≡ n)
+Receives n n' now random bytes (Udp what) =
+    (o : Opened) × IsFor n bytes o × (o.protocol ≡ 17) × SameSetup n n' × (n'.streams ≡ n.streams)
+    × Datagram-arrived n.datagrams n'.datagrams o.addresses (payload bytes o) what
+Receives n n' now random bytes (Tcp what) =
+    (o : Opened) × IsFor n bytes o × (o.protocol ≡ 6) × SameSetup n n' × (n'.datagrams ≡ n.datagrams)
+    × Segment-arrived n.streams n'.streams now random o.addresses (payload bytes o) what
+
+-- ---- Going out
+
+abbrev pub NothingUnsent : Interface → Type 0
+NothingUnsent n = (i : ℕ) → i < length n.datagrams.sockets → unsent n.datagrams i ≡ []
+
+-- UDP sends only if it is its turn, or TCP has nothing. After that it is TCP's turn.
+pub record UdpSends (now : ℕ) (n n' : Interface) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub sends : Datagrams-transmit n.datagrams n'.datagrams out (some len)
+  pub turn : ((n.is_udp_next ≡ true) × (n'.streams ≡ n.streams)) ⊎ Streams-transmit now n.streams n'.streams out none
+  pub next : n'.is_udp_next ≡ false
+
+pub record TcpSends (now : ℕ) (n n' : Interface) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub sends : Streams-transmit now n.streams n'.streams out (some len)
+  pub turn : (n.is_udp_next ≡ false) ⊎ NothingUnsent n
+  pub datagrams : n'.datagrams ≡ n.datagrams
+  pub next : n'.is_udp_next ≡ true
+
+abbrev pub Transmits : (now : ℕ) (n n' : Interface) (out : List ℕ) → Option ℕ → Type 0
+Transmits now n n' out none =
+    SameSetup n n' × (n'.datagrams ≡ n.datagrams) × NothingUnsent n × Streams-transmit now n.streams n'.streams out none
+Transmits now n n' out (some len) =
+    (len ≤ n.mtu) × SameSetup n n' × (UdpSends now n n' out len ⊎ TcpSends now n n' out len)
+
+-- If nothing else happens, there is nothing to send before then.
+abbrev pub IsNextTime : Interface → ℕ → Type 0
+IsNextTime n at = (at ≡ 0) ⊎ (NothingUnsent n × IsDeadline n.streams at)
+
+-- ---- For the application
+
+abbrev pub to4 : Option ℕ → (peer : ℕ) → Option Addresses
+to4 none peer = none
+to4 (some own) peer = cond (eqb peer 0) none (some (Both4 own peer))
+
+abbrev pub to6 : Option (List ℕ) → (peer : List ℕ) → Option Addresses
+to6 none peer = none
+to6 (some own) peer = cond (eqb (of_big_endian peer) 0) none (some (Both6 own peer))
+
+-- From our address to the peer's, unless one of the two is missing.
+abbrev pub addresses_to : Interface → Address → Option Addresses
+addresses_to n (V4 peer) = to4 n.own4 peer
+addresses_to n (V6 peer) = to6 n.own6 peer
+
+pub record SameButDatagrams (n n' : Interface) : Type 0 where
+  pub setup : SameSetup n n'
+  pub streams : n'.streams ≡ n.streams
+
+abbrev pub Sent : (n n' : Interface) (i : ℕ) → Option Addresses → (port : ℕ) → List ℕ → Result ⊤ SendError → Type 0
+Sent n n' i none port text result = (n' ≡ n) × (result ≡ Err NoAddress)
+Sent n n' i (some a) port text result = SameButDatagrams n n' × Queued n.datagrams n'.datagrams i a port text result
+
+abbrev pub SentWith : (n n' : Interface) (i : ℕ) → Option Addresses → (port len : ℕ) → Result (List ℕ) SendError → Type 0
+SentWith n n' i none port len result = (n' ≡ n) × (result ≡ Err NoAddress)
+SentWith n n' i (some a) port len result = SameButDatagrams n n' × Granted n.datagrams n'.datagrams i a port len result
+
+abbrev pub Opens : (n n' : Interface) → Option Addresses → (port remote_port iss : ℕ) → Result ℕ ConnectError → Type 0
+Opens n n' none port remote_port iss result = (n' ≡ n) × (result ≡ Err No_address)
+Opens n n' (some a) port remote_port iss result = SameSetup n n' × (n'.datagrams ≡ n.datagrams)
+    × Connected n.streams n'.streams a port remote_port iss result

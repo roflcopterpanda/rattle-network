@@ -1,11 +1,12 @@
 -- SPDX-License-Identifier: MIT
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from native.List use get_elem?, get_elem?-eq-get_or, get_or
 from std.List use List
 from std.Option use some
-from std.Path use ◌≡◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from std.Path use subst, ◌≡◌
 
 pub item-is : {A : Type 0} (l : List A) (i : ℕ) (d x : A) → get_elem? l i ≡ some x → get_or l i d ≡ x
 item-is l i d x is = grind_qf only (is, get_elem?-eq-get_or l d (at_bound l i is))
@@ -13,3 +14,36 @@ item-is l i d x is = grind_qf only (is, get_elem?-eq-get_or l d (at_bound l i is
 -- An index that is counted up doesn't wrap.
 pub next-is : (i m : ℕ) → i < 1073741824 → m ≡ 18446744073709551616 → (i + 1) % m ≡ i + 1
 next-is i m lt is = rw is omega
+
+-- ---- Ports that are tried in turn
+
+pub record Tried (first n : ℕ) (Taken : ℕ → Type 0) : Type 0 where
+  pub each : (m : ℕ) → m < n → Taken (49152 + (first + m) % 16384)
+
+pub tried-more : (first n : ℕ) (Taken : ℕ → Type 0) → Tried first n Taken → Taken (49152 + (first + n) % 16384) → Tried first (n + 1) Taken
+tried-more first n Taken tried here = record { each = λ m lt. elim (split m lt) [
+      | inl low ↦ tried.each m low
+      | inr is ↦ rw is here
+    ] }
+  where
+    split : (m : ℕ) → m < n + 1 → (m < n) ⊎ (m ≡ n)
+    split m lt = omega
+
+pub tried-all : (first n : ℕ) (Taken : ℕ → Type 0) → Tried first n Taken → first < 16384 → 16384 ≤ n
+    → (port : ℕ) → 49152 ≤ port → port < 65536 → Taken port
+tried-all first n Taken tried small all port low high = elim (split) [
+    | inl (m, lt, is) ↦ subst Taken is (tried.each m lt)
+    | inr (m, lt, is) ↦ subst Taken is (tried.each m lt)
+  ]
+  where
+    split : ((m : ℕ) × (m < n) × (49152 + (first + m) % 16384 ≡ port)) ⊎ ((m : ℕ) × (m < n) × (49152 + (first + m) % 16384 ≡ port))
+    split = elim (sides) [
+        | inl le ↦ inl (port - 49152 - first, omega (le, high, all, low), omega (le, high, low, small))
+        | inr gt ↦ inr (port - 49152 + 16384 - first, omega (gt, high, all, low, small), omega (gt, high, low, small))
+      ]
+      where
+        sides : (first ≤ port - 49152) ⊎ (port - 49152 < first)
+        sides = omega
+
+pub next-port : (n : ℕ) → n < 16384 → (n + 1) % 65536 ≡ n + 1
+next-port n lt = omega

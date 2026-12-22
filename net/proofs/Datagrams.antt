@@ -3,8 +3,19 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Datagrams ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.net.crate.needs use
+    datagrams-impl-Datagrams-send_with-returns-then-own-eq0-clause-done-goal,
+    datagrams-impl-Datagrams-send_with-grant-room-requires-goal,
+    datagrams-impl-Datagrams-send_with-returns-else-grant-clause-sound-goal,
+    datagrams-impl-Datagrams-send_with-returns-else-grant-clause-done-goal,
+    datagrams-impl-Datagrams-send_with-returns-clause-sound-goal,
+    datagrams-impl-Datagrams-send_with-returns-clause-done-goal,
+    datagrams-impl-Datagrams-set_hop_limit-returns-clause-sound-goal,
+    datagrams-impl-Datagrams-set_hop_limit-returns-clause-done-goal,
+    datagrams-impl-Datagrams-free_port-loop-n-preserved-goal,
+    datagrams-impl-Datagrams-free_port-returns-then-is_none-goal,
+    datagrams-impl-Datagrams-free_port-returns-goal,
     datagrams-impl-Datagrams-arrives-arrives-requires-goal,
     datagrams-impl-Datagrams-arrives-returns-clause-done-goal,
     datagrams-impl-Datagrams-arrives-returns-clause-sound-goal,
@@ -34,21 +45,24 @@ from Rattle.net.crate.needs use
     datagrams-impl-Datagrams-transmit-receive-path-requires-clause-sound-goal,
     datagrams-impl-Datagrams-transmit-returns-clause-done-goal,
     datagrams-impl-Datagrams-transmit-returns-clause-sound-goal
-from Rattle.net.specs.Datagrams use AllFit, IsLine, Sound, at, at_list, datagram_in, of_header, no_socket, outgoing_datagram, binding, bindings, unsent, unsent_count
+from Rattle.net.specs.Datagrams use AllFit, IsLine, IsTaken, Sound, at, at_list, datagram_in, of_header, no_socket, outgoing_datagram, binding, bindings, unsent, unsent_count
 from Rattle.net.specs.Lemmas.Datagrams use
     Changed, at-is, bindings-same, fit-more, kept, changed-since, last-found, last-none, last-owner,
-    line-kept, line-pushed, looked, line-again, line-popped, none-wait, now-at, others, rebound, rebound-empty, set-same
+    line-kept, line-pushed, looked, line-again, line-popped, none-wait, now-at, others, rebound, rebound-empty, set-same, not-taken, taken
 from Rattle.net.specs.Lemmas.Owners use binds, unbinds
-from Rattle.net.specs.Owners use Keeps, Owns
+from Rattle.net.specs.Lemmas.Lists use next-port, tried-all, tried-more
+from Rattle.net.specs.Lemmas.Streams use is-nobody, is-owner
+from Rattle.net.specs.Owners use Keeps, Owns, local_key
+from Rattle.net.specs.Table use Finds, Has
 from Rattle.net.specs.Ready use Pops, Waits
 from Rattle.net.types use datagrams-Datagrams as Datagrams
 from Rattle.net.specs.Key use destination
 from Rattle.udp.specs.Socket use Arrives
 from Rattle.udp.types use queue-Path as Path, socket-Socket as Socket
-from Rattle.udp.specs.Queue use datagram, waiting
+from Rattle.udp.specs.Queue use Grants, datagram, waiting
 from native.List use drop, length, set, take
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use some
+from std.Option use map, some
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 from RattleGenerated.Prelude use inl, inr, ◌≢◌
 
@@ -550,3 +564,168 @@ datagrams-impl-Datagrams-transmit-returns-clause-done known =
     ; others = others d new i s' c
     ; closer = rw (ap (λ d. d.ready) known.end-self) closer
     })
+
+-- ---- The other ways to send
+
+pub datagrams-impl-Datagrams-send_with-returns-then-own-eq0-clause-done {𝓁} : datagrams-impl-Datagrams-send_with-returns-then-own-eq0-clause-done-goal {𝓁}
+datagrams-impl-Datagrams-send_with-returns-then-own-eq0-clause-done known =
+  let d = known.args.self.old in
+  let i = known.args.socket in
+  let here : at d i ≡ known.element-value.value = at-is d i known.deref-own.result.now known.element-value.value grind_qf known.element-value.is in
+  (known.end-self, λ payload len. ap (λ s. s.port) here ∙ known.if-own-eq0.is)
+
+pub datagrams-impl-Datagrams-send_with-grant-room-requires {𝓁} : datagrams-impl-Datagrams-send_with-grant-room-requires-goal {𝓁}
+datagrams-impl-Datagrams-send_with-grant-room-requires known =
+  let d = known.args.self.old in
+  let i = known.args.socket in
+  let here : at d i ≡ known.element-value-2.value = at-is d i known.deref_mut.result.old known.element-value-2.value grind_qf known.element-value-2.is in
+  rw (sym here) (known.requires.sound.sockets i known.requires.inside).outgoing
+
+pub datagrams-impl-Datagrams-send_with-returns-else-grant-clause-sound {𝓁} : datagrams-impl-Datagrams-send_with-returns-else-grant-clause-sound-goal {𝓁}
+datagrams-impl-Datagrams-send_with-returns-else-grant-clause-sound known =
+  let d = known.args.self.old in
+  let i = known.args.socket in
+  let s = known.element-value-2.value in
+  let here : at d i ≡ s = at-is d i known.deref_mut.result.old s grind_qf known.element-value-2.is in
+  let new = known.args.self.new in
+  let inside = known.requires.inside in
+  let s' : Socket = record { local = s.local; port = s.port; hop_limit = s.hop_limit; incoming = s.incoming; outgoing = known.borrow-grant.new; dropped = s.dropped } in
+  let c : Changed known.args.self.old new i s' = record { inside = inside; mtu = ap (λ d. d.mtu) known.end-self; sockets = grind_qf } in
+  let left = subst (Grants s.outgoing known.borrow-grant.new record { addresses = known.args.addresses.now; source_port = known.element-value.value.port; destination_port = known.args.port } known.args.len) (ap (map (λ r. r.new)) known.in-None.is) known.grant-room.ensures.done in
+  let same : s' ≡ s = ap (λ q. record { local = s.local; port = s.port; hop_limit = s.hop_limit; incoming = s.incoming; outgoing = q; dropped = s.dropped }) left.0 in
+  let unchanged : new ≡ d =
+      known.end-self ∙ ap (λ l. record { mtu = d.mtu; sockets = l; table = d.table; ready = d.ready; last = d.last; last_owner = d.last_owner })
+        (sym (ap (λ d. d.sockets) known.end-self) ∙ c.sockets ∙ ap (set d.sockets i) (same ∙ sym here) ∙ set-same d.sockets i no_socket) in
+  rw unchanged known.requires.sound
+
+pub datagrams-impl-Datagrams-send_with-returns-else-grant-clause-done {𝓁} : datagrams-impl-Datagrams-send_with-returns-else-grant-clause-done-goal {𝓁}
+datagrams-impl-Datagrams-send_with-returns-else-grant-clause-done known =
+  let d = known.args.self.old in
+  let i = known.args.socket in
+  let s = known.element-value-2.value in
+  let here : at d i ≡ s = at-is d i known.deref_mut.result.old s grind_qf known.element-value-2.is in
+  let new = known.args.self.new in
+  let inside = known.requires.inside in
+  let s' : Socket = record { local = s.local; port = s.port; hop_limit = s.hop_limit; incoming = s.incoming; outgoing = known.borrow-grant.new; dropped = s.dropped } in
+  let c : Changed known.args.self.old new i s' = record { inside = inside; mtu = ap (λ d. d.mtu) known.end-self; sockets = grind_qf } in
+  let left = subst (Grants s.outgoing known.borrow-grant.new record { addresses = known.args.addresses.now; source_port = known.element-value.value.port; destination_port = known.args.port } known.args.len) (ap (map (λ r. r.new)) known.in-None.is) known.grant-room.ensures.done in
+  let same : s' ≡ s = ap (λ q. record { local = s.local; port = s.port; hop_limit = s.hop_limit; incoming = s.incoming; outgoing = q; dropped = s.dropped }) left.0 in
+  let unchanged : new ≡ d =
+      known.end-self ∙ ap (λ l. record { mtu = d.mtu; sockets = l; table = d.table; ready = d.ready; last = d.last; last_owner = d.last_owner })
+        (sym (ap (λ d. d.sockets) known.end-self) ∙ c.sockets ∙ ap (set d.sockets i) (same ∙ sym here) ∙ set-same d.sockets i no_socket) in
+  (unchanged, λ payload len. rw here (rw len left.1))
+
+pub datagrams-impl-Datagrams-send_with-returns-clause-sound {𝓁} : datagrams-impl-Datagrams-send_with-returns-clause-sound-goal {𝓁}
+datagrams-impl-Datagrams-send_with-returns-clause-sound known =
+  let d = known.args.self.old in
+  let i = known.args.socket in
+  let s = known.element-value-2.value in
+  let here : at d i ≡ s = at-is d i known.deref_mut.result.old s grind_qf known.element-value-2.is in
+  let new = known.args.self.new in
+  let inside = known.requires.inside in
+  let s' : Socket = record { local = s.local; port = s.port; hop_limit = s.hop_limit; incoming = s.incoming; outgoing = known.borrow-grant.new; dropped = s.dropped } in
+  let c : Changed known.args.self.old new i s' = record { inside = inside; mtu = ap (λ d. d.mtu) known.end-self; sockets = grind_qf } in
+  let text = known.borrow-room.new in
+  let pushed = subst (Grants s.outgoing known.borrow-grant.new record { addresses = known.args.addresses.now; source_port = known.element-value.value.port; destination_port = known.args.port } known.args.len)
+      (ap (map (λ r. r.new)) known.in-Some.is ∙ ap some known.end-room) known.grant-room.ensures.done in
+  let text_len : length text ≡ known.args.len = known.borrow-room.length ∙ known.grant-room.ensures.len known.in-Some.field-0 known.in-Some.is in
+  let sound = known.requires.sound in
+  let was = sound.sockets i inside in
+  let was_here : at d i ≡ known.element-value.value = at-is d i known.deref-own.result.now known.element-value.value grind_qf known.element-value.is in
+  let port : known.element-value.value.port ≡ (at d i).port = ap (λ s. s.port) (sym was_here) in
+  let (more, count) = pushed.taken refl in
+  let old_fit = sound.fit i inside in
+  let sent_more = more ∙ ap (λ p. waiting s.outgoing ++ [ datagram record { addresses = known.args.addresses.now; source_port = p; destination_port = known.args.port } text ]) port in
+  kept d new i s' sound c (ap binding (sym here))
+    record { incoming = rw (ap (λ s. s.incoming) (sym here)) was.incoming; outgoing = pushed.sound }
+    (rw (sent_more) (fit-more d.mtu (waiting s.outgoing) (outgoing_datagram d i known.args.addresses.now known.args.port text) (rw (ap (λ s. s.outgoing) (sym here)) old_fit) (omega (known.if-mtu-head.is, known.if-mtu-len.is, known.head.is, known.header_len.ensures.value, text_len))))
+    (ap (λ d. d.table) known.end-self)
+    (ap (λ d. d.last) known.end-self) (ap (λ d. d.last_owner) known.end-self)
+    (rw (others d new i s' c).count (rw (ap (λ d. d.ready) known.end-self)
+      (line-pushed (length d.sockets) d.ready known.borrow-push.new (unsent_count d) (unsent_count new) i sound.line
+        (rw (sym sound.line.sound.flags) known.push.ensures.value) (rw (now-at d new i s' c) (omega count))
+        (λ j ne. ap (λ s. s.outgoing.count) ((others d new i s' c).same j ne)))))
+
+pub datagrams-impl-Datagrams-send_with-returns-clause-done {𝓁} : datagrams-impl-Datagrams-send_with-returns-clause-done-goal {𝓁}
+datagrams-impl-Datagrams-send_with-returns-clause-done known =
+  let d = known.args.self.old in
+  let i = known.args.socket in
+  let s = known.element-value-2.value in
+  let here : at d i ≡ s = at-is d i known.deref_mut.result.old s grind_qf known.element-value-2.is in
+  let new = known.args.self.new in
+  let inside = known.requires.inside in
+  let s' : Socket = record { local = s.local; port = s.port; hop_limit = s.hop_limit; incoming = s.incoming; outgoing = known.borrow-grant.new; dropped = s.dropped } in
+  let c : Changed known.args.self.old new i s' = record { inside = inside; mtu = ap (λ d. d.mtu) known.end-self; sockets = grind_qf } in
+  let text = known.borrow-room.new in
+  let pushed = subst (Grants s.outgoing known.borrow-grant.new record { addresses = known.args.addresses.now; source_port = known.element-value.value.port; destination_port = known.args.port } known.args.len)
+      (ap (map (λ r. r.new)) known.in-Some.is ∙ ap some known.end-room) known.grant-room.ensures.done in
+  let text_len : length text ≡ known.args.len = known.borrow-room.length ∙ known.grant-room.ensures.len known.in-Some.field-0 known.in-Some.is in
+  let there : at new i ≡ s' = now-at d new i s' c in
+  let was_here : at d i ≡ known.element-value.value = at-is d i known.deref-own.result.now known.element-value.value grind_qf known.element-value.is in
+  let port : known.element-value.value.port ≡ (at d i).port = ap (λ s. s.port) (sym was_here) in
+  let (more, count) = pushed.taken refl in
+  record
+    { added = rw there (rw here (more ∙ ap (λ p. waiting s.outgoing ++ [ datagram record { addresses = known.args.addresses.now; source_port = p; destination_port = known.args.port } text ]) (port ∙ ap (λ s. s.port) here)))
+    ; binding = (rw here (rw there refl), rw here (rw there refl))
+    ; incoming = rw here (rw there refl)
+    ; others = others d new i s' c
+    }
+
+pub datagrams-impl-Datagrams-set_hop_limit-returns-clause-sound {𝓁} : datagrams-impl-Datagrams-set_hop_limit-returns-clause-sound-goal {𝓁}
+datagrams-impl-Datagrams-set_hop_limit-returns-clause-sound known =
+  let d = known.args.self.old in
+  let i = known.args.socket in
+  let s = known.element-value.value in
+  let here : at d i ≡ s = at-is d i known.deref_mut.result.old s grind_qf known.element-value.is in
+  let new = known.args.self.new in
+  let inside = known.requires.inside in
+  let sound = known.requires.sound in
+  let was = sound.sockets i inside in
+  let s' : Socket = record { local = s.local; port = s.port; hop_limit = known.args.hop_limit; incoming = s.incoming; outgoing = s.outgoing; dropped = s.dropped } in
+  let c : Changed d new i s' = record { inside = inside; mtu = ap (λ d. d.mtu) known.end-self; sockets = grind_qf } in
+  let outgoing : s.outgoing ≡ (at d i).outgoing = ap (λ s. s.outgoing) (sym here) in
+  kept d new i s' sound c (ap binding (sym here)) record { incoming = rw (ap (λ s. s.incoming) (sym here)) was.incoming; outgoing = rw outgoing was.outgoing }
+    (rw outgoing (sound.fit i inside)) (ap (λ d. d.table) known.end-self)
+    (ap (λ d. d.last) known.end-self) (ap (λ d. d.last_owner) known.end-self)
+    (line-kept d new i s' c (ap (λ q. q.count) outgoing) (ap (λ d. d.ready) known.end-self) sound.line)
+
+pub datagrams-impl-Datagrams-set_hop_limit-returns-clause-done {𝓁} : datagrams-impl-Datagrams-set_hop_limit-returns-clause-done-goal {𝓁}
+datagrams-impl-Datagrams-set_hop_limit-returns-clause-done known =
+  let d = known.args.self.old in
+  let i = known.args.socket in
+  let s = known.element-value.value in
+  let here : at d i ≡ s = at-is d i known.deref_mut.result.old s grind_qf known.element-value.is in
+  let new = known.args.self.new in
+  let inside = known.requires.inside in
+  let sound = known.requires.sound in
+  let was = sound.sockets i inside in
+  let s' : Socket = record { local = s.local; port = s.port; hop_limit = known.args.hop_limit; incoming = s.incoming; outgoing = s.outgoing; dropped = s.dropped } in
+  let c : Changed d new i s' = record { inside = inside; mtu = ap (λ d. d.mtu) known.end-self; sockets = grind_qf } in
+  record { now = now-at d new i s' c ∙ ap (λ s. record s { hop_limit = known.args.hop_limit }) (sym here); others = others d new i s' c }
+
+pub datagrams-impl-Datagrams-free_port-loop-n-preserved {𝓁} : datagrams-impl-Datagrams-free_port-loop-n-preserved-goal {𝓁}
+datagrams-impl-Datagrams-free_port-loop-n-preserved known =
+  let d = known.args.self.now in
+  let local = known.args.local.now in
+  let port = known.port.result in
+  let first = known.args.random % 16384 in
+  let (v, some_one) = is-owner known.find.result (sym known.is_none.ensures.value ∙ known.if-is_none.is) in
+  let has : Has d.table (local_key local port) v =
+      rw (sym known.local_key.ensures.value) (subst (λ o. Finds d.table known.local_key.result o) some_one known.find.ensures.value) in
+  let port_is : port ≡ 49152 + (first + known.loop-n.n) % 16384 = known.port.is ∙ ap (λ f. 49152 + (f + known.loop-n.n) % 16384) known.first.is in
+  let here : IsTaken d local port = taken d local port v known.requires known.local_key.ensures.valid (omega known.port.is) has in
+  rw (next-port known.loop-n.n known.loop-n-test.is) (tried-more first known.loop-n.n (IsTaken d local) known.loop-n.invariant (subst (IsTaken d local) port_is here))
+
+pub datagrams-impl-Datagrams-free_port-returns-then-is_none {𝓁} : datagrams-impl-Datagrams-free_port-returns-then-is_none-goal {𝓁}
+datagrams-impl-Datagrams-free_port-returns-then-is_none known =
+  let d = known.args.self.now in
+  let local = known.args.local.now in
+  let port = known.port.result in
+  let missing : (v : ℕ) → ¬ Has d.table (local_key local port) v =
+      rw (sym known.local_key.ensures.value)
+        (subst (λ o. Finds d.table known.local_key.result o) (is-nobody known.find.result (sym known.is_none.ensures.value ∙ known.if-is_none.is)) known.find.ensures.value) in
+  (omega known.port.is, omega known.port.is, not-taken d local port known.requires omega missing)
+
+pub datagrams-impl-Datagrams-free_port-returns {𝓁} : datagrams-impl-Datagrams-free_port-returns-goal {𝓁}
+datagrams-impl-Datagrams-free_port-returns known =
+  tried-all (known.args.random % 16384) known.loop-n.n (IsTaken known.args.self.now known.args.local.now) known.loop-n.invariant omega known.loop-n-test.is

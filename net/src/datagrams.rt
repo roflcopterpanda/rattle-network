@@ -59,6 +59,8 @@ pub enum BindError {
 #[derive(Clone, Copy)]
 pub enum SendError {
     NotBound,
+    /// We have no address of that IP version, or the peer's is unspecified.
+    NoAddress,
     /// The port is 0.
     NoPort,
     /// It doesn't fit an IP packet.
@@ -211,6 +213,61 @@ impl Datagrams {
         }
         self.ready.push(socket as u32);
         Ok(())
+    }
+
+    /// Queues a datagram of `len` bytes, which the caller then writes to the slice.
+    #[inline(always)]
+    pub fn send_with(&mut self, socket: usize, addresses: &Addresses, port: u16, len: usize) -> Result<&mut [u8], SendError>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Granted self.old self.new socket addresses.now port len (spec.map_ok (λ r. r.new) result) }
+        ensures len { (r : _) → result ≡ Ok r → length r.old ≡ len }
+    {
+        let own = self.sockets[socket].port;
+        if own == 0 {
+            return Err(SendError::NotBound);
+        }
+        if port == 0 {
+            return Err(SendError::NoPort);
+        }
+        let head = packet::header_len(addresses) + 8;
+        if self.mtu < head || self.mtu - head < len {
+            return Err(SendError::TooLong);
+        }
+        let path = Path { addresses: *addresses, source_port: own, destination_port: port };
+        let Some(room) = self.sockets[socket].outgoing.grant(&path, len) else {
+            return Err(SendError::Full);
+        };
+        self.ready.push(socket as u32);
+        Ok(room)
+    }
+
+    /// Sets the TTL or hop limit of what the socket sends from now on. "A host MUST NOT send a datagram with a
+    /// Time-to-Live (TTL) value of zero" (RFC 1122, 3.2.1.7).
+    pub fn set_hop_limit(&mut self, socket: usize, hop_limit: u8)
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        requires some { 0 < hop_limit }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Limits self.old self.new socket hop_limit }
+    {
+        self.sockets[socket].hop_limit = hop_limit;
+    }
+
+    /// A port that no socket has for this address, by RFC 6056, 3.3.1. `random` should be hard to guess.
+    pub fn free_port(&self, local: &Option<Address>, random: u64) -> Option<u16>
+        requires { spec.Sound self.now }
+        ensures { spec.IsFreePort self.now local.now result }
+    {
+        let first = (random % 16384) as u16;
+        for n in 0..16384 {
+            let port = 49152 + (first + n) % 16384;
+            if self.table.find(&owners::local_key(local, port)).is_none() {
+                return Some(port);
+            }
+        }
+        None
     }
 
     /// Writes the next datagram's packet at the start of `out`, and gives its length.

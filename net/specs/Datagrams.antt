@@ -18,7 +18,7 @@ from Rattle.net.types.datagrams-Arrival use Broken, Dropped, Taken, Unowned
 from Rattle.net.types use datagrams-Arrival as Arrival
 from Rattle.net.types use datagrams-BindError as BindError, datagrams-SendError as SendError
 from Rattle.net.types.datagrams-BindError use Full, InUse, IsBound, NoPort
-from Rattle.net.types.datagrams-SendError use Full as Is_full, NoPort as No_port, NotBound, TooLong
+from Rattle.net.types.datagrams-SendError use Full as Is_full, NoPort as No_port, NotBound, TooLong, NoAddress
 from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, no_path, waiting
 from Rattle.udp.specs.Socket use Arrives as Socket-arrives
 from Rattle.udp.specs.Socket use Sound as Socket-is-sound
@@ -164,6 +164,7 @@ pub record Queues (old new : Datagrams) (i : ℕ) (x : Datagram) : Type 0 where
 
 abbrev pub Refuses : (mtu : ℕ) → Socket → Datagram → SendError → Type 0
 Refuses mtu s x NotBound = s.port ≡ 0
+Refuses mtu s x NoAddress = ⊥
 Refuses mtu s x No_port = x.path.destination_port ≡ 0
 Refuses mtu s x TooLong = mtu < packet_len x
 Refuses mtu s x Is_full = IsFull s.outgoing (length x.payload)
@@ -212,3 +213,24 @@ pub record Closes (old new : Datagrams) (i : ℕ) : Type 0 where
   pub incoming : received new i ≡ []
   pub outgoing : (at new i).outgoing ≡ (at old i).outgoing
   pub others : Others i old new
+
+abbrev pub map_ok : {A B E : Type 0} → (A → B) → Result A E → Result B E
+map_ok f (Ok a) = Ok (f a)
+map_ok f (Err e) = Err e
+
+-- `Queued` for a caller that writes the payload afterwards. Whether there was room depends on its length only.
+abbrev pub Granted : (old new : Datagrams) (i : ℕ) → Addresses → (port len : ℕ) → Result (List ℕ) SendError → Type 0
+Granted old new i a port len (Ok payload) = Queues old new i (outgoing_datagram old i a port payload)
+Granted old new i a port len (Err e) =
+    (new ≡ old) × ((payload : List ℕ) → length payload ≡ len → Refuses old.mtu (at old i) (outgoing_datagram old i a port payload) e)
+
+pub record Limits (old new : Datagrams) (i hop_limit : ℕ) : Type 0 where
+  pub now : at new i ≡ record (at old i) { hop_limit = hop_limit }
+  pub others : Others i old new
+
+abbrev pub IsTaken : Datagrams → Option Address → (port : ℕ) → Type 0
+IsTaken d local port = (i : ℕ) × (i < length d.sockets) × (bindings d i ≡ record { local = local; port = port })
+
+abbrev pub IsFreePort : Datagrams → Option Address → Option ℕ → Type 0
+IsFreePort d local none = (port : ℕ) → 49152 ≤ port → port < 65536 → IsTaken d local port
+IsFreePort d local (some port) = (49152 ≤ port) × (port < 65536) × ¬ IsTaken d local port
