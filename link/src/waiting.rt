@@ -23,8 +23,6 @@ pub struct Slot {
 #[derive(Drop)]
 pub struct Waiting {
     pub slots: Vec<Slot>,
-    /// If false, all slots are free.
-    pub is_any: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,27 +33,9 @@ pub struct Released {
 
 impl Waiting {
     pub fn new(slots: Vec<Slot>) -> Waiting
-        ensures { spec.Sound result × (result.slots ≡ slots) }
+        ensures { result.slots ≡ slots }
     {
-        Waiting { slots, is_any: true }
-    }
-
-    /// Whether a packet can go now.
-    pub fn is_ready(&self, now: u64, neighbors: &Neighbors) -> bool
-        requires { spec.Sound self.now }
-    {
-        if !self.is_any {
-            return false;
-        }
-        let mut i = 0;
-        while i < self.slots.len() {
-            let it = &self.slots[i];
-            if it.len != 0 && now < it.until && neighbors.lookup(now, &it.hop).is_some() {
-                return true;
-            }
-            i += 1;
-        }
-        false
+        Waiting { slots }
     }
 
     /// Where a new packet goes: a free slot, or else the oldest one of the same hop, or else the oldest of all. So the
@@ -88,8 +68,6 @@ impl Waiting {
 
     /// Keeps a packet. It gives false if it is too long for a slot, or there are none.
     pub fn keep(&mut self, now: u64, hop: &Hop, packet: &[u8]) -> bool
-        requires { spec.Sound self.old }
-        ensures sound { spec.Sound self.new }
         ensures done { spec.Keeps self.old self.new now hop.now packet.now result }
     {
         let Some(i) = self.place(now, hop) else {
@@ -103,24 +81,19 @@ impl Waiting {
         it.hop = *hop;
         it.len = packet.len();
         it.until = later(now, PATIENCE);
-        self.is_any = true;
         true
     }
 
     /// Writes the oldest packet whose hop is known now at the start of `out`, and frees its slot.
     pub fn release(&mut self, now: u64, neighbors: &Neighbors, out: &mut [u8]) -> Option<Released>
-        requires { spec.Sound self.old }
-        ensures sound { spec.Sound self.new }
         ensures done { spec.Releases self.old self.new now neighbors.now out.new result }
     {
         let mut found: Option<(usize, [u8; 6])> = None;
         let mut least = 18446744073709551615;
-        let mut is_any = false;
         let mut i = 0;
         while i < self.slots.len() {
             let it = &self.slots[i];
             if it.len != 0 && now < it.until {
-                is_any = true;
                 if it.until < least && it.len <= it.bytes.len() && it.len <= out.len() {
                     if let Some(mac) = neighbors.lookup(now, &it.hop) {
                         least = it.until;
@@ -131,9 +104,6 @@ impl Waiting {
             i += 1;
         }
         let Some((i, mac)) = found else {
-            if !is_any {
-                self.clear();
-            }
             return None;
         };
         let it = &mut self.slots[i];
@@ -141,17 +111,5 @@ impl Waiting {
         out[..len].copy_from_slice(&it.bytes[..len]);
         it.len = 0;
         Some(Released { mac, len })
-    }
-
-    /// Frees all.
-    fn clear(&mut self)
-        ensures { spec.Clears self.old self.new }
-    {
-        let mut i = 0;
-        while i < self.slots.len() {
-            self.slots[i].len = 0;
-            i += 1;
-        }
-        self.is_any = false;
     }
 }

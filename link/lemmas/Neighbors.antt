@@ -35,9 +35,6 @@ pub record IsReady (w : Waiting) (now : ℕ) (n : Neighbors) (room k : ℕ) (mac
   pub slot : (s : Slot) × (get_elem? w.slots k ≡ some s) × (0 < s.len) × (now < s.until) × (s.len ≤ length s.bytes) × (s.len ≤ room)
       × Knows n now s.hop (some mac)
 
-abbrev pub AllGone : Waiting → (now seen : ℕ) → Type 0
-AllGone w now seen = (j : ℕ) (s : Slot) → j < seen → get_elem? w.slots j ≡ some s → (s.len ≡ 0) ⊎ (s.until ≤ now)
-
 -- ---- One entry changes
 
 pub asked-sound : (n new : Neighbors) (i : ℕ) (x : Neighbor) (wake : ℕ) → new.all ≡ set n.all i x
@@ -61,13 +58,3 @@ others-set old new i s lt is = record {
   count = ap length is ∙ length-set old.slots i s;
   same = λ j ne. ap (λ l. get_elem? l j) is ∙ at_set_other old.slots i j s ne;
 }
-
--- The first `n` of the slots are free, and then one more.
-pub freed : (old new : List Slot) (i : ℕ) (s : Slot) → s.len ≡ 0 → new ≡ set old i s
-    → ((j : ℕ) (x : Slot) → j < i → get_elem? old j ≡ some x → x.len ≡ 0)
-    → (j : ℕ) (x : Slot) → j < i + 1 → get_elem? new j ≡ some x → x.len ≡ 0
-freed old new i s zero_len is before j x lt at =
-    elim (at_set old i j s (sym (ap (λ l. get_elem? l j) is) ∙ at)) [
-      | inl (_, it) ↦ ap (λ s. s.len) it ∙ zero_len
-      | inr (ne, was) ↦ before j x (omega (lt, ne)) was
-    ]
