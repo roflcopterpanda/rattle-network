@@ -2,12 +2,12 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.multicast.specs.Address use is_group, is_ssm, is_v6, number
-from Rattle.multicast.specs.Group use Clash, Has, HasClash, IsIdle, Meet, member, never
+from Rattle.multicast.specs.Group use Clash, Has, HasClash, IsIdle, IsSpare, Meet, member, never
 from Rattle.multicast.specs.Group use
     CantJoin as Group-cant-join, Clears as Group-clears, Joined as Group-joined, Joins as Group-joins, Leaves as Group-leaves, Left as Group-left, Opens,
     SameSetup, Sound as Group-is-sound, ToldInTurn
 from Rattle.multicast.specs.Interface use
-    Asks, CantJoin, Clears, ClearsAt, Claims, Finds, Frees, Is, IsFine, IsFresh, Joined, JoinedAt, Joins, Leaves, Left, LeftAt, NoRoom, Others, Overlaps, Same,
+    Asks, CantJoin, Clears, ClearsAt, Claims, Finds, FindsSpare, Frees, Is, IsFine, IsFresh, Joined, JoinedAt, Joins, Leaves, Left, LeftAt, NoRoom, NoneIdle, Others, Overlaps, Same,
     Sound, Took, Undone, Wants, at, at_list, binding, bindings, no_group, number_of
 from Rattle.multicast.types use group-Group as Group, group-JoinError as JoinError, group-Member as Member, interface-Interface as Interface
 from Rattle.multicast.types.group-JoinError use BadSource, IsMember, ManyGroups, ManyMembers, NeedsSource, NoGroup
@@ -142,12 +142,12 @@ is-other old new i j a o ne =
   ( (λ h. record { inside = rw o.count h.inside; used = rw (o.same j ne) h.used; address_is = rw (o.same j ne) h.address_is })
   , (λ h. record { inside = rw (sym o.count) h.inside; used = rw (sym (o.same j ne)) h.used; address_is = rw (sym (o.same j ne)) h.address_is }) )
 
-no-one : (g : Group) (x : Member) → IsIdle g → ¬ Has g x
-no-one g x idle h = let lt = h.inside in absurd (omega (lt, idle.nobody))
+no-one : (g : Group) (x : Member) → g.count ≡ 0 → ¬ Has g x
+no-one g x nobody h = let lt = h.inside in absurd (omega (lt, nobody))
 
 -- ---- What sockets want, if one slot changes
 
-pub idle-same : (old new : Interface) (i : ℕ) → Others old new i → IsIdle (at old i) → IsIdle (at new i) → Same old new
+pub idle-same : (old new : Interface) (i : ℕ) → Others old new i → (at old i).count ≡ 0 → (at new i).count ≡ 0 → Same old new
 idle-same old new i o was is k a s =
   ( (λ w. elim (same_or_not w.slot i) [
       | inl same ↦ absurd (no-one (at new i) record { socket = k; source = s } is (rw (sym same) w.has))
@@ -236,7 +236,7 @@ pub record Start (old mid : Interface) (address : Address) (i : ℕ) : Type 0 wh
 start-same : (old mid : Interface) (address : Address) (i : ℕ) → Start old mid address i → Same old mid
 start-same old mid address i s = elim s.way [
     | inl same ↦ rw same (λ k a t. ((λ w. w), (λ w. w)))
-    | inr (took, _) ↦ idle-same old mid i took.others took.idle.0 took.idle.1
+    | inr (took, _) ↦ idle-same old mid i took.others took.idle.0.nobody took.idle.1.nobody
   ]
 
 others-then : (old mid new : Interface) (i : ℕ) → Others old mid i → Others mid new i → Others old new i
@@ -265,7 +265,7 @@ meets (some a) (some b) m = inr (inr (ap some m))
 undone-same : (n : Interface) → Undone n n
 undone-same n = (refl, λ i. inl refl)
 
-pub undone-idle : (old new : Interface) (i : ℕ) → Others old new i → IsIdle (at old i) × IsIdle (at new i) → (at new i).answer_from ≡ (at old i).answer_from
+pub undone-idle : (old new : Interface) (i : ℕ) → Others old new i → IsSpare (at old i) × IsIdle (at new i) → (at new i).answer_from ≡ (at old i).answer_from
     → Undone old new
 undone-idle old new i o idle pause = (o.count, λ j. elim (same_or_not j i) [ | inl is ↦ rw is (inr (idle.0, idle.1, pause)) | inr ne ↦ inl (o.same j ne) ])
 
@@ -305,6 +305,10 @@ join-done old mid new now socket address source r i result asks sound start at_i
       ; was = elim start.way [
           | inl same ↦ inl (subst (λ n. Is n i address) same start.is, ap (λ n. at n i) same)
           | inr (took, missing) ↦ inr (missing, took.idle.1, took.idle.0, took.pause)
+        ]
+      ; needed = elim start.way [
+          | inl same ↦ inl (subst (λ n. Is n i address) same start.is)
+          | inr (took, _) ↦ inr took.needed
         ]
       ; told = j
       ; others = elim start.way [
@@ -419,14 +423,29 @@ new-sound groups table fresh count t = record
       }
   }
 
+-- The first spare one of `m` slots, of which none is idle.
+abbrev pub SpareSoFar : Interface → (m : ℕ) → Option ℕ → Type 0
+SpareSoFar n m none = (i : ℕ) → i < m → ¬ IsSpare (at n i)
+SpareSoFar n m (some i) = (i < length n.groups) × IsSpare (at n i)
+
+pub spare-same : (n : Interface) (m : ℕ) (r : Option ℕ) → SpareSoFar n m r → (r ≢ none) ⊎ ¬ IsSpare (at n m) → SpareSoFar n (m + 1) r
+spare-same n m none so_far (inl some_is) = absurd (some_is refl)
+spare-same n m none so_far (inr busy) = λ i lt. elim (same_or_not i m) [ | inl is ↦ rw is busy | inr ne ↦ so_far i (omega (lt, ne)) ]
+spare-same n m (some i) so_far _ = so_far
+
+pub spare-found : (n : Interface) (r : Option ℕ) → NoneIdle n → SpareSoFar n (length n.groups) r → FindsSpare n r
+spare-found n none busy so_far = so_far
+spare-found n (some i) busy so_far = (so_far.0, so_far.1, inr busy)
+
 -- A slot is taken from a group that nobody is in.
-pub freed : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → IsIdle (at old i) → (at old i).is_used ≡ true
-    → g ≡ record (at old i) { is_used = false } → Group-is-sound g → new.wake ≡ old.wake → Removes old.table new.table (bound_key (at old i).address 1)
+pub freed : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → IsSpare (at old i) → (at old i).is_used ≡ true
+    → g ≡ record (at old i) { is_used = false; left = 0; change_at = never } → Group-is-sound g → new.wake ≡ old.wake → Removes old.table new.table (bound_key (at old i).address 1)
     → Sound new
 freed old new i g sound c idle used is right wake removes = record
   { count = rw (others old new i g c).count sound.count
   ; groups = each old new i g (IsFine old.wake) (IsFine new.wake) c
-      record { sound = right; free = λ _. rw is record { nobody = idle.nobody; told = idle.told }; members = rw is f.members; later = rw (wake, is) f.later }
+      record { sound = right; free = λ _. rw is record { nobody = idle.nobody; told = refl }; members = rw is f.members
+             ; later = rw (wake, is) (let w = f.later.1 in omega (w, f.sound.nobody idle.nobody), f.later.1) }
       (λ g f. rw wake f) sound.groups
   ; table = rw (others old new i g c).count (unbinds old.table new.table (length old.groups) (bindings old) (bindings new) i sound.table c.inside
       (λ zero. absurd (omega (port, zero))) (ap (λ g. (binding g).port) (now-at old new i g c) ∙ rw is refl)
@@ -470,11 +489,12 @@ opened-idle : (a b : Group) (address : Address) → Opens a b address → IsIdle
 opened-idle a b address o i = record { nobody = o.members.1 ∙ i.nobody; told = o.nothing_due.0 ∙ i.told }
 
 pub took : (old mid new : Interface) (i : ℕ) (g : Group) (address : Address) → Frees old mid i → Changed mid new i g → Opens (at mid i) g address
-    → Took old new address i
-took old mid new i g address f c opens = record
+    → IsIdle (at old i) ⊎ NoneIdle old → Took old new address i
+took old mid new i g address f c opens needed = record
   { is = record { inside = rw (others mid new i g c).count c.inside; used = ap (λ g. g.is_used) there ∙ opens.used; address_is = ap (λ g. g.address) there ∙ opens.address_is }
   ; others = others-then old mid new i f.others (others mid new i g c)
   ; idle = (f.idle.0, rw there (opened-idle (at mid i) g address opens f.idle.1))
+  ; needed = needed
   ; pause = rw there opens.pause ∙ f.pause
   }
   where

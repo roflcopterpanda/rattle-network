@@ -3,7 +3,7 @@
 //! The groups that an interface is in, found by their addresses.
 
 use crate::address::{is_group, is_ssm, is_v6, number};
-use crate::group::{Group, JoinError, Member};
+use crate::group::{Group, JoinError, Member, NEVER};
 use net::key::{is_unicast, Key};
 use net::table::Table;
 use wire::pseudo::Address;
@@ -50,7 +50,7 @@ impl Interface {
         ensures sound { spec.Sound result }
         ensures value { result.groups ≡ groups }
     {
-        Interface { groups, table, wake: crate::group::NEVER }
+        Interface { groups, table, wake: NEVER }
     }
 
     /// The slot of a group.
@@ -65,18 +65,23 @@ impl Interface {
         }
     }
 
-    fn idle(&self) -> Option<usize>
+    /// A slot that nobody needs. If each has still something to tell, it is one whose group has told once that we left.
+    fn spare(&self) -> Option<usize>
         requires { spec.Sound self.now }
-        ensures { spec.FindsIdle self.now result }
+        ensures { spec.FindsSpare self.now result }
     {
+        let mut spare = None;
         let mut i = 0;
         while i < self.groups.len() {
             if self.groups[i].is_idle() {
                 return Some(i);
             }
+            if spare.is_none() && self.groups[i].is_spare() {
+                spare = Some(i);
+            }
             i += 1;
         }
-        None
+        spare
     }
 
     /// Finds a slot for a new group.
@@ -86,7 +91,7 @@ impl Interface {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Claims self.old self.new address.now result }
     {
-        let i = self.idle()?;
+        let i = self.spare()?;
         self.free(i);
         if !self.table.insert(&Key::bound(address, 1), i as u32) {
             return None;
@@ -97,7 +102,7 @@ impl Interface {
 
     fn free(&mut self, i: usize)
         requires sound { spec.Sound self.old }
-        requires idle { (i < length self.old.groups) × group_spec.IsIdle (spec.at self.old i) }
+        requires spare { (i < length self.old.groups) × group_spec.IsSpare (spec.at self.old i) }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Frees self.old self.new i }
     {
@@ -107,7 +112,10 @@ impl Interface {
         }
         let key = Key::bound(&it.address, 1);
         self.table.remove(&key);
-        self.groups[i].is_used = false;
+        let it = &mut self.groups[i];
+        it.is_used = false;
+        it.left = 0;
+        it.change_at = NEVER;
     }
 
     /// Lets a socket into a group, for one source or for any.

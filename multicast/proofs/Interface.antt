@@ -15,8 +15,9 @@ from Rattle.multicast.crate.needs use
     interface-impl-Interface-free-returns-clause-done-goal,
     interface-impl-Interface-free-returns-clause-sound-goal,
     interface-impl-Interface-free-returns-then-not-is_used-clause-done-goal,
-    interface-impl-Interface-idle-loop-i-preserved-goal,
-    interface-impl-Interface-idle-returns-then-is_idle-goal,
+    interface-impl-Interface-spare-loop-i-preserved-goal,
+    interface-impl-Interface-spare-returns-goal,
+    interface-impl-Interface-spare-returns-then-is_idle-goal,
     interface-impl-Interface-join-returns-clause-done-goal,
     interface-impl-Interface-join_at-join-requires-clause-fits-goal,
     interface-impl-Interface-join_at-join-requires-clause-sound-goal,
@@ -30,12 +31,12 @@ from Rattle.multicast.crate.needs use
     interface-impl-Interface-leave_at-returns-clause-same-goal,
     interface-impl-Interface-leave_at-returns-clause-sound-goal,
     interface-impl-Interface-new-returns-clause-sound-goal
-from Rattle.multicast.specs.Group use Clears as Group-clears, IsIdle, Joined as Group-joined, Left as Group-left, Opens
-from Rattle.multicast.specs.Interface use Asks, Claims, Finds, FindsIdle, Sound, at, no_group
+from Rattle.multicast.specs.Group use Clears as Group-clears, IsIdle, IsSpare, Joined as Group-joined, Left as Group-left, Opens, never
+from Rattle.multicast.specs.Interface use Asks, Claims, Finds, FindsSpare, Sound, at, no_group
 from Rattle.net.specs.Lemmas.Datagrams use set-same
 from Rattle.multicast.specs.Lemmas.Group use up-to
 from Rattle.multicast.specs.Lemmas.Interface use
-    Changed, ClearedTo, Start, at-is, claimed, cleared-all, cleared-more, cleared-setup, freed, join-done, joined-setup, kept, leave-done, left-setup, new-sound, now-at, others, took
+    Changed, ClearedTo, Start, at-is, claimed, cleared-all, cleared-more, cleared-setup, freed, join-done, joined-setup, kept, leave-done, left-setup, new-sound, now-at, others, spare-found, spare-same, took, SpareSoFar
 from Rattle.multicast.types use group-Group as Group
 from RattleGenerated.Prelude use inl, inr
 from native.List use length, set
@@ -46,20 +47,41 @@ pub interface-impl-Interface-new-returns-clause-sound {𝓁} : interface-impl-In
 interface-impl-Interface-new-returns-clause-sound known =
   new-sound known.args.groups known.args.table known.requires.groups known.requires.count known.requires.table
 
-pub interface-impl-Interface-idle-returns-then-is_idle {𝓁} : interface-impl-Interface-idle-returns-then-is_idle-goal {𝓁}
-interface-impl-Interface-idle-returns-then-is_idle known =
+pub interface-impl-Interface-spare-returns-then-is_idle {𝓁} : interface-impl-Interface-spare-returns-then-is_idle-goal {𝓁}
+interface-impl-Interface-spare-returns-then-is_idle known =
   let n = known.args.self.now in
   let i = known.loop-i.i in
   let here : at n i ≡ known.element-value.value = at-is n i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
-  (rw (sym known.len.ensures.value) known.loop-i-test.is, rw here (known.is_idle.ensures.value.0 known.if-is_idle.is))
+  let idle : IsIdle (at n i) = rw here (known.is_idle.ensures.value.0 known.if-is_idle.is) in
+  (rw (sym known.len.ensures.value) known.loop-i-test.is, record { nobody = idle.nobody; told_once = let t = idle.told in omega t }, inl idle)
 
-pub interface-impl-Interface-idle-loop-i-preserved {𝓁} : interface-impl-Interface-idle-loop-i-preserved-goal {𝓁}
-interface-impl-Interface-idle-loop-i-preserved known =
+pub interface-impl-Interface-spare-loop-i-preserved {𝓁} : interface-impl-Interface-spare-loop-i-preserved-goal {𝓁}
+interface-impl-Interface-spare-loop-i-preserved known =
   let n = known.args.self.now in
   let i = known.loop-i.i in
   let here : at n i ≡ known.element-value.value = at-is n i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
-  rw known.i.is (omega known.loop-i-test.is, up-to i (λ k. ¬ IsIdle (at n k)) known.loop-i.invariant.1
-    (λ idle. let is = known.is_idle.ensures.value.1 (rw (sym here) idle) in grind_qf only (is, known.if-is_idle.is)))
+  let (_, busy, so_far) = known.loop-i.invariant in
+  let none_is = known.is_none.ensures.value in
+  let inside : i < length n.groups = rw (sym known.len.ensures.value) known.loop-i-test.is in
+  rw known.i.is
+    ( omega inside
+    , up-to i (λ k. ¬ IsIdle (at n k)) busy (λ idle. let is = known.is_idle.ensures.value.1 (rw (sym here) idle) in grind_qf only (is, known.if-is_idle.is))
+    , elim known.after-if-is_none.branch [
+        | inl way ↦
+            let there : at n i ≡ way.element-value-2.value = at-is n i way.deref-then-is_none.result.now way.element-value-2.value grind_qf way.element-value-2.is in
+            rw way.spare-is (inside, rw there (way.is_spare.ensures.value.0 way.if-is_spare.is))
+        | inr way ↦ rw way.spare-is (spare-same n i known.loop-i.spare so_far (elim way.not-then-is_none.branch [
+            | inl some_is ↦ inl (λ is. absurd (grind only (is, none_is, some_is.if-is_none.is)))
+            | inr busy_one ↦ inr (λ spare.
+                let there : at n i ≡ busy_one.element-value-2.value = at-is n i busy_one.deref-then-is_none.result.now busy_one.element-value-2.value grind_qf busy_one.element-value-2.is in
+                let is = busy_one.is_spare.ensures.value.1 (rw (sym there) spare) in grind_qf only (is, busy_one.if-is_spare.is)) ])) ] )
+
+pub interface-impl-Interface-spare-returns {𝓁} : interface-impl-Interface-spare-returns-goal {𝓁}
+interface-impl-Interface-spare-returns known =
+  let n = known.args.self.now in
+  let (le, busy, so_far) = known.loop-i.invariant in
+  let all : known.loop-i.i ≡ length n.groups = omega (le, known.loop-i-test.is, known.len.ensures.value) in
+  spare-found n known.loop-i.spare (subst (λ m. (k : ℕ) → k < m → ¬ IsIdle (at n k)) all busy) (subst (λ m. SpareSoFar n m known.loop-i.spare) all so_far)
 
 pub interface-impl-Interface-free-returns-then-not-is_used-clause-done {𝓁} : interface-impl-Interface-free-returns-then-not-is_used-clause-done-goal {𝓁}
 interface-impl-Interface-free-returns-then-not-is_used-clause-done known =
@@ -70,7 +92,7 @@ interface-impl-Interface-free-returns-then-not-is_used-clause-done known =
   rw known.end-self record
     { others = record { count = refl; same = λ j _. refl }
     ; free = ap (λ g. g.is_used) first ∙ known.if-not-is_used.is
-    ; idle = (known.requires.idle.1, known.requires.idle.1)
+    ; idle = (known.requires.spare.1, (known.requires.sound.groups i known.requires.spare.0).free (ap (λ g. g.is_used) first ∙ known.if-not-is_used.is))
     ; pause = refl }
 
 pub interface-impl-Interface-free-returns-clause-sound {𝓁} : interface-impl-Interface-free-returns-clause-sound-goal {𝓁}
@@ -79,13 +101,13 @@ interface-impl-Interface-free-returns-clause-sound known =
   let new = known.args.self.new in
   let i = known.args.i in
   let first : at old i ≡ known.element-value.value = at-is old i known.deref-it.result.now known.element-value.value grind_qf known.element-value.is in
-  let here : at old i ≡ known.element-value-2.value = at-is old i known.deref_mut.result.old known.element-value-2.value grind_qf known.element-value-2.is in
-  let g : Group = record (at old i) { is_used = false } in
-  let c : Changed old new i g = record { inside = known.requires.idle.0; groups = rw here grind_qf } in
+  let here : at old i ≡ known.element-value-2.value = at-is old i known.deref_mut-it.result.old known.element-value-2.value grind_qf known.element-value-2.is in
+  let g : Group = record (at old i) { is_used = false; left = 0; change_at = never } in
+  let c : Changed old new i g = record { inside = known.requires.spare.0; groups = rw here grind_qf } in
   let sound = known.requires.sound in
-  let s = (sound.groups i known.requires.idle.0).sound in
-  freed old new i g sound c known.requires.idle.1 (ap (λ g. g.is_used) first ∙ known.if-not-is_used.is) refl
-    record { count = s.count; apart = s.apart; fits = s.fits; change = s.change; left = s.left; change_fits = s.change_fits; nobody = s.nobody }
+  let s = (sound.groups i known.requires.spare.0).sound in
+  freed old new i g sound c known.requires.spare.1 (ap (λ g. g.is_used) first ∙ known.if-not-is_used.is) refl
+    record { count = s.count; apart = s.apart; fits = s.fits; change = λ _. refl; left = omega; change_fits = λ some. absurd (some refl); nobody = s.nobody }
     (ap (λ n. n.wake) known.end-self)
     (rw (ap (λ n. n.table) known.end-self, ap (λ g. g.address) first) (rw (sym known.bound-key.ensures.value) known.remove.ensures.value))
 
@@ -95,17 +117,17 @@ interface-impl-Interface-free-returns-clause-done known =
   let new = known.args.self.new in
   let i = known.args.i in
   let first : at old i ≡ known.element-value.value = at-is old i known.deref-it.result.now known.element-value.value grind_qf known.element-value.is in
-  let here : at old i ≡ known.element-value-2.value = at-is old i known.deref_mut.result.old known.element-value-2.value grind_qf known.element-value-2.is in
-  let g : Group = record (at old i) { is_used = false } in
-  let c : Changed old new i g = record { inside = known.requires.idle.0; groups = rw here grind_qf } in
+  let here : at old i ≡ known.element-value-2.value = at-is old i known.deref_mut-it.result.old known.element-value-2.value grind_qf known.element-value-2.is in
+  let g : Group = record (at old i) { is_used = false; left = 0; change_at = never } in
+  let c : Changed old new i g = record { inside = known.requires.spare.0; groups = rw here grind_qf } in
   let sound = known.requires.sound in
-  let s = (sound.groups i known.requires.idle.0).sound in
-  let idle = known.requires.idle.1 in
+  let s = (sound.groups i known.requires.spare.0).sound in
+  let idle = known.requires.spare.1 in
   let there = now-at old new i g c in
   record
     { others = others old new i g c
     ; free = ap (λ g. g.is_used) there
-    ; idle = (idle, rw there record { nobody = idle.nobody; told = idle.told })
+    ; idle = (idle, rw there record { nobody = idle.nobody; told = refl })
     ; pause = ap (λ g. g.answer_from) there }
 
 pub interface-impl-Interface-claim-open-requires {𝓁} : interface-impl-Interface-claim-open-requires-goal {𝓁}
@@ -114,7 +136,7 @@ interface-impl-Interface-claim-open-requires known =
   let mid = known.borrow-free.new in
   let i = known.in_ok-i.field-0 in
   let frees = known.free.ensures.done in
-  let there = subst (FindsIdle old) known.in_ok-i.is known.idle-i.ensures.value in
+  let there = subst (FindsSpare old) known.in_ok-i.is known.spare-i.ensures.value in
   let inside : i < length mid.groups = rw frees.others.count there.0 in
   let here : at mid i ≡ known.element-value.value = at-is mid i known.deref_mut.result.old known.element-value.value grind_qf known.element-value.is in
   (rw (sym here) (known.free.ensures.sound.groups i inside).sound, rw (sym here) frees.idle.1)
@@ -126,7 +148,7 @@ interface-impl-Interface-claim-returns-clause-sound known =
   let new = known.args.self.new in
   let i = known.in_ok-i.field-0 in
   let frees = known.free.ensures.done in
-  let there = subst (FindsIdle old) known.in_ok-i.is known.idle-i.ensures.value in
+  let there = subst (FindsSpare old) known.in_ok-i.is known.spare-i.ensures.value in
   let inside : i < length mid.groups = rw frees.others.count there.0 in
   let here : at mid i ≡ known.element-value.value = at-is mid i known.deref_mut.result.old known.element-value.value grind_qf known.element-value.is in
   let g = known.borrow-open.new in
@@ -143,13 +165,13 @@ interface-impl-Interface-claim-returns-clause-done known =
   let new = known.args.self.new in
   let i = known.in_ok-i.field-0 in
   let frees = known.free.ensures.done in
-  let there = subst (FindsIdle old) known.in_ok-i.is known.idle-i.ensures.value in
+  let there = subst (FindsSpare old) known.in_ok-i.is known.spare-i.ensures.value in
   let inside : i < length mid.groups = rw frees.others.count there.0 in
   let here : at mid i ≡ known.element-value.value = at-is mid i known.deref_mut.result.old known.element-value.value grind_qf known.element-value.is in
   let g = known.borrow-open.new in
   let c : Changed mid new i g = record { inside = inside; groups = grind_qf } in
   let opens : Opens (at mid i) g known.args.address.now = rw here known.open.ensures.done in
-  took old mid new i g known.args.address.now frees c opens
+  took old mid new i g known.args.address.now frees c opens there.2
 
 pub interface-impl-Interface-join_at-join-requires-clause-sound {𝓁} : interface-impl-Interface-join_at-join-requires-clause-sound-goal {𝓁}
 interface-impl-Interface-join_at-join-requires-clause-sound known =

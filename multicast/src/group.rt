@@ -62,7 +62,9 @@ pub enum JoinError {
     IsMember,
     /// The group has no room for another member.
     ManyMembers,
-    /// There is no room for another group.
+    /// There is no room for another group. A group that all sockets have left keeps its slot until one packet has
+    /// said so, for which `transmit` has to be called. So `Sizes::groups` should be more than are joined at a time, by as many
+    /// as are left for others before that: after `close` that may be all groups of a socket.
     ManyGroups,
 }
 
@@ -136,6 +138,13 @@ impl Group {
         ensures { result ≡ true ↔ spec.IsIdle self.now }
     {
         self.count == 0 && self.left == 0
+    }
+
+    /// Whether nobody is in it, and that has been told at least once.
+    pub fn is_spare(&self) -> bool
+        ensures { result ≡ true ↔ spec.IsSpare self.now }
+    {
+        self.count == 0 && self.left <= 1
     }
 
     /// Which member it is, or `count` if it is none.

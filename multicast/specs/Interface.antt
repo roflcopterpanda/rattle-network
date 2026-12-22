@@ -7,7 +7,7 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.multicast.specs.Address use is_group, is_ssm, is_v6, number
-from Rattle.multicast.specs.Group use Has, HasClash, IsIdle, never
+from Rattle.multicast.specs.Group use Has, HasClash, IsIdle, IsSpare, never
 from Rattle.multicast.specs.Group use Clears as Group-clears, Joined as Group-joined, Joins as Group-joins, Leaves as Group-leaves, Left as Group-left, Sound as Group-is-sound
 from Rattle.multicast.types use group-Group as Group, group-JoinError as JoinError, group-Member as Member, interface-Interface as Interface
 from Rattle.multicast.types.group-Change use Whole
@@ -81,9 +81,14 @@ abbrev pub Finds : Interface → Address → Option ℕ → Type 0
 Finds n address none = (i : ℕ) → ¬ Is n i address
 Finds n address (some i) = Is n i address
 
-abbrev pub FindsIdle : Interface → Option ℕ → Type 0
-FindsIdle n none = (i : ℕ) → i < length n.groups → ¬ IsIdle (at n i)
-FindsIdle n (some i) = (i < length n.groups) × IsIdle (at n i)
+abbrev pub NoneIdle : Interface → Type 0
+NoneIdle n = (i : ℕ) → i < length n.groups → ¬ IsIdle (at n i)
+
+-- "It is retransmitted [Robustness Variable] - 1 more times" (RFC 9776, 5.1), and only if there is no other slot, a group
+-- that we left gives this up for a new one. If its report is lost, routers notice it by their next questions.
+abbrev pub FindsSpare : Interface → Option ℕ → Type 0
+FindsSpare n none = (i : ℕ) → i < length n.groups → ¬ IsSpare (at n i)
+FindsSpare n (some i) = (i < length n.groups) × IsSpare (at n i) × (IsIdle (at n i) ⊎ NoneIdle n)
 
 -- ---- Joining
 
@@ -111,23 +116,24 @@ pub record Others (old new : Interface) (i : ℕ) : Type 0 where
 pub record Frees (old new : Interface) (i : ℕ) : Type 0 where
   pub others : Others old new i
   pub free : (at new i).is_used ≡ false
-  pub idle : IsIdle (at old i) × IsIdle (at new i)
+  pub idle : IsSpare (at old i) × IsIdle (at new i)
   pub pause : (at new i).answer_from ≡ (at old i).answer_from
 
 pub record Took (old new : Interface) (address : Address) (i : ℕ) : Type 0 where
   pub is : Is new i address
   pub others : Others old new i
-  pub idle : IsIdle (at old i) × IsIdle (at new i)
+  pub idle : IsSpare (at old i) × IsIdle (at new i)
+  pub needed : IsIdle (at old i) ⊎ NoneIdle old
   pub pause : (at new i).answer_from ≡ (at old i).answer_from
 
 -- Nothing is different, but that a slot which nobody needed may have been taken from its group.
 abbrev pub Undone : (old new : Interface) → Type 0
 Undone old new = (length new.groups ≡ length old.groups) × ((i : ℕ) →
     (at new i ≡ at old i)
-    ⊎ (IsIdle (at old i) × IsIdle (at new i) × ((at new i).answer_from ≡ (at old i).answer_from)))
+    ⊎ (IsSpare (at old i) × IsIdle (at new i) × ((at new i).answer_from ≡ (at old i).answer_from)))
 
 pub record NoRoom (old new : Interface) : Type 0 where
-  pub why : ((i : ℕ) → i < length old.groups → ¬ IsIdle (at old i)) ⊎ IsFull new.table
+  pub why : ((i : ℕ) → i < length old.groups → ¬ IsSpare (at old i)) ⊎ IsFull new.table
   pub undone : Undone old new
   pub same : (socket : ℕ) (address : Address) (source : Option ℕ) → Wants new socket address source ↔ Wants old socket address source
 
@@ -148,7 +154,8 @@ pub record Joins (old new : Interface) (now socket : ℕ) (address : Address) (s
   pub is : Is new slot address
   pub before : Group
   pub was : (Is old slot address × (before ≡ at old slot)) ⊎ (((i : ℕ) → ¬ Is old i address) × IsIdle before
-      × IsIdle (at old slot) × (before.answer_from ≡ (at old slot).answer_from))
+      × IsSpare (at old slot) × (before.answer_from ≡ (at old slot).answer_from))
+  pub needed : Is old slot address ⊎ IsIdle (at old slot) ⊎ NoneIdle old
   pub told : Group-joins before (at new slot) now record { socket = socket; source = source }
   pub others : Others old new slot
 
