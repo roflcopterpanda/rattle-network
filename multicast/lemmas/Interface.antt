@@ -66,19 +66,29 @@ bindings-same old new i g c same = all (bindings new) (bindings old) (λ j. elim
     | inr ne ↦ ap binding ((others old new i g c).same j ne)
   ])
 
+abbrev pub Unmoved : (a b : Group) → Type 0
+Unmoved a b = (b.is_used ≡ a.is_used) × (b.address ≡ a.address) × (length b.members ≡ length a.members)
+
+pub unmoved-binding : (a b : Group) → Unmoved a b → binding b ≡ binding a
+unmoved-binding a b s = λ i. record { local = some (s.1 i); port = cond (s.0 i) 1 0 }
+
 pub setup-binding : (a b : Group) → SameSetup a b → binding b ≡ binding a
-setup-binding a b s = λ i. record { local = some (s.setup.1 i); port = cond (s.setup.0 i) 1 0 }
+setup-binding a b s = unmoved-binding a b s.setup
 
 -- One group changes, and stays the same group.
-pub kept : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → SameSetup (at old i) g → Group-is-sound g
+pub kept-by : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → Unmoved (at old i) g → Group-is-sound g
     → (g.is_used ≡ false → IsIdle g) → (new.wake ≤ old.wake) × (new.wake ≤ g.change_at) × (new.wake ≤ g.answer_at) → new.table ≡ old.table → Sound new
-kept old new i g sound c setup right free wake table = record
+kept-by old new i g sound c setup right free wake table = record
   { count = rw (others old new i g c).count sound.count
   ; groups = each old new i g (IsFine old.wake) (IsFine new.wake) c
-      record { sound = right; free = free; members = rw setup.setup.2 (sound.groups i c.inside).members; later = (wake.1, wake.2) }
+      record { sound = right; free = free; members = rw setup.2 (sound.groups i c.inside).members; later = (wake.1, wake.2) }
       (earlier old.wake new.wake wake.0) sound.groups
-  ; table = rw table (rw (others old new i g c).count (rw (bindings-same old new i g c (setup-binding (at old i) g setup)) sound.table))
+  ; table = rw table (rw (others old new i g c).count (rw (bindings-same old new i g c (unmoved-binding (at old i) g setup)) sound.table))
   }
+
+pub kept : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → SameSetup (at old i) g → Group-is-sound g
+    → (g.is_used ≡ false → IsIdle g) → (new.wake ≤ old.wake) × (new.wake ≤ g.change_at) × (new.wake ≤ g.answer_at) → new.table ≡ old.table → Sound new
+kept old new i g sound c setup = kept-by old new i g sound c setup.setup
 
 -- ---- Finding
 

@@ -116,7 +116,7 @@ impl Group {
     fn list(&self, list: &mut [u128; WIDTH]) -> usize
         requires sound { group_spec.Sound self.now }
         requires fits { self.now.count ≤ 64 }
-        ensures { (result ≤ 64) × spec.IsList self.now self.now.count (take result list.new) }
+        ensures { (result ≤ self.now.count) × spec.IsList self.now self.now.count (take result list.new) }
     {
         let mut n = 0;
         let mut i = 0;
@@ -136,7 +136,7 @@ impl Group {
     pub fn write(&self, now: u64, out: &mut [u8], at: usize) -> usize
         requires sound { group_spec.Sound self.now }
         requires fits { self.now.count ≤ 64 }
-        requires room { at + 1044 ≤ length out.old }
+        requires room { at + 36 + 16 * self.now.count ≤ length out.old }
         ensures { spec.Writes self.now now out.old out.new at result }
     {
         let is_change = self.is_change_due(now);
@@ -189,7 +189,7 @@ impl Group {
 
 fn put_one(out: &mut [u8], at: usize, address: &Address, kind: u8, sources: &[u128]) -> usize
     requires few { length sources.now ≤ 64 }
-    requires room { at + 1044 ≤ length out.old }
+    requires room { at + 20 + 16 * length sources.now ≤ length out.old }
     requires small { address_spec.is_v6 address.now ≡ false → spec.AllSmall sources.now }
     ensures end { result ≡ at + length (spec.encode record { kind = kind; address = address.now; sources = sources.now }) }
     ensures text { take result out.new ≡ take at out.old ++ spec.encode record { kind = kind; address = address.now; sources = sources.now } }
