@@ -410,6 +410,7 @@ splits q positive =
 pub pops : (old new : Queue) → Sound old → Removed old new → Pops old new
 pops old new sound removed = record
   { sound = held.sound
+  ; bytes = removed.bytes
   ; size = held.size
   ; rest = (item old 0, first ∙ ap (λ l. item old 0 ∷ l) (sym (holds-only new (items old 1 (old.count - 1)) held.sound
       (held.holds (item old 0) (items old 1 (old.count - 1)) (rw (sym first) (holds-waiting old sound))))))
@@ -424,3 +425,16 @@ pops old new sound removed = record
 pub is-first : (q : Queue) (e : Entry) → 0 < q.count → entry q 0 ≡ e → IsFirst q e.path (take e.len (drop e.at q.bytes))
 is-first q e lt is =
   (items q 1 (q.count - 1), splits q lt ∙ ap (λ e. datagram e.path (take e.len (drop e.at q.bytes)) ∷ items q 1 (q.count - 1)) is)
+
+drops : {A : Type 0} (a b : A) (l m : List A) → (a ∷ l) ≡ (b ∷ m) → l ≡ m
+drops a b l m same = ap (drop 1) same
+
+heads : {A : Type 0} (a b : A) (l m : List A) → (a ∷ l) ≡ (b ∷ m) → a ≡ b
+heads a b l m same = ap (λ l. get_or l 0 a) same
+
+-- The first datagram and the others.
+pub first-rest : (old new : Queue) (d : Datagram) (rest : List Datagram) → Pops old new → waiting old ≡ d ∷ rest
+    → waiting old ≡ d ∷ waiting new
+first-rest old new d rest popped is =
+  let (first, whole) = popped.rest in
+  is ∙ ap (λ l. d ∷ l) (drops d first rest (waiting new) (sym is ∙ whole))

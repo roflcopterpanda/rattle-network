@@ -9,11 +9,12 @@ from Rattle.udp.crate.needs use
     queue-impl-Queue-commit-returns-goal, queue-impl-Queue-peek-index-requires-goal,
     queue-impl-Queue-peek-overflow_add-result-goal, queue-impl-Queue-peek-returns-goal,
     queue-impl-Queue-place-overflow_sub-start-goal, queue-impl-Queue-place-returns-goal,
-    queue-impl-Queue-place-returns-then-upper-count-goal, queue-impl-Queue-pop-returns-goal,
+    queue-impl-Queue-place-returns-then-upper-count-goal, queue-impl-Queue-pop-returns-goal, queue-impl-Queue-receive-index-requires-goal,
+    queue-impl-Queue-receive-overflow_add-result-goal, queue-impl-Queue-receive-returns-clause-first-goal,
     queue-impl-Queue-room-returns-goal
 from Rattle.udp.specs.Lemmas.Queue use
-    Added, Removed, commits, first-entry, is-first, lends, over, pops, with_bytes
-from Rattle.udp.specs.Queue use entry, start
+    Added, Removed, commits, first-entry, first-rest, is-first, lends, over, pops, with_bytes
+from Rattle.udp.specs.Queue use datagram, entry, start
 from RattleGenerated.Prelude use inl, inr
 from native.List use drop, drop-take, length, length-drop, length-take_of_le, take, take-take
 from native.Nat use min-eq_left
@@ -91,3 +92,30 @@ queue-impl-Queue-pop-returns known =
   let positive = known.requires.sound.upper known.requires.some in
   pops known.args.self.old known.args.self.new known.requires.sound record
     { entries = grind_qf; bytes = grind_qf; first = grind_qf; count = grind_qf; tail = grind_qf; upper = grind_qf }
+
+pub queue-impl-Queue-receive-overflow_add-result {𝓁} : queue-impl-Queue-receive-overflow_add-result-goal {𝓁}
+queue-impl-Queue-receive-overflow_add-result known =
+  let sound = known.requires.sound in
+  let first = first-entry known.args.self.old known.element-value.value sound grind_qf in
+  grind_qf (sound.inside 0 known.requires.some, sound.bytes, first)
+
+pub queue-impl-Queue-receive-index-requires {𝓁} : queue-impl-Queue-receive-index-requires-goal {𝓁}
+queue-impl-Queue-receive-index-requires known =
+  let sound = known.requires.sound in
+  let first = first-entry known.args.self.old known.element-value.value sound grind_qf in
+  let inside = sound.inside 0 known.requires.some in
+  let bytes = known.pop.ensures.value.bytes in
+  grind_qf (inside, first, bytes)
+
+pub queue-impl-Queue-receive-returns-clause-first {𝓁} : queue-impl-Queue-receive-returns-clause-first-goal {𝓁}
+queue-impl-Queue-receive-returns-clause-first known =
+  let q = known.args.self.old in
+  let e = known.element-value.value in
+  let first = first-entry q e known.requires.sound grind_qf in
+  let span : e.at + e.len - e.at ≡ e.len = omega in
+  let popped = known.pop.ensures.value in
+  let text : known.index.result.now ≡ take e.len (drop e.at q.bytes) =
+      grind_qf only (known.deref.ensures, popped.bytes, known.index.ensures,
+        drop-take e.at (e.at + e.len) known.borrow-pop.new.bytes, span) in
+  let (rest, is) = is-first q e known.requires.some first in
+  rw known.end-self (rw text (first-rest q known.borrow-pop.new (datagram e.path (take e.len (drop e.at q.bytes))) rest popped is))

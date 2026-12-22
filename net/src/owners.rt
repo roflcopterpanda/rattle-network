@@ -8,10 +8,11 @@ use wire::pseudo::{Address, Addresses};
 
 ghost { use Rattle.net.specs.Key as key_spec };
 ghost { use Rattle.net.specs.Owners as spec };
+ghost { use Rattle.net.specs.Table as table_spec };
 
 #[inline(always)]
 pub fn source(addresses: &Addresses) -> Address
-    ensures { result ≡ spec.source addresses.now }
+    ensures { result ≡ key_spec.source addresses.now }
 {
     match addresses {
         Addresses::V4(source, _) => Address::V4(*source),
@@ -21,7 +22,7 @@ pub fn source(addresses: &Addresses) -> Address
 
 #[inline(always)]
 pub fn destination(addresses: &Addresses) -> Address
-    ensures { result ≡ spec.destination addresses.now }
+    ensures { result ≡ key_spec.destination addresses.now }
 {
     match addresses {
         Addresses::V4(_, destination) => Address::V4(*destination),
@@ -44,10 +45,8 @@ pub fn local_key(local: &Option<Address>, port: u16) -> Key
 /// The socket for what comes to an address and port. One that is bound to the address goes before one that takes any.
 #[inline(always)]
 pub fn owner(table: &Table, to: &Address, port: u16) -> Option<u32>
-    ghost count: { ℕ }
-    ghost bindings: { ℕ → spec.Binding }
-    requires { spec.Keeps table.now count bindings }
-    ensures { spec.Owns count bindings to.now port result }
+    requires { table_spec.Sound table.now }
+    ensures { (count : ℕ) (bindings : ℕ → spec.Binding) → spec.Keeps table.now count bindings → spec.Owns count bindings to.now port result }
 {
     let bound = table.find(&Key::bound(to, port));
     if bound.is_some() {

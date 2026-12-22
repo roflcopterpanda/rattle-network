@@ -163,4 +163,29 @@ impl Queue {
             self.upper = self.count;
         }
     }
+
+    /// Takes the first datagram out. Its bytes are there until the next call.
+    #[inline(always)]
+    pub fn receive(&mut self) -> (Path, &[u8])
+        requires sound { spec.Sound self.old }
+        requires some { 0 < self.old.count }
+        ensures pops { spec.Pops self.old self.new }
+        ensures first { spec.waiting self.old ≡ spec.datagram result.0 result.1.now ∷ spec.waiting self.new }
+    {
+        let first = self.entries[self.first];
+        self.pop();
+        (first.path, &self.bytes[first.at..first.at + first.len])
+    }
+
+    pub fn clear(&mut self)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures size { spec.SameSize self.old self.new }
+        ensures empty { spec.waiting self.new ≡ [] }
+    {
+        self.first = 0;
+        self.count = 0;
+        self.upper = 0;
+        self.tail = 0;
+    }
 }

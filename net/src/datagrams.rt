@@ -3,17 +3,27 @@
 //! The UDP sockets, and which of them a datagram is for.
 
 use crate::key::Key;
+use crate::owners;
 use crate::packet;
 use crate::ready::Ready;
 use crate::table::Table;
 use udp::queue::Path;
 use udp::socket::Socket;
-use wire::checksum;
 use wire::pseudo::{Address, Addresses};
 use wire::udp::{self as header};
 
+ghost { from native.List use length };
+ghost { use Rattle.net.specs.Datagrams as spec };
+ghost { use Rattle.net.specs.Owners as owners_spec };
+ghost { use Rattle.net.specs.Packet as packet_spec };
+ghost { use Rattle.net.specs.Ready as ready_spec };
+ghost { use Rattle.net.specs.Table as table_spec };
+ghost { use std.Option as option };
+
 #[derive(Drop)]
 pub struct Datagrams {
+    /// The most bytes in a packet.
+    pub mtu: usize,
     pub sockets: Vec<Socket>,
     pub table: Table,
     pub ready: Ready,
@@ -42,6 +52,8 @@ pub enum BindError {
     IsBound,
     /// Another socket has the address and port.
     InUse,
+    /// The table has no slot left.
+    Full,
 }
 
 #[derive(Clone, Copy)]
@@ -55,58 +67,91 @@ pub enum SendError {
 }
 
 impl Datagrams {
-    pub fn new(sockets: Vec<Socket>, table: Table, ready: Ready) -> Datagrams {
-        Datagrams { sockets, table, ready, last: Key::any(0), last_owner: None }
+    /// No socket may be bound yet, or have anything to send.
+    pub fn new(mtu: usize, sockets: Vec<Socket>, table: Table, ready: Ready) -> Datagrams
+        requires mtu { mtu ≤ 65535 }
+        requires sockets { (i : ℕ) → i < length sockets → spec.IsFresh (spec.at_list sockets i) }
+        requires table { table_spec.Sound table × ((key : _) (value : ℕ) → ¬ table_spec.Has table key value) }
+        requires ready { ready_spec.Sound (length sockets) ready × (ready.count ≡ 0) }
+        ensures sound { spec.Sound result }
+        ensures value { (result.sockets ≡ sockets) × (result.mtu ≡ mtu) }
+    {
+        Datagrams { mtu, sockets, table, ready, last: Key::any(0), last_owner: None }
     }
 
-    pub fn bind(&mut self, socket: usize, local: Option<Address>, port: u16) -> Result<(), BindError> {
+    /// Gives a socket what comes to a port, for one address or for any.
+    pub fn bind(&mut self, socket: usize, local: Option<Address>, port: u16) -> Result<(), BindError>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Bound self.old self.new socket record { local = local; port = port } result }
+    {
         if port == 0 {
             return Err(BindError::NoPort);
         }
         if self.sockets[socket].port != 0 {
             return Err(BindError::IsBound);
         }
-        let key = match &local {
-            None => Key::any(port),
-            Some(address) => Key::bound(address, port),
-        };
-        if self.table.find(&key).is_some() || !self.table.insert(&key, socket as u32) {
+        let key = owners::local_key(&local, port);
+        if self.table.find(&key).is_some() {
             return Err(BindError::InUse);
         }
+        if !self.table.insert(&key, socket as u32) {
+            return Err(BindError::Full);
+        }
         self.last_owner = None;
-        self.sockets[socket].local = local;
-        self.sockets[socket].port = port;
+        let it = &mut self.sockets[socket];
+        it.local = local;
+        it.port = port;
         Ok(())
     }
 
-    /// The most specific socket for a datagram.
-    #[inline(always)]
-    fn owner(&self, addresses: &Addresses, port: u16) -> Option<u32> {
-        let local = match addresses {
-            Addresses::V4(_, local) => Address::V4(*local),
-            Addresses::V6(_, local) => Address::V6(*local),
-        };
-        if let Some(socket) = self.table.find(&Key::bound(&local, port)) {
-            return Some(socket);
+    /// Frees the socket's port, and drops what has come. What was sent before still goes out.
+    pub fn close(&mut self, socket: usize)
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Closes self.old self.new socket }
+    {
+        let port = self.sockets[socket].port;
+        if port != 0 {
+            let key = owners::local_key(&self.sockets[socket].local, port);
+            self.table.remove(&key);
         }
-        self.table.find(&Key::any(port))
+        self.last_owner = None;
+        let it = &mut self.sockets[socket];
+        it.port = 0;
+        it.incoming.clear();
     }
 
+    /// The socket for a datagram, by the last one or by the table.
     #[inline(always)]
-    pub fn arrives(&mut self, addresses: &Addresses, bytes: &[u8]) -> Arrival {
+    fn locate(&mut self, addresses: &Addresses, remote_port: u16, port: u16) -> Option<u32>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures found { spec.Locates self.old self.new addresses.now port result }
+    {
+        let key = Key::exact(addresses, remote_port, port);
+        if self.last_owner.is_some() && self.last.is(&key) {
+            return self.last_owner;
+        }
+        let found = owners::owner(&self.table, &owners::destination(addresses), port);
+        self.last = key;
+        self.last_owner = found;
+        found
+    }
+
+    /// The payload of an IP packet has come.
+    #[inline(always)]
+    pub fn arrives(&mut self, addresses: &Addresses, bytes: &[u8]) -> Arrival
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Arrived self.old self.new addresses.now bytes.now result }
+    {
         let Some(header) = header::parse(addresses, bytes) else {
             return Arrival::Broken;
         };
-        let key = Key::exact(addresses, header.source_port, header.destination_port);
-        let found = if self.last_owner.is_some() && self.last.is(&key) {
-            self.last_owner
-        } else {
-            let found = self.owner(addresses, header.destination_port);
-            self.last = key;
-            self.last_owner = found;
-            found
-        };
-        let Some(socket) = found else {
+        let Some(socket) = self.locate(addresses, header.source_port, header.destination_port) else {
             return Arrival::Unowned;
         };
         let path = Path { addresses: *addresses, source_port: header.source_port, destination_port: header.destination_port };
@@ -117,21 +162,51 @@ impl Datagrams {
         }
     }
 
+    /// The first datagram that has come, which stays.
+    #[inline(always)]
+    pub fn peek(&self, socket: usize) -> Option<(Path, &[u8])>
+        requires sound { spec.Sound self.now }
+        requires inside { socket < length self.now.sockets }
+        ensures { spec.Peeks self.now socket (option.map (λ r. (r.0, r.1.now)) result) }
+    {
+        let queue = &self.sockets[socket].incoming;
+        if queue.is_empty() { None } else { Some(queue.peek()) }
+    }
+
+    /// Takes out the first datagram that has come.
+    #[inline(always)]
+    pub fn receive(&mut self, socket: usize) -> Option<(Path, &[u8])>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Received self.old self.new socket (option.map (λ r. (r.0, r.1.now)) result) }
+    {
+        if self.sockets[socket].incoming.is_empty() {
+            return None;
+        }
+        Some(self.sockets[socket].incoming.receive())
+    }
+
     /// Queues a datagram. `addresses` are ours and the peer's.
     #[inline(always)]
-    pub fn send(&mut self, socket: usize, most: usize, addresses: &Addresses, port: u16, payload: &[u8]) -> Result<(), SendError> {
-        let it = &mut self.sockets[socket];
-        if it.port == 0 {
+    pub fn send(&mut self, socket: usize, addresses: &Addresses, port: u16, payload: &[u8]) -> Result<(), SendError>
+        requires sound { spec.Sound self.old }
+        requires inside { socket < length self.old.sockets }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Queued self.old self.new socket addresses.now port payload.now result }
+    {
+        let own = self.sockets[socket].port;
+        if own == 0 {
             return Err(SendError::NotBound);
         }
         if port == 0 {
             return Err(SendError::NoPort);
         }
-        if payload.len() > most {
+        if packet::header_len(addresses) + 8 + payload.len() > self.mtu {
             return Err(SendError::TooLong);
         }
-        let path = Path { addresses: *addresses, source_port: it.port, destination_port: port };
-        if !it.outgoing.push(&path, payload) {
+        let path = Path { addresses: *addresses, source_port: own, destination_port: port };
+        if !self.sockets[socket].outgoing.push(&path, payload) {
             return Err(SendError::Full);
         }
         self.ready.push(socket as u32);
@@ -140,24 +215,23 @@ impl Datagrams {
 
     /// Writes the next datagram's packet at the start of `out`, and gives its length.
     #[inline(always)]
-    pub fn transmit(&mut self, out: &mut [u8]) -> Option<usize> {
+    pub fn transmit(&mut self, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires room { self.old.mtu ≤ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Transmits self.old self.new out.new result }
+    {
         if self.ready.count == 0 {
             return None;
         }
         let socket = self.ready.pop();
         let it = &mut self.sockets[socket as usize];
-        let (path, payload) = it.outgoing.peek();
-        let ip = packet::header_len(&path.addresses);
-        let len = 8 + payload.len();
-        let (front, rest) = out.split_at_mut(ip);
-        let sum = checksum::copy(&mut rest[8..len], payload);
-        let header = header::Header { source_port: path.source_port, destination_port: path.destination_port, len: len as u16 };
-        rest[..8].copy_from_slice(&header::emit(&path.addresses, &header, sum));
-        packet::close(&path.addresses, packet::UDP, it.hop_limit, len, front);
-        it.outgoing.pop();
+        let hop_limit = it.hop_limit;
+        let (path, payload) = it.outgoing.receive();
+        let len = packet::put_udp(&path, hop_limit, payload, out);
         if !it.outgoing.is_empty() {
             self.ready.push(socket);
         }
-        Some(ip + len)
+        Some(len)
     }
 }
