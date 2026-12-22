@@ -227,16 +227,16 @@ impl Segment {
 }
 
 impl Endpoint {
-    fn start(config: &Config, now: u64, connection: Connection, iss: u32, base: u32) -> Endpoint
+    fn start(config: &Config, now: u64, connection: Connection, iss: u32, base: u32, is_ours: bool) -> Endpoint
         requires config { spec.IsConfig config.now }
         requires soon { now < timer_spec.latest }
         requires tcb { parts.HasTcb connection }
         ensures { parts.StartsWith config.now connection iss result }
-        ensures ends { spec.HasPatience config.now now result }
+        ensures ends { spec.HasPatience config.now is_ours now result }
         ensures keeps { (result.connection ≡ connection) × (result.stamps.base ≡ base) }
     {
         let mut timer = Timer::new(&config.timers);
-        timer.open(now, &config.timers);
+        timer.open(now, &config.timers, is_ours);
         Endpoint {
             connection,
             send: Send::new(iss.wrapping_add(1)),
@@ -257,10 +257,10 @@ impl Endpoint {
         requires soon { now < timer_spec.latest }
         requires size { spec.IsSize incoming }
         ensures { spec.Connects config.now incoming iss result }
-        ensures ends { spec.HasPatience config.now now result }
+        ensures ends { spec.HasPatience config.now true now result }
     {
         let size = incoming as u32;
-        Endpoint::start(config, now, Connection::open(iss, size, offer(config, size)), iss, base)
+        Endpoint::start(config, now, Connection::open(iss, size, offer(config, size)), iss, base, true)
     }
 
     /// What a listener makes of a segment with `len` bytes of text: a new connection, or maybe a RST to send.
@@ -272,7 +272,7 @@ impl Endpoint {
         requires size { spec.IsSize incoming }
         ensures { spec.Accepts config.now incoming iss header.now result }
         ensures declines { (r : _) → result ≡ Err r → spec.Declines header.now len r }
-        ensures ends { (e : types.endpoint-Endpoint) → result ≡ Ok e → spec.HasPatience config.now now e }
+        ensures ends { (e : types.endpoint-Endpoint) → result ≡ Ok e → spec.HasPatience config.now false now e }
         ensures learns {
             (e : types.endpoint-Endpoint) → result ≡ Ok e
             → (first : _) × (first.base ≡ base) × (e.stamps ≡ spec.learned first now e.connection.terms.timestamps header.now)
@@ -282,7 +282,7 @@ impl Endpoint {
         match state::listen(size, offer(config, size), iss, header, len) {
             Err(reply) => Err(refusal(reply)),
             Ok(connection) => {
-                let mut endpoint = Endpoint::start(config, now, connection, iss, base);
+                let mut endpoint = Endpoint::start(config, now, connection, iss, base, false);
                 endpoint.stamps = learned(endpoint.stamps, now, &connection.terms, header);
                 Ok(endpoint)
             }

@@ -29,7 +29,8 @@ pub struct Settings {
     /// Two maximum segment lifetimes, and not 0.
     pub time_wait: u32,
     /// Give up if the peer makes no progress for this long. RFC 9293, 3.8.3, says that it SHOULD be at least 100 s. `None`
-    /// is for ever. A handshake has 3 minutes in any case, and an idle connection no limit without keep-alive.
+    /// is for ever. A handshake has 3 minutes in any case, a listener's ends then even so, and an idle connection has no limit without
+    /// keep-alive.
     pub user_timeout: Option<u64>,
     /// Ask a silent peer whether it is there after this long.
     pub keep_alive: Option<u64>,
@@ -304,16 +305,19 @@ impl Timer {
         }
     }
 
-    /// The SYN or the SYN-ACK is to be sent. If there is a user timeout, its ACK has at least [`OPENING`] to come.
-    pub fn open(&mut self, now: u64, settings: &Settings)
+    /// The SYN or the SYN-ACK is to be sent. If there is a user timeout, its ACK has at least [`OPENING`] to come. Without
+    /// one it has that if it is for a stranger's SYN, and no limit if `is_ours`.
+    pub fn open(&mut self, now: u64, settings: &Settings, is_ours: bool)
         requires sound { spec.Sound settings.now self.old }
         requires soon { now < spec.latest }
         requires allowed { spec.IsAllowed settings.now }
-        ensures { spec.OpensFor settings.now self.old now self.new }
+        ensures { spec.OpensFor settings.now is_ours self.old now self.new }
     {
         self.start(now, settings, Wait::Flight);
         if let Some(delay) = settings.user_timeout {
             self.give_up_at = now + if delay > OPENING { delay } else { OPENING };
+        } else if !is_ours {
+            self.give_up_at = now + OPENING;
         }
     }
 

@@ -3,7 +3,7 @@
 -- The timers, by RFC 6298 (retransmission), RFC 9293, 3.8 (probes, delayed ACKs, keep-alive and the user timeout) and
 -- RFC 5681, 4.2 (delayed ACKs). Times are microseconds.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use ◌≢◌, ⊤, ◌⊎◌
 from Rattle.tcp.types use
     Close, Flight, GiveUp, Idle, KeepAlive, Linger, NotYet, Override, Probe, Resend, SendAck, Shut, Small,
@@ -146,9 +146,23 @@ override = 200000
 abbrev pub opening : ℕ
 opening = 180000000
 
--- When a handshake is given up. Without a user timeout it is never, as for all that we send.
-abbrev pub opening_end : Settings → (now : ℕ) → ℕ
-opening_end s now = elim s.user_timeout [ none ↦ never | some delay ↦ now + max opening delay ]
+-- When a handshake is given up. A listener's always comes to an end, for nobody asked for it, and the SYN may have been
+-- anyone's. In SYN-RECEIVED we send to an address that a stranger may have chosen. So it takes these 3 minutes, or
+-- the user timeout if that is longer, and no more than `most_tries` SYN-ACKs. Without a user timeout one that the
+-- application asked for lasts until it is done or aborted, as all that we send does.
+abbrev pub opening_end : Settings → (is_ours : Bool) → (now : ℕ) → ℕ
+opening_end s is_ours now = elim s.user_timeout [ none ↦ cond is_ours never (now + opening) | some delay ↦ now + max opening delay ]
+
+-- RFC 6298, 5.5: "RTO <- RTO * 2", with the maximum of (2.5). `tries_at timeout n` is how long after the first of all that
+-- are the same the one after `n` others goes out, at the earliest.
+abbrev pub tries_at : (timeout n : ℕ) → ℕ
+tries_at timeout zero = 0
+tries_at timeout (suc n) = timeout + tries_at (min (2 * timeout) max_timeout) n
+
+-- After 0, 1, 3, 7, 15, 31, 63 and 123 seconds with the first RTO of a second, and less often with a larger one. The next
+-- would come after the 3 minutes (`Lemmas.Timer.no-more-tries`).
+abbrev pub most_tries : ℕ
+most_tries = 8
 
 -- What smoltcp 0.14.0 does unless it is told otherwise.
 pub record IsUsual (s : Settings) : Type 0 where
@@ -184,13 +198,11 @@ pub record StartsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : 
   pub same : SameRtt old new × SameTiming old new × SameAck old new × (new.sent_at ≡ old.sent_at)
       × (new.challenge_at ≡ old.challenge_at)
 
--- With a user timeout a handshake comes to an end. Without one a half-open connection lasts until its place is needed
--- (`Evicts` in net), so nobody can fill all places for good in either case.
-pub record OpensFor (s : Settings) (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
+pub record OpensFor (s : Settings) (is_ours : Bool) (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
   pub sound : Sound s new
   pub wait : new.wait ≡ Flight
-  pub at : new.at ≡ now + old.timeout
-  pub ends : new.give_up_at ≡ opening_end s now
+  pub at : (new.at ≡ now + old.timeout) × (new.timeout ≡ old.timeout)
+  pub ends : new.give_up_at ≡ opening_end s is_ours now
   pub rest : (new.ack_at ≡ old.ack_at) × (new.challenge_at ≡ old.challenge_at) × (new.is_timing ≡ old.is_timing)
 
 -- A timer that is running for the same reason goes on, so that nothing can put a deadline off for ever.

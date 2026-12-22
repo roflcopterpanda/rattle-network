@@ -217,7 +217,8 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - A window of 0 is probed on the persist timer also while something is in flight.
 - The user timeout counts from the peer's last progress, or its last answer to a probe. An idle connection has none.
 - With a user timeout, a handshake ends after it or after 180 s, whichever is longer (RFC 9293, 3.8.3 wants at least 180 s
-  for a SYN). Without one it goes on, until a listener needs its place.
+  for a SYN). Without one ours goes on, and one that a peer began ends after 180 s, with 8 SYN-ACKs at most
+  (`no-more-tries`), or before that if a listener needs its place.
 - The defaults are smoltcp's: no user timeout, no keep-alive, 10 s of TIME-WAIT, ACKs delayed by 10 ms.
 - Limited transmit (RFC 3042), SACK and undoing a spurious timeout are still missing.
 

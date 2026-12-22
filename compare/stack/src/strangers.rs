@@ -62,12 +62,25 @@ fn paws(calls: Calls, bad: Option<u8>) -> (String, u32) {
 fn test_dropped_leaves_nothing(calls: Calls) {
     for flags in [None, Some(0), Some(ACK), Some(ACK | FIN), Some(FIN), Some(SYN), Some(SYN | ACK), Some(RST), Some(RST | ACK)] {
         assert_eq!(paws(calls, flags), ("two".into(), 2), "after a forged segment with the flags {flags:?}");
+        // The same before the handshake is over, when a wrong ACK gets a RST.
+        let peer = [10, 0, 0, 2];
+        let mut host = listening(calls, 1);
+        host.receive(1, 77, &stamped(&peer, 1000, 80, [5, 0], SYN, Some([1000, 0]), b""));
+        drain(&mut host, 1);
+        if let Some(flags) = flags {
+            let seq = 6u32.wrapping_sub(500);
+            host.receive(2, 77, &stamped(&peer, 1000, 80, [seq, 0x7654_3210], flags, Some([1000 + (1 << 30), 0]), &[b'x'; 1000]));
+            drain(&mut host, 2);
+        }
+        host.receive(3, 77, &stamped(&peer, 1000, 80, [6, 78], ACK, Some([1001, 0]), b"one"));
+        assert_eq!((host.state(0), read(&mut host, 0)), (2, b"one".to_vec()), "SYN-RECEIVED, and then the flags {flags:?}");
     }
 }
 
 pub const RULES: &[(&str, fn(Calls))] = &[
     ("a segment that is dropped leaves nothing behind", test_dropped_leaves_nothing),
     ("connect finds a place in a SYN flood", test_connect_in_flood),
+    ("SYN-ACKs to one address come to an end", test_syn_acks_end),
     ("TIME-WAIT gives way", test_time_wait_gives_way),
 ];
 
@@ -89,17 +102,28 @@ fn test_connect_in_flood(calls: Calls) {
     assert_eq!(syn(&mut host, 501, 2, 0), 7, "a SYN when all places are the application's");
 }
 
-/// How many SYN-ACKs one SYN from a forged address sends there in a day.
-fn syn_acks(calls: Calls) -> usize {
+/// RFC 9293, 3.8.3, MUST-23 gives a handshake 3 minutes at least. A SYN from a forged address got SYN-ACKs there for ever,
+/// 1445 in a day. Our own SYNs go on, as without a user timeout all does.
+fn test_syn_acks_end(calls: Calls) {
     let mut host = listening(calls, 4);
     let mut now = 1;
     host.receive(now, 77, &segment(&[10, 9, 9, 9], 1000, &HOST, 80, [5, 0], SYN, b""));
-    let mut count = 0;
+    let mut at = Vec::new();
     while now < 24 * 3600 * 1_000_000 {
-        count += drain(&mut host, now).len();
+        at.extend(drain(&mut host, now).iter().map(|p| (now / 1_000_000, inside(p)[13])));
+        if now < 180_000_000 {
+            assert_eq!(host.state(0), 1, "SYN-RECEIVED for 3 minutes");
+        }
         now = unsafe { (calls.deadline)(host.it) }.max(now + 1);
     }
-    count
+    let last = at.pop().unwrap();
+    assert_eq!(at, [0, 1, 3, 7, 15, 31, 63, 123].map(|t| (t, SYN | ACK)));
+    assert_eq!((last.0, last.1 & RST), (180, RST), "and one RST, for a peer whose ACK was lost");
+    assert_eq!(host.state(0), 99);
+    let mut now = 1;
+    connect(&mut host, now, &[10, 0, 0, 2], 50_000);
+    pass(&mut host, &mut now, 24 * 3600 * 1000);
+    assert_eq!(host.state(0), 0, "SYN-SENT");
 }
 
 /// The client `from` connects, and we end the connection first, or the client does, which then never answers our FIN.
@@ -299,7 +323,6 @@ pub fn run() {
     if let Some(which) = std::env::args().nth(2) {
         return careless(calls, &which);
     }
-    println!("SYN-ACKs to one forged address in a day: {}", syn_acks(calls));
     println!("ports of the peer's connection that a stranger finds: {:?} (it is 50123)", finds_port(calls));
     println!("30 s after a connect (our state, the server's): {:?}, and with one forged SYN: {:?}", simultaneous(calls, false), simultaneous(calls, true));
     for (trip, rate) in [(50_000, 500), (50_000, 1200), (50_000, 1400), (50_000, 5000)] {

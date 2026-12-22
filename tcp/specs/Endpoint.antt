@@ -676,10 +676,12 @@ pub record Begins (c : Config) (incoming : ℕ) (e : Endpoint) (t : Tcb) : Type 
   pub ours : (stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (ring : List ℕ) → Follows stream t.rcv e ring t
 
--- With a user timeout, a handshake has that or 3 minutes (MUST-23), whichever is longer, and then the endpoint gives up.
--- Without one it never does, and a listener that needs the place takes it (`Evicts` in net).
-abbrev pub HasPatience : Config → (now : ℕ) → Endpoint → Type 0
-HasPatience c now e = e.timer.give_up_at ≡ opening_end c.timers now
+-- When a handshake is given up (`opening_end`). `Minds.gives_up` ends it then, and `Minds.backs_off` has the timeout double
+-- each time, so that a SYN gets no more than `most_tries` SYN-ACKs in the 3 minutes. If all places are taken a half-open
+-- one ends before that (`GivesWay` in net).
+abbrev pub HasPatience : Config → (is_ours : Bool) → (now : ℕ) → Endpoint → Type 0
+HasPatience c is_ours now e =
+    (e.timer.give_up_at ≡ opening_end c.timers is_ours now) × (e.timer.at ≡ now + e.timer.timeout) × (e.timer.timeout ≡ max c.timers.min_timeout 1000000)
 
 -- OPEN.
 abbrev pub Connects : Config → (incoming iss : ℕ) → Endpoint → Type 0
