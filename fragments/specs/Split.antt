@@ -1,0 +1,57 @@
+-- SPDX-License-Identifier: MIT
+
+-- How a payload is split (RFC 791, 3.2, and RFC 8200, 4.5).
+--
+-- "Each complete fragment, except possibly the last ("rightmost") one, is an integer multiple of 8 octets long." Each is as
+-- long as the MTU allows, and begins where the one before it ended, so "Fragments must not be created that overlap".
+--
+-- RFC 791's Don't Fragment flag is off, so that a router with a smaller MTU can split them again. We don't act on ICMP
+-- errors, so we wouldn't learn of that MTU. For IPv6 only we may split.
+
+from Prim.Native.Nat use ℕ, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.fragments.types use split-Common as Common
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from native.Bool use ltb
+from native.List use drop, length, take
+from std.Bool use Bool, false
+from std.List use List, ◌++◌
+use Rattle.wire.specs.Fragment as fragment_header
+use Rattle.wire.specs.Ipv4 as ipv4
+use Rattle.wire.specs.Ipv6 as ipv6
+
+abbrev pub head_len : Addresses → ℕ
+head_len (V4 _ _) = 20
+head_len (V6 _ _) = 48
+
+-- The headers in front of `len` bytes, which `at` bytes of the payload are before.
+abbrev pub head_for : Common → Addresses → (at len : ℕ) → (more : Bool) → List ℕ
+head_for c (V4 source destination) at len more = ipv4.encode record {
+    header_len = 20; traffic_class = c.traffic_class; total_len = 20 + len; identification = c.ident % 65536;
+    dont_fragment = false; more_fragments = more; fragment_offset = at / 8; ttl = c.hop_limit; protocol = c.protocol;
+    source = source; destination = destination }
+head_for c (V6 source destination) at len more =
+    ipv6.encode record {
+      traffic_class = c.traffic_class; flow_label = 0; payload_len = 8 + len; next_header = 44; hop_limit = c.hop_limit;
+      source = source; destination = destination }
+    ++ fragment_header.encode record {
+      next_header = c.protocol; offset = at / 8; more_fragments = more; identification = c.ident }
+
+abbrev pub head : Common → (at len : ℕ) → (more : Bool) → List ℕ
+head c at len more = head_for c c.addresses at len more
+
+-- The most that a fragment has of the payload.
+abbrev pub most : Addresses → (mtu : ℕ) → ℕ
+most a mtu = (mtu - head_len a) / 8 * 8
+
+abbrev pub part_len : Addresses → (mtu total at : ℕ) → ℕ
+part_len a mtu total at = min (most a mtu) (total - at)
+
+abbrev pub part : (payload : List ℕ) → (at len : ℕ) → List ℕ
+part payload at len = take len (drop at payload)
+
+-- The fragment that begins at `at`. More follow unless it ends where the payload does.
+abbrev pub fragment : Common → (mtu : ℕ) → (payload : List ℕ) → (at : ℕ) → List ℕ
+fragment c mtu payload at =
+    let len = part_len c.addresses mtu (length payload) at in
+    head c at len (ltb (at + len) (length payload)) ++ part payload at len

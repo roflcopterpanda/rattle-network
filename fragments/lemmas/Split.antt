@@ -1,0 +1,26 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the fragments of a payload have.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from native.List use drop, drop-drop, length, length-append, take, take-append, take_of_length-le
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- What is written in two pieces before what was there.
+pub placed : (out front rest head text left : List ℕ) (n m : ℕ) → out ≡ front ++ rest → front ≡ head → rest ≡ text ++ left
+    → length head ≡ n → length text ≡ m → take (n + m) out ≡ head ++ text
+placed out front rest head text left n m a b c size size' =
+    ap (take (n + m)) (a ∙ ap₂ (λ x y. x ++ y) b c ∙ sym (append_assoc head text left))
+    ∙ take-front (head ++ text) left (n + m) (omega (length-append head text, size, size'))
+
+-- The payload is 8 bytes and a body.
+pub in-body : (start body : List ℕ) (at len : ℕ) → length start ≡ 8 → 8 ≤ at → take len (drop at (start ++ body)) ≡ take len (drop (at - 8) body)
+in-body start body at len eight far =
+    ap (λ n. take len (drop n (start ++ body))) (omega far)
+    ∙ ap (take len) (sym (drop-drop (at - 8) 8 (start ++ body)) ∙ ap (drop (at - 8)) (drop-front start body 8 eight))
+
+pub at-front : (start body : List ℕ) (len : ℕ) → length start ≡ 8 → 8 ≤ len → take len (start ++ body) ≡ start ++ take (len - 8) body
+at-front start body len eight long =
+    take-append len start body ∙ ap₂ (λ x y. x ++ y) (take_of_length-le start (omega (eight, long))) (ap (λ n. take (len - n) body) eight)

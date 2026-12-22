@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+
+//! Reading a fragment, of IPv4 or IPv6.
+
+use wire::fragment;
+use wire::pseudo::Addresses;
+use wire::{ipv4, ipv6};
+
+ghost { from native.List use length };
+ghost { use Rattle.fragments.specs.Piece as spec };
+
+const ICMP: u8 = 1;
+const TCP: u8 = 6;
+const UDP: u8 = 17;
+const ICMP6: u8 = 58;
+
+/// A packet that is a fragment.
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub addresses: Addresses,
+    /// The protocol of what was split. For IPv6 only the first fragment's counts.
+    pub protocol: u8,
+    pub ident: u32,
+    /// How many bytes of the payload are before it.
+    pub at: usize,
+    pub more: bool,
+    /// Its part of the payload is from `start` to `end` in the packet.
+    pub start: usize,
+    pub end: usize,
+    pub traffic_class: u8,
+    pub hop_limit: u8,
+}
+
+/// Reads a packet that is a fragment. It gives nothing for all others.
+#[inline(never)]
+pub fn open(packet: &[u8]) -> Option<Piece>
+    ensures value { result ≡ spec.opened packet.now }
+    ensures inside { (p : types.piece-Piece) → result ≡ Some p → (p.start ≤ p.end) × (p.end ≤ length packet.now) × (p.at < 65536) }
+{
+    if packet.len() == 0 {
+        return None;
+    }
+    if packet[0] / 16 == 4 {
+        let header = ipv4::parse(packet)?;
+        if !header.more_fragments && header.fragment_offset == 0 {
+            return None;
+        }
+        Some(Piece {
+            addresses: Addresses::V4(header.source, header.destination),
+            protocol: header.protocol,
+            ident: header.identification as u32,
+            at: header.fragment_offset as usize * 8,
+            more: header.more_fragments,
+            start: header.header_len as usize,
+            end: header.total_len as usize,
+            traffic_class: header.traffic_class,
+            hop_limit: header.ttl,
+        })
+    } else {
+        let header = ipv6::parse(packet)?;
+        let end = 40 + header.payload_len as usize;
+        let payload = &packet[40..end];
+        let at = fragment::locate(header.next_header, payload)?;
+        let own = fragment::parse(&payload[at..])?;
+        Some(Piece {
+            addresses: Addresses::V6(header.source, header.destination),
+            protocol: own.next_header,
+            ident: own.identification,
+            at: own.offset as usize * 8,
+            more: own.more_fragments,
+            start: 48 + at,
+            end,
+            traffic_class: header.traffic_class,
+            hop_limit: header.hop_limit,
+        })
+    }
+}
+
+/// The least that the first fragment has to have, which is the header of a protocol that we speak. We speak no other.
+#[inline(always)]
+pub fn least(addresses: &Addresses, protocol: u8) -> Option<usize>
+    ensures { result ≡ spec.least addresses.now protocol }
+{
+    if protocol == TCP {
+        return Some(20);
+    }
+    let icmp = match addresses {
+        Addresses::V4(_, _) => ICMP,
+        Addresses::V6(_, _) => ICMP6,
+    };
+    if protocol == UDP || protocol == icmp { Some(8) } else { None }
+}
+
+/// The longest payload that a packet can have.
+#[inline(always)]
+pub fn longest(addresses: &Addresses) -> usize
+    ensures { result ≡ spec.longest addresses.now }
+{
+    match addresses {
+        Addresses::V4(_, _) => 65515,
+        Addresses::V6(_, _) => 65535,
+    }
+}
+
+/// Whether a fragment can be part of a packet that we want.
+#[inline(always)]
+pub fn is_right(it: &Piece) -> bool
+    requires { (it.now.start ≤ it.now.end) × (it.now.end < 65576) × (it.now.at < 65536) }
+    ensures { result ≡ spec.is_right it.now }
+{
+    let len = it.end - it.start;
+    if len == 0 || (it.more && len % 8 != 0) || it.at + len > longest(&it.addresses) {
+        return false;
+    }
+    if it.at != 0 {
+        return true;
+    }
+    match least(&it.addresses, it.protocol) {
+        Some(most) => most <= len,
+        None => false,
+    }
+}

@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a fragment says of itself, and which ones can be part of a packet that we want.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.fragments.types use piece-Piece as Piece
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use fragment-Header as Own, ipv4-Header, ipv6-Header, pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Addresses use V4, V6
+from native.Bool use eqb, leb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+use Rattle.wire.specs.Fragment as fragment_header
+use Rattle.wire.specs.Ipv4 as ipv4
+use Rattle.wire.specs.Ipv6 as ipv6
+
+abbrev pub open4 : Option ipv4-Header → Option Piece
+open4 none = none
+open4 (some h) = cond (not h.more_fragments && eqb h.fragment_offset 0) none (some record {
+    addresses = V4 h.source h.destination; protocol = h.protocol; ident = h.identification; at = h.fragment_offset * 8;
+    more = h.more_fragments; start = h.header_len; end = h.total_len; traffic_class = h.traffic_class; hop_limit = h.ttl })
+
+abbrev pub with_own : ipv6-Header → (skipped : ℕ) → Option Own → Option Piece
+with_own h skipped none = none
+with_own h skipped (some f) = some record {
+    addresses = V6 h.source h.destination; protocol = f.next_header; ident = f.identification; at = f.offset * 8;
+    more = f.more_fragments; start = 48 + skipped; end = 40 + h.payload_len; traffic_class = h.traffic_class; hop_limit = h.hop_limit }
+
+abbrev pub with_place : ipv6-Header → (payload : List ℕ) → Option ℕ → Option Piece
+with_place h payload none = none
+with_place h payload (some at) = with_own h at (fragment_header.decode (drop at payload))
+
+abbrev pub open6 : (packet : List ℕ) → Option ipv6-Header → Option Piece
+open6 packet none = none
+open6 packet (some h) =
+    let payload = drop 40 (take (40 + h.payload_len) packet) in
+    with_place h payload (fragment_header.locate h.next_header payload)
+
+-- For IPv4, a packet is a fragment if more follow or some came before. For IPv6 it is one if it has a fragment header,
+-- even if it is all there is (RFC 6946).
+abbrev pub opened : List ℕ → Option Piece
+opened packet = cond (eqb (u8_at packet 0 / 16) 4) (open4 (ipv4.decode packet)) (open6 packet (ipv6.decode packet))
+
+abbrev pub text : (packet : List ℕ) → Piece → List ℕ
+text packet p = drop p.start (take p.end packet)
+
+abbrev pub size : Piece → ℕ
+size p = p.end - p.start
+
+-- ---- Which ones are right
+
+-- The headers of ICMP, UDP and TCP, and no other protocol's.
+abbrev pub icmp : Addresses → ℕ
+icmp (V4 _ _) = 1
+icmp (V6 _ _) = 58
+
+abbrev pub least : Addresses → (protocol : ℕ) → Option ℕ
+least a protocol = cond (eqb protocol 6) (some 20) (cond (eqb protocol 17 || eqb protocol (icmp a)) (some 8) none)
+
+-- "If the length and offset of a fragment are such that the Payload Length of the packet reassembled from that fragment
+-- would exceed 65,535 octets, then that fragment must be discarded" (RFC 8200, 4.5). IPv4's total length counts 20 bytes
+-- of header too.
+abbrev pub longest : Addresses → ℕ
+longest (V4 _ _) = 65515
+longest (V6 _ _) = 65535
+
+abbrev pub has_header : Option ℕ → (len : ℕ) → Bool
+has_header none len = false
+has_header (some most) len = leb most len
+
+-- "If the length of a fragment ... is not a multiple of 8 octets and the M flag of that fragment is 1, then that fragment
+-- must be discarded", and "If the first fragment does not include all headers through an Upper-Layer header, then that
+-- fragment should be discarded" (RFC 8200, 4.5). We ask the same of IPv4, as RFC 1858, 3.2.1 has it of filters. A
+-- first fragment of a protocol that nobody here speaks is no use, and neither is one without any bytes.
+abbrev pub is_right : Piece → Bool
+is_right p = not (eqb (size p) 0) && not (p.more && not (eqb (size p % 8) 0)) && leb (p.at + size p) (longest p.addresses)
+    && (not (eqb p.at 0) || has_header (least p.addresses p.protocol) (size p))
