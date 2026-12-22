@@ -1,0 +1,157 @@
+-- SPDX-License-Identifier: MIT
+
+-- Options that are written and read back are the same options.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Ipv4 use u32_at
+from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
+from Rattle.wire.specs.Ndp use
+    after_kind, after_one, bit, decode_neighbor, decode_options, decode_router, mac_option, mtu_option, neighbor, nothing,
+    one, prefix_at, prefix_option, read_options, router, router_front
+from Rattle.wire.specs.Pseudo use bytes32
+from Rattle.wire.types use
+    ndp-Neighbor as Neighbor, ndp-Options as Options, ndp-Prefix as Prefix, ndp-Router as Router
+from native.Bool use eqb, leb
+from native.List use drop, length, length-append, length-drop, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- More steps than bytes change nothing
+
+after_kind-same : (f g : List ℕ → Options → Option Options) (n kind : ℕ) (bytes : List ℕ) (o : Options)
+    → ((l : List ℕ) (p : Options) → length l ≤ n → f l p ≡ g l p) → length bytes ≤ n
+    → after_kind f kind bytes o ≡ after_kind g kind bytes o
+after_kind-same f g n kind [] o same fits = refl
+after_kind-same f g n kind (words ∷ rest) o same fits =
+    ap (λ r. cond (leb 1 words && leb (words * 8 - 2) (length rest)) r none)
+      (body (one kind (take (words * 8 - 2) rest) o))
+  where
+    body : (r : Option Options) → after_one f (drop (words * 8 - 2) rest) r ≡ after_one g (drop (words * 8 - 2) rest) r
+    body none = refl
+    body (some p) = same (drop (words * 8 - 2) rest) p (omega (length-drop (words * 8 - 2) rest, fits))
+
+pub enough : (steps more : ℕ) (bytes : List ℕ) (o : Options) → length bytes ≤ steps → length bytes ≤ more
+    → read_options steps bytes o ≡ read_options more bytes o
+enough zero zero [] o _ _ = refl
+enough zero (suc _) [] o _ _ = refl
+enough (suc _) zero [] o _ _ = refl
+enough (suc _) (suc _) [] o _ _ = refl
+enough zero _ (_ ∷ _) _ f _ = absurd (omega f)
+enough (suc _) zero (_ ∷ _) _ _ g = absurd (omega g)
+enough (suc steps) (suc more) (kind ∷ rest) o f g =
+    after_kind-same (read_options steps) (read_options more) (length rest) kind rest o
+      (λ l p s. enough steps more l p (omega (s, f)) (omega (s, g))) omega
+
+-- As the code's loop has it: reading what is left.
+abbrev pub reads : List ℕ → Options → Option Options
+reads bytes o = read_options (length bytes) bytes o
+
+all_two : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+all_two a b x y = rw (x, y) refl
+
+-- One option with its length and body.
+pub reads-option : (kind words : ℕ) (rest : List ℕ) (o p : Options) → 1 ≤ words → words * 8 - 2 ≤ length rest
+    → one kind (take (words * 8 - 2) rest) o ≡ some p
+    → reads (kind ∷ words ∷ rest) o ≡ reads (drop (words * 8 - 2) rest) p
+reads-option kind words rest o p l fits is =
+    let whole : (leb 1 words && leb (words * 8 - 2) (length rest)) ≡ true =
+      all_two (leb 1 words) (leb (words * 8 - 2) (length rest)) grind grind in
+    (λ i. cond (whole i) (after_one (read_options (suc (length rest))) (drop (words * 8 - 2) rest) (is i)) none)
+    ∙ enough (suc (length rest)) (length (drop (words * 8 - 2) rest)) (drop (words * 8 - 2) rest) p
+        (omega (length-drop (words * 8 - 2) rest)) omega
+
+-- An option whose body is right in front of the rest.
+reads-body : (kind words : ℕ) (body rest : List ℕ) (o p : Options) → 1 ≤ words → length body ≡ words * 8 - 2
+    → one kind body o ≡ some p → reads (kind ∷ words ∷ (body ++ rest)) o ≡ reads rest p
+reads-body kind words body rest o p l size is =
+    reads-option kind words (body ++ rest) o p l (omega (length-append body rest, size))
+      (ap (λ b. one kind b o) (take-front body rest (words * 8 - 2) size) ∙ is)
+    ∙ ap (λ b. reads b p) (drop-front body rest (words * 8 - 2) size)
+
+-- ---- Each option is read back, whatever comes behind it
+
+joined : (n : ℕ) → (n / 16777216 * 256 + n / 65536 % 256) * 65536 + (n / 256 % 256 * 256 + n % 256) ≡ n
+joined n = omega
+
+mac_case : (body : List ℕ) (o p : Options) → length body ≡ 6
+    → cond (eqb (length body) 6) (some p) none ≡ some p
+mac_case body o p is = ap (λ n. cond (eqb n 6) (some p) none) is
+
+pub reads-source : (mac rest : List ℕ) (o : Options) → length mac ≡ 6
+    → reads (mac_option 1 mac ++ rest) o ≡ reads rest (record o { source_mac = some mac })
+reads-source mac rest o size =
+    reads-body 1 1 mac rest o (record o { source_mac = some mac }) omega size
+      (mac_case mac o (record o { source_mac = some mac }) size)
+
+pub reads-target : (mac rest : List ℕ) (o : Options) → length mac ≡ 6
+    → reads (mac_option 2 mac ++ rest) o ≡ reads rest (record o { target_mac = some mac })
+reads-target mac rest o size =
+    reads-body 2 1 mac rest o (record o { target_mac = some mac }) omega size
+      (mac_case mac o (record o { target_mac = some mac }) size)
+
+pub reads-mtu : (mtu : ℕ) (rest : List ℕ) (o : Options)
+    → reads (mtu_option mtu ++ rest) o ≡ reads rest (record o { mtu = some mtu })
+reads-mtu mtu rest o =
+    reads-body 5 1 (0 ∷ 0 ∷ bytes32 mtu) rest o (record o { mtu = some mtu }) omega refl
+      (ap (λ n. some (record o { mtu = some n })) (joined mtu))
+
+abbrev prefix_body : Prefix → List ℕ
+prefix_body p =
+    [ p.len, bit p.is_on_link * 128 + bit p.is_autonomous * 64 ]
+    ++ (bytes32 p.valid ++ (bytes32 p.preferred ++ ([ 0, 0, 0, 0 ] ++ p.address)))
+
+flags_back : (a b : Bool) → (eqb ((bit a * 128 + bit b * 64) / 128 % 2) 1 ≡ a) × (eqb ((bit a * 128 + bit b * 64) / 64 % 2) 1 ≡ b)
+flags_back false false = (refl, refl)
+flags_back false true = (refl, refl)
+flags_back true false = (refl, refl)
+flags_back true true = (refl, refl)
+
+prefix_back : (p : Prefix) → prefix_at (prefix_body p) ≡ p
+prefix_back p = λ i. record {
+  len = p.len;
+  is_on_link = (flags_back p.is_on_link p.is_autonomous).0 i;
+  is_autonomous = (flags_back p.is_on_link p.is_autonomous).1 i;
+  valid = joined p.valid i;
+  preferred = joined p.preferred i;
+  address = p.address;
+}
+
+pub reads-prefix : (p : Prefix) (rest : List ℕ) (o : Options) → length p.address ≡ 16
+    → reads (prefix_option p ++ rest) o ≡ reads rest (record o { prefix = some p })
+reads-prefix p rest o size =
+    reads-body 3 4 (prefix_body p) rest o (record o { prefix = some p }) omega (omega size)
+      (let is_size : length (prefix_body p) ≡ 30 = omega size in
+        ap (λ n. cond (eqb n 30) (some (record o { prefix = some (prefix_at (prefix_body p)) })) none) is_size
+        ∙ ap (λ q. some (record o { prefix = some q })) (prefix_back p))
+
+-- ---- A whole message
+
+pub neighbor-back : (target mac : List ℕ) → length target ≡ 16 → length mac ≡ 6
+    → (decode_neighbor (target ++ mac_option 1 mac) ≡ some record { target = target; options = record nothing { source_mac = some mac } })
+    × (decode_neighbor (target ++ mac_option 2 mac) ≡ some record { target = target; options = record nothing { target_mac = some mac } })
+neighbor-back target mac size m =
+    ( whole 1 (record nothing { source_mac = some mac })
+        (ap decode_options (sym (append-nil (mac_option 1 mac))) ∙ reads-source mac [] nothing m)
+    , whole 2 (record nothing { target_mac = some mac })
+        (ap decode_options (sym (append-nil (mac_option 2 mac))) ∙ reads-target mac [] nothing m) )
+  where
+    whole : (kind : ℕ) (o : Options) → decode_options (mac_option kind mac) ≡ some o
+        → decode_neighbor (target ++ mac_option kind mac) ≡ some record { target = target; options = o }
+    whole kind o read =
+        let long : leb 16 (length (target ++ mac_option kind mac)) ≡ true =
+          grind (length-append target (mac_option kind mac), size) in
+        ap (λ b. cond b (neighbor (take 16 (target ++ mac_option kind mac)) (decode_options (drop 16 (target ++ mac_option kind mac)))) none) long
+        ∙ (λ i. neighbor (take-front target (mac_option kind mac) 16 size i)
+            (decode_options (drop-front target (mac_option kind mac) 16 size i)))
+        ∙ ap (neighbor target) read
+
+pub router-back : (reachable retransmit : ℕ) (rest : List ℕ) (o : Options) → decode_options rest ≡ some o
+    → decode_router (router_front reachable retransmit ++ rest)
+      ≡ some record { reachable = reachable; retransmit = retransmit; options = o }
+router-back reachable retransmit rest o read =
+    let body : List ℕ = router_front reachable retransmit ++ rest in
+    let long : leb 8 (length body) ≡ true = grind in
+    ap (λ b. cond b (router (u32_at body 0) (u32_at body 4) (decode_options (drop 8 body))) none) long
+    ∙ (λ i. router (joined reachable i) (joined retransmit i) (read i))

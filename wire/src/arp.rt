@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+
+//! ARP for IPv4 over Ethernet, from RFC 826.
+
+ghost { from native.List use take };
+ghost { use Rattle.wire.specs.Arp as spec };
+ghost { use Rattle.wire.specs.Ipv4 as reading };
+
+pub const REQUEST: u16 = 1;
+pub const REPLY: u16 = 2;
+
+/// A packet's fields.
+#[derive(Clone, Copy)]
+pub struct Packet {
+    pub operation: u16,
+    pub source_mac: [u8; 6],
+    pub source: u32,
+    pub target_mac: [u8; 6],
+    pub target: u32,
+}
+
+/// One side's two addresses.
+#[inline(always)]
+fn side(bytes: &[u8; 10]) -> ([u8; 6], u32)
+    ensures { result ≡ (take 6 bytes.now, reading.u32_at bytes.now 6) }
+{
+    let [m0, m1, m2, m3, m4, m5, a0, a1, a2, a3] = *bytes;
+    ([m0, m1, m2, m3, m4, m5], u32::from_be_bytes([a0, a1, a2, a3]))
+}
+
+/// Reads the packet at the start of a frame's payload. It gives `None` for other hardware or another protocol.
+pub fn parse(bytes: &[u8]) -> Option<Packet>
+    ensures { result ≡ spec.decode bytes.now }
+{
+    let (kinds, rest) = bytes.split_first_chunk::<8>()?;
+    let (source, rest) = rest.split_first_chunk::<10>()?;
+    let (target, _) = rest.split_first_chunk::<10>()?;
+    if u16::from_be_bytes([kinds[0], kinds[1]]) != 1
+        || u16::from_be_bytes([kinds[2], kinds[3]]) != 2048
+        || u16::from_be_bytes([kinds[4], kinds[5]]) != 6 * 256 + 4
+    {
+        return None;
+    }
+    let (source_mac, source) = side(source);
+    let (target_mac, target) = side(target);
+    Some(Packet { operation: u16::from_be_bytes([kinds[6], kinds[7]]), source_mac, source, target_mac, target })
+}
+
+pub fn emit(packet: &Packet) -> [u8; 28]
+    ensures { result ≡ spec.encode packet.now }
+{
+    let [o0, o1] = packet.operation.to_be_bytes();
+    let [m0, m1, m2, m3, m4, m5] = packet.source_mac;
+    let [s0, s1, s2, s3] = packet.source.to_be_bytes();
+    let [n0, n1, n2, n3, n4, n5] = packet.target_mac;
+    let [t0, t1, t2, t3] = packet.target.to_be_bytes();
+    [
+        0, 1, 8, 0, 6, 4, o0, o1, m0, m1, m2, m3, m4, m5, s0, s1, s2, s3, n0, n1, n2, n3, n4, n5, t0, t1, t2, t3,
+    ]
+}

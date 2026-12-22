@@ -1,0 +1,98 @@
+-- SPDX-License-Identifier: MIT
+
+-- A header that is written and read back is the same header.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Checksum use checksum, ones_sum
+from Rattle.wire.specs.Icmp use after_checksum, decode, encode, fields, front, header_checksum, is_valid, message_sum
+from Rattle.wire.specs.Lemmas.Checksum use
+    Bytes, Bytes-append, filled-verifies, norm, norm-add, norm-both, ones_sum-norm, word_sum, word_sum-append
+from Rattle.wire.specs.Lemmas.Pseudo use InRange, pseudo_header-Bytes, pseudo_header-even
+from Rattle.wire.types use V4, V6, icmp-Header as Header, pseudo-Addresses as Addresses
+from native.Bool use eqb, leb
+from native.List use length, length-append
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The ranges of the fields' types, which the compiler knows of every `Header`.
+pub record Fits (h : Header) : Type 0 where
+  pub kind : h.kind < 256
+  pub code : h.code < 256
+  pub first : h.first < 65536
+  pub second : h.second < 65536
+
+pub front-even : (a : Addresses) (len : ℕ) → InRange a → length (front a len) % 2 ≡ 0
+front-even (V4 s d) len r = refl
+front-even (V6 s d) len r = pseudo_header-even (V6 s d) 58 len r
+
+pub front-Bytes : (a : Addresses) (len : ℕ) → InRange a → len < 65536 → Bytes (front a len)
+front-Bytes (V4 s d) len r l = tt
+front-Bytes (V6 s d) len r l = pseudo_header-Bytes (V6 s d) 58 len r omega l
+
+after-Bytes : (h : Header) (body : List ℕ) → Fits h → Bytes body → Bytes (after_checksum h ++ body)
+after-Bytes h body f b = (omega f.first, (omega, (omega f.second, (omega, b))))
+
+-- What `parse` adds up.
+pub message-total : (a : Addresses) (len total : ℕ) (message : List ℕ) → InRange a → len < 65536 → Bytes message
+    → norm total ≡ norm (word_sum (front a len))
+    → norm (total + ones_sum message) ≡ ones_sum (front a len ++ message)
+message-total a len total message r l b is =
+    ap (λ x. norm (total + x)) (ones_sum-norm message b) ∙ norm-add total (word_sum message)
+    ∙ norm-both total (word_sum message) (word_sum (front a len)) (word_sum message) is refl
+    ∙ ap norm (sym (word_sum-append (front a len) message (front-even a len r)))
+    ∙ sym (ones_sum-norm (front a len ++ message) (Bytes-append (front a len) message (front-Bytes a len r l) b))
+
+-- What `emit` adds up.
+pub emit-total : (a : Addresses) (h : Header) (body : List ℕ) (len total : ℕ) → InRange a → Fits h → Bytes body → len < 65536
+    → norm total ≡ norm (word_sum (front a len))
+    → norm (total + (h.kind * 256 + h.code) + h.first + h.second + ones_sum body)
+      ≡ ones_sum (front a len ++ h.kind ∷ h.code ∷ 0 ∷ 0 ∷ (after_checksum h ++ body))
+emit-total a h body len total r f b l is =
+    let message : List ℕ = h.kind ∷ h.code ∷ 0 ∷ 0 ∷ (after_checksum h ++ body) in
+    let own : ℕ = h.kind * 256 + h.code + h.first + h.second in
+    let bytes : Bytes message = (f.kind, (f.code, (omega, (omega, after-Bytes h body f b)))) in
+    ap (λ x. norm (total + (h.kind * 256 + h.code) + h.first + h.second + x)) (ones_sum-norm body b)
+    ∙ norm-add (total + (h.kind * 256 + h.code) + h.first + h.second) (word_sum body)
+    ∙ ap norm (let e : total + (h.kind * 256 + h.code) + h.first + h.second + word_sum body ≡ total + (own + word_sum body) = omega in e)
+    ∙ norm-both total (own + word_sum body) (word_sum (front a len)) (word_sum message) is
+        (ap norm (let e : own + word_sum body ≡ word_sum message = omega in e))
+    ∙ ap norm (sym (word_sum-append (front a len) message (front-even a len r)))
+    ∙ sym (ones_sum-norm (front a len ++ message) (Bytes-append (front a len) message (front-Bytes a len r l) bytes))
+
+all_true : {a b c : Bool} → a ≡ true → b ≡ true → c ≡ true → (a && b && c) ≡ true
+all_true a b c = rw (a, b, c) refl
+
+joined : (n : ℕ) → n / 256 * 256 + n % 256 ≡ n
+joined n = omega
+
+pub decode-encode : (a : Addresses) (h : Header) (body : List ℕ) → InRange a → Fits h → Bytes body → 8 + length body ≤ 65535
+    → decode a (encode a h body ++ body) ≡ some h
+decode-encode a h body r f b fits =
+    ap (λ ok. cond ok (some (fields whole)) none) valid ∙ ap some same
+  where
+    len : ℕ
+    len = 8 + length body
+    c : ℕ
+    c = header_checksum a h body
+    whole : List ℕ
+    whole = encode a h body ++ body
+    before : List ℕ
+    before = front a len ++ [ h.kind, h.code ]
+    even : length before % 2 ≡ 0
+    even = omega (length-append (front a len) [ h.kind, h.code ], front-even a len r)
+    bytes : Bytes before
+    bytes = Bytes-append (front a len) [ h.kind, h.code ] (front-Bytes a len r (omega fits)) (f.kind, (f.code, tt))
+    is_c : checksum (before ++ 0 ∷ 0 ∷ (after_checksum h ++ body)) ≡ c
+    is_c = ap checksum (append_assoc (front a len) [ h.kind, h.code ] (0 ∷ 0 ∷ (after_checksum h ++ body)))
+    sum : message_sum a whole ≡ 65535
+    sum = ap (λ n. ones_sum (front a n ++ whole)) (let e : length whole ≡ 8 + length body = omega in e)
+        ∙ ap ones_sum (sym (append_assoc (front a len) [ h.kind, h.code ] (c / 256 ∷ c % 256 ∷ (after_checksum h ++ body))))
+        ∙ ap (λ n. ones_sum (before ++ n / 256 ∷ n % 256 ∷ (after_checksum h ++ body))) (sym is_c)
+        ∙ filled-verifies before (after_checksum h ++ body) even bytes (after-Bytes h body f b)
+    valid : is_valid a whole ≡ true
+    valid = all_true (let it : leb 8 (length whole) ≡ true = grind in it)
+        (let it : leb (length whole) 65535 ≡ true = grind (fits) in it) (ap (λ n. eqb n 65535) sum)
+    same : fields whole ≡ h
+    same = λ i. record { kind = h.kind; code = h.code; first = joined h.first i; second = joined h.second i }

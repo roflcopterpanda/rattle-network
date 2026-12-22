@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: MIT
+
+-- The Ethernet II header, with neither the preamble nor the frame check sequence, which a driver doesn't show us.
+--
+-- `ether_type` is not looked at. Below 1536 it is the length of an IEEE 802.3 frame, which we don't use for anything,
+-- and 33024 begins a VLAN tag (IEEE 802.1Q), which we don't know.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from Rattle.wire.specs.Ipv4 use u16_at
+from Rattle.wire.types use ethernet-Header as Header
+from native.Bool use leb
+from native.List use drop, length, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub fields : List ℕ → Header
+fields frame = record {
+  destination = take 6 frame;
+  source = take 6 (drop 6 frame);
+  ether_type = u16_at frame 12;
+}
+
+abbrev pub decode : List ℕ → Option Header
+decode frame = cond (leb 14 (length frame)) (some (fields frame)) none
+
+abbrev pub encode : Header → List ℕ
+encode h = h.destination ++ (h.source ++ [ h.ether_type / 256, h.ether_type % 256 ])

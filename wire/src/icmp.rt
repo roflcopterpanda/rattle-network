@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+
+//! The headers of ICMP (RFC 792) and ICMPv6 (RFC 4443), which have the same shape.
+
+use crate::checksum::{fold, sum};
+use crate::pseudo::{Addresses, pseudo_total};
+
+ghost { from native.List use length };
+ghost { use Rattle.wire.specs.Icmp as spec };
+ghost { use Rattle.wire.specs.Lemmas.Checksum as plain };
+
+/// The protocol numbers.
+pub const V4: u8 = 1;
+pub const V6: u8 = 58;
+
+/// The kinds of ICMP's messages.
+pub const ECHO_REPLY: u8 = 0;
+pub const UNREACHABLE: u8 = 3;
+pub const ECHO: u8 = 8;
+pub const TIME_EXCEEDED: u8 = 11;
+
+/// The kinds of ICMPv6's. Those from 128 on are no errors.
+pub const UNREACHABLE6: u8 = 1;
+pub const TOO_BIG6: u8 = 2;
+pub const TIME_EXCEEDED6: u8 = 3;
+pub const ECHO6: u8 = 128;
+pub const ECHO_REPLY6: u8 = 129;
+pub const ROUTER_SOLICITATION: u8 = 133;
+pub const ROUTER_ADVERTISEMENT: u8 = 134;
+pub const NEIGHBOR_SOLICITATION: u8 = 135;
+pub const NEIGHBOR_ADVERTISEMENT: u8 = 136;
+
+/// The first 8 bytes of a message. What `first` and `second` are depends on the kind:
+/// an echo's identifier and sequence number, or an error's two halves of a word, such as the MTU in "packet too big".
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub kind: u8,
+    pub code: u8,
+    pub first: u16,
+    pub second: u16,
+}
+
+/// Before the message, only ICMPv6 has a pseudo-header in its sum.
+#[inline(always)]
+fn front_total(addresses: &Addresses, len: u16) -> u64
+    ensures {
+        (result ≤ 2 ^ 36)
+        × (plain.norm result ≡ plain.norm (plain.word_sum (spec.front addresses.now len)))
+    }
+{
+    match addresses {
+        Addresses::V4(_, _) => 0,
+        Addresses::V6(_, _) => pseudo_total(addresses, 58, len),
+    }
+}
+
+/// The sum that is 65535 for a message with a right checksum.
+#[inline]
+fn message_sum(addresses: &Addresses, message: &[u8]) -> u16
+    requires { length message.now ≤ 65535 }
+    ensures { result ≡ spec.message_sum addresses.now message.now }
+{
+    fold(front_total(addresses, message.len() as u16) + sum(message) as u64)
+}
+
+/// Reads the message that is an IP packet's whole payload. Its body is then `message[8..]`.
+///
+/// It gives `None` for exactly those that the spec refuses: a wrong length or checksum.
+pub fn parse(addresses: &Addresses, message: &[u8]) -> Option<Header>
+    ensures { result ≡ spec.decode addresses.now message.now }
+{
+    let (fixed, _) = message.split_first_chunk::<8>()?;
+    if message.len() > 65535 {
+        return None;
+    }
+    if message_sum(addresses, message) != 65535 {
+        return None;
+    }
+    Some(Header {
+        kind: fixed[0],
+        code: fixed[1],
+        first: u16::from_be_bytes([fixed[4], fixed[5]]),
+        second: u16::from_be_bytes([fixed[6], fixed[7]]),
+    })
+}
+
+/// The header that goes before a body, with the checksum of both. `body_sum` is that of `checksum::copy`.
+#[inline(always)]
+pub fn emit(addresses: &Addresses, header: &Header, body_len: usize, body_sum: u16) -> [u8; 8]
+    requires { 8 + body_len ≤ 65535 }
+    ensures { spec.Writes addresses.now header.now body_len body_sum result }
+{
+    let total = front_total(addresses, (8 + body_len) as u16) + (header.kind as u64 * 256 + header.code as u64)
+        + header.first as u64 + header.second as u64 + body_sum as u64;
+    let [c0, c1] = (65535 - fold(total)).to_be_bytes();
+    let [f0, f1] = header.first.to_be_bytes();
+    let [s0, s1] = header.second.to_be_bytes();
+    [header.kind, header.code, c0, c1, f0, f1, s0, s1]
+}
