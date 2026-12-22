@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.link.specs.Neighbors use IsVictim, Knows, rank
 from Rattle.link.specs.Neighbors use Sound as Neighbors-are-sound
-from Rattle.link.specs.Waiting use Others
+from Rattle.link.specs.Waiting use MayGo, Others
 from Rattle.link.types use
     neighbors-Hop as Hop, neighbors-Neighbor as Neighbor, neighbors-Neighbors as Neighbors, waiting-Slot as Slot, waiting-Waiting as Waiting
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
@@ -41,6 +41,12 @@ pub record IsReady (w : Waiting) (now : ℕ) (n : Neighbors) (room k : ℕ) (mac
   pub inside : k < length w.slots
   pub slot : (s : Slot) × (get_elem? w.slots k ≡ some s) × (0 < s.len) × (now < s.until) × (s.len ≤ length s.bytes) × (s.len ≤ room)
       × Knows n now s.hop (some mac)
+
+-- Of those that were seen, the one that was found is the oldest that may go.
+pub record First (w : Waiting) (now : ℕ) (n : Neighbors) (room seen : ℕ) (found : Option (ℕ × List ℕ)) (least : ℕ) : Type 0 where
+  pub nobody : found ≡ none → (j : ℕ) (y : Slot) → j < seen → MayGo w now room j y → Knows n now y.hop none
+  pub somebody : (k : ℕ) (mac : List ℕ) → found ≡ some (k, mac) → (s : Slot) → get_elem? w.slots k ≡ some s → s.until ≡ least
+  pub others : (j : ℕ) (y : Slot) → j < seen → MayGo w now room j y → Knows n now y.hop none ⊎ (least ≤ y.until)
 
 -- ---- One entry changes
 

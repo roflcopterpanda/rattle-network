@@ -3,16 +3,20 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Waiting ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.link.crate.needs use
-    waiting-impl-Waiting-keep-returns-clause-done-goal, waiting-impl-Waiting-release-returns-clause-done-goal
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same
+    waiting-impl-Waiting-keep-returns-clause-done-goal, waiting-impl-Waiting-release-returns-clause-done-goal,
+    waiting-impl-Waiting-release-returns-else-found-clause-done-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
 from Rattle.link.specs.Lemmas.Neighbors use others-set
+from Rattle.link.specs.Neighbors use Knows
+from Rattle.link.specs.Waiting use MayGo
+from RattleGenerated.Prelude use ◌⊎◌
 from Rattle.wire.specs.Lemmas.Ipv6 use take-front
 from native.List use drop, get_elem?, length, length-take_of_le, set, take
 from std.List use ◌++◌
-from std.Option use some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub waiting-impl-Waiting-keep-returns-clause-done {𝓁} : waiting-impl-Waiting-keep-returns-clause-done-goal {𝓁}
 waiting-impl-Waiting-keep-returns-clause-done known =
@@ -21,7 +25,7 @@ waiting-impl-Waiting-keep-returns-clause-done known =
   let i = known.in-Some.field-0 in
   let s = known.borrow-it.new in
   let packet = known.args.packet.now in
-  let lt = known.place-i.ensures.value i known.in-Some.is in
+  let lt = known.place-i.ensures.some i known.in-Some.is in
   let is : new.slots ≡ set old.slots i s = grind_qf in
   (i, others-set old new i s lt is, s, ap (λ l. get_elem? l i) is ∙ at_set_same old.slots i s lt,
     record { hop_is = grind_qf; len_is = (grind_qf, grind_qf); 
@@ -41,10 +45,28 @@ waiting-impl-Waiting-release-returns-clause-done known =
   let n = known.element-value.value.len in
   let same : x ≡ known.element-value.value = grind_qf only (at, known.element-value.is, known.deref_mut-it.ensures.before) in
   let is : new.slots ≡ set old.slots i s = grind_qf in
+  let first = known.loop-i.invariant.3 in
+  let until : x.until ≡ known.loop-i.least = first.somebody i mac known.in-Some-found.is x at in
+  let rest : (j : ℕ) (y : _) → MayGo old known.args.now (length known.args.out.new) j y
+        → Knows known.args.neighbors.now known.args.now y.hop none ⊎ (x.until ≤ y.until) = λ j y may.
+          let in_seen : j < known.loop-i.i = (let b : j < length old.slots = at_bound old.slots j may.at in grind_qf) in
+          let room : y.len ≤ length known.args.out.old = (let e = may.fits in grind_qf) in
+          subst (λ u. Knows known.args.neighbors.now known.args.now y.hop none ⊎ (u ≤ y.until)) (sym until)
+            (first.others j y in_seen record {
+              at = may.at; is_some = may.is_some; is_young = may.is_young; is_whole = may.is_whole; fits = room }) in
   (i, others-set old new i s ready.inside is, x, at, some_len, young, grind_qf only same, knows,
     ap (take n) (let e : known.args.out.new ≡ take n known.element-value.value.bytes ++ drop n known.args.out.old = grind_qf in e)
       ∙ take-front (take n known.element-value.value.bytes) (drop n known.args.out.old) n
           (length-take_of_le n known.element-value.value.bytes (rw (sym same) fits))
       ∙ ap (λ s. take s.len s.bytes) (sym same),
     omega (room, ap (λ s. s.len) same, known.ranges.out-last_length),
-    s, ap (λ l. get_elem? l i) is ∙ at_set_same old.slots i s ready.inside, grind_qf)
+    s, ap (λ l. get_elem? l i) is ∙ at_set_same old.slots i s ready.inside, grind_qf,
+    λ j y may. rest j y may)
+
+pub waiting-impl-Waiting-release-returns-else-found-clause-done {𝓁} : waiting-impl-Waiting-release-returns-else-found-clause-done-goal {𝓁}
+waiting-impl-Waiting-release-returns-else-found-clause-done known =
+  (grind_qf, λ j y may.
+    let b : j < length known.args.self.old.slots = at_bound known.args.self.old.slots j may.at in
+    let room : y.len ≤ length known.args.out.old = (let e = may.fits in grind_qf) in
+    known.loop-i.invariant.3.nobody grind_qf j y grind_qf record {
+      at = may.at; is_some = may.is_some; is_young = may.is_young; is_whole = may.is_whole; fits = room })

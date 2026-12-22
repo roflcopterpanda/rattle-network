@@ -47,7 +47,8 @@ impl Waiting {
     /// Where a new packet goes: a free slot, or else the oldest one of the same hop, or else the oldest of all. So the
     /// latest packet for a hop is kept (RFC 1122, 2.3.2.2), and one hop can't take the slots of others.
     fn place(&self, now: u64, hop: &Hop) -> Option<usize>
-        ensures { (i : ℕ) → result ≡ Some i → i < length self.now.slots }
+        ensures some { (i : ℕ) → result ≡ Some i → i < length self.now.slots }
+        ensures none { result ≡ None → length self.now.slots ≡ 0 }
     {
         let mut oldest: Option<usize> = None;
         let mut least = 18446744073709551615;
@@ -59,11 +60,11 @@ impl Waiting {
             if it.len == 0 || it.until <= now {
                 return Some(i);
             }
-            if it.until < least {
+            if oldest.is_none() || it.until < least {
                 least = it.until;
                 oldest = Some(i);
             }
-            if it.until < own_least && it.hop.is(hop) {
+            if (own.is_none() || it.until < own_least) && it.hop.is(hop) {
                 own_least = it.until;
                 own = Some(i);
             }
@@ -100,7 +101,7 @@ impl Waiting {
         while i < self.slots.len() {
             let it = &self.slots[i];
             if it.len != 0 && now < it.until {
-                if it.until < least && it.len <= it.bytes.len() && it.len <= out.len() {
+                if (found.is_none() || it.until < least) && it.len <= it.bytes.len() && it.len <= out.len() {
                     if let Some(mac) = neighbors.lookup(now, &it.hop) {
                         least = it.until;
                         found = Some((i, mac));
