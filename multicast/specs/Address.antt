@@ -1,0 +1,49 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a group's address says.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4, V6
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub number : Address → ℕ
+number (V4 a) = a
+number (V6 a) = of_big_endian a
+
+abbrev pub is_v6 : Address → Bool
+is_v6 (V4 _) = false
+is_v6 (V6 _) = true
+
+-- "Host groups are identified by class D IP addresses, i.e., those with "1110" as their high-order four bits" (RFC 1112, 4).
+-- IPv6's begin with 11111111 (RFC 4291, 2.7).
+abbrev pub is_group : Address → Bool
+is_group (V4 a) = eqb (a / 2 ^ 28) 14
+is_group (V6 a) = eqb (u8_at a 0) 255
+
+-- "The all-systems multicast address, 224.0.0.1, is handled as a special case. On all systems ..., reception of packets
+-- destined to the all-systems multicast address, from all sources, is permanently enabled ... No IGMP messages are ever sent
+-- regarding the all-systems multicast address" (RFC 9776, 5). For MLD, "no messages are ever sent regarding neither the
+-- link-scope all-nodes multicast address, nor any multicast address of scope 0 (reserved) or 1 (node-local)" (RFC 9777,
+-- 6). The scope is the last four bits of the second byte (RFC 4291, 2.7).
+abbrev pub is_silent : Address → Bool
+is_silent (V4 a) = eqb a 3758096385
+is_silent (V6 a) = ltb (u8_at a 1 % 16) 2 || eqb (of_big_endian a) 338963523518870617245727861364146307073
+
+-- "The 232/8 IPv4 address range is currently allocated for SSM by IANA. In IPv6, the FF3x::/32 range (where 'x' is a valid
+-- IPv6 multicast scope value) is reserved for SSM semantics" (RFC 4604, 2).
+abbrev pub is_ssm : Address → Bool
+is_ssm (V4 a) = eqb (a / 2 ^ 24) 232
+is_ssm (V6 a) = eqb (u8_at a 0) 255 && eqb (u8_at a 1 / 16) 3 && eqb (u8_at a 2) 0 && eqb (u8_at a 3) 0
+
+-- "An IP host group address is mapped to an Ethernet multicast address by placing the low-order 23-bits of the IP address
+-- into the low-order 23 bits of the Ethernet multicast address 01-00-5E-00-00-00" (RFC 1112, 6.4), so 32 groups have the
+-- same. For IPv6, it is "the first two octets are the value 3333 hexadecimal and ... the last four octets are the last
+-- four octets of DST" (RFC 2464, 7).
+abbrev pub mac : Address → List ℕ
+mac (V4 a) = [ 1, 0, 94, a / 65536 % 128, a / 256 % 256, a % 256 ]
+mac (V6 a) = [ 51, 51, u8_at a 12, u8_at a 13, u8_at a 14, u8_at a 15 ]

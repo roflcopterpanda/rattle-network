@@ -1,0 +1,236 @@
+-- SPDX-License-Identifier: MIT
+
+-- One group on this interface.
+--
+-- A socket is in a group for any source, or for some that it names: `Has` says so. RFC 9776 also knows sockets that want
+-- all sources but some, which RFC 5790 leaves out, since "practical applications do not use EXCLUDE mode to block sources
+-- very often" (1). So the interface's state for the group, which
+-- "is derived from the per-socket state" (RFC 9776, 3.2), is one of two: if one socket wants any source, it is EXCLUDE({}),
+-- and else INCLUDE of all the sources that sockets name. Here it isn't stored but read from the members, by `IsAny` and
+-- `Lists`, so it can't differ from them.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.multicast.specs.Address use is_silent
+from Rattle.multicast.specs.Address use is_v6 as is_v6_address
+from Rattle.multicast.types use group-Change as Change, group-Group as Group, group-JoinError as JoinError, group-Member as Member
+from Rattle.multicast.types.group-Change use Source, Whole
+from Rattle.multicast.types.group-JoinError use IsMember, ManyMembers, NoGroup, NeedsSource, BadSource, ManyGroups
+from Rattle.wire.types use pseudo-Address as Address
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌↔◌, ◌≢◌, ◌⊎◌
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub no_member : Member
+no_member = record { socket = 0; source = none }
+
+abbrev pub member : Group → ℕ → Member
+member g i = get_or g.members i no_member
+
+-- ---- Who is in it
+
+pub record Has (g : Group) (m : Member) : Type 0 where
+  pub at : ℕ
+  pub inside : at < g.count
+  pub is : member g at ≡ m
+
+-- What is from `source` is for this member.
+abbrev pub Allows : Option ℕ → (source : ℕ) → Type 0
+Allows none source = ⊤
+Allows (some other) source = other ≡ source
+
+abbrev pub Admits : Member → (source : ℕ) → Type 0
+Admits m source = Allows m.source source
+
+-- There is a source whose datagrams would be for both.
+abbrev pub Meet : Option ℕ → Option ℕ → Type 0
+Meet none b = ⊤
+Meet (some a) none = ⊤
+Meet (some a) (some b) = a ≡ b
+
+pub record Clash (a b : Member) : Type 0 where
+  pub socket : a.socket ≡ b.socket
+  pub source : Meet a.source b.source
+
+pub record HasClash (g : Group) (m : Member) : Type 0 where
+  pub at : ℕ
+  pub inside : at < g.count
+  pub is : Clash (member g at) m
+
+-- ---- What the interface wants of the group: the merge of what its sockets want
+
+pub record IsAny (g : Group) : Type 0 where
+  pub socket : ℕ
+  pub has : Has g record { socket = socket; source = none }
+
+pub record Lists (g : Group) (source : ℕ) : Type 0 where
+  pub socket : ℕ
+  pub has : Has g record { socket = socket; source = some source }
+
+-- The interface gets already what a socket with this source wants.
+abbrev pub Knows : Group → Option ℕ → Type 0
+Knows g none = IsAny g
+Knows g (some source) = IsAny g ⊎ Lists g source
+
+abbrev pub change_of : Option ℕ → Change
+change_of none = Whole
+change_of (some source) = Source source
+
+-- ---- What is well formed
+
+abbrev pub never : ℕ
+never = 18446744073709551615
+
+abbrev pub is_v6 : Group → Bool
+is_v6 g = is_v6_address g.address
+
+-- An IPv4 source has 32 bits.
+abbrev pub SmallSource : (six : Bool) → Option ℕ → Type 0
+SmallSource true source = ⊤
+SmallSource false none = ⊤
+SmallSource false (some source) = source < 2 ^ 32
+
+abbrev pub Fits : (six : Bool) → Member → Type 0
+Fits six m = SmallSource six m.source
+
+pub record Sound (g : Group) : Type 0 where
+  pub count : g.count ≤ length g.members
+  -- So no datagram is for one socket twice.
+  pub apart : (i j : ℕ) → i < j → j < g.count → ¬ Clash (member g i) (member g j)
+  pub fits : (i : ℕ) → i < g.count → Fits (is_v6 g) (member g i)
+  pub change : g.left ≡ 0 → g.change_at ≡ never
+  pub left : g.left ≤ 2
+  pub nobody : g.count ≡ 0 → g.answer_at ≡ never
+
+pub record IsIdle (g : Group) : Type 0 where
+  pub nobody : g.count ≡ 0
+  pub told : g.left ≡ 0
+
+pub record Opens (old new : Group) (address : Address) : Type 0 where
+  pub used : new.is_used ≡ true
+  pub address_is : new.address ≡ address
+  pub members : (new.members ≡ old.members) × (new.count ≡ old.count)
+  pub nothing_due : (new.left ≡ old.left) × (new.change_at ≡ old.change_at) × (new.answer_at ≡ old.answer_at)
+
+pub record Finds (g : Group) (m : Member) (result : ℕ) : Type 0 where
+  pub found : result < g.count → member g result ≡ m
+  pub missing : g.count ≤ result → ¬ Has g m
+  pub inside : result ≤ g.count
+
+-- ---- What is told of a change
+
+pub record SameReports (old new : Group) : Type 0 where
+  pub change : (new.change ≡ old.change) × (new.left ≡ old.left) × (new.change_at ≡ old.change_at)
+
+-- "If more changes to the same interface state entry occur before all the retransmissions of the State-Change Report for
+-- the first change have been completed, each such additional change triggers the immediate transmission of a State-Change
+-- Report", which is "merged with the contents of the pending report" (RFC 9776, 5.1). We merge changes of two different
+-- sources to a report of all sources.
+abbrev pub merged : Change → Change → Change → Type 0
+merged Whole b new = new ≡ Whole
+merged (Source a) Whole new = new ≡ Whole
+merged (Source a) (Source b) new = ((a ≡ b) × (new ≡ Source b)) ⊎ ((a ≢ b) × (new ≡ Whole))
+
+pub record Tells (old new : Group) (now : ℕ) (change : Change) : Type 0 where
+  pub first : old.left ≡ 0 → new.change ≡ change
+  pub more : old.left ≢ 0 → merged old.change change new.change
+  -- "A change of interface state causes the system to immediately transmit a State-Change Report", and "it is retransmitted
+  -- [Robustness Variable] - 1 more times" (5.1).
+  pub twice : new.left ≡ 2
+  pub at_once : new.change_at ≡ now
+
+pub record SameButReports (old new : Group) : Type 0 where
+  pub setup : (new.is_used ≡ old.is_used) × (new.address ≡ old.address)
+  pub members : (new.members ≡ old.members) × (new.count ≡ old.count)
+  pub answers : (new.answer_at ≡ old.answer_at) × (new.answer_from ≡ old.answer_from)
+
+pub record Notes (old new : Group) (now : ℕ) (change : Change) : Type 0 where
+  pub same : SameButReports old new
+  pub silent : is_silent old.address ≡ true → SameReports old new
+  pub told : is_silent old.address ≡ false → Tells old new now change
+
+-- How the interface's state differs between two times (RFC 9776, 5.1, table 3): not at all, in whether it is EXCLUDE, or
+-- in one source while it is INCLUDE.
+abbrev pub Differs : (old new : Group) → Option Change → Type 0
+Differs old new none = (IsAny old ↔ IsAny new) × (¬ IsAny old → (s : ℕ) → Lists old s ↔ Lists new s)
+Differs old new (some Whole) = (IsAny old × ¬ IsAny new) ⊎ (¬ IsAny old × IsAny new)
+Differs old new (some (Source s)) =
+    ¬ IsAny old × ¬ IsAny new × ((Lists old s × ¬ Lists new s) ⊎ (¬ Lists old s × Lists new s))
+    × ((t : ℕ) → t ≢ s → Lists old t ↔ Lists new t)
+
+abbrev pub TellsOf : (old new : Group) (now : ℕ) → Option Change → Type 0
+TellsOf old new now none = SameReports old new
+TellsOf old new now (some change) =
+    (is_silent old.address ≡ true → SameReports old new) × (is_silent old.address ≡ false → Tells old new now change)
+
+-- All that differs is told, and nothing else.
+pub record IsTold (old new : Group) (now : ℕ) : Type 0 where
+  pub what : Option Change
+  pub differs : Differs old new what
+  pub tells : TellsOf old new now what
+
+pub record SameSetup (old new : Group) : Type 0 where
+  pub setup : (new.is_used ≡ old.is_used) × (new.address ≡ old.address) × (length new.members ≡ length old.members)
+  pub answer_from : new.answer_from ≡ old.answer_from
+
+-- ---- Joining and leaving
+
+pub record Adds (old new : Group) (m : Member) : Type 0 where
+  pub same : SameSetup old new
+  pub reports : SameReports old new
+  pub answers : new.answer_at ≡ old.answer_at
+  pub has : (x : Member) → Has new x ↔ (Has old x ⊎ (x ≡ m))
+
+pub record Removes (old new : Group) (m : Member) : Type 0 where
+  pub same : SameSetup old new
+  pub reports : SameReports old new
+  pub less : new.count + 1 ≡ old.count
+  -- If nobody is left, there is nothing to answer.
+  pub answers : ((0 < new.count) × (new.answer_at ≡ old.answer_at)) ⊎ ((new.count ≡ 0) × (new.answer_at ≡ never))
+  pub has : (x : Member) → Has new x ↔ (Has old x × (x ≢ m))
+
+pub record Joins (old new : Group) (now : ℕ) (m : Member) : Type 0 where
+  pub same : SameSetup old new
+  pub has : (x : Member) → Has new x ↔ (Has old x ⊎ (x ≡ m))
+  pub told : IsTold old new now
+  pub answers : new.answer_at ≡ old.answer_at
+
+abbrev pub CantJoin : Group → Member → JoinError → Type 0
+CantJoin g m IsMember = HasClash g m
+CantJoin g m ManyMembers = g.count ≡ length g.members
+CantJoin g m NoGroup = ⊥
+CantJoin g m NeedsSource = ⊥
+CantJoin g m BadSource = ⊥
+CantJoin g m ManyGroups = ⊥
+
+abbrev pub Joined : (old new : Group) (now : ℕ) → Member → Result ⊤ JoinError → Type 0
+Joined old new now m (Ok _) = Joins old new now m
+Joined old new now m (Err e) = (new ≡ old) × CantJoin old m e
+
+pub record Leaves (old new : Group) (now : ℕ) (m : Member) : Type 0 where
+  pub same : SameSetup old new
+  pub was : Has old m
+  pub less : new.count + 1 ≡ old.count
+  pub has : (x : Member) → Has new x ↔ (Has old x × (x ≢ m))
+  pub told : IsTold old new now
+  pub answers : ((0 < new.count) × (new.answer_at ≡ old.answer_at)) ⊎ ((new.count ≡ 0) × (new.answer_at ≡ never))
+
+abbrev pub Left : (old new : Group) (now : ℕ) → Member → Bool → Type 0
+Left old new now m true = Leaves old new now m
+Left old new now m false = (new ≡ old) × ¬ Has old m
+
+-- A socket is closed, and its members go, one after the other.
+pub data ToldInTurn (now : ℕ) : (old new : Group) → Type 0 where
+  done : (g : Group) → ToldInTurn now g g
+  step : (old mid new : Group) → ToldInTurn now old mid → IsTold mid new now → ToldInTurn now old new
+
+pub record Clears (old new : Group) (now socket : ℕ) : Type 0 where
+  pub same : SameSetup old new
+  pub has : (x : Member) → Has new x ↔ (Has old x × (x.socket ≢ socket))
+  pub told : ToldInTurn now old new
+  pub answers : (new.answer_at ≡ old.answer_at) ⊎ (new.answer_at ≡ never)
+
+abbrev pub FindsSocket : Group → (socket : ℕ) → Option Member → Type 0
+FindsSocket g socket none = (x : Member) → Has g x → x.socket ≢ socket
+FindsSocket g socket (some x) = Has g x × (x.socket ≡ socket)
