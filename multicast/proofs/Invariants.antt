@@ -7,7 +7,7 @@ from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.multicast.crate.given use
     interface-impl-Interface-clear-given, interface-impl-Interface-spare-given,
     group-impl-Group-clear-given, group-impl-Group-find-given, group-impl-Group-first_of-given, group-impl-Group-has_clash-given, group-impl-Group-is_any-given, group-impl-Group-lists-given, sockets-deliver-given,
-    round-impl-Interface-pack-given, round-impl-Interface-old_next-given, round-impl-Interface-ask_all-given, round-impl-Interface-rest-given,
+    round-impl-Interface-pack-given, round-impl-Interface-old_next-given, round-impl-Interface-ask_all-given, round-impl-Interface-rest-given, round-impl-Interface-rest_changes-given,
     report-impl-Group-has_before-given, report-impl-Group-list-given, report-put_all-given,
     setup-all_groups-given, setup-all_sockets-given
 from Rattle.multicast.specs.Group use never
@@ -107,15 +107,15 @@ report-put_all = record {
 
 abbrev pub round-impl-Interface-pack {𝓁} : round-impl-Interface-pack-given {𝓁, _}
 round-impl-Interface-pack = record {
-  loop-i = λ now. (now.i ≤ length now.args.self.old.groups)
-      × Packing now.i now.args.self.old now.self.old now.six now.now now.args.out.old now.out.old now.start now.count now.end;
+  loop-i = λ now. (now.from ≤ now.i)
+      × Packing now.i now.args.self.old now.self.old now.six now.only now.now now.args.out.old now.out.old now.start now.from now.count now.end;
   loop-i-measure = λ now. length now.self.groups - now.i;
 }
 
 abbrev pub round-impl-Interface-old_next {𝓁} : round-impl-Interface-old_next-given {𝓁, _}
 round-impl-Interface-old_next = record {
-  loop-i = λ now. (now.i ≤ length now.args.self.old.groups) × Sound now.self.old
-      × OldNone now.i now.args.self.old now.self.old now.six now.oldest now.now;
+  loop-i = λ now. (now.from ≤ now.i) × Sound now.self.old
+      × OldNone now.i now.args.self.old now.self.old now.six now.only now.oldest now.now now.from;
   loop-i-measure = λ now. length now.self.groups - now.i;
 }
 
@@ -131,6 +131,14 @@ round-impl-Interface-rest = record {
   loop-i = λ now. (now.i ≤ length now.self.old.groups) × (now.wake ≤ never)
       × ((k : ℕ) → k < now.i → (now.wake ≤ (at now.self.old k).change_at) × (now.wake ≤ (at now.self.old k).answer_at))
       × ((now.wake ≡ never) ⊎ ((k : ℕ) × (k < length now.self.old.groups) × ((now.wake ≡ (at now.self.old k).change_at) ⊎ (now.wake ≡ (at now.self.old k).answer_at))));
+  loop-i-measure = λ now. length now.self.groups - now.i;
+}
+
+abbrev pub round-impl-Interface-rest_changes {𝓁} : round-impl-Interface-rest_changes-given {𝓁, _}
+round-impl-Interface-rest_changes = record {
+  loop-i = λ now. (now.i ≤ length now.self.old.groups) × (now.wake ≤ never)
+      × ((k : ℕ) → k < now.i → now.wake ≤ (at now.self.old k).change_at)
+      × ((now.wake ≡ never) ⊎ ((k : ℕ) × (k < length now.self.old.groups) × (now.wake ≡ (at now.self.old k).change_at)));
   loop-i-measure = λ now. length now.self.groups - now.i;
 }
 

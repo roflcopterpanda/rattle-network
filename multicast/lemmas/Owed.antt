@@ -15,14 +15,15 @@
 -- `Timely` says that no pause between two answers is longer than a tenth of a second. It holds at the beginning, and
 -- after each call, if the clock doesn't go back (`timely-…`).
 
-from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use zero, ℕ, suc, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.multicast.specs.Address use is_silent, is_v6, number
 from Rattle.multicast.specs.Group use Has, never
 from Rattle.multicast.specs.Group use Joins as Group-joins, Leaves as Group-leaves
 from Rattle.multicast.specs.Groups use
-    AsksAbout, AsksOne, Closes, Counts, HearsAsked, IsDeadline, Reports, ReportsFrom, SameButInterface, Sound, Stirs,
-    Transmits, TransmitsDatagram, TransmitsReport, is_ok, most, old_packet, querier, report_header, to_routers, with_interface,
+    AsksAbout, AsksOne, Closes, Counts, HearsAsked, IsDeadline, IsReport, NoChange, Reports, ReportsAll, ReportsIn, RestsFor, SameButInterface, SameButReports, Sound, Stirs,
+    Transmits, TransmitsDatagram, TransmitsReport, cursor, is_ok, most, old_packet, querier, report_header, to_routers, with_interface,
     with_querier, with_turn
+from Rattle.multicast.specs.Groups.ReportsAll use a_change, no_change
 from Rattle.multicast.specs.Groups.Sent use by_turn, nothing_due, nothing_told, report as report-sent
 from Rattle.multicast.specs.Interface use Is, Joined, Joins, Left, Undone, at, at_list, no_group, number_of
 from Rattle.multicast.specs.Interface use Sound as Interface-is-sound
@@ -31,7 +32,7 @@ from Rattle.multicast.specs.Message use packet
 from Rattle.multicast.specs.Querier use is_old, is_oldest
 from Rattle.multicast.specs.Querier use Sound as Querier-is-sound
 from Rattle.multicast.specs.Report use IsChangeDue, Asked as Group-asked, Record, SameMembers, Says, Settles
-from Rattle.multicast.specs.Round use IsTheirs, Packs, Passed, encode_all
+from Rattle.multicast.specs.Round use IsTheirs, OldNone, OldOne, Packs, Passed, encode_all
 from Rattle.multicast.specs.Round.Packs use leave_out, start_with, take_in
 from Rattle.multicast.types use
     group-Group as Group, group-JoinError as JoinError, group-Member as Member, groups-Groups as Groups, interface-Interface as Interface,
@@ -39,7 +40,7 @@ from Rattle.multicast.types use
 from Rattle.wire.types use pseudo-Address as Address
 from RattleGenerated.Prelude use Err, Ok, Result, inl, inr, ⊤, ◌≢◌, ◌⊎◌
 from native.List use get_or-eq_default, length, take
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -202,6 +203,12 @@ queriers-same : (a b : Groups) → SameButInterface a b → (v : Bool) → queri
 queriers-same a b is false = ap (λ g. g.four) is
 queriers-same a b is true = ap (λ g. g.six) is
 
+queriers-kept : (only : Bool) (a b : Groups) → SameButReports only a b → (v : Bool) → querier b v ≡ querier a v
+queriers-kept false a b is false = ap (λ g. g.four) is
+queriers-kept false a b is true = ap (λ g. g.six) is
+queriers-kept true a b is false = ap (λ g. g.four) is
+queriers-kept true a b is true = ap (λ g. g.six) is
+
 counts-same : (a b : Groups) (is_changed : Bool) → Counts a b is_changed → (v : Bool) → querier b v ≡ querier a v
 counts-same a b is_changed is false = ap (λ g. g.four) is
 counts-same a b is_changed is true = ap (λ g. g.six) is
@@ -304,47 +311,81 @@ stirs a b six now i time (inr s) soon o =
         ; own = stirred-own a b six (querier b six) s.rest })
   ]
 
-passed : (a b : Group) (six oldest : Bool) (now : ℕ) → InUse a → Passed a b six oldest now → (b ≡ a) × ¬ IsTheirs six now a
-passed a b six oldest now u (inl x) = x
-passed a b six oldest now u (inr (_, nobody, _)) = let lt = u.some_member in absurd (omega (lt, nobody))
+pub own-kept : (only : Bool) (a b : Groups) → SameButReports only a b → (b.own4 ≡ a.own4) × (b.own6 ≡ a.own6)
+own-kept false a b is = (ap (λ g. g.own4) is, ap (λ g. g.own6) is)
+own-kept true a b is = (ap (λ g. g.own4) is, ap (λ g. g.own6) is)
 
--- No packet goes out, so the group has nothing to tell.
-quiet : (a b : Groups) (six : Bool) (now i : ℕ) (o : List ℕ) → Reports a b six now o none → i < length a.interface.groups → InUse (at a.interface i)
-    → (at b.interface i ≡ at a.interface i) × ¬ IsTheirs six now (at a.interface i)
-quiet a b six now i o r inside u = by (is_old (querier a six) now) refl
+low_or_high : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+low_or_high a b = grind
+
+passed : (a b : Group) (six only oldest : Bool) (now : ℕ) → InUse a → Passed a b six only oldest now → (b ≡ a) × ¬ IsTheirs six only now a
+passed a b six only oldest now u (inl x) = x
+passed a b six only oldest now u (inr (_, nobody, _)) = let lt = u.some_member in absurd (omega (lt, nobody))
+
+-- What was looked at has passed, and the rest is the same.
+pub none-place : (a b : Interface) (six only oldest : Bool) (now from i : ℕ) → OldNone (length a.groups) a b six only oldest now from
+    → i < length a.groups → ((at b i ≡ at a i) × (i < from)) ⊎ Passed (at a i) (at b i) six only oldest now
+none-place a b six only oldest now from i o inside = elim (low_or_high i from) [
+    | inl before ↦ inl (o.outside i (inl before), before)
+    | inr le ↦ inr (o.before i le inside)
+  ]
+
+pub old-place : (a b : Interface) (six only oldest : Bool) (now from slot i : ℕ) (is_leave : Bool) → OldOne a b six only oldest now from slot is_leave
+    → (at b i ≡ at a i) ⊎ Passed (at a i) (at b i) six only oldest now ⊎ (i ≡ slot)
+old-place a b six only oldest now from slot i is_leave o = elim (low_or_high i from) [
+    | inl before ↦ inl (o.outside i (inl before))
+    | inr le ↦ elim (low_or_high i slot) [
+        | inl less ↦ inr (inl (o.before i le less))
+        | inr past ↦ elim (same_or_not i slot) [
+            | inl here ↦ inr (inr here)
+            | inr ne ↦ inl (o.outside i (inr (omega (past, ne)))) ] ]
+  ]
+
+-- No packet goes out, so the group has nothing to tell if it was looked at.
+quiet : (only : Bool) (a b : Groups) (now i : ℕ) (o : List ℕ) → Reports only a b now o none → i < length a.interface.groups → InUse (at a.interface i)
+    → (at b.interface i ≡ at a.interface i) × ((cursor a only).slot ≤ i → ¬ IsTheirs (cursor a only).is_v6 only now (at a.interface i))
+quiet only a b now i o r inside u = by (is_old (querier a six) now) refl
   where
-    by : (old_mode : Bool) → is_old (querier a six) now ≡ old_mode → (at b.interface i ≡ at a.interface i) × ¬ IsTheirs six now (at a.interface i)
-    by false is = let x = r.newest is i inside in (x.1, x.0)
-    by true is = passed (at a.interface i) (at b.interface i) six (is_oldest (querier a six) now) now u ((r.older is).before i inside)
+    six : Bool
+    six = (cursor a only).is_v6
+    by : (old_mode : Bool) → is_old (querier a six) now ≡ old_mode
+        → (at b.interface i ≡ at a.interface i) × ((cursor a only).slot ≤ i → ¬ IsTheirs six only now (at a.interface i))
+    by false is = r.newest is i inside
+    by true is = elim (none-place a.interface b.interface six only (is_oldest (querier a six) now) now (cursor a only).slot i (r.older is) inside) [
+        | inl (same, before) ↦ (same, λ le. absurd (omega (le, before)))
+        | inr p ↦ (let x = passed (at a.interface i) (at b.interface i) six only (is_oldest (querier a six) now) now u p in (x.0, λ _. x.1)) ]
 
 -- Somebody was in the group before, if there is somebody now.
-quiet-back : (a b : Groups) (six : Bool) (now i : ℕ) (o : List ℕ) → Reports a b six now o none → i < length a.interface.groups → InUse (at b.interface i)
+quiet-back : (only : Bool) (a b : Groups) (now i : ℕ) (o : List ℕ) → Reports only a b now o none → i < length a.interface.groups → InUse (at b.interface i)
     → InUse (at a.interface i)
-quiet-back a b six now i o r inside u = by (is_old (querier a six) now) refl
+quiet-back only a b now i o r inside u = by (is_old (querier a six) now) refl
   where
+    six : Bool
+    six = (cursor a only).is_v6
     by : (old_mode : Bool) → is_old (querier a six) now ≡ old_mode → InUse (at a.interface i)
-    by false is = subst InUse (r.newest is i inside).1 u
-    by true is = elim ((r.older is).before i inside) [
-        | inl (here, _) ↦ subst InUse here u
-        | inr (t, nobody, _) ↦ (let c = t.settles.same.members.1 in let lt = u.some_member in absurd (omega (c, nobody, lt)))
+    by false is = subst InUse (r.newest is i inside).0 u
+    by true is = elim (none-place a.interface b.interface six only (is_oldest (querier a six) now) now (cursor a only).slot i (r.older is) inside) [
+        | inl (same, _) ↦ subst InUse same u
+        | inr (inl (here, _)) ↦ subst InUse here u
+        | inr (inr (t, nobody, _)) ↦ (let c = t.settles.same.members.1 in let lt = u.some_member in absurd (omega (c, nobody, lt)))
       ]
 
-quiet-kept : (a b : Groups) (six : Bool) (now i time : ℕ) (o : List ℕ) → Reports a b six now o none → Owes a i time → Kept a b i time
-quiet-kept a b six now i time out r o =
-  let here = (quiet a b six now i out r o.inside o.in_use).0 in
+quiet-kept : (only : Bool) (a b : Groups) (now i time : ℕ) (o : List ℕ) → Reports only a b now o none → Owes a i time → Kept a b i time
+quiet-kept only a b now i time out r o =
+  let here = (quiet only a b now i out r o.inside o.in_use).0 in
   let v = is_v6 (at a.interface i).address in
   record
-  { owes = still-here a b i time r.count here (rw (queriers-same a b r.rest v) omega) o
+  { owes = still-here a b i time r.count here (rw (queriers-kept only a b r.rest v) omega) o
   ; members = members-same (at a.interface i) (at b.interface i) here
-  ; own = (ap (λ g. g.own4) r.rest, ap (λ g. g.own6) r.rest) }
+  ; own = own-kept only a b r.rest }
 
-pub record Told (old new : Group) (six : Bool) (now : ℕ) (rs : List Record) : Type 0 where
+pub record Told (old new : Group) (six only : Bool) (now : ℕ) (rs : List Record) : Type 0 where
   pub what : Record
   pub listed : IsListed what rs
   pub address : what.address ≡ old.address
   pub says : Says old now what.kind what.sources
   pub settles : Settles old new now
-  pub theirs : IsTheirs six now old
+  pub theirs : IsTheirs six only now old
 
 listed-more : (r x : Record) (rs : List Record) → IsListed r rs → IsListed r (rs ++ [ x ])
 listed-more r x [] l = absurd l
@@ -355,30 +396,38 @@ listed-last : (r : Record) (rs : List Record) → IsListed r (rs ++ [ r ])
 listed-last r [] = inl refl
 listed-last r (y ∷ rs) = inr (listed-last r rs)
 
-told-more : (old new : Group) (six : Bool) (now : ℕ) (rs : List Record) (x : Record) → Told old new six now rs → Told old new six now (rs ++ [ x ])
-told-more old new six now rs x t = record
+told-more : (old new : Group) (six only : Bool) (now : ℕ) (rs : List Record) (x : Record) → Told old new six only now rs → Told old new six only now (rs ++ [ x ])
+told-more old new six only now rs x t = record
   { what = t.what; listed = listed-more t.what x rs t.listed; address = t.address; says = t.says; settles = t.settles; theirs = t.theirs }
 
 before-last : (i n : ℕ) → i < suc n → (i < n) ⊎ (i ≡ n)
 before-last i n lt = grind
 
-pub packed-one : (old new : ℕ → Group) (six : Bool) (now start size n i : ℕ) (rs : List Record) → Packs old new six now start size n rs → i < n
-    → (new i ≡ old i) ⊎ Told (old i) (new i) six now rs
-packed-one old new six now start size _ i _ start_with lt = absurd (omega lt)
-packed-one old new six now start size _ i _ (leave_out n rs p same _) lt = elim (before-last i n lt) [
-    | inl less ↦ packed-one old new six now start size n i rs p less
+pub packed-one : (old new : ℕ → Group) (six only : Bool) (now from n i : ℕ) (rs : List Record) → Packs old new six only now from n rs → from ≤ i → i < n
+    → (new i ≡ old i) ⊎ Told (old i) (new i) six only now rs
+packed-one old new six only now from _ i _ start_with le lt = absurd (omega (le, lt))
+packed-one old new six only now from _ i _ (leave_out n rs p same _) le lt = elim (before-last i n lt) [
+    | inl less ↦ packed-one old new six only now from n i rs p le less
     | inr is ↦ inl (rw is same)
   ]
-packed-one old new six now start size _ i _ (take_in n rs r p theirs address says settles) lt = elim (before-last i n lt) [
-    | inl less ↦ elim (packed-one old new six now start size n i rs p less) [
+packed-one old new six only now from _ i _ (take_in n rs r p theirs address says settles) le lt = elim (before-last i n lt) [
+    | inl less ↦ elim (packed-one old new six only now from n i rs p le less) [
         | inl same ↦ inl same
-        | inr t ↦ inr (told-more (old i) (new i) six now rs r t) ]
+        | inr t ↦ inr (told-more (old i) (new i) six only now rs r t) ]
     | inr is ↦ inr (rw is record { what = r; listed = listed-last r rs; address = address; says = says; settles = settles; theirs = theirs })
   ]
 
+pub new-place : (only : Bool) (a b : Groups) (six : Bool) (now len i : ℕ) (out : List ℕ) (r : IsReport only a b six now out len)
+    → (at b.interface i ≡ at a.interface i) ⊎ Told (at a.interface i) (at b.interface i) six only now r.records
+new-place only a b six now len i out r = elim (low_or_high i (cursor a only).slot) [
+    | inl before ↦ inl (r.outside i (inl before))
+    | inr le ↦ elim (low_or_high i (cursor b only).slot) [
+        | inr past ↦ inl (r.outside i (inr past))
+        | inl lt ↦ packed-one (at a.interface) (at b.interface) six only now (cursor a only).slot (cursor b only).slot i r.records r.packs le lt ] ]
+
 change_or_not : (g : Group) (now : ℕ) → IsChangeDue g now ⊎ ¬ IsChangeDue g now
 change_or_not g now = elim (same_or_not g.left 0) [
-    | inl zero ↦ inr (λ d. d.some_left zero)
+    | inl nought ↦ inr (λ d. d.some_left nought)
     | inr some_left ↦ elim (low_or_not g.change_at now) [
         | inl le ↦ inl record { some_left = some_left; time = le }
         | inr lt ↦ inr (λ d. let t = d.time in omega (t, lt)) ]
@@ -388,41 +437,43 @@ change_or_not g now = elim (same_or_not g.left 0) [
     low_or_not a b = grind
 
 -- A change was told instead, and the answer waits.
-waits : (a b : Groups) (six : Bool) (now i time : ℕ) → SameButInterface a b → length b.interface.groups ≡ length a.interface.groups
+waits : (only : Bool) (a b : Groups) (now i time : ℕ) → SameButReports only a b → length b.interface.groups ≡ length a.interface.groups
     → Settles (at a.interface i) (at b.interface i) now → IsChangeDue (at a.interface i) now → Owes a i time → Owes b i time
-waits a b six now i time rest count s due o =
+waits only a b now i time rest count s due o =
   let (_, planned, pause, _, _) = s.change due in
   still a b i time count (in-use-same (at a.interface i) (at b.interface i) s.same o.in_use) s.same.setup.1 (rw planned omega) pause
-    (rw (queriers-same a b rest (is_v6 (at a.interface i).address)) omega) o
+    (rw (queriers-kept only a b rest (is_v6 (at a.interface i).address)) omega) o
 
-tells : (a b : Groups) (six : Bool) (now i time len : ℕ) (out : List ℕ) → Reports a b six now out (some len) → Owes a i time
+tells : (only : Bool) (a b : Groups) (now i time len : ℕ) (out : List ℕ) → Reports only a b now out (some len) → Owes a i time
     → Owes b i time ⊎ Answers (at a.interface i) a.own4 a.own6 now out len
-tells a b six now i time len out r o = by (is_old (querier a six) now) refl
+tells only a b now i time len out r o = by (is_old (querier a six) now) refl
   where
+    six : Bool
+    six = (cursor a only).is_v6
     g : Group
     g = at a.interface i
     until : (querier b (is_v6 g.address)).general_until ≤ (querier a (is_v6 g.address)).general_until
-    until = rw (queriers-same a b r.rest (is_v6 g.address)) omega
+    until = rw (queriers-kept only a b r.rest (is_v6 g.address)) omega
     by : (old_mode : Bool) → is_old (querier a six) now ≡ old_mode → Owes b i time ⊎ Answers g a.own4 a.own6 now out len
     by false is =
       let p = r.newest is in
-      elim (packed-one (at a.interface) (at b.interface) six now _ _ _ i p.records p.packs o.inside) [
+      elim (new-place only a b six now len i out p) [
         | inl here ↦ inl (still-here a b i time r.count here until o)
         | inr t ↦ elim (change_or_not g now) [
-            | inl due ↦ inl (waits a b six now i time r.rest r.count t.settles due o)
+            | inl due ↦ inl (waits only a b now i time r.rest r.count t.settles due o)
             | inr not_due ↦ inr (by_record g t.what p.records (members-same g g refl) t.address t.says not_due t.listed
                 (subst (λ v. take len out ≡ packet (to_routers v a.own4 a.own6) (report_header v (length p.records)) (encode_all p.records)) (sym t.theirs.version) p.text)) ]
       ]
     by true is =
       let p = r.older is in
       let oldest = is_oldest (querier a six) now in
-      elim (three i p.slot) [
-        | inl less ↦ inl (still-here a b i time r.count (passed g (at b.interface i) six oldest now o.in_use (p.one.before i less)).0 until o)
-        | inr (inr more) ↦ inl (still-here a b i time r.count (p.one.behind i more) until o)
-        | inr (inl here) ↦ (
+      elim (old-place a.interface b.interface six only oldest now (cursor a only).slot p.slot i p.is_leave p.one) [
+        | inl same ↦ inl (still-here a b i time r.count same until o)
+        | inr (inl way) ↦ inl (still-here a b i time r.count (passed g (at b.interface i) six only oldest now o.in_use way).0 until o)
+        | inr (inr here) ↦ (
             let s : Settles g (at b.interface i) now = subst (λ k. Settles (at a.interface k) (at b.interface k) now) (sym here) p.one.tells.settles in
             elim (change_or_not g now) [
-              | inl due ↦ inl (waits a b six now i time r.rest r.count s due o)
+              | inl due ↦ inl (waits only a b now i time r.rest r.count s due o)
               | inr not_due ↦ inr (by_report oldest (p.text
                   ∙ ap (λ l. old_packet (at a.interface p.slot).address l oldest a.own4 a.own6) (elim p.one.which [
                       | inl (_, nobody, _) ↦ (let u = subst (λ k. 0 < (at a.interface k).count) here o.in_use.some_member in absurd (omega (u, nobody)))
@@ -430,9 +481,6 @@ tells a b six now i time len out r o = by (is_old (querier a six) now) refl
                   ∙ ap (λ k. old_packet (at a.interface k).address false oldest a.own4 a.own6) (sym here)))
             ])
       ]
-      where
-        three : (i j : ℕ) → (i < j) ⊎ (i ≡ j) ⊎ (j < i)
-        three i j = grind
 
 kept-then : (a b c : Groups) (i time : ℕ) → Kept a b i time → Kept b c i time → Kept a c i time
 kept-then a b c i time x y = record
@@ -453,6 +501,39 @@ answers-from a b i time now len out k x =
         (subst (λ x. take len out ≡ packet (to_routers (is_v6 x) a.own4 a.own6) (report_header (is_v6 x) (length rs)) (encode_all rs)) address text)
     by h m address (by_report oldest text) = by_report oldest (text ∙ ap (λ x. old_packet x false oldest a.own4 a.own6) address)
 
+pub rest-groups : (only : Bool) (a b : Interface) → RestsFor only a b → b.groups ≡ a.groups
+rest-groups false a b r = r.same.0
+rest-groups true a b r = r.same.0
+
+rests-kept : (only : Bool) (a b : Groups) (i time : ℕ) → SameButInterface a b → RestsFor only a.interface b.interface → Owes a i time → Kept a b i time
+rests-kept only a b i time rest rests o =
+  let n = rest-groups only a.interface b.interface rests in
+  let here : at b.interface i ≡ at a.interface i = ap (λ l. at_list l i) n in
+  record
+  { owes = still-here a b i time (ap length n) here (rw (queriers-same a b rest (is_v6 (at a.interface i).address)) omega) o
+  ; members = members-same (at a.interface i) (at b.interface i) here
+  ; own = (ap (λ g. g.own4) rest, ap (λ g. g.own6) rest) }
+
+none-kept : (tries : ℕ) (only : Bool) (a b : Groups) (now i time : ℕ) (out : List ℕ) → ReportsIn tries only a b now out none → Owes a i time → Kept a b i time
+none-kept zero only a b now i time out (rest, rests) o = rests-kept only a b i time rest rests o
+none-kept (suc tries) only a b now i time out (mid, x, first, r) o =
+  let k = quiet-kept only a mid now i time x first o in
+  kept-then a mid b i time k (none-kept tries only mid b now i time out r k.owes)
+
+some-tells : (tries : ℕ) (only : Bool) (a b : Groups) (now i time len : ℕ) (out : List ℕ) → ReportsIn tries only a b now out (some len) → Owes a i time
+    → Owes b i time ⊎ Answers (at a.interface i) a.own4 a.own6 now out len
+some-tells zero only a b now i time len out r o = absurd r
+some-tells (suc tries) only a b now i time len out (inl r) o = tells only a b now i time len out r o
+some-tells (suc tries) only a b now i time len out (inr (mid, x, first, r)) o =
+  let k = quiet-kept only a mid now i time x first o in
+  elim (some-tells tries only mid b now i time len out r k.owes) [
+    | inl y ↦ inl y
+    | inr y ↦ inr (answers-from a mid i time now len out k y) ]
+
+no-change-kept : (a b : Groups) (now i time : ℕ) → NoChange a b now → Owes a i time → Kept a b i time
+no-change-kept a b now i time (inl (is, _)) o = kept-same a b i time is o
+no-change-kept a b now i time (inr (x, r)) o = none-kept 3 true a b now i time x r o
+
 report : (old new : Groups) (now i time : ℕ) (out : List ℕ) (result : Option ℕ) → TransmitsReport old new now out result → now ≤ time → Owes old i time
     → Owes new i time ⊎ Answered old i now out result
 report old new now i time out result t soon o = by result t.reports
@@ -461,20 +542,15 @@ report old new now i time out result t soon o = by result t.reports
     first = stirs old t.first false now i time t.stirs.0 soon o
     second : Kept old t.second i time
     second = kept-then old t.first t.second i time first (stirs t.first t.second true now i time t.stirs.1 soon first.owes)
-    by : (result : Option ℕ) → ReportsFrom t.second new now out result → Owes new i time ⊎ Answered old i now out result
-    by none (mid, last, x, a, b, rest, rests) =
-      let k = quiet-kept t.second mid false now i time x a second.owes in
-      let l = quiet-kept mid last true now i time x b k.owes in
-      let n = rests.same in
-      inl (still-here last new i time (rw n refl) (ap (λ l. at_list l i) n) (rw (queriers-same last new rest (is_v6 (at last.interface i).address)) omega) l.owes)
-    by (some len) (inl r) = elim (tells t.second new false now i time len out r second.owes) [
+    ends : (only : Bool) (from : Groups) (result : Option ℕ) → Kept old from i time → ReportsIn 3 only from new now out result
+        → Owes new i time ⊎ Answered old i now out result
+    ends only from none k r = inl (none-kept 3 only from new now i time out r k.owes).owes
+    ends only from (some len) k r = elim (some-tells 3 only from new now i time len out r k.owes) [
         | inl x ↦ inl x
-        | inr x ↦ inr (answers-from old t.second i time now len out second x) ]
-    by (some len) (inr (mid, x, a, r)) =
-      let k = kept-then old t.second mid i time second (quiet-kept t.second mid false now i time x a second.owes) in
-      elim (tells mid new true now i time len out r k.owes) [
-        | inl x ↦ inl x
-        | inr x ↦ inr (answers-from old mid i time now len out k x) ]
+        | inr x ↦ inr (answers-from old from i time now len out k x) ]
+    by : (result : Option ℕ) → ReportsAll t.second new now out result → Owes new i time ⊎ Answered old i now out result
+    by result (a_change _ r _) = ends true t.second result second r
+    by result (no_change mid quiet r) = ends false mid result (kept-then old t.second mid i time second (no-change-kept t.second mid now i time quiet second.owes)) r
 
 datagram : (a b : Groups) (i time len : ℕ) (out : List ℕ) → TransmitsDatagram a b out len → Owes a i time → Owes b i time
 datagram a b i time len out t o = same a b i time (ap (λ g. g.interface) t.rest) (ap (λ g. g.four) t.rest) (ap (λ g. g.six) t.rest) o
@@ -505,7 +581,7 @@ stirs-other : (a b : Groups) (six v : Bool) (now : ℕ) → Stirs a b six now �
 stirs-other a b six v now (inl (is, _)) ne = rw is refl
 stirs-other a b six v now (inr s) ne = stirred-other a b six v (querier b six) s.rest ne
 
-not-yet : (g : Group) (six : Bool) (now : ℕ) → g.is_used ≡ true → is_v6 g.address ≡ six → ¬ IsTheirs six now g → now < g.answer_at
+not-yet : (g : Group) (six : Bool) (now : ℕ) → g.is_used ≡ true → is_v6 g.address ≡ six → ¬ IsTheirs six false now g → now < g.answer_at
 not-yet g six now used version none_there = elim (low_or_not g.answer_at now) [
     | inl le ↦ absurd (none_there record { used = used; version = version; due = inr le })
     | inr lt ↦ lt
@@ -525,40 +601,57 @@ silence old new now i time out sound small (_, inl (is, not_due)) o =
     general : now + 1 ≤ new.four.general_at → now + 1 ≤ new.six.general_at → (v : Bool) → now + 1 ≤ (querier new v).general_at
     general a b false = a
     general a b true = b
-silence old new now i time out sound small (_, inr t) o =
-  let (mid, last, x, a, b, rest, rests) = t.reports in
-  let g = at new.interface i in
-  let n = rests.same in
-  let at_last : at last.interface i ≡ g = ap (λ l. at_list l i) (sym n) in
-  let inside_last : i < length last.interface.groups = rw (sym n) o.inside in
-  let inside_mid : i < length mid.interface.groups = rw (sym b.count) inside_last in
-  let inside_second : i < length t.second.interface.groups = rw (sym a.count) inside_mid in
-  let general : (v : Bool) → now < (querier new v).general_at = λ v.
-      rw (queriers-same last new rest v ∙ queriers-same mid last b.rest v ∙ queriers-same t.second mid a.rest v) (second v) in
-  elim o.planned [
-    | inr (all, _) ↦ (
-        let v = is_v6 g.address in
-        let p = begins new v sound in let q = general v in omega (p, q, all))
-    | inl planned ↦ (let later = told mid last x a b inside_second inside_mid (rw at_last o.in_use) in let when : (at last.interface i).answer_at ≤ time = rw at_last planned in omega (later, when))
-  ]
+silence old new now i time out sound small (_, inr t) o = by t.reports
   where
     second : (v : Bool) → now < (querier t.second v).general_at
     second true = quiet-general t.first t.second true now small t.stirs.1
     second false = rw (stirs-other t.first t.second true false now t.stirs.1 (λ is. absurd (grind only is))) (quiet-general old t.first false now small t.stirs.0)
-    told : (mid last : Groups) (x : List ℕ) → Reports t.second mid false now x none → Reports mid last true now x none
-        → i < length t.second.interface.groups → i < length mid.interface.groups → InUse (at last.interface i) → now < (at last.interface i).answer_at
-    told mid last x a b in_second in_mid u =
-      let u_mid = quiet-back mid last true now i x b in_mid u in
-      let u_second = quiet-back t.second mid false now i x a in_second u_mid in
-      let (here_mid, not_four) = quiet t.second mid false now i x a in_second u_second in
-      let (here_last, not_six) = quiet mid last true now i x b in_mid u_mid in
-      by (is_v6 (at mid.interface i).address) refl here_mid not_four here_last not_six u_mid
-      where
-        by : (v : Bool) → is_v6 (at mid.interface i).address ≡ v → at mid.interface i ≡ at t.second.interface i → ¬ IsTheirs false now (at t.second.interface i)
-            → at last.interface i ≡ at mid.interface i → ¬ IsTheirs true now (at mid.interface i) → InUse (at mid.interface i) → now < (at last.interface i).answer_at
-        by false v here not_four here_last not_six u_mid =
-          rw here_last (not-yet (at mid.interface i) false now u_mid.used v (subst (λ g. ¬ IsTheirs false now g) (sym here) not_four))
-        by true v here not_four here_last not_six u_mid = rw here_last (not-yet (at mid.interface i) true now u_mid.used v not_six)
+    in-queriers : (tries : ℕ) (only : Bool) (a b : Groups) (x : List ℕ) → ReportsIn tries only a b now x none → (v : Bool) → querier b v ≡ querier a v
+    in-queriers zero only a b x (rest, _) v = queriers-same a b rest v
+    in-queriers (suc tries) only a b x (mid, y, first, r) v = in-queriers tries only mid b x r v ∙ queriers-kept only a mid first.rest v
+    before : (mid : Groups) → NoChange t.second mid now → (v : Bool) → querier mid v ≡ querier t.second v
+    before mid (inl (is, _)) v = rw is refl
+    before mid (inr (x, r)) v = in-queriers 3 true t.second mid x r v
+    -- Two turns, one after the other, are of both versions.
+    one-of : (s v : Bool) → (v ≡ cond s false true) ⊎ (v ≡ cond (cond s false true) false true)
+    one-of false false = inr refl
+    one-of false true = inl refl
+    one-of true false = inl refl
+    one-of true true = inr refl
+    by : ReportsAll t.second new now out none → now < time
+    by (a_change _ _ some_is) = absurd (some_is refl)
+    by (no_change mid quiet_one r) =
+      let (one, x, a, r_one) = r in
+      let (two, y, b, r_two) = r_one in
+      let (three, z, c, ends) = r_two in
+      let (rest, rests) = ends in
+      let g = at new.interface i in
+      let n = rests.same.0 in
+      let general : (v : Bool) → now < (querier new v).general_at = λ v. rw (in-queriers 3 false mid new out r v ∙ before mid quiet_one v) (second v) in
+      elim o.planned [
+        | inr (all, _) ↦ (
+            let v = is_v6 g.address in
+            let p = begins new v sound in let q = general v in omega (p, q, all))
+        | inl planned ↦ (
+            let at_three : at three.interface i ≡ g = ap (λ l. at_list l i) (sym n) in
+            let in_three : i < length three.interface.groups = rw (sym (ap length n)) o.inside in
+            let in_two : i < length two.interface.groups = rw (sym c.count) in_three in
+            let in_one : i < length one.interface.groups = rw (sym b.count) in_two in
+            let u_two = quiet-back false two three now i z c in_two (rw at_three o.in_use) in
+            let u_one = quiet-back false one two now i y b in_one u_two in
+            let (same_two, not_first) = quiet false one two now i y b in_one u_one in
+            let (same_three, not_second) = quiet false two three now i z c in_two u_two in
+            let turn_one = a.turns in
+            let turn_two = b.turns in
+            let v = is_v6 g.address in
+            let g_two : g ≡ at two.interface i = sym at_three ∙ same_three in
+            let g_one : g ≡ at one.interface i = g_two ∙ same_two in
+            let later : now < g.answer_at = elim (one-of (cursor mid false).is_v6 v) [
+                | inl is ↦ not-yet g v now o.in_use.used refl (rw (is ∙ sym (ap (λ c. c.is_v6) turn_one), g_one) (not_first (rw turn_one omega)))
+                | inr is ↦ not-yet g v now o.in_use.used refl
+                    (rw (is ∙ sym (ap (λ c. c.is_v6) turn_two ∙ ap (λ c. cond c.is_v6 false true) turn_one), g_two) (not_second (rw turn_two omega))) ] in
+            omega (later, planned))
+      ]
 
 -- ---- Joining and leaving
 
@@ -670,49 +763,62 @@ timely-stirs a b six before now le (inr s) t = record { pauses = λ i. let p = t
         | inr ne ↦ rw (s.asked.others i ne) (omega (p, le)) ]
   ] }
 
-timely-passed : (a b : Group) (six oldest : Bool) (before now : ℕ) → before ≤ now → Passed a b six oldest now → a.answer_from ≤ before + 100000
+timely-passed : (a b : Group) (six only oldest : Bool) (before now : ℕ) → before ≤ now → Passed a b six only oldest now → a.answer_from ≤ before + 100000
     → b.answer_from ≤ now + 100000
-timely-passed a b six oldest before now le (inl (is, _)) p = rw is (omega (p, le))
-timely-passed a b six oldest before now le (inr (x, _, _)) p = settled-pause a b before now le x.settles p
+timely-passed a b six only oldest before now le (inl (is, _)) p = rw is (omega (p, le))
+timely-passed a b six only oldest before now le (inr (x, _, _)) p = settled-pause a b before now le x.settles p
 
-timely-reports : (a b : Groups) (six : Bool) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Reports a b six now out result → Timely a now → Timely b now
-timely-reports a b six now out result r t = record { pauses = λ i. elim (inside_or_not i (length a.interface.groups)) [
+timely-reports : (only : Bool) (a b : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Reports only a b now out result → Timely a now → Timely b now
+timely-reports only a b now out result r t = record { pauses = λ i. elim (inside_or_not i (length a.interface.groups)) [
     | inr past ↦ rw (behind-same a.interface b.interface i r.count past) (t.pauses i)
     | inl inside ↦ by i inside (is_old (querier a six) now) refl result r
   ] }
   where
+    six : Bool
+    six = (cursor a only).is_v6
+    from : ℕ
+    from = (cursor a only).slot
     by : (i : ℕ) → i < length a.interface.groups → (old_mode : Bool) → is_old (querier a six) now ≡ old_mode → (result : Option ℕ)
-        → Reports a b six now out result → (at b.interface i).answer_from ≤ now + 100000
-    by i inside false is none r = rw (r.newest is i inside).1 (t.pauses i)
+        → Reports only a b now out result → (at b.interface i).answer_from ≤ now + 100000
+    by i inside false is none r = rw (r.newest is i inside).0 (t.pauses i)
     by i inside false is (some len) r =
-      let p = r.newest is in
-      elim (packed-one (at a.interface) (at b.interface) six now _ _ _ i p.records p.packs inside) [
+      elim (new-place only a b six now len i out (r.newest is)) [
         | inl here ↦ rw here (t.pauses i)
         | inr x ↦ settled-pause (at a.interface i) (at b.interface i) now now omega x.settles (t.pauses i) ]
     by i inside true is none r =
-      timely-passed (at a.interface i) (at b.interface i) six (is_oldest (querier a six) now) now now omega ((r.older is).before i inside) (t.pauses i)
+      let oldest = is_oldest (querier a six) now in
+      elim (none-place a.interface b.interface six only oldest now from i (r.older is) inside) [
+        | inl (same, _) ↦ rw same (t.pauses i)
+        | inr p ↦ timely-passed (at a.interface i) (at b.interface i) six only oldest now now omega p (t.pauses i) ]
     by i inside true is (some len) r =
       let p = r.older is in
-      elim (three i p.slot) [
-        | inl less ↦ timely-passed (at a.interface i) (at b.interface i) six (is_oldest (querier a six) now) now now omega (p.one.before i less) (t.pauses i)
-        | inr (inl here) ↦ rw here (settled-pause (at a.interface p.slot) (at b.interface p.slot) now now omega p.one.tells.settles (t.pauses p.slot))
-        | inr (inr more) ↦ rw (p.one.behind i more) (t.pauses i) ]
-      where
-        three : (i j : ℕ) → (i < j) ⊎ (i ≡ j) ⊎ (j < i)
-        three i j = grind
+      let oldest = is_oldest (querier a six) now in
+      elim (old-place a.interface b.interface six only oldest now from p.slot i p.is_leave p.one) [
+        | inl same ↦ rw same (t.pauses i)
+        | inr (inl way) ↦ timely-passed (at a.interface i) (at b.interface i) six only oldest now now omega way (t.pauses i)
+        | inr (inr here) ↦ rw here (settled-pause (at a.interface p.slot) (at b.interface p.slot) now now omega p.one.tells.settles (t.pauses p.slot)) ]
+
+timely-in : (tries : ℕ) (only : Bool) (a b : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → ReportsIn tries only a b now out result → Timely a now → Timely b now
+timely-in zero only a b now out none (_, rests) t = record { pauses = λ i. rw (ap (λ l. at_list l i) (rest-groups only a.interface b.interface rests)) (t.pauses i) }
+timely-in zero only a b now out (some len) r t = absurd r
+timely-in (suc tries) only a b now out none (mid, x, first, r) t =
+  timely-in tries only mid b now out none r (timely-reports only a mid now x none first t)
+timely-in (suc tries) only a b now out (some len) (inl r) t = timely-reports only a b now out (some len) r t
+timely-in (suc tries) only a b now out (some len) (inr (mid, x, first, r)) t =
+  timely-in tries only mid b now out (some len) r (timely-reports only a mid now x none first t)
 
 timely-report : (old new : Groups) (before now : ℕ) (out : List ℕ) (result : Option ℕ) → before ≤ now → TransmitsReport old new now out result → Timely old before
     → Timely new now
-timely-report old new before now out result le t p = by result t.reports
+timely-report old new before now out result le t p = by t.reports
   where
     second : Timely t.second now
     second = timely-stirs t.first t.second true now now omega t.stirs.1 (timely-stirs old t.first false before now le t.stirs.0 p)
-    by : (result : Option ℕ) → ReportsFrom t.second new now out result → Timely new now
-    by none (mid, last, x, a, b, rest, rests) =
-      let l = timely-reports mid last true now x none b (timely-reports t.second mid false now x none a second) in
-      record { pauses = λ i. rw (ap (λ l. at_list l i) rests.same) (l.pauses i) }
-    by (some len) (inl r) = timely-reports t.second new false now out (some len) r second
-    by (some len) (inr (mid, x, a, r)) = timely-reports mid new true now out (some len) r (timely-reports t.second mid false now x none a second)
+    middle : (mid : Groups) → NoChange t.second mid now → Timely mid now
+    middle mid (inl (is, _)) = rw is second
+    middle mid (inr (x, r)) = timely-in 3 true t.second mid now x none r second
+    by : ReportsAll t.second new now out result → Timely new now
+    by (a_change _ r _) = timely-in 3 true t.second new now out result r second
+    by (no_change mid quiet_one r) = timely-in 3 false mid new now out result r (middle mid quiet_one)
 
 pub timely-transmit : (old new : Groups) (before now : ℕ) (out : List ℕ) (result : Option ℕ) → before ≤ now → Transmits old new now out result
     → Timely old before → Timely new now

@@ -29,6 +29,14 @@ ghost { use Rattle.multicast.specs.Station as station_spec };
 ghost { use Rattle.udp.specs.Queue as queue_spec };
 ghost { use std.Option as option };
 
+/// Where the next report begins. The one after goes on behind the last group that was told, and IPv4 and IPv6 take turns, so
+/// that however often we are asked, no group waits for ever.
+#[derive(Clone, Copy)]
+pub struct Next {
+    pub is_v6: bool,
+    pub slot: usize,
+}
+
 #[derive(Drop)]
 pub struct Groups {
     pub interface: Interface,
@@ -44,6 +52,9 @@ pub struct Groups {
     pub outgoing: Queue,
     /// Whether the last packet was a report. Then a datagram goes first, so that questions don't keep it back.
     pub had_report: bool,
+    /// Where the next report begins, and where the next one does that is only about changes.
+    pub next: Next,
+    pub next_change: Next,
     /// How often what comes in was chosen anew: it differs after each call that joins, leaves, binds or closes. So a
     /// driver knows when to look at `filter` again.
     pub changes: u64,
@@ -71,10 +82,11 @@ impl Groups {
         ensures sound { spec.Sound result }
         ensures same { (result.interface ≡ interface) × (result.sockets ≡ sockets) × (result.mtu ≡ mtu) }
         ensures own { (result.own4 ≡ own4) × (result.own6 ≡ own6) }
-        ensures outgoing { (result.outgoing ≡ outgoing) × (result.had_report ≡ false) × (result.changes ≡ 0) }
+        ensures outgoing { (result.outgoing ≡ outgoing) × (result.had_report ≡ false) × (result.changes ≡ 0) × (result.next ≡ record { is_v6 = false; slot = 0 }) × (result.next_change ≡ record { is_v6 = false; slot = 0 }) }
         ensures queriers { querier_spec.IsNew result.four × querier_spec.IsNew result.six }
     {
-        Groups { interface, sockets, four: Querier::new(), six: Querier::new(), own4, own6, mtu, outgoing, had_report: false, changes: 0 }
+        let next = Next { is_v6: false, slot: 0 };
+        Groups { interface, sockets, four: Querier::new(), six: Querier::new(), own4, own6, mtu, outgoing, had_report: false, next, next_change: next, changes: 0 }
     }
 
     /// Whoever asks, we always talk as IGMPv3 and MLDv2. This can only be chosen at the beginning.
@@ -359,46 +371,97 @@ impl Groups {
         self.stir(false, now, random);
         self.stir(true, now, random);
         let (out, _) = out.split_at_mut(self.mtu);
-        if let Some(len) = self.report(false, now, random, out) {
-            return Some(len);
+        if now >= self.interface.change_wake {
+            if let Some(len) = self.reports(true, now, random, out) {
+                return Some(len);
+            }
         }
-        if let Some(len) = self.report(true, now, random, out) {
-            return Some(len);
-        }
-        self.interface.rest();
-        None
+        self.reports(false, now, random, out)
     }
 
-    fn report(&mut self, six: bool, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+    /// The next report of all, or only of changes. All slots of both IP versions are looked through by three: what is left of
+    /// this turn, the other's turn, and this one's from the beginning.
+    fn reports(&mut self, only: bool, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
         requires sound { spec.Sound self.old }
         requires soon { now < 2 ^ 63 }
         requires room { self.old.mtu ≡ length out.old }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Reports self.old self.new six now out.new result }
+        ensures done { spec.ReportsIn 3 only self.old self.new now out.new result }
     {
+        if let Some(len) = self.report(only, now, random, out) {
+            return Some(len);
+        }
+        if let Some(len) = self.report(only, now, random, out) {
+            return Some(len);
+        }
+        if let Some(len) = self.report(only, now, random, out) {
+            return Some(len);
+        }
+        if only {
+            self.interface.rest_changes();
+        } else {
+            self.interface.rest();
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn cursor(&self, only: bool) -> Next
+        ensures { result ≡ spec.cursor self.now only }
+    {
+        if only { self.next_change } else { self.next }
+    }
+
+    #[inline(always)]
+    fn set_cursor(&mut self, only: bool, next: Next)
+        ensures { self.new ≡ spec.with_cursor self.old only next }
+    {
+        if only {
+            self.next_change = next;
+        } else {
+            self.next = next;
+        }
+    }
+
+    /// The next report of the IP version whose turn it is. If there is none, it is the other's turn.
+    fn report(&mut self, only: bool, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+        requires sound { spec.Sound self.old }
+        requires soon { now < 2 ^ 63 }
+        requires room { self.old.mtu ≡ length out.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Reports only self.old self.new now out.new result }
+    {
+        let Next { is_v6: six, slot } = self.cursor(only);
         let querier = if six { self.six } else { self.four };
         if querier.is_old(now) {
-            return self.report_old(six, querier.is_oldest(now), now, random, out);
+            return self.report_old(only, querier.is_oldest(now), now, random, out);
         }
         let addresses = to_routers(six, self.own4, &self.own6);
         let start = front(&addresses);
-        let (count, end) = self.interface.pack(six, now, random, out, start);
+        let (count, end, stop) = self.interface.pack(six, only, now, random, out, start, slot);
         if count == 0 {
+            self.set_cursor(only, Next { is_v6: !six, slot: 0 });
             return None;
         }
         let kind = if six { REPORT6 } else { REPORT4 };
         finish(out, &addresses, &Header { kind, code: 0, first: 0, second: count }, end);
+        self.set_cursor(only, Next { is_v6: six, slot: stop });
         Some(end)
     }
 
-    fn report_old(&mut self, six: bool, oldest: bool, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+    fn report_old(&mut self, only: bool, oldest: bool, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
         requires sound { spec.Sound self.old }
         requires soon { now < 2 ^ 63 }
         requires room { self.old.mtu ≡ length out.old }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.ReportsOld self.old self.new six oldest now out.new result }
+        ensures done { spec.ReportsOld only self.old self.new oldest now out.new result }
     {
-        let (i, is_leave) = self.interface.old_next(six, oldest, now, random)?;
+        let Next { is_v6: six, slot } = self.cursor(only);
+        let Some((i, is_leave)) = self.interface.old_next(six, only, oldest, now, random, slot) else {
+            self.set_cursor(only, Next { is_v6: !six, slot: 0 });
+            return None;
+        };
+        self.set_cursor(only, Next { is_v6: six, slot: i + 1 });
         let own4 = self.own4;
         let own6 = self.own6;
         Some(put_old(out, &self.interface.groups[i].address, is_leave, oldest, own4, &own6))

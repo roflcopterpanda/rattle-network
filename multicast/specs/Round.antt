@@ -6,9 +6,10 @@ from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, 
 from Rattle.multicast.specs.Address use is_v6
 from Rattle.multicast.specs.Group use never
 from Rattle.multicast.specs.Interface use Others, at
-from Rattle.multicast.specs.Report use Asked, IsDue, Record, Says, Settles, Writes, encode
-from Rattle.multicast.types use group-Group as Group, interface-Interface as Interface, round-Old as Old
+from Rattle.multicast.specs.Report use Asked, IsChangeDue, IsDue, Record, Says, Settles, Writes, encode
+from Rattle.multicast.types use group-Group as Group, interface-Interface as Interface, round-Old as Old, round-Step as Step
 from Rattle.multicast.types.round-Old use Leave, Nothing, Quiet, Report
+from Rattle.multicast.types.round-Step use Full, Nothing as Nothing-more, Told
 from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from native.List use length, take
 from std.Bool use Bool, false, true
@@ -20,10 +21,15 @@ from std.Path use ◌≡◌
 abbrev pub mix : (random i : ℕ) → ℕ
 mix random i = (random + i) % 2 ^ 64 * 11400714819323198485 % 2 ^ 64 / 1048576
 
-pub record IsTheirs (six : Bool) (now : ℕ) (g : Group) : Type 0 where
+-- All that is due, or only changes.
+abbrev pub Due : (only : Bool) → Group → (now : ℕ) → Type 0
+Due false g now = IsDue g now
+Due true g now = IsChangeDue g now
+
+pub record IsTheirs (six only : Bool) (now : ℕ) (g : Group) : Type 0 where
   pub used : g.is_used ≡ true
   pub version : is_v6 g.address ≡ six
-  pub due : IsDue g now
+  pub due : Due only g now
 
 -- ---- The newest reports
 
@@ -35,69 +41,81 @@ encode_all (r ∷ rest) = encode r ++ encode_all rest
 abbrev pub need : Group → ℕ
 need g = 36 + 16 * g.count
 
-pub record WritesAt (old new : Interface) (i : ℕ) (six : Bool) (now : ℕ) (before after : List ℕ) (start end : ℕ) : Type 0 where
-  pub theirs : IsTheirs six now (at old i)
+pub record WritesAt (old new : Interface) (i : ℕ) (six only : Bool) (now : ℕ) (before after : List ℕ) (start end : ℕ) : Type 0 where
+  pub theirs : IsTheirs six only now (at old i)
   pub writes : Writes (at old i) now before after start end
   pub settles : Settles (at old i) (at new i) now
   pub others : Others old new i
 
-abbrev pub PacksAt : (old new : Interface) (i : ℕ) (six : Bool) (now : ℕ) (before after : List ℕ) (start : ℕ) → Option ℕ → Type 0
-PacksAt old new i six now before after start none =
-    (new ≡ old) × (after ≡ before) × (¬ IsTheirs six now (at old i) ⊎ (length before < start + need (at old i)))
-PacksAt old new i six now before after start (some end) = WritesAt old new i six now before after start end
+abbrev pub PacksAt : (old new : Interface) (i : ℕ) (six only : Bool) (now : ℕ) (before after : List ℕ) (start : ℕ) → Step → Type 0
+PacksAt old new i six only now before after start Nothing-more = (new ≡ old) × (after ≡ before) × ¬ IsTheirs six only now (at old i)
+PacksAt old new i six only now before after start Full =
+    (new ≡ old) × (after ≡ before) × IsTheirs six only now (at old i) × (length before < start + need (at old i))
+PacksAt old new i six only now before after start (Told end) = WritesAt old new i six only now before after start end
 
--- The first `n` groups are gone through. Each that has something to tell is told, by one record, or is left as it is
--- because the `size` bytes have no room for more.
-pub data Packs (old new : ℕ → Group) (six : Bool) (now start size : ℕ) : (n : ℕ) → List Record → Type 0 where
-  start_with : Packs old new six now start size 0 []
-  leave_out : (n : ℕ) (rs : List Record) → Packs old new six now start size n rs → new n ≡ old n
-    → ¬ IsTheirs six now (old n) ⊎ (size < start + length (encode_all rs) + need (old n)) → Packs old new six now start size (suc n) rs
-  take_in : (n : ℕ) (rs : List Record) (r : Record) → Packs old new six now start size n rs → IsTheirs six now (old n)
+-- The groups in the slots from `from` on, and before the last number, are gone through. Each that has something to tell is
+-- told, by one record.
+pub data Packs (old new : ℕ → Group) (six only : Bool) (now from : ℕ) : (stop : ℕ) → List Record → Type 0 where
+  start_with : Packs old new six only now from from []
+  leave_out : (n : ℕ) (rs : List Record) → Packs old new six only now from n rs → new n ≡ old n → ¬ IsTheirs six only now (old n)
+    → Packs old new six only now from (suc n) rs
+  take_in : (n : ℕ) (rs : List Record) (r : Record) → Packs old new six only now from n rs → IsTheirs six only now (old n)
     → r.address ≡ (old n).address → Says (old n) now r.kind r.sources → Settles (old n) (new n) now
-    → Packs old new six now start size (suc n) (rs ++ [ r ])
+    → Packs old new six only now from (suc n) (rs ++ [ r ])
 
-pub record Packed (old new : Interface) (six : Bool) (now : ℕ) (before after : List ℕ) (start count end : ℕ) : Type 0 where
+-- The rest is as it was.
+abbrev pub Outside : (old new : ℕ → Group) (from stop : ℕ) → Type 0
+Outside old new from stop = (i : ℕ) → (i < from) ⊎ (stop ≤ i) → new i ≡ old i
+
+-- It stops behind the last slot, or before a group that has something to tell, but for which there is no room.
+abbrev pub StopsAt : (n : Interface) (six only : Bool) (now size end stop : ℕ) → Type 0
+StopsAt n six only now size end stop = (length n.groups ≤ stop) ⊎ (IsTheirs six only now (at n stop) × (size < end + need (at n stop)))
+
+pub record Packed (old new : Interface) (six only : Bool) (now : ℕ) (before after : List ℕ) (start from count end stop : ℕ) : Type 0 where
   pub records : List Record
   pub count_is : count ≡ length records
   pub end_is : end ≡ start + length (encode_all records)
   pub text : take end after ≡ take start before ++ encode_all records
   pub groups : length new.groups ≡ length old.groups
-  pub packs : Packs (at old) (at new) six now start (length before) (length old.groups) records
-  -- There is no record only if nothing is due.
-  pub nothing : count ≡ 0 → (i : ℕ) → i < length old.groups → ¬ IsTheirs six now (at old i) × (at new i ≡ at old i)
+  pub packs : Packs (at old) (at new) six only now from stop records
+  pub outside : Outside (at old) (at new) from stop
+  pub stops : StopsAt old six only now (length before) end stop
+  -- There is no record only if nothing is due from there on.
+  pub nothing : count ≡ 0 → (i : ℕ) → i < length old.groups → (at new i ≡ at old i) × (from ≤ i → ¬ IsTheirs six only now (at old i))
 
 -- ---- The old ones, each for one group
 
-pub record Tells_old (old new : Group) (six : Bool) (now : ℕ) : Type 0 where
-  pub theirs : IsTheirs six now old
+pub record Tells_old (old new : Group) (six only : Bool) (now : ℕ) : Type 0 where
+  pub theirs : IsTheirs six only now old
   pub settles : Settles old new now
 
-abbrev pub OldAt : (old new : Group) (six oldest : Bool) (now : ℕ) → Old → Type 0
-OldAt old new six oldest now Nothing = (new ≡ old) × ¬ IsTheirs six now old
-OldAt old new six oldest now Quiet = Tells_old old new six now × (old.count ≡ 0) × (oldest ≡ true)
-OldAt old new six oldest now Leave = Tells_old old new six now × (old.count ≡ 0) × (oldest ≡ false)
-OldAt old new six oldest now Report = Tells_old old new six now × (old.count ≢ 0)
+abbrev pub OldAt : (old new : Group) (six only oldest : Bool) (now : ℕ) → Old → Type 0
+OldAt old new six only oldest now Nothing = (new ≡ old) × ¬ IsTheirs six only now old
+OldAt old new six only oldest now Quiet = Tells_old old new six only now × (old.count ≡ 0) × (oldest ≡ true)
+OldAt old new six only oldest now Leave = Tells_old old new six only now × (old.count ≡ 0) × (oldest ≡ false)
+OldAt old new six only oldest now Report = Tells_old old new six only now × (old.count ≢ 0)
 
 -- A group that no message is about.
-abbrev pub Passed : (old new : Group) (six oldest : Bool) (now : ℕ) → Type 0
-Passed old new six oldest now = OldAt old new six oldest now Nothing ⊎ OldAt old new six oldest now Quiet
+abbrev pub Passed : (old new : Group) (six only oldest : Bool) (now : ℕ) → Type 0
+Passed old new six only oldest now = OldAt old new six only oldest now Nothing ⊎ OldAt old new six only oldest now Quiet
 
-pub record OldOne (old new : Interface) (six oldest : Bool) (now i : ℕ) (is_leave : Bool) : Type 0 where
-  pub inside : i < length old.groups
+-- The first one from `from` on.
+pub record OldOne (old new : Interface) (six only oldest : Bool) (now from i : ℕ) (is_leave : Bool) : Type 0 where
+  pub inside : (from ≤ i) × (i < length old.groups)
   pub count : length new.groups ≡ length old.groups
-  pub before : (j : ℕ) → j < i → Passed (at old j) (at new j) six oldest now
-  pub tells : Tells_old (at old i) (at new i) six now
+  pub before : (j : ℕ) → from ≤ j → j < i → Passed (at old j) (at new j) six only oldest now
+  pub tells : Tells_old (at old i) (at new i) six only now
   pub which : ((is_leave ≡ true) × ((at old i).count ≡ 0) × (oldest ≡ false)) ⊎ ((is_leave ≡ false) × ((at old i).count ≢ 0))
-  pub behind : (j : ℕ) → i < j → at new j ≡ at old j
+  pub outside : Outside (at old) (at new) from (i + 1)
 
-pub record OldNone (n : ℕ) (old new : Interface) (six oldest : Bool) (now : ℕ) : Type 0 where
+pub record OldNone (n : ℕ) (old new : Interface) (six only oldest : Bool) (now from : ℕ) : Type 0 where
   pub count : length new.groups ≡ length old.groups
-  pub before : (j : ℕ) → j < n → Passed (at old j) (at new j) six oldest now
-  pub behind : (j : ℕ) → n ≤ j → at new j ≡ at old j
+  pub before : (j : ℕ) → from ≤ j → j < n → Passed (at old j) (at new j) six only oldest now
+  pub outside : Outside (at old) (at new) from n
 
-abbrev pub OldNext : (old new : Interface) (six oldest : Bool) (now : ℕ) → Option (ℕ × Bool) → Type 0
-OldNext old new six oldest now none = OldNone (length old.groups) old new six oldest now
-OldNext old new six oldest now (some (i, is_leave)) = OldOne old new six oldest now i is_leave
+abbrev pub OldNext : (old new : Interface) (six only oldest : Bool) (now from : ℕ) → Option (ℕ × Bool) → Type 0
+OldNext old new six only oldest now from none = OldNone (length old.groups) old new six only oldest now from
+OldNext old new six only oldest now from (some (i, is_leave)) = OldOne old new six only oldest now from i is_leave
 
 -- ---- What routers ask
 
@@ -118,7 +136,15 @@ pub record IsNext (n : Interface) (i : ℕ) : Type 0 where
   pub inside : i < length n.groups
   pub is : (n.wake ≡ (at n i).change_at) ⊎ (n.wake ≡ (at n i).answer_at)
 
+pub record IsNextChange (n : Interface) (i : ℕ) : Type 0 where
+  pub inside : i < length n.groups
+  pub is : n.change_wake ≡ (at n i).change_at
+
+pub record RestsChanges (old new : Interface) : Type 0 where
+  pub same : (new.groups ≡ old.groups) × (new.wake ≡ old.wake)
+  pub exact : (new.change_wake ≡ never) ⊎ ((i : ℕ) × IsNextChange new i)
+
 pub record Rests (old new : Interface) : Type 0 where
-  pub same : new.groups ≡ old.groups
+  pub same : (new.groups ≡ old.groups) × (new.change_wake ≡ old.change_wake)
   -- With `Interface.Sound`, by which nothing is due before, this is the time of the next.
   pub exact : (new.wake ≡ never) ⊎ ((i : ℕ) × IsNext new i)

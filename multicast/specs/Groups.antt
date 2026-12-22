@@ -11,7 +11,7 @@
 -- * What is due is told when `transmit` is called at `deadline`, and an answer by the time that the question gave
 --   (`lemmas/Owed.antt`).
 
-from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use max, ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.multicast.specs.Address use is_group, number
 from Rattle.multicast.specs.Interface use Clears, Is, Others, at
@@ -23,12 +23,12 @@ from Rattle.multicast.specs.Querier use Sound as Querier-is-sound
 from Rattle.multicast.specs.Querier use without_old_modes as querier_without_old_modes
 from Rattle.multicast.specs.Report use Asked as Group-asked
 from Rattle.multicast.specs.Report use Record
-from Rattle.multicast.specs.Round use AskedAll, IsTheirs, OldNone, OldOne, Packs, Rests, encode_all
+from Rattle.multicast.specs.Round use AskedAll, IsTheirs, OldNone, OldOne, Outside, Packs, Rests, RestsChanges, StopsAt, encode_all
 from Rattle.multicast.specs.Sockets use AllSound, Delivers
 from Rattle.multicast.specs.Sockets use Receives as Socket-receives
 from Rattle.multicast.specs.Sockets use at as socket_at
 from Rattle.multicast.types use
-    group-JoinError as JoinError, groups-Groups as Groups, groups-SendError as SendError, interface-Interface as Interface, look-Asked as Asked, look-Seen as Seen,
+    group-JoinError as JoinError, groups-Groups as Groups, groups-Next as Next, groups-SendError as SendError, interface-Interface as Interface, look-Asked as Asked, look-Seen as Seen,
     querier-Querier as Querier, sockets-Socket as Socket
 from Rattle.multicast.types.groups-SendError use Full, NoGroup, NoPort, TooLong
 from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other, Unjoined
@@ -54,35 +54,48 @@ from std.Path use ◌≡◌
 abbrev pub with_interface : Groups → Interface → Groups
 with_interface g n = record {
   interface = n; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report; changes = g.changes }
+  outgoing = g.outgoing; had_report = g.had_report; next = g.next; next_change = g.next_change; changes = g.changes }
 
 abbrev pub with_sockets : Groups → List Socket → Groups
 with_sockets g sockets = record {
   interface = g.interface; sockets = sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report; changes = g.changes }
+  outgoing = g.outgoing; had_report = g.had_report; next = g.next; next_change = g.next_change; changes = g.changes }
 
 abbrev pub with_querier : Groups → (six : Bool) → Querier → Groups
 with_querier g false q = record {
   interface = g.interface; sockets = g.sockets; four = q; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report; changes = g.changes }
+  outgoing = g.outgoing; had_report = g.had_report; next = g.next; next_change = g.next_change; changes = g.changes }
 with_querier g true q = record {
   interface = g.interface; sockets = g.sockets; four = g.four; six = q; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report; changes = g.changes }
+  outgoing = g.outgoing; had_report = g.had_report; next = g.next; next_change = g.next_change; changes = g.changes }
 
 abbrev pub with_outgoing : Groups → Queue → Groups
 with_outgoing g q = record {
   interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = q; had_report = g.had_report; changes = g.changes }
+  outgoing = q; had_report = g.had_report; next = g.next; next_change = g.next_change; changes = g.changes }
 
 abbrev pub with_turn : Groups → (had_report : Bool) → Groups
 with_turn g had = record {
   interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = had; changes = g.changes }
+  outgoing = g.outgoing; had_report = had; next = g.next; next_change = g.next_change; changes = g.changes }
 
 abbrev pub with_changes : Groups → (changes : ℕ) → Groups
 with_changes g changes = record {
   interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
-  outgoing = g.outgoing; had_report = g.had_report; changes = changes }
+  outgoing = g.outgoing; had_report = g.had_report; next = g.next; next_change = g.next_change; changes = changes }
+
+-- Where the next report begins, of all that is due or only of changes.
+abbrev pub cursor : Groups → (only : Bool) → Next
+cursor g false = g.next
+cursor g true = g.next_change
+
+abbrev pub with_cursor : Groups → (only : Bool) → Next → Groups
+with_cursor g false next = record {
+  interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = g.outgoing; had_report = g.had_report; next = next; next_change = g.next_change; changes = g.changes }
+with_cursor g true next = record {
+  interface = g.interface; sockets = g.sockets; four = g.four; six = g.six; own4 = g.own4; own6 = g.own6; mtu = g.mtu;
+  outgoing = g.outgoing; had_report = g.had_report; next = g.next; next_change = next; changes = g.changes }
 
 abbrev pub querier : Groups → (six : Bool) → Querier
 querier g false = g.four
@@ -94,6 +107,9 @@ without_old_modes g =
 
 abbrev pub SameButInterface : (old new : Groups) → Type 0
 SameButInterface old new = new ≡ with_interface old new.interface
+
+abbrev pub SameButReports : (only : Bool) (old new : Groups) → Type 0
+SameButReports only old new = new ≡ with_cursor (with_interface old new.interface) only (cursor new only)
 
 -- What comes in is chosen by the groups and the ports, and each change of them is counted.
 abbrev pub next : (changes : ℕ) → ℕ
@@ -262,18 +278,21 @@ to_routers true own4 own6 = Both6 own6 [ 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 abbrev pub report_header : (six : Bool) (count : ℕ) → Header
 report_header six count = record { kind = cond six 143 34; code = 0; first = 0; second = count }
 
-pub record IsReport (old new : Groups) (six : Bool) (now : ℕ) (out : List ℕ) (len : ℕ) : Type 0 where
+pub record IsReport (only : Bool) (old new : Groups) (six : Bool) (now : ℕ) (out : List ℕ) (len : ℕ) : Type 0 where
   pub records : List Record
   pub some_records : length records ≢ 0
-  pub packs : Packs (at old.interface) (at new.interface) six now (front (to_routers six old.own4 old.own6)) old.mtu
-      (length old.interface.groups) records
+  -- From where the last one stopped to where the next one begins.
+  pub packs : Packs (at old.interface) (at new.interface) six only now (cursor old only).slot (cursor new only).slot records
+  pub outside : Outside (at old.interface) (at new.interface) (cursor old only).slot (cursor new only).slot
+  pub stops : StopsAt old.interface six only now old.mtu (front (to_routers six old.own4 old.own6) + length (encode_all records)) (cursor new only).slot
   pub len_is : len ≤ old.mtu
   pub text : take len out ≡ packet (to_routers six old.own4 old.own6) (report_header six (length records)) (encode_all records)
 
-abbrev pub ReportsNew : (old new : Groups) (six : Bool) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
-ReportsNew old new six now out none =
-    (i : ℕ) → i < length old.interface.groups → ¬ IsTheirs six now (at old.interface i) × (at new.interface i ≡ at old.interface i)
-ReportsNew old new six now out (some len) = IsReport old new six now out len
+abbrev pub ReportsNew : (only : Bool) (old new : Groups) (six : Bool) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+ReportsNew only old new six now out none =
+    (i : ℕ) → i < length old.interface.groups
+      → (at new.interface i ≡ at old.interface i) × ((cursor old only).slot ≤ i → ¬ IsTheirs six only now (at old.interface i))
+ReportsNew only old new six now out (some len) = IsReport only old new six now out len
 
 -- The old messages are "0x12 = Version 1 Membership Report", "0x16 = Version 2 Membership Report" and "0x17 = Leave Group"
 -- (RFC 2236, 2.1). A report goes "to the group being reported", and a leave to 224.0.0.2 (9). MLDv1's are 131 and 132, and
@@ -286,41 +305,64 @@ old_packet (V6 group) is_leave oldest own4 own6 =
     packet (Both6 own6 (cond is_leave [ 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 ] group))
       record { kind = cond is_leave 132 131; code = 0; first = 0; second = 0 } group
 
-pub record IsOldReport (old new : Groups) (six oldest : Bool) (now : ℕ) (out : List ℕ) (len : ℕ) : Type 0 where
+pub record IsOldReport (only : Bool) (old new : Groups) (six oldest : Bool) (now : ℕ) (out : List ℕ) (len : ℕ) : Type 0 where
   pub slot : ℕ
   pub is_leave : Bool
-  pub one : OldOne old.interface new.interface six oldest now slot is_leave
+  pub one : OldOne old.interface new.interface six only oldest now (cursor old only).slot slot is_leave
+  pub stops : (cursor new only).slot ≡ slot + 1
   pub len_is : len ≤ old.mtu
   pub text : take len out ≡ old_packet (at old.interface slot).address is_leave oldest old.own4 old.own6
 
-abbrev pub OldPacket : (old new : Groups) (six oldest : Bool) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
-OldPacket old new six oldest now out none = OldNone (length old.interface.groups) old.interface new.interface six oldest now
-OldPacket old new six oldest now out (some len) = IsOldReport old new six oldest now out len
+abbrev pub OldPacket : (only : Bool) (old new : Groups) (six oldest : Bool) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+OldPacket only old new six oldest now out none = OldNone (length old.interface.groups) old.interface new.interface six only oldest now (cursor old only).slot
+OldPacket only old new six oldest now out (some len) = IsOldReport only old new six oldest now out len
 
-pub record ReportsOld (old new : Groups) (six oldest : Bool) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
-  pub rest : SameButInterface old new
-  pub does : OldPacket old new six oldest now out result
+-- As long as an IP version has reports, it stays its turn. Then it is the other's, from the first slot on.
+abbrev pub Turns : (only : Bool) (old new : Groups) → Option ℕ → Type 0
+Turns only old new none = cursor new only ≡ record { is_v6 = cond (cursor old only).is_v6 false true; slot = 0 }
+Turns only old new (some _) = (cursor new only).is_v6 ≡ (cursor old only).is_v6
 
-pub record Reports (old new : Groups) (six : Bool) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
-  pub rest : SameButInterface old new
+pub record ReportsOld (only : Bool) (old new : Groups) (oldest : Bool) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub rest : SameButReports only old new
+  pub does : OldPacket only old new (cursor old only).is_v6 oldest now out result
+  pub turns : Turns only old new result
+
+pub record Reports (only : Bool) (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub rest : SameButReports only old new
   pub count : length new.interface.groups ≡ length old.interface.groups
-  pub newest : is_old (querier old six) now ≡ false → ReportsNew old new six now out result
-  pub older : is_old (querier old six) now ≡ true → OldPacket old new six (is_oldest (querier old six) now) now out result
+  pub newest : is_old (querier old (cursor old only).is_v6) now ≡ false → ReportsNew only old new (cursor old only).is_v6 now out result
+  pub older : is_old (querier old (cursor old only).is_v6) now ≡ true → OldPacket only old new (cursor old only).is_v6 (is_oldest (querier old (cursor old only).is_v6) now) now out result
+  pub turns : Turns only old new result
 
--- IPv4 is first. If neither has anything to tell, the next time is found.
-abbrev pub ReportsFrom : (old new : Groups) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
-ReportsFrom old new now out none =
-    (mid : Groups) × (last : Groups) × (o : List ℕ) × Reports old mid false now o none × Reports mid last true now o none
-      × SameButInterface last new × Rests last.interface new.interface
-ReportsFrom old new now out (some len) =
-    Reports old new false now out (some len)
-    ⊎ ((mid : Groups) × (o : List ℕ) × Reports old mid false now o none × Reports mid new true now out (some len))
+abbrev pub RestsFor : (only : Bool) (old new : Interface) → Type 0
+RestsFor false old new = Rests old new
+RestsFor true old new = RestsChanges old new
+
+-- One of the next `tries` reports has something to tell. Or else none has, and the next time is found. All slots of both IP
+-- versions are looked through by three: what is left of this turn, the other's turn, and this one's from the beginning.
+abbrev pub ReportsIn : (tries : ℕ) (only : Bool) (old new : Groups) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+ReportsIn zero only old new now out none = SameButInterface old new × RestsFor only old.interface new.interface
+ReportsIn zero only old new now out (some len) = ⊥
+ReportsIn (suc tries) only old new now out none = (mid : Groups) × (o : List ℕ) × Reports only old mid now o none × ReportsIn tries only mid new now out none
+ReportsIn (suc tries) only old new now out (some len) =
+    Reports only old new now out (some len)
+    ⊎ ((mid : Groups) × (o : List ℕ) × Reports only old mid now o none × ReportsIn tries only mid new now out (some len))
+
+-- No change is due, whether that was known or had to be looked up.
+abbrev pub NoChange : (old new : Groups) (now : ℕ) → Type 0
+NoChange old new now = ((new ≡ old) × (now < old.interface.change_wake)) ⊎ ((o : List ℕ) × ReportsIn 3 true old new now o none)
+
+-- As long as a change is due, reports are only about changes. So whoever asks how much, a group that we join or leave is told
+-- before all answers.
+pub data ReportsAll (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  a_change : (old.interface.change_wake ≤ now) → ReportsIn 3 true old new now out result → result ≢ none → ReportsAll old new now out result
+  no_change : (mid : Groups) → NoChange old mid now → ReportsIn 3 false mid new now out result → ReportsAll old new now out result
 
 pub record TransmitsReport (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
   pub first : Groups
   pub second : Groups
   pub stirs : Stirs old first false now × Stirs first second true now
-  pub reports : ReportsFrom second new now out result
+  pub reports : ReportsAll second new now out result
 
 pub record TransmitsDatagram (old new : Groups) (out : List ℕ) (len : ℕ) : Type 0 where
   pub path : Path

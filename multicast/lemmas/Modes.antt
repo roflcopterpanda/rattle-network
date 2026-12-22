@@ -15,11 +15,12 @@
 --
 -- That an old question is answered in time even so is in `Owed.antt`, which holds with old modes and without.
 
-from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from Rattle.multicast.specs.Groups use
-    AsksAbout, Does, IsReport, Reports, ReportsFrom, SameButInterface, Sound, Stirs,
-    Transmits, TransmitsDatagram, TransmitsReport, believed, most, querier, with_querier, without_old_modes
+    AsksAbout, Does, IsReport, NoChange, Reports, ReportsAll, ReportsIn, SameButInterface, SameButReports, Sound, Stirs,
+    Transmits, TransmitsDatagram, TransmitsReport, believed, cursor, most, querier, with_querier, without_old_modes
 from Rattle.multicast.specs.Groups use Receives as Groups-receives
+from Rattle.multicast.specs.Groups.ReportsAll use a_change, no_change
 from Rattle.multicast.specs.Groups.Sent use by_turn, nothing_due, nothing_told, report as report-sent
 from Rattle.multicast.specs.Querier use Hears, is_old, stay
 from Rattle.multicast.specs.Lemmas.Look use to-all
@@ -176,28 +177,39 @@ stirs a b six now (inr s) n =
 -- A datagram, or a report that names sources.
 pub data IsNewPacket (out : List ℕ) (len : ℕ) : Type 0 where
   a_datagram : (a b : Groups) → TransmitsDatagram a b out len → IsNewPacket out len
-  a_report : (a b : Groups) (six : Bool) (now : ℕ) → IsReport a b six now out len → IsNewPacket out len
+  a_report : (only : Bool) (a b : Groups) (six : Bool) (now : ℕ) → IsReport only a b six now out len → IsNewPacket out len
 
 abbrev pub AllNew : (out : List ℕ) → Option ℕ → Type 0
 AllNew out none = ⊤
 AllNew out (some len) = IsNewPacket out len
 
-one-report : (a b : Groups) (six : Bool) (now len : ℕ) (out : List ℕ) → Reports a b six now out (some len) → TalksNew a → IsNewPacket out len
-one-report a b six now len out r n = a_report a b six now (r.newest (never-old a six now n))
+one-report : (only : Bool) (a b : Groups) (now len : ℕ) (out : List ℕ) → Reports only a b now out (some len) → TalksNew a → IsNewPacket out len
+one-report only a b now len out r n = let six = (cursor a only).is_v6 in a_report only a b six now (r.newest (never-old a six now n))
+
+but-reports : (only : Bool) (a b : Groups) → SameButReports only a b → TalksNew a → TalksNew b
+but-reports false a b is = same a b (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+but-reports true a b is = same a b (ap (λ g. g.four) is) (ap (λ g. g.six) is)
+
+reports-in : (tries : ℕ) (only : Bool) (a b : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → ReportsIn tries only a b now out result → TalksNew a
+    → TalksNew b × AllNew out result
+reports-in zero only a b now out none (rest, _) n = (but-interface a b rest n, tt)
+reports-in zero only a b now out (some len) r n = absurd r
+reports-in (suc tries) only a b now out none (mid, x, first, r) n = reports-in tries only mid b now out none r (but-reports only a mid first.rest n)
+reports-in (suc tries) only a b now out (some len) (inl r) n = (but-reports only a b r.rest n, one-report only a b now len out r n)
+reports-in (suc tries) only a b now out (some len) (inr (mid, x, first, r)) n = reports-in tries only mid b now out (some len) r (but-reports only a mid first.rest n)
 
 report : (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → TransmitsReport old new now out result → TalksNew old
     → TalksNew new × AllNew out result
-report old new now out result t n = by result t.reports
+report old new now out result t n = by t.reports
   where
     second : TalksNew t.second
     second = stirs t.first t.second true now t.stirs.1 (stirs old t.first false now t.stirs.0 n)
-    by : (result : Option ℕ) → ReportsFrom t.second new now out result → TalksNew new × AllNew out result
-    by none (mid, last, o, a, b, rest, rests) =
-      (but-interface last new rest (but-interface mid last b.rest (but-interface t.second mid a.rest second)), tt)
-    by (some len) (inl r) = (but-interface t.second new r.rest second, one-report t.second new false now len out r second)
-    by (some len) (inr (mid, o, a, r)) =
-      let m = but-interface t.second mid a.rest second in
-      (but-interface mid new r.rest m, one-report mid new true now len out r m)
+    middle : (mid : Groups) → NoChange t.second mid now → TalksNew mid
+    middle mid (inl (is, _)) = all-same t.second mid is second
+    middle mid (inr (x, r)) = (reports-in 3 true t.second mid now x none r second).0
+    by : ReportsAll t.second new now out result → TalksNew new × AllNew out result
+    by (a_change _ r _) = reports-in 3 true t.second new now out result r second
+    by (no_change mid quiet_one r) = reports-in 3 false mid new now out result r (middle mid quiet_one)
 
 datagram : (a b : Groups) (out : List ℕ) (len : ℕ) → TransmitsDatagram a b out len → TalksNew a → TalksNew b × IsNewPacket out len
 datagram a b out len d n = (same a b (ap (λ g. g.four) d.rest) (ap (λ g. g.six) d.rest) n, a_datagram a b d)

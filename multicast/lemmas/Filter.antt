@@ -7,15 +7,16 @@
 --   are `join`, `leave`, `bind` and `close`, count if they do anything (`specs/Groups.antt`), and `counted` says that the
 --   number is a different one then.
 
-from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, suc, zero, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.multicast.specs.Address use is_v6, mac
 from Rattle.multicast.specs.Filter use IsWanted
 from Rattle.multicast.specs.Group use Admits, Allows, member
 from Rattle.multicast.specs.Groups use
-    AsksAbout, Does, Echoes, Queued, Receives, Reports, ReportsFrom, Sends, Stirs, Takes, Transmits, TransmitsReport, next, querier, with_outgoing, with_querier
+    AsksAbout, Does, Echoes, Queued, Receives, NoChange, Reports, ReportsAll, ReportsIn, SameButReports, Sends, Stirs, Takes, Transmits, TransmitsReport, cursor, next, querier, with_outgoing, with_querier
+from Rattle.multicast.specs.Groups.ReportsAll use a_change, no_change
 from Rattle.multicast.specs.Groups.Sent use by_turn, nothing_due, nothing_told, report as report-sent
 from Rattle.multicast.specs.Interface use Joined, Undone, Wants, at, at_list
-from Rattle.multicast.specs.Lemmas.Owed use behind-same, packed-one
+from Rattle.multicast.specs.Lemmas.Owed use behind-same, new-place, none-place, old-place, rest-groups
 from Rattle.multicast.specs.Lemmas.Sockets use socket-now, socket-other
 from Rattle.multicast.specs.Querier use is_old, is_oldest
 from Rattle.multicast.specs.Report use SameMembers
@@ -214,58 +215,76 @@ stirs a b six now (inr s) =
             | inr ne ↦ same-group (at a.interface i) (at b.interface i) (s.asked.others i ne) ] ] }
   , ap (λ g. g.changes) s.rest ∙ k.2 )
 
-passed : (a b : Group) (six oldest : Bool) (now : ℕ) → Passed a b six oldest now → SameGroup a b
-passed a b six oldest now (inl (is, _)) = same-group a b is
-passed a b six oldest now (inr (t, _, _)) = members a b t.settles.same
+passed : (a b : Group) (six only oldest : Bool) (now : ℕ) → Passed a b six only oldest now → SameGroup a b
+passed a b six only oldest now (inl (is, _)) = same-group a b is
+passed a b six only oldest now (inr (t, _, _)) = members a b t.settles.same
 
-reports : (a b : Groups) (six : Bool) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Reports a b six now out result → SameFilter a b × (b.changes ≡ a.changes)
-reports a b six now out result r =
+rest-same : (only : Bool) (a b : Groups) → SameButReports only a b → (b.sockets ≡ a.sockets) × (b.changes ≡ a.changes)
+rest-same false a b is = (ap (λ g. g.sockets) is, ap (λ g. g.changes) is)
+rest-same true a b is = (ap (λ g. g.sockets) is, ap (λ g. g.changes) is)
+
+reports : (only : Bool) (a b : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Reports only a b now out result → SameFilter a b × (b.changes ≡ a.changes)
+reports only a b now out result r =
   ( record
-    { ports = λ i. rw (ap (λ g. g.sockets) r.rest) refl
+    { ports = λ i. rw (rest-same only a b r.rest).0 refl
     ; groups = λ i. elim (inside_or_not i (length a.interface.groups)) [
         | inr past ↦ same-group (at a.interface i) (at b.interface i) (behind-same a.interface b.interface i r.count past)
         | inl inside ↦ by i inside (is_old (querier a six) now) refl result r ] }
-  , ap (λ g. g.changes) r.rest )
+  , (rest-same only a b r.rest).1 )
   where
+    six : Bool
+    six = (cursor a only).is_v6
+    from : ℕ
+    from = (cursor a only).slot
     by : (i : ℕ) → i < length a.interface.groups → (old_mode : Bool) → is_old (querier a six) now ≡ old_mode → (result : Option ℕ)
-        → Reports a b six now out result → SameGroup (at a.interface i) (at b.interface i)
-    by i inside false is none r = same-group (at a.interface i) (at b.interface i) (r.newest is i inside).1
+        → Reports only a b now out result → SameGroup (at a.interface i) (at b.interface i)
+    by i inside false is none r = same-group (at a.interface i) (at b.interface i) (r.newest is i inside).0
     by i inside false is (some len) r =
-      let p = r.newest is in
-      elim (packed-one (at a.interface) (at b.interface) six now _ _ _ i p.records p.packs inside) [
+      elim (new-place only a b six now len i out (r.newest is)) [
         | inl here ↦ same-group (at a.interface i) (at b.interface i) here
         | inr x ↦ members (at a.interface i) (at b.interface i) x.settles.same ]
-    by i inside true is none r = passed (at a.interface i) (at b.interface i) six (is_oldest (querier a six) now) now ((r.older is).before i inside)
+    by i inside true is none r =
+      let oldest = is_oldest (querier a six) now in
+      elim (none-place a.interface b.interface six only oldest now from i (r.older is) inside) [
+        | inl (same, _) ↦ same-group (at a.interface i) (at b.interface i) same
+        | inr p ↦ passed (at a.interface i) (at b.interface i) six only oldest now p ]
     by i inside true is (some len) r =
       let p = r.older is in
-      elim (three i p.slot) [
-        | inl less ↦ passed (at a.interface i) (at b.interface i) six (is_oldest (querier a six) now) now (p.one.before i less)
-        | inr (inl here) ↦ rw here (members (at a.interface p.slot) (at b.interface p.slot) p.one.tells.settles.same)
-        | inr (inr more) ↦ same-group (at a.interface i) (at b.interface i) (p.one.behind i more) ]
-      where
-        three : (i j : ℕ) → (i < j) ⊎ (i ≡ j) ⊎ (j < i)
-        three i j = grind
+      let oldest = is_oldest (querier a six) now in
+      elim (old-place a.interface b.interface six only oldest now from p.slot i p.is_leave p.one) [
+        | inl same ↦ same-group (at a.interface i) (at b.interface i) same
+        | inr (inl way) ↦ passed (at a.interface i) (at b.interface i) six only oldest now way
+        | inr (inr here) ↦ rw here (members (at a.interface p.slot) (at b.interface p.slot) p.one.tells.settles.same) ]
+
+abbrev Both : (a b : Groups) → Type 0
+Both a b = SameFilter a b × (b.changes ≡ a.changes)
+
+both-then : (a b c : Groups) → Both a b → Both b c → Both a c
+both-then a b c x y = (then a b c x.0 y.0, y.1 ∙ x.1)
+
+reports-in : (tries : ℕ) (only : Bool) (a b : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → ReportsIn tries only a b now out result → Both a b
+reports-in zero only a b now out none (rest, rests) =
+  ( record
+    { groups = λ i. same-group (at a.interface i) (at b.interface i) (ap (λ l. at_list l i) (rest-groups only a.interface b.interface rests))
+    ; ports = λ i. rw (ap (λ g. g.sockets) rest) refl }
+  , ap (λ g. g.changes) rest )
+reports-in zero only a b now out (some len) r = absurd r
+reports-in (suc tries) only a b now out none (mid, x, first, r) =
+  both-then a mid b (reports only a mid now x none first) (reports-in tries only mid b now out none r)
+reports-in (suc tries) only a b now out (some len) (inl r) = reports only a b now out (some len) r
+reports-in (suc tries) only a b now out (some len) (inr (mid, x, first, r)) =
+  both-then a mid b (reports only a mid now x none first) (reports-in tries only mid b now out (some len) r)
 
 report : (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → TransmitsReport old new now out result → SameFilter old new × (new.changes ≡ old.changes)
 report old new now out result t =
-  let x = stirs old t.first false now t.stirs.0 in
-  let y = stirs t.first t.second true now t.stirs.1 in
-  let z = by result t.reports in
-  (then old t.second new (then old t.first t.second x.0 y.0) z.0, z.1 ∙ y.1 ∙ x.1)
+  both-then old t.second new (both-then old t.first t.second (stirs old t.first false now t.stirs.0) (stirs t.first t.second true now t.stirs.1)) (by t.reports)
   where
-    by : (result : Option ℕ) → ReportsFrom t.second new now out result → SameFilter t.second new × (new.changes ≡ t.second.changes)
-    by none (mid, last, o, a, b, rest, rests) =
-      let x = reports t.second mid false now o none a in
-      let y = reports mid last true now o none b in
-      let z : SameFilter last new = record
-          { groups = λ i. same-group (at last.interface i) (at new.interface i) (ap (λ l. at_list l i) rests.same)
-          ; ports = λ i. rw (ap (λ g. g.sockets) rest) refl } in
-      (then t.second last new (then t.second mid last x.0 y.0) z, ap (λ g. g.changes) rest ∙ y.1 ∙ x.1)
-    by (some len) (inl r) = reports t.second new false now out (some len) r
-    by (some len) (inr (mid, o, a, r)) =
-      let x = reports t.second mid false now o none a in
-      let y = reports mid new true now out (some len) r in
-      (then t.second mid new x.0 y.0, y.1 ∙ x.1)
+    middle : (mid : Groups) → NoChange t.second mid now → Both t.second mid
+    middle mid (inl (is, _)) = (same-all t.second mid (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is), ap (λ g. g.changes) is)
+    middle mid (inr (x, r)) = reports-in 3 true t.second mid now x none r
+    by : ReportsAll t.second new now out result → Both t.second new
+    by (a_change _ r _) = reports-in 3 true t.second new now out result r
+    by (no_change mid quiet_one r) = both-then t.second mid new (middle mid quiet_one) (reports-in 3 false mid new now out result r)
 
 pub transmits : (old new : Groups) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Transmits old new now out result → SameFilter old new × (new.changes ≡ old.changes)
 transmits old new now out none (_, inl (is, _)) = (same-all old new (ap (λ g. g.interface) is) (ap (λ g. g.sockets) is), ap (λ g. g.changes) is)

@@ -13,12 +13,20 @@ from Rattle.multicast.crate.needs use
     round-impl-Interface-ask_all-loop-i-preserved-goal,
     round-impl-Interface-old_at-returns-clause-done-goal,
     round-impl-Interface-pack-loop-i-init-goal,
-    round-impl-Interface-pack-loop-i-preserved-goal,
     round-impl-Interface-pack-returns-clause-done-goal,
+    round-impl-Interface-pack-returns-in-Full-clause-done-goal,
+    round-impl-Interface-pack-loop-i-preserved-goal,
+    round-impl-Interface-rest_changes-loop-i-preserved-goal,
+    round-impl-Interface-old_next-loop-i-init-goal,
+    round-impl-Interface-old_next-loop-i-preserved-goal,
+    round-impl-Interface-old_next-returns-clause-done-goal,
+    round-impl-Interface-old_next-returns-in-Leave-clause-done-goal,
+    round-impl-Interface-old_next-returns-in-Report-clause-done-goal,
     round-impl-Interface-pack_at-overflow_add-count-goal,
     round-impl-Interface-pack_at-overflow_mul-count-goal,
     round-impl-Interface-pack_at-returns-clause-done-goal,
     round-impl-Interface-pack_at-returns-then-len-count-clause-done-goal,
+    round-impl-Interface-pack_at-returns-then-not-is_theirs-clause-done-goal,
     round-impl-Interface-pack_at-write-end-requires-clause-fits-goal,
     round-impl-Interface-pack_at-write-end-requires-clause-sound-goal,
     round-impl-Interface-rest-loop-i-preserved-goal,
@@ -33,11 +41,12 @@ from Rattle.multicast.specs.Group use Sound as Group-is-sound
 from Rattle.multicast.specs.Interface use Sound, at
 from Rattle.multicast.specs.Lemmas.Interface use Changed, at-is, now-at, others
 from Rattle.multicast.specs.Lemmas.Round use
-    Packing, asked-more, asked-other, asked-sound, next-wake, pack-done, pack-more, pack-same, pack-start, settled-sound
-from Rattle.multicast.specs.Report use Asked, Drawn, IsDue, Settles
-from Rattle.multicast.specs.Round use AskedAll, IsTheirs, PacksAt, Tells_old
+    Packing, asked-more, asked-other, asked-sound, next-change, next-wake, old-more, old-none, old-one, pack-done, pack-more, pack-same, pack-start, settled-sound
+from Rattle.multicast.specs.Report use Asked, Drawn, IsChangeDue, IsDue, Settles
+from Rattle.multicast.specs.Round use AskedAll, Due, IsTheirs, OldAt, PacksAt, Tells_old
 from RattleGenerated.Prelude use inl, inr, ◌≢◌
 from native.List use length
+from std.Bool use false, true
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub round-impl-Interface-pack_at-overflow_mul-count {𝓁} : round-impl-Interface-pack_at-overflow_mul-count-goal {𝓁}
@@ -54,16 +63,17 @@ round-impl-Interface-pack_at-overflow_add-count known =
   let few : known.element-value.value.count ≤ 64 = subst (λ g. g.count ≤ 64) here (let a = f.members in let b = f.sound.count in omega (a, b)) in
   omega few
 
+pub round-impl-Interface-pack_at-returns-then-not-is_theirs-clause-done {𝓁} : round-impl-Interface-pack_at-returns-then-not-is_theirs-clause-done-goal {𝓁}
+round-impl-Interface-pack_at-returns-then-not-is_theirs-clause-done known =
+  (known.end-self, known.end-out, λ t. absurd (grind only (known.is_theirs.ensures.value.1 t, known.if-not-is_theirs.is)))
+
 pub round-impl-Interface-pack_at-returns-then-len-count-clause-done {𝓁} : round-impl-Interface-pack_at-returns-then-len-count-clause-done-goal {𝓁}
 round-impl-Interface-pack_at-returns-then-len-count-clause-done known =
   let old = known.args.self.old in
   let i = known.args.i in
-  (known.end-self, known.end-out, elim known.after-if-not-is_theirs-2.branch [
-    | inl way ↦ inl (λ t. absurd (grind only (known.is_theirs.ensures.value.1 t, way.if-not-is_theirs.is)))
-    | inr way ↦ inr (
-        let here : at old i ≡ way.element-value.value = at-is old i way.deref.result.now way.element-value.value grind_qf way.element-value.is in
-        rw here (omega (way.if-len-count.is, way.len.ensures.value, known.requires.inside.1)))
-  ])
+  let here : at old i ≡ known.element-value.value = at-is old i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
+  (known.end-self, known.end-out, known.is_theirs.ensures.value.0 known.if-not-is_theirs.is
+    , rw here (omega (known.if-len-count.is, known.len.ensures.value, known.requires.inside.1)))
 
 pub round-impl-Interface-pack_at-write-end-requires-clause-sound {𝓁} : round-impl-Interface-pack_at-write-end-requires-clause-sound-goal {𝓁}
 round-impl-Interface-pack_at-write-end-requires-clause-sound known =
@@ -108,7 +118,7 @@ round-impl-Interface-settle_at-returns-clause-sound known =
   let g = known.borrow-settle.new in
   let c : Changed old new i g = record { inside = known.requires.inside; groups = grind_qf } in
   let done = subst (λ a. Settles a g known.args.now) (sym here) known.settle.ensures.done in
-  settled-sound old new i known.args.now g known.requires.sound c known.requires.time known.requires.due known.settle.ensures.sound done (ap (λ n. n.wake) known.end-self) (ap (λ n. n.table) known.end-self)
+  settled-sound old new i known.args.now g known.requires.sound c known.requires.time known.requires.due known.settle.ensures.sound done (ap (λ n. n.wake) known.end-self) (ap (λ n. n.change_wake) known.end-self) (ap (λ n. n.table) known.end-self)
 
 pub round-impl-Interface-settle_at-returns-clause-others {𝓁} : round-impl-Interface-settle_at-returns-clause-others-goal {𝓁}
 round-impl-Interface-settle_at-returns-clause-others known =
@@ -157,7 +167,7 @@ round-impl-Interface-ask-returns-clause-sound known =
   let g = known.borrow-ask.new in
   let c : Changed old new i g = record { inside = known.requires.inside; groups = grind_qf } in
   let done = subst (λ a. Asked a g known.args.at) (sym here) known.ask.ensures.done in
-  asked-sound old new i known.args.at g known.requires.sound c known.ask.ensures.sound done grind_qf (ap (λ n. n.table) known.end-self)
+  asked-sound old new i known.args.at g known.requires.sound c known.ask.ensures.sound done grind_qf (ap (λ n. n.change_wake) known.end-self) (ap (λ n. n.table) known.end-self)
 
 pub round-impl-Interface-ask-returns-clause-others {𝓁} : round-impl-Interface-ask-returns-clause-others-goal {𝓁}
 round-impl-Interface-ask-returns-clause-others known =
@@ -182,11 +192,12 @@ round-impl-Interface-ask-returns-clause-done known =
 
 pub round-impl-Interface-pack-loop-i-init {𝓁} : round-impl-Interface-pack-loop-i-init-goal {𝓁}
 round-impl-Interface-pack-loop-i-init known =
-  (omega, pack-start known.args.self.old known.args.six known.args.now known.args.start known.args.out.old known.requires.sound (omega known.requires.room.0))
+  (omega, pack-start known.args.self.old known.args.six known.args.only known.args.now known.args.start known.args.from known.args.out.old known.requires.sound
+    (omega known.requires.room.0))
 
 pub round-impl-Interface-pack-loop-i-preserved {𝓁} : round-impl-Interface-pack-loop-i-preserved-goal {𝓁}
 round-impl-Interface-pack-loop-i-preserved known =
-  let (_, p) = known.loop-i.invariant in
+  let (from, p) = known.loop-i.invariant in
   let old = known.args.self.old in
   let mid = known.loop-i.self in
   let new = known.borrow-pack_at-2.new in
@@ -195,31 +206,48 @@ round-impl-Interface-pack-loop-i-preserved known =
   let c = known.borrow-pack_at.new in
   let i = known.loop-i.i in
   let next : known.i.result ≡ suc i = known.i.is ∙ omega in
-  rw next (omega (known.loop-i-test.is, known.len.ensures.value, p.groups), elim known.after-match-pack_at.branch [
+  rw next (omega from, elim known.match-pack_at.branch [
     | inl way ↦
-        let done = subst (PacksAt mid new i known.args.six known.args.now b c known.loop-i.end) way.in-Some.is known.pack_at.ensures.done in
-        rw (way.end-is, way.count-is, way.count.is)
-          (pack-more i old mid new known.args.six known.args.now a b c known.args.start known.loop-i.count known.loop-i.end way.in-Some.field-0 p
-            known.loop-i.out-keeps_length known.borrow-pack_at.length known.pack_at.ensures.sound done)
-    | inr way ↦
-        let done = subst (PacksAt mid new i known.args.six known.args.now b c known.loop-i.end) way.in-None.is known.pack_at.ensures.done in
+        let done = subst (PacksAt mid new i known.args.six known.args.only known.args.now b c known.loop-i.end) way.in-Nothing.is known.pack_at.ensures.done in
         rw (way.end-is, way.count-is)
-          (pack-same i old mid new known.args.six known.args.now a b c known.args.start known.loop-i.count known.loop-i.end p known.loop-i.out-keeps_length done)
+          (pack-same i old mid new known.args.six known.args.only known.args.now a b c known.args.start known.args.from known.loop-i.count known.loop-i.end p done)
+    | inr way ↦
+        let done = subst (PacksAt mid new i known.args.six known.args.only known.args.now b c known.loop-i.end) way.in-Told.is known.pack_at.ensures.done in
+        rw (way.end-is, way.count-is, way.count.is)
+          (pack-more i old mid new known.args.six known.args.only known.args.now a b c known.args.start known.args.from known.loop-i.count known.loop-i.end way.in-Told.field-0
+            from p known.loop-i.out-keeps_length known.borrow-pack_at.length known.pack_at.ensures.sound done)
   ])
+
+-- There is no room for the next one.
+pub round-impl-Interface-pack-returns-in-Full-clause-done {𝓁} : round-impl-Interface-pack-returns-in-Full-clause-done-goal {𝓁}
+round-impl-Interface-pack-returns-in-Full-clause-done known =
+  let (_, p) = known.loop-i.invariant in
+  let old = known.args.self.old in
+  let mid = known.loop-i.self in
+  let new = known.borrow-pack_at-2.new in
+  let i = known.loop-i.i in
+  let b = known.loop-i.out in
+  let c = known.borrow-pack_at.new in
+  let (same, same_out, theirs, tight) = subst (PacksAt mid new i known.args.six known.args.only known.args.now b c known.loop-i.end) known.in-Full.is known.pack_at.ensures.done in
+  let here : at mid i ≡ at old i = p.outside i (inr omega) in
+  let size = known.loop-i.out-keeps_length in
+  rw (known.end-self, known.end-out, same, same_out)
+    (pack-done old mid known.args.six known.args.only known.args.now known.args.out.old b known.args.start known.args.from known.loop-i.count known.loop-i.end i known.requires.sound
+      known.requires.room.0 p (inr (rw (sym here) theirs, rw (sym here) (omega (tight, size)))))
 
 pub round-impl-Interface-pack-returns-clause-done {𝓁} : round-impl-Interface-pack-returns-clause-done-goal {𝓁}
 round-impl-Interface-pack-returns-clause-done known =
-  let (le, p) = known.loop-i.invariant in
+  let (_, p) = known.loop-i.invariant in
   let old = known.args.self.old in
-  let all : known.loop-i.i ≡ length old.groups = omega (le, known.loop-i-test.is, known.len.ensures.value, p.groups) in
+  let all : length old.groups ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value, p.groups) in
   rw (known.end-self, known.end-out)
-    (pack-done old known.loop-i.self known.args.six known.args.now known.args.out.old known.loop-i.out known.args.start known.loop-i.count known.loop-i.end known.requires.sound
-      known.requires.room.0 (subst (λ n. Packing n old known.loop-i.self known.args.six known.args.now known.args.out.old known.loop-i.out known.args.start known.loop-i.count known.loop-i.end) all p))
+    (pack-done old known.loop-i.self known.args.six known.args.only known.args.now known.args.out.old known.loop-i.out known.args.start known.args.from known.loop-i.count known.loop-i.end
+      known.loop-i.i known.requires.sound known.requires.room.0 p (inl all))
 
 pub round-impl-Interface-old_at-returns-clause-done {𝓁} : round-impl-Interface-old_at-returns-clause-done-goal {𝓁}
 round-impl-Interface-old_at-returns-clause-done known =
   let here : at known.args.self.old known.args.i ≡ known.element-value.value = at-is known.args.self.old known.args.i known.deref.result.now known.element-value.value grind_qf known.element-value.is in
-  let told : Tells_old (at known.args.self.old known.args.i) (at known.args.self.new known.args.i) known.args.six known.args.now =
+  let told : Tells_old (at known.args.self.old known.args.i) (at known.args.self.new known.args.i) known.args.six known.args.only known.args.now =
       record { theirs = known.is_theirs.ensures.value.0 known.if-not-is_theirs.is; settles = known.settle_at.ensures.done } in
   let count = ap (λ g. g.count) here in
   elim known.if-not-is_empty.branch [
@@ -267,6 +295,16 @@ round-impl-Interface-rest-loop-i-preserved known =
     (rw here (elim one [ | inl a ↦ inl (a.wake-is, a.if-change_at-wake.is) | inr b ↦ inr (b.wake-is, b.if-change_at-wake.is) ]))
     (rw here (elim two [ | inl a ↦ inl (a.wake-is, a.if-answer_at-wake.is) | inr b ↦ inr (b.wake-is, b.if-answer_at-wake.is) ])))
 
+pub round-impl-Interface-rest_changes-loop-i-preserved {𝓁} : round-impl-Interface-rest_changes-loop-i-preserved-goal {𝓁}
+round-impl-Interface-rest_changes-loop-i-preserved known =
+  let (_, big, low, which) = known.loop-i.invariant in
+  let n = known.args.self.old in
+  let i = known.loop-i.i in
+  let here : at n i ≡ known.element-value.value = at-is n i known.deref-at.result.now known.element-value.value grind_qf known.element-value.is in
+  let inside : i < length n.groups = rw (sym known.len.ensures.value) known.loop-i-test.is in
+  rw known.i.is (next-change n i known.loop-i.wake known.if-at-wake.wake inside big low which
+    (rw here (elim known.if-at-wake.branch [ | inl a ↦ inl (a.wake-is, a.if-at-wake.is) | inr b ↦ inr (b.wake-is, b.if-at-wake.is) ])))
+
 pub round-impl-Interface-is_theirs-returns {𝓁} : round-impl-Interface-is_theirs-returns-goal {𝓁}
 round-impl-Interface-is_theirs-returns known =
   let n = known.args.self.now in
@@ -274,7 +312,9 @@ round-impl-Interface-is_theirs-returns known =
   let here : at n i ≡ known.element-value.value = at-is n i known.deref-it.result.now known.element-value.value grind_qf known.element-value.is in
   rw here (elim known.after-if-is_used.branch [
     | inl way ↦
-        ( (λ _. record { used = way.if-is_used.is; version = grind only (way.is_v6.ensures.value, way.if-is_v6-six.is); due = way.is_due.ensures.value.0 way.if-is_due.is })
+        ( (λ _. record { used = way.if-is_used.is; version = grind only (way.is_v6.ensures.value, way.if-is_v6-six.is); due = elim way.if-only.branch [
+            | inl w ↦ rw w.if-only.is (w.is_change_due.ensures.value.0 (sym w.value-is ∙ way.if-is_change_due.is))
+            | inr w ↦ rw w.if-only.is (w.is_due.ensures.value.0 (sym w.value-is ∙ way.if-is_change_due.is)) ] })
         , (λ _. way.value-is) )
     | inr way ↦
         ( (λ is. absurd (grind only (is, way.value-is)))
@@ -282,5 +322,53 @@ round-impl-Interface-is_theirs-returns known =
             | inl free ↦ absurd (grind only (free.if-is_used.is, t.used))
             | inr rest ↦ elim rest [
                 | inl other ↦ absurd (grind only (other.is_v6.ensures.value, other.if-is_v6-six.is, t.version))
-                | inr quiet ↦ absurd (grind only (quiet.is_due.ensures.value.1 t.due, quiet.if-is_due.is)) ] ]) )
+                | inr quiet ↦ elim quiet.if-only.branch [
+                    | inl w ↦ (let due = subst (λ o. Due o known.element-value.value known.args.now) w.if-only.is t.due in
+                        absurd (grind only (w.is_change_due.ensures.value.1 due, w.value-is, quiet.if-is_change_due.is)))
+                    | inr w ↦ (let due = subst (λ o. Due o known.element-value.value known.args.now) w.if-only.is t.due in
+                        absurd (grind only (w.is_due.ensures.value.1 due, w.value-is, quiet.if-is_change_due.is))) ] ] ]) )
   ])
+
+pub round-impl-Interface-old_next-loop-i-init {𝓁} : round-impl-Interface-old_next-loop-i-init-goal {𝓁}
+round-impl-Interface-old_next-loop-i-init known = (omega, known.requires.sound, record { count = refl; before = λ j low lt. absurd (omega (low, lt)); outside = λ j _. refl })
+
+pub round-impl-Interface-old_next-loop-i-preserved {𝓁} : round-impl-Interface-old_next-loop-i-preserved-goal {𝓁}
+round-impl-Interface-old_next-loop-i-preserved known =
+  let (from, _, o) = known.loop-i.invariant in
+  let mid = known.loop-i.self in
+  let new = known.borrow-old_at.new in
+  let i = known.loop-i.i in
+  let six = known.args.six in
+  let only = known.args.only in
+  let oldest = known.args.oldest in
+  let now = known.args.now in
+  rw known.i.is (omega from, known.old_at.ensures.sound, old-more i known.args.self.old mid new six only oldest now known.args.from from o known.old_at.ensures.others
+    (elim known.in_default.is [
+      | inl is ↦ inl (subst (OldAt (at mid i) (at new i) six only oldest now) is.is known.old_at.ensures.done)
+      | inr is ↦ inr (subst (OldAt (at mid i) (at new i) six only oldest now) is.is known.old_at.ensures.done) ]))
+
+pub round-impl-Interface-old_next-returns-in-Leave-clause-done {𝓁} : round-impl-Interface-old_next-returns-in-Leave-clause-done-goal {𝓁}
+round-impl-Interface-old_next-returns-in-Leave-clause-done known =
+  let (from, _, o) = known.loop-i.invariant in
+  let mid = known.loop-i.self in
+  let new = known.borrow-old_at.new in
+  let i = known.loop-i.i in
+  let (tells, nobody, newer) = subst (OldAt (at mid i) (at new i) known.args.six known.args.only known.args.oldest known.args.now) known.in-Leave.is known.old_at.ensures.done in
+  rw known.end-self (old-one i known.args.self.old mid new known.args.six known.args.only known.args.oldest known.args.now known.args.from true from
+    (rw (sym known.len.ensures.value) known.loop-i-test.is) o known.old_at.ensures.others tells (inl (refl, nobody, newer)))
+
+pub round-impl-Interface-old_next-returns-in-Report-clause-done {𝓁} : round-impl-Interface-old_next-returns-in-Report-clause-done-goal {𝓁}
+round-impl-Interface-old_next-returns-in-Report-clause-done known =
+  let (from, _, o) = known.loop-i.invariant in
+  let mid = known.loop-i.self in
+  let new = known.borrow-old_at.new in
+  let i = known.loop-i.i in
+  let (tells, some_member) = subst (OldAt (at mid i) (at new i) known.args.six known.args.only known.args.oldest known.args.now) known.in-Report.is known.old_at.ensures.done in
+  rw known.end-self (old-one i known.args.self.old mid new known.args.six known.args.only known.args.oldest known.args.now known.args.from false from
+    (rw (sym known.len.ensures.value) known.loop-i-test.is) o known.old_at.ensures.others tells (inr (refl, some_member)))
+
+pub round-impl-Interface-old_next-returns-clause-done {𝓁} : round-impl-Interface-old_next-returns-clause-done-goal {𝓁}
+round-impl-Interface-old_next-returns-clause-done known =
+  let (_, _, o) = known.loop-i.invariant in
+  let all : length known.args.self.old.groups ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value, o.count) in
+  rw known.end-self (old-none known.loop-i.i known.args.self.old known.loop-i.self known.args.six known.args.only known.args.oldest known.args.now known.args.from all o)

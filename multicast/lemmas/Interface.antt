@@ -77,17 +77,21 @@ setup-binding a b s = unmoved-binding a b s.setup
 
 -- One group changes, and stays the same group.
 pub kept-by : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → Unmoved (at old i) g → Group-is-sound g
-    → (g.is_used ≡ false → IsIdle g) → (new.wake ≤ old.wake) × (new.wake ≤ g.change_at) × (new.wake ≤ g.answer_at) → new.table ≡ old.table → Sound new
-kept-by old new i g sound c setup right free wake table = record
+    → (g.is_used ≡ false → IsIdle g) → (new.wake ≤ old.wake) × (new.wake ≤ g.change_at) × (new.wake ≤ g.answer_at)
+    → (new.change_wake ≤ old.change_wake) × (new.change_wake ≤ g.change_at) → new.table ≡ old.table → Sound new
+kept-by old new i g sound c setup right free wake changes table = record
   { count = rw (others old new i g c).count sound.count
   ; groups = each old new i g (IsFine old.wake) (IsFine new.wake) c
       record { sound = right; free = free; members = rw setup.2 (sound.groups i c.inside).members; later = (wake.1, wake.2) }
       (earlier old.wake new.wake wake.0) sound.groups
   ; table = rw table (rw (others old new i g c).count (rw (bindings-same old new i g c (unmoved-binding (at old i) g setup)) sound.table))
+  ; small = let s = sound.small in omega (s, changes)
+  ; changes = each old new i g (λ g. old.change_wake ≤ g.change_at) (λ g. new.change_wake ≤ g.change_at) c changes.1 (λ g le. omega (le, changes)) sound.changes
   }
 
 pub kept : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → SameSetup (at old i) g → Group-is-sound g
-    → (g.is_used ≡ false → IsIdle g) → (new.wake ≤ old.wake) × (new.wake ≤ g.change_at) × (new.wake ≤ g.answer_at) → new.table ≡ old.table → Sound new
+    → (g.is_used ≡ false → IsIdle g) → (new.wake ≤ old.wake) × (new.wake ≤ g.change_at) × (new.wake ≤ g.answer_at)
+    → (new.change_wake ≤ old.change_wake) × (new.change_wake ≤ g.change_at) → new.table ≡ old.table → Sound new
 kept old new i g sound c setup = kept-by old new i g sound c setup.setup
 
 -- ---- Finding
@@ -409,7 +413,7 @@ cleared-all old new now socket c = record
 -- ---- Taking slots
 
 pub new-sound : (groups : List Group) (table : Table) → ((i : ℕ) → i < length groups → IsFresh (at_list groups i)) → length groups ≤ 1073741824
-    → IsNew table → Sound record { groups = groups; table = table; wake = never }
+    → IsNew table → Sound record { groups = groups; table = table; wake = never; change_wake = never }
 new-sound groups table fresh count t = record
   { count = count
   ; groups = λ i lt. let f = fresh i lt in record
@@ -421,6 +425,8 @@ new-sound groups table fresh count t = record
       ; only = λ key i has. absurd (t.none_has key i has)
       ; valid = λ i lt. (rw (port-free (at_list groups i) (fresh i lt).free.0) omega, rw (fresh i lt).free.2 omega)
       }
+  ; small = omega
+  ; changes = λ i lt. let f = fresh i lt in rw (f.sound.change f.free.1.told) omega
   }
 
 -- The first spare one of `m` slots, of which none is idle.
@@ -439,9 +445,9 @@ spare-found n (some i) busy so_far = (so_far.0, so_far.1, inr busy)
 
 -- A slot is taken from a group that nobody is in.
 pub freed : (old new : Interface) (i : ℕ) (g : Group) → Sound old → Changed old new i g → IsSpare (at old i) → (at old i).is_used ≡ true
-    → g ≡ record (at old i) { is_used = false; left = 0; change_at = never } → Group-is-sound g → new.wake ≡ old.wake → Removes old.table new.table (bound_key (at old i).address 1)
+    → g ≡ record (at old i) { is_used = false; left = 0; change_at = never } → Group-is-sound g → new.wake ≡ old.wake → new.change_wake ≡ old.change_wake → old.change_wake ≤ never → Removes old.table new.table (bound_key (at old i).address 1)
     → Sound new
-freed old new i g sound c idle used is right wake removes = record
+freed old new i g sound c idle used is right wake change_wake small removes = record
   { count = rw (others old new i g c).count sound.count
   ; groups = each old new i g (IsFine old.wake) (IsFine new.wake) c
       record { sound = right; free = λ _. rw is record { nobody = idle.nobody; told = refl }; members = rw is f.members
@@ -452,6 +458,8 @@ freed old new i g sound c idle used is right wake removes = record
       (rw (now-at old new i g c) (rw is (sound.table.valid i c.inside).1))
       (λ j ne. ap binding ((others old new i g c).same j ne))
       (subst (λ p. Removes old.table new.table (bound_key (at old i).address p)) (sym port) removes))
+  ; small = rw change_wake small
+  ; changes = each old new i g (λ g. old.change_wake ≤ g.change_at) (λ g. new.change_wake ≤ g.change_at) c (rw (change_wake, is) small) (λ g le. rw change_wake le) sound.changes
   }
   where
     f : IsFine old.wake (at old i)
@@ -460,9 +468,9 @@ freed old new i g sound c idle used is right wake removes = record
     port = port-used (at old i) used
 
 pub claimed : (old new : Interface) (i : ℕ) (g : Group) (address : Address) → Sound old → Changed old new i g → (at old i).is_used ≡ false
-    → Opens (at old i) g address → Group-is-sound g → new.wake ≡ old.wake → IsAddress address → Inserts old.table new.table (bound_key address 1) i true
+    → Opens (at old i) g address → Group-is-sound g → new.wake ≡ old.wake → new.change_wake ≡ old.change_wake → IsAddress address → Inserts old.table new.table (bound_key address 1) i true
     → Sound new
-claimed old new i g address sound c free opens right wake valid inserts = record
+claimed old new i g address sound c free opens right wake change_wake valid inserts = record
   { count = rw (others old new i g c).count sound.count
   ; groups = each old new i g (IsFine old.wake) (IsFine new.wake) c
       record { sound = right; free = λ no_use. true-false (sym opens.used ∙ no_use); members = rw opens.members.0 f.members
@@ -472,6 +480,8 @@ claimed old new i g address sound c free opens right wake valid inserts = record
       (port-free (at old i) free) (λ zero. absurd (omega (port, zero))) (rw port omega) (rw (now-at old new i g c) (rw opens.address_is valid))
       (λ j ne. ap binding ((others old new i g c).same j ne))
       (rw (here, port) inserts))
+  ; small = rw change_wake sound.small
+  ; changes = each old new i g (λ g. old.change_wake ≤ g.change_at) (λ g. new.change_wake ≤ g.change_at) c (rw (change_wake, opens.nothing_due.1) (sound.changes i c.inside)) (λ g le. rw change_wake le) sound.changes
   }
   where
     f : IsFine old.wake (at old i)

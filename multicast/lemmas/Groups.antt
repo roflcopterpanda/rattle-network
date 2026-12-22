@@ -1,8 +1,9 @@
 -- SPDX-License-Identifier: MIT
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.multicast.specs.Groups use
-    AllFit, Fits, IsDue, IsReport, IsReportTime, ReportsNew, Reports, Sound, Stirs, TransmitsReport, to_routers, with_changes, with_interface, with_outgoing, with_sockets
+    AllFit, Fits, IsDue, IsReport, IsReportTime, NoChange, Reports, ReportsAll, ReportsIn, SameButReports, Sound, Stirs, TransmitsReport, to_routers, with_changes, with_interface, with_outgoing, with_sockets, cursor, with_cursor
+from Rattle.multicast.specs.Groups.ReportsAll use a_change, no_change
 from Rattle.multicast.specs.Interface use at
 from Rattle.multicast.specs.Lemmas.Sockets use socket-at, sound-each
 from Rattle.multicast.specs.Message use front
@@ -11,7 +12,7 @@ from Rattle.multicast.specs.Sockets use AllSound
 from Rattle.multicast.specs.Sockets use Sound as Socket-is-sound
 from Rattle.multicast.specs.Sockets use no_socket
 from Rattle.multicast.specs.Sockets use at as socket_at
-from Rattle.multicast.types use groups-Groups as Groups, interface-Interface as Interface, querier-Querier as Querier, sockets-Socket as Socket
+from Rattle.multicast.types use groups-Groups as Groups, groups-Next as Next, interface-Interface as Interface, querier-Querier as Querier, sockets-Socket as Socket
 from Rattle.net.specs.Packet use head_len
 from Rattle.udp.specs.Queue use Datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
@@ -24,7 +25,7 @@ from native.List use drop, drop-take, get_elem?, length, length-append, length-s
 from std.Bool use Bool, false, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- Sockets
 
@@ -81,14 +82,46 @@ not-due n four six t now is lt due =
   let low = is.low in
   elim due [ | inl a ↦ omega (a, low, lt) | inr rest ↦ elim rest [ | inl b ↦ omega (b, low, lt) | inr c ↦ omega (c, low, lt) ] ]
 
-pub reports-out : (old new : Groups) (six : Bool) (now len : ℕ) (out rest : List ℕ) → length out ≡ old.mtu
-    → Reports old new six now out (some len) → Reports old new six now (out ++ rest) (some len)
-reports-out old new six now len out rest size r = record
+report-out : (only : Bool) (old new : Groups) (now len : ℕ) (out rest : List ℕ) → length out ≡ old.mtu
+    → Reports only old new now out (some len) → Reports only old new now (out ++ rest) (some len)
+report-out only old new now len out rest size r = record
   { rest = r.rest
   ; count = r.count
-  ; newest = λ is. let a = r.newest is in let le = a.len_is in record { records = a.records; some_records = a.some_records; packs = a.packs; len_is = a.len_is; text = take-append_of_le len out rest (omega (le, size)) ∙ a.text }
-  ; older = λ is. let a = r.older is in let le = a.len_is in record { slot = a.slot; is_leave = a.is_leave; one = a.one; len_is = a.len_is; text = take-append_of_le len out rest (omega (le, size)) ∙ a.text }
+  ; newest = λ is. let a = r.newest is in let le = a.len_is in record { records = a.records; some_records = a.some_records; packs = a.packs; outside = a.outside; stops = a.stops; len_is = a.len_is; text = take-append_of_le len out rest (omega (le, size)) ∙ a.text }
+  ; older = λ is. let a = r.older is in let le = a.len_is in record { slot = a.slot; is_leave = a.is_leave; one = a.one; stops = a.stops; len_is = a.len_is; text = take-append_of_le len out rest (omega (le, size)) ∙ a.text }
+  ; turns = r.turns
   }
+
+mtu-kept : (only : Bool) (old new : Groups) → SameButReports only old new → new.mtu ≡ old.mtu
+mtu-kept false old new is = ap (λ g. g.mtu) is
+mtu-kept true old new is = ap (λ g. g.mtu) is
+
+outgoing-kept : (only : Bool) (old new : Groups) → SameButReports only old new → new.outgoing ≡ old.outgoing
+outgoing-kept false old new is = ap (λ g. g.outgoing) is
+outgoing-kept true old new is = ap (λ g. g.outgoing) is
+
+none-kept : (tries : ℕ) (only : Bool) (old new : Groups) (now : ℕ) (o : List ℕ) → ReportsIn tries only old new now o none
+    → (new.mtu ≡ old.mtu) × (new.outgoing ≡ old.outgoing)
+none-kept zero only old new now o (is, _) = (ap (λ g. g.mtu) is, ap (λ g. g.outgoing) is)
+none-kept (suc tries) only old new now o (mid, x, a, r) =
+  let rest = none-kept tries only mid new now o r in
+  (rest.0 ∙ mtu-kept only old mid a.rest, rest.1 ∙ outgoing-kept only old mid a.rest)
+
+pub reports-out : (tries : ℕ) (only : Bool) (old new : Groups) (now len : ℕ) (out rest : List ℕ) → length out ≡ old.mtu
+    → ReportsIn tries only old new now out (some len) → ReportsIn tries only old new now (out ++ rest) (some len)
+reports-out zero only old new now len out rest size r = r
+reports-out (suc tries) only old new now len out rest size (inl r) = inl (report-out only old new now len out rest size r)
+reports-out (suc tries) only old new now len out rest size (inr (mid, o, a, r)) =
+  inr (mid, o, a, reports-out tries only mid new now len out rest (size ∙ sym (mtu-kept only old mid a.rest)) r)
+
+pub all-out : (old new : Groups) (now len : ℕ) (out rest : List ℕ) → length out ≡ old.mtu
+    → ReportsAll old new now out (some len) → ReportsAll old new now (out ++ rest) (some len)
+all-out old new now len out rest size (a_change due r some_is) = a_change due (reports-out 3 true old new now len out rest size r) some_is
+all-out old new now len out rest size (no_change mid quiet r) = no_change mid quiet (reports-out 3 false mid new now len out rest (size ∙ sym (kept quiet)) r)
+  where
+    kept : NoChange old mid now → mid.mtu ≡ old.mtu
+    kept (inl (is, _)) = ap (λ g. g.mtu) is
+    kept (inr (o, r)) = (none-kept 3 true old mid now o r).0
 
 pub packed-inside : (before after body : List ℕ) (start end : ℕ) → take end after ≡ take start before ++ body → end ≡ start + length body → start ≤ length before
     → length after ≡ length before → end ≤ length before
@@ -124,6 +157,31 @@ mtu-same old mid new now a b = (stir-mtu mid new true now b).0 ∙ (stir-mtu old
 
 pub outgoing-same : (old new : Groups) (now : ℕ) (out : List ℕ) → TransmitsReport old new now out none → new.outgoing ≡ old.outgoing
 outgoing-same old new now out t =
-  let (mid, last, o, a, b, c, _) = t.reports in
-  ap (λ g. g.outgoing) c ∙ ap (λ g. g.outgoing) b.rest ∙ ap (λ g. g.outgoing) a.rest
+  by t.reports
   ∙ (stir-mtu t.first t.second true now t.stirs.1).1 ∙ (stir-mtu old t.first false now t.stirs.0).1
+  where
+    by : ReportsAll t.second new now out none → new.outgoing ≡ t.second.outgoing
+    by (a_change _ _ some_is) = absurd (some_is refl)
+    by (no_change mid quiet r) = (none-kept 3 false mid new now out r).1 ∙ before quiet
+      where
+        before : NoChange t.second mid now → mid.outgoing ≡ t.second.outgoing
+        before (inl (is, _)) = ap (λ g. g.outgoing) is
+        before (inr (o, r)) = (none-kept 3 true t.second mid now o r).1
+
+pub set-cursor : (only : Bool) (old new : Groups) (mid : Interface) (c : Next) → new ≡ with_cursor (with_interface old mid) only c
+    → (new.interface ≡ mid) × (cursor new only ≡ c) × SameButReports only old new
+set-cursor false old new mid c is =
+  let i : new.interface ≡ mid = ap (λ g. g.interface) is in
+  let n : new.next ≡ c = ap (λ g. g.next) is in
+  (i, n, is ∙ ap₂ (λ i n. with_cursor (with_interface old i) false n) (sym i) (sym n))
+set-cursor true old new mid c is =
+  let i : new.interface ≡ mid = ap (λ g. g.interface) is in
+  let n : new.next_change ≡ c = ap (λ g. g.next_change) is in
+  (i, n, is ∙ ap₂ (λ i n. with_cursor (with_interface old i) true n) (sym i) (sym n))
+
+-- Without a packet, what is in `out` says nothing.
+pub any-out : (old new : Groups) (now : ℕ) (out rest : List ℕ) (result : Option ℕ) → length out ≡ old.mtu
+    → ReportsAll old new now out result → ReportsAll old new now (out ++ rest) result
+any-out old new now out rest (some len) size r = all-out old new now len out rest size r
+any-out old new now out rest none size (a_change _ _ some_is) = absurd (some_is refl)
+any-out old new now out rest none size (no_change mid quiet r) = no_change mid quiet r

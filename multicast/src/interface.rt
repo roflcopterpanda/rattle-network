@@ -21,6 +21,8 @@ pub struct Interface {
     pub table: Table,
     /// Nothing is due before that.
     pub wake: u64,
+    /// No change is due before that. Changes are told before anything else, so this says whether to look for one.
+    pub change_wake: u64,
 }
 
 /// Which sources a socket asks for, as a group keeps it.
@@ -50,7 +52,7 @@ impl Interface {
         ensures sound { spec.Sound result }
         ensures value { result.groups ≡ groups }
     {
-        Interface { groups, table, wake: NEVER }
+        Interface { groups, table, wake: NEVER, change_wake: NEVER }
     }
 
     /// The slot of a group.
@@ -149,6 +151,9 @@ impl Interface {
         if at < self.wake {
             self.wake = at;
         }
+        if at < self.change_wake {
+            self.change_wake = at;
+        }
         Ok(())
     }
 
@@ -180,6 +185,9 @@ impl Interface {
         if at < self.wake {
             self.wake = at;
         }
+        if at < self.change_wake {
+            self.change_wake = at;
+        }
         is_done
     }
 
@@ -207,6 +215,9 @@ impl Interface {
         let at = it.change_at;
         if at < self.wake {
             self.wake = at;
+        }
+        if at < self.change_wake {
+            self.change_wake = at;
         }
     }
 }

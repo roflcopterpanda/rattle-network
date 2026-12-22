@@ -5,16 +5,17 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use is_nil
 from Rattle.multicast.specs.Address use is_v6
 from Rattle.multicast.specs.Group use IsIdle, SameSetup, never
 from Rattle.multicast.specs.Group use Sound as Group-is-sound
-from Rattle.multicast.specs.Interface use IsFine, Others, Sound, at, width
+from Rattle.multicast.specs.Interface use IsFine, Others, Sound, at, no_group, width
 from Rattle.multicast.specs.Lemmas.Interface use Changed, Unmoved, kept-by, now-at, others
 from Rattle.multicast.specs.Report use Asked, IsChangeDue, IsDue, Record, SameMembers, Says, Settles, encode
 from Rattle.multicast.specs.Round use
-    AskedAll, AskedBy, IsTheirs, OldAt, OldNone, OldOne, Packed, Packs, PacksAt, Passed, Tells_old, WritesAt, encode_all, need
+    AskedAll, AskedBy, IsTheirs, OldAt, OldNone, OldOne, Outside, Packed, Packs, PacksAt, Passed, StopsAt, Tells_old, WritesAt, encode_all, need
 from Rattle.multicast.specs.Round.Packs use leave_out, start_with, take_in
 from Rattle.multicast.types use group-Group as Group, interface-Interface as Interface
+from Rattle.multicast.types.round-Step use Nothing
 from Rattle.wire.types.pseudo-Address use V4, V6
 from RattleGenerated.Prelude use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
-from native.List use length, length-append, length-take, take
+from native.List use get_or-eq_default, length, length-append, length-take, take
 from std.Bool use Bool, false, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Option use none, some
@@ -40,15 +41,15 @@ encode-long r = by r.address r refl
     by (V6 a) r is = rw is grind
 
 -- What `new` is of groups further on doesn't matter.
-pub packs-same : (old mid new : ℕ → Group) (six : Bool) (now start size n : ℕ) (rs : List Record) → ((i : ℕ) → i < n → new i ≡ mid i)
-    → Packs old mid six now start size n rs → Packs old new six now start size n rs
-packs-same old mid new six now start size zero _ same start_with = start_with
-packs-same old mid new six now start size (suc n) rs same (leave_out _ _ p is why) =
-  leave_out n rs (packs-same old mid new six now start size n rs (λ i lt. same i (omega lt)) p) (same n omega ∙ is) why
-packs-same old mid new six now start size (suc n) _ same (take_in _ rs r p theirs address says settles) =
-  take_in n rs r (packs-same old mid new six now start size n rs (λ i lt. same i (omega lt)) p) theirs address says (rw (same n omega) settles)
+pub packs-same : (old mid new : ℕ → Group) (six only : Bool) (now from n : ℕ) (rs : List Record) → ((i : ℕ) → i < n → new i ≡ mid i)
+    → Packs old mid six only now from n rs → Packs old new six only now from n rs
+packs-same old mid new six only now from _ _ same start_with = start_with
+packs-same old mid new six only now from _ rs same (leave_out n _ p is not_theirs) =
+  leave_out n rs (packs-same old mid new six only now from n rs (λ i lt. same i (omega lt)) p) (same n omega ∙ is) not_theirs
+packs-same old mid new six only now from _ _ same (take_in n rs r p theirs address says settles) =
+  take_in n rs r (packs-same old mid new six only now from n rs (λ i lt. same i (omega lt)) p) theirs address says (rw (same n omega) settles)
 
-pub record Packing (n : ℕ) (old new : Interface) (six : Bool) (now : ℕ) (before after : List ℕ) (start count end : ℕ) : Type 0 where
+pub record Packing (n : ℕ) (old new : Interface) (six only : Bool) (now : ℕ) (before after : List ℕ) (start from count end : ℕ) : Type 0 where
   pub sound : Sound new
   pub records : List Record
   pub count_is : count ≡ length records
@@ -57,8 +58,8 @@ pub record Packing (n : ℕ) (old new : Interface) (six : Bool) (now : ℕ) (bef
   pub inside : end ≤ length before
   pub text : take end after ≡ take start before ++ encode_all records
   pub groups : length new.groups ≡ length old.groups
-  pub packs : Packs (at old) (at new) six now start (length before) n records
-  pub behind : (i : ℕ) → n ≤ i → at new i ≡ at old i
+  pub packs : Packs (at old) (at new) six only now from n records
+  pub outside : Outside (at old) (at new) from n
 
 -- ---- One group is told
 
@@ -84,45 +85,62 @@ settled a b wake now f time due s =
     due-or-not : (g : Group) (now : ℕ) → IsChangeDue g now ⊎ ¬ IsChangeDue g now
     due-or-not g now = grind
 
+no-sooner : (a b : Group) (now : ℕ) → Settles a b now → a.change_at ≤ b.change_at
+no-sooner a b now s = elim (change-due-or-not a now) [
+    | inl d ↦ (let (_, _, _, after, _) = s.change d in let t = d.time in omega (t, after))
+    | inr ne ↦ (let (_, _, _, change) = s.answer ne in omega change)
+  ]
+  where
+    change-due-or-not : (g : Group) (now : ℕ) → IsChangeDue g now ⊎ ¬ IsChangeDue g now
+    change-due-or-not g now = grind
+
 pub settled-sound : (old new : Interface) (i now : ℕ) (g : Group) → Sound old → Changed old new i g → now < 2 ^ 63 → IsDue (at old i) now
-    → Group-is-sound g → Settles (at old i) g now → new.wake ≡ old.wake → new.table ≡ old.table → Sound new
-settled-sound old new i now g sound c time due right s wake table =
+    → Group-is-sound g → Settles (at old i) g now → new.wake ≡ old.wake → new.change_wake ≡ old.change_wake → new.table ≡ old.table → Sound new
+settled-sound old new i now g sound c time due right s wake change_wake table =
   let (free, a, b) = settled (at old i) g old.wake now (sound.groups i c.inside) time due s in
-  kept-by old new i g sound c (members-unmoved (at old i) g s.same) right free (rw wake (omega, a, b)) table
+  kept-by old new i g sound c (members-unmoved (at old i) g s.same) right free (rw wake (omega, a, b))
+    (rw change_wake (omega, let first = sound.changes i c.inside in omega (first, no-sooner (at old i) g now s))) table
 
 pub asked-sound : (old new : Interface) (i time : ℕ) (g : Group) → Sound old → Changed old new i g → Group-is-sound g → Asked (at old i) g time
-    → (new.wake ≤ old.wake) × (new.wake ≤ g.answer_at) → new.table ≡ old.table → Sound new
-asked-sound old new i time g sound c right s wake table =
+    → (new.wake ≤ old.wake) × (new.wake ≤ g.answer_at) → new.change_wake ≡ old.change_wake → new.table ≡ old.table → Sound new
+asked-sound old new i time g sound c right s wake change_wake table =
   let f = sound.groups i c.inside in
   let l = f.later in
   let r = s.reports.change.2 in
   let free : g.is_used ≡ false → IsIdle g = λ free.
       let idle = f.free (sym s.same.setup.0 ∙ free) in
       subst IsIdle (sym (s.nobody idle.nobody)) idle in
-  kept-by old new i g sound c (members-unmoved (at old i) g s.same) right free (wake.0, omega (wake, l, r), wake.1) table
+  kept-by old new i g sound c (members-unmoved (at old i) g s.same) right free (wake.0, omega (wake, l, r), wake.1)
+    (rw change_wake (omega, let first = sound.changes i c.inside in omega (first, r))) table
 
 -- ---- All records
 
-pub pack-start : (old : Interface) (six : Bool) (now start : ℕ) (out : List ℕ) → Sound old → start ≤ length out → Packing 0 old old six now out out start 0 start
-pack-start old six now start out sound fits = record
+pub pack-start : (old : Interface) (six only : Bool) (now start from : ℕ) (out : List ℕ) → Sound old → start ≤ length out
+    → Packing from old old six only now out out start from 0 start
+pack-start old six only now start from out sound fits = record
   { sound = sound; records = []; count_is = refl; few = omega; end_is = omega; inside = fits; text = sym (append-nil (take start out)); groups = refl
-  ; packs = start_with; behind = λ i _. refl }
+  ; packs = start_with; outside = λ i _. refl }
 
-pub pack-same : (n : ℕ) (old mid new : Interface) (six : Bool) (now : ℕ) (a b c : List ℕ) (start count end : ℕ)
-    → Packing n old mid six now a b start count end → length b ≡ length a → PacksAt mid new n six now b c end none → Packing (suc n) old new six now a c start count end
-pack-same n old mid new six now a b c start count end p size (new_is, out_is, why) = record
+pub pack-same : (n : ℕ) (old mid new : Interface) (six only : Bool) (now : ℕ) (a b c : List ℕ) (start from count end : ℕ)
+    → Packing n old mid six only now a b start from count end → PacksAt mid new n six only now b c end Nothing
+    → Packing (suc n) old new six only now a c start from count end
+pack-same n old mid new six only now a b c start from count end p (new_is, out_is, not_theirs) = record
   { sound = rw new_is p.sound; records = p.records; count_is = p.count_is; few = p.few; end_is = p.end_is; inside = p.inside; text = rw out_is p.text
   ; groups = rw new_is p.groups
-  ; packs = rw new_is (leave_out n p.records p.packs (p.behind n omega) (elim why [
-      | inl not_theirs ↦ inl (subst (λ g. ¬ IsTheirs six now g) (p.behind n omega) not_theirs)
-      | inr tight ↦ inr (let e = p.end_is in let t : length b < end + need (at old n) = subst (λ g. length b < end + need g) (p.behind n omega) tight in omega (e, t, size)) ]))
-  ; behind = λ i le. rw new_is (p.behind i (omega le)) }
+  ; packs = rw new_is (leave_out n p.records p.packs here (subst (λ g. ¬ IsTheirs six only now g) here not_theirs))
+  ; outside = λ i way. rw new_is (p.outside i (further i n way)) }
+  where
+    here : at mid n ≡ at old n
+    here = p.outside n (inr omega)
+    further : (i n : ℕ) → (i < from) ⊎ (suc n ≤ i) → (i < from) ⊎ (n ≤ i)
+    further i n (inl lt) = inl lt
+    further i n (inr le) = inr (omega le)
 
-pub pack-more : (n : ℕ) (old mid new : Interface) (six : Bool) (now : ℕ) (a b c : List ℕ) (start count end next : ℕ)
-    → Packing n old mid six now a b start count end → length b ≡ length a → length c ≡ length b → Sound new
-    → WritesAt mid new n six now b c end next → Packing (suc n) old new six now a c start (count + 1) next
-pack-more n old mid new six now a b c start count end next p size size' sound w =
-  let was = p.behind n omega in
+pub pack-more : (n : ℕ) (old mid new : Interface) (six only : Bool) (now : ℕ) (a b c : List ℕ) (start from count end next : ℕ)
+    → from ≤ n → Packing n old mid six only now a b start from count end → length b ≡ length a → length c ≡ length b → Sound new
+    → WritesAt mid new n six only now b c end next → Packing (suc n) old new six only now a c start from (count + 1) next
+pack-more n old mid new six only now a b c start from count end next behind p size size' sound w =
+  let was = p.outside n (inr omega) in
   let what = w.writes.what in
   let long = encode-long what in
   let e = p.end_is in
@@ -140,30 +158,44 @@ pack-more n old mid new six now a b c start count end next p size size' sound w 
   ; text = w.writes.text ∙ ap (λ t. t ++ encode what) p.text ∙ append_assoc (take start a) (encode_all p.records) (encode what) ∙ ap (λ t. take start a ++ t) (sym more)
   ; groups = w.others.count ∙ p.groups
   ; packs = take_in n p.records what
-      (packs-same (at old) (at mid) (at new) six now start (length a) n p.records (λ i lt. w.others.same i (λ is. absurd (omega (is, lt)))) p.packs)
-      (subst (IsTheirs six now) was w.theirs) (w.writes.address ∙ ap (λ g. g.address) was) (subst (λ g. Says g now what.kind what.sources) was w.writes.says)
+      (packs-same (at old) (at mid) (at new) six only now from n p.records (λ i lt. w.others.same i (λ is. absurd (omega (is, lt)))) p.packs)
+      (subst (IsTheirs six only now) was w.theirs) (w.writes.address ∙ ap (λ g. g.address) was) (subst (λ g. Says g now what.kind what.sources) was w.writes.says)
       (subst (λ g. Settles g (at new n) now) was w.settles)
-  ; behind = λ i le. w.others.same i (λ is. absurd (omega (is, le))) ∙ p.behind i (omega le) }
+  ; outside = λ i way. elim way [
+      | inl lt ↦ w.others.same i (λ is. absurd (omega (is, lt, behind))) ∙ p.outside i (inl lt)
+      | inr le ↦ w.others.same i (λ is. absurd (omega (is, le))) ∙ p.outside i (inr (omega le)) ] }
 
 -- Without a record, no group had one.
-none-due : (old new : ℕ → Group) (six : Bool) (now start size n : ℕ) (rs : List Record) → Packs old new six now start size n rs → rs ≡ []
-    → ((i : ℕ) → i < n → start + need (old i) ≤ size) → (i : ℕ) → i < n → ¬ IsTheirs six now (old i) × (new i ≡ old i)
-none-due old new six now start size zero _ start_with empty fits i lt = absurd (omega lt)
-none-due old new six now start size (suc n) _ (leave_out _ rs p is why) empty fits i lt = elim (same_or_not i n) [
-    | inl last ↦ rw last (elim why [
-        | inl not_theirs ↦ not_theirs
-        | inr tight ↦ absurd (let f = fits n omega in omega (f, tight, ap (λ rs. length (encode_all rs)) empty)) ], is)
-    | inr ne ↦ none-due old new six now start size n rs p empty (λ i lt. fits i (omega lt)) i (omega (lt, ne))
+none-due : (old new : ℕ → Group) (six only : Bool) (now from n : ℕ) (rs : List Record) → Packs old new six only now from n rs → rs ≡ []
+    → (i : ℕ) → from ≤ i → i < n → (new i ≡ old i) × ¬ IsTheirs six only now (old i)
+none-due old new six only now from _ _ start_with empty i le lt = absurd (omega (le, lt))
+none-due old new six only now from _ _ (leave_out n rs p is not_theirs) empty i le lt = elim (same_or_not i n) [
+    | inl last ↦ rw last (is, not_theirs)
+    | inr ne ↦ none-due old new six only now from n rs p empty i le (omega (lt, ne))
   ]
-none-due old new six now start size (suc n) _ (take_in _ rs r p theirs address says settles) empty fits i lt =
+none-due old new six only now from _ _ (take_in _ rs r p theirs address says settles) empty i le lt =
   absurd (omega (ap length empty, length-append rs [ r ]))
 
-pub pack-done : (old new : Interface) (six : Bool) (now : ℕ) (a b : List ℕ) (start count end : ℕ) → Sound old → start + 1060 ≤ length a
-    → Packing (length old.groups) old new six now a b start count end → Packed old new six now a b start count end
-pack-done old new six now a b start count end sound room p = record
-  { records = p.records; count_is = p.count_is; end_is = p.end_is; text = p.text; groups = p.groups; packs = p.packs
-  ; nothing = λ zero_is. none-due (at old) (at new) six now start (length a) (length old.groups) p.records p.packs (is_nil p.records (sym p.count_is ∙ zero_is))
-      (λ i lt. let f = (sound.groups i lt).members in let c = (sound.groups i lt).sound.count in omega (room, f, c)) }
+pub inside_or_not : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+inside_or_not i n = grind
+
+pub pack-done : (old new : Interface) (six only : Bool) (now : ℕ) (a b : List ℕ) (start from count end stop : ℕ) → Sound old → start + 1060 ≤ length a
+    → Packing stop old new six only now a b start from count end → StopsAt old six only now (length a) end stop
+    → Packed old new six only now a b start from count end stop
+pack-done old new six only now a b start from count end stop sound room p stops = record
+  { records = p.records; count_is = p.count_is; end_is = p.end_is; text = p.text; groups = p.groups; packs = p.packs; outside = p.outside; stops = stops
+  ; nothing = λ zero_is i inside.
+      let empty : p.records ≡ [] = is_nil p.records (sym p.count_is ∙ zero_is) in
+      let all : length old.groups ≤ stop = elim stops [
+          | inl all ↦ all
+          | inr (theirs, tight) ↦ elim (inside_or_not stop (length old.groups)) [
+              | inr all ↦ all
+              | inl lt ↦ absurd (
+                  let f = (sound.groups stop lt).members in let c = (sound.groups stop lt).sound.count in let e = p.end_is in
+                  omega (room, f, c, e, tight, ap (λ rs. length (encode_all rs)) empty)) ] ] in
+      elim (inside_or_not i from) [
+        | inl before ↦ (p.outside i (inl before), λ le. absurd (omega (le, before)))
+        | inr le ↦ (let x = none-due (at old) (at new) six only now from stop p.records p.packs empty i le (omega (inside, all)) in (x.0, λ _. x.1)) ] }
 
 -- ---- Asking all
 
@@ -210,3 +242,59 @@ next-wake n i w v u inside big low which one two =
       | inr b ↦ elim one [
           | inl a ↦ inr (i, inside, inl (b.0 ∙ a.0))
           | inr c ↦ rw (b.0 ∙ c.0) which ] ] )
+
+pub next-change : (n : Interface) (i w v : ℕ) → i < length n.groups → w ≤ never → ((k : ℕ) → k < i → w ≤ (at n k).change_at)
+    → (w ≡ never) ⊎ ((k : ℕ) × (k < length n.groups) × (w ≡ (at n k).change_at))
+    → ((v ≡ (at n i).change_at) × ((at n i).change_at < w)) ⊎ ((v ≡ w) × (w ≤ (at n i).change_at))
+    → (i + 1 ≤ length n.groups) × (v ≤ never) × ((k : ℕ) → k < i + 1 → v ≤ (at n k).change_at)
+      × ((v ≡ never) ⊎ ((k : ℕ) × (k < length n.groups) × (v ≡ (at n k).change_at)))
+next-change n i w v inside big low which one =
+  let v_low : (v ≤ w) × (v ≤ (at n i).change_at) = elim one [ | inl a ↦ (omega a, omega a) | inr b ↦ (omega b, omega b) ] in
+  ( omega inside, omega (big, v_low)
+  , (λ k lt. elim (same_or_not k i) [
+      | inl is ↦ rw is v_low.1
+      | inr ne ↦ let l = low k (omega (lt, ne)) in omega (l, v_low) ])
+  , elim one [
+      | inl a ↦ inr (i, inside, a.0)
+      | inr c ↦ rw c.0 which ] )
+
+-- ---- The next one for an old router
+
+pub old-more : (n : ℕ) (old mid new : Interface) (six only oldest : Bool) (now from : ℕ) → from ≤ n → OldNone n old mid six only oldest now from
+    → Others mid new n → Passed (at mid n) (at new n) six only oldest now → OldNone (n + 1) old new six only oldest now from
+old-more n old mid new six only oldest now from le o others passed =
+  let was = o.outside n (inr omega) in
+  record
+  { count = others.count ∙ o.count
+  ; before = λ j low lt. elim (same_or_not j n) [
+      | inl is ↦ rw is (subst (λ g. Passed g (at new n) six only oldest now) was passed)
+      | inr ne ↦ subst (λ g. Passed (at old j) g six only oldest now) (sym (others.same j ne)) (o.before j low (omega (lt, ne))) ]
+  ; outside = λ j way. elim way [
+      | inl lt ↦ others.same j (λ is. absurd (omega (is, lt, le))) ∙ o.outside j (inl lt)
+      | inr past ↦ others.same j (λ is. absurd (omega (is, past))) ∙ o.outside j (inr (omega past)) ] }
+
+pub old-one : (n : ℕ) (old mid new : Interface) (six only oldest : Bool) (now from : ℕ) (is_leave : Bool) → from ≤ n → n < length mid.groups
+    → OldNone n old mid six only oldest now from → Others mid new n → Tells_old (at mid n) (at new n) six only now
+    → ((is_leave ≡ true) × ((at mid n).count ≡ 0) × (oldest ≡ false)) ⊎ ((is_leave ≡ false) × ((at mid n).count ≢ 0))
+    → OldOne old new six only oldest now from n is_leave
+old-one n old mid new six only oldest now from is_leave le lt o others tells which =
+  let was = o.outside n (inr omega) in
+  record
+  { inside = (le, rw (sym o.count) lt)
+  ; count = others.count ∙ o.count
+  ; before = λ j low less. subst (λ g. Passed (at old j) g six only oldest now) (sym (others.same j (λ is. absurd (omega (is, less))))) (o.before j low less)
+  ; tells = subst (λ g. Tells_old g (at new n) six only now) was tells
+  ; which = subst (λ g. ((is_leave ≡ true) × (g.count ≡ 0) × (oldest ≡ false)) ⊎ ((is_leave ≡ false) × (g.count ≢ 0))) was which
+  ; outside = λ j way. elim way [
+      | inl less ↦ others.same j (λ is. absurd (omega (is, less, le))) ∙ o.outside j (inl less)
+      | inr past ↦ others.same j (λ is. absurd (omega (is, past))) ∙ o.outside j (inr (omega past)) ] }
+
+-- To look further than the last slot is no difference.
+pub old-none : (n : ℕ) (old new : Interface) (six only oldest : Bool) (now from : ℕ) → length old.groups ≤ n → OldNone n old new six only oldest now from
+    → OldNone (length old.groups) old new six only oldest now from
+old-none n old new six only oldest now from all o = record
+  { count = o.count
+  ; before = λ j low lt. o.before j low (omega (lt, all))
+  ; outside = λ j way. elim way [
+      | inl lt ↦ o.outside j (inl lt)
+      | inr past ↦ get_or-eq_default new.groups no_group (omega (o.count, past)) ∙ sym (get_or-eq_default old.groups no_group past) ] }
