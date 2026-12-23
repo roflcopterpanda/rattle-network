@@ -90,17 +90,18 @@ enum Step {
     Stuck,
 }
 
-/// How long to sleep, if at all.
-fn nap(now: u64, until: u64, is_behind: bool) -> Option<u64>
-    ensures { spec.Naps now until is_behind result }
+/// How long to sleep, if at all: until the station has something to do, unless it couldn't send it anyway.
+fn nap(now: u64, until: u64, is_behind: bool, is_stuck: bool) -> Option<u64>
+    ensures { spec.Naps now until is_behind is_stuck result }
 {
-    if is_behind {
+    if is_stuck {
         return Some(SOON);
     }
     if until <= now {
         return None;
     }
-    Some(if until - now < LONGEST { until - now } else { LONGEST })
+    let most = if is_behind { SOON } else { LONGEST };
+    Some(if until - now < most { until - now } else { most })
 }
 
 impl Line {
@@ -390,7 +391,7 @@ impl Line {
         ensures works { spec.Works self.new result }
     {
         let is_behind = self.is_behind();
-        let Some(micros) = nap(self.now(), station.deadline(), is_behind) else {
+        let Some(micros) = nap(self.now(), station.deadline(), is_behind, self.is_stuck) else {
             return !self.is_dead();
         };
         let micros = if self.linux.is_busy() && TICK < micros { TICK } else { micros };

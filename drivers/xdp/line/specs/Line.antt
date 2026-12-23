@@ -19,7 +19,7 @@ from Rattle.rings.specs.Queue use Renews
 from RattleIntegers.Integer use negative
 from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from native.List use length
-from std.Bool use Bool, false, not, true
+from std.Bool use Bool, cond, false, not, true
 from std.List use List, []
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -55,10 +55,12 @@ pub record IsBehind (old new : Line) (result : Bool) : Type 0 where
   -- Only then may we sleep long.
   pub is_not : result ≡ false → (old.is_stuck ≡ false) × (unsent ≡ 0) × (is_starved ≡ false)
 
-abbrev pub Naps : (now until : ℕ) (is_behind : Bool) → Option ℕ → Type 0
-Naps now until true result = result ≡ some 100
-Naps now until false none = until ≤ now
-Naps now until false (some time) = time ≤ 1000000 × now + time ≤ until
+-- We never sleep past `until`, when the station has something to do, such as the probe of a lost tail. The one exception is a frame
+-- that found no chunk or no room: then nothing can go out before the kernel is done with another.
+abbrev pub Naps : (now until : ℕ) (is_behind is_stuck : Bool) → Option ℕ → Type 0
+Naps now until is_behind true result = result ≡ some 100
+Naps now until is_behind false none = until ≤ now
+Naps now until is_behind false (some time) = (time ≤ cond is_behind 100 1000000) × (now + time ≤ until)
 
 -- The answer to the last call, which `Woken` has.
 pub record IsDead (l : Line) (result : Bool) : Type 0 where

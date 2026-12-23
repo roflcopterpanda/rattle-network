@@ -46,8 +46,8 @@ def run(command, **options):
 def compile_all(directory):
     run(f"{os.environ.get('CC', 'cc')} -D_GNU_SOURCE -O2 -Wall -Werror -o {directory}/start {ROOT}/drivers/xdp/filter/start.c")
     machine = f"/usr/include/{os.uname().machine}-linux-gnu"
-    for name, path in (("ours", f"{ROOT}/drivers/xdp/filter/ours.c"), ("loss", f"{HERE}/loss.c")):
-        run(f"clang -O2 -g0 -Wall -target bpf -I{machine} -c {path} -o {directory}/{name}.o")
+    for name, path in (("ours", f"{ROOT}/drivers/xdp/filter/ours.c"), ("loss", f"{HERE}/loss.c"), ("tail", f"{HERE}/tail.c")):
+        run(f"clang -O2 -g -Wall -target bpf -I{machine} -c {path} -o {directory}/{name}.o")
 
 
 class Skip(Exception):
@@ -272,6 +272,49 @@ def tcp_loss(place, ours):
         echoes(place, 1_000_000, 4, wrong)
         need(not wrong, wrong)
         connects(place, ours, 9001, 1_000_000)
+
+
+@check("the end of a message that gets lost comes soon")
+def tail(place, ours):
+    """The last segments of an echo are lost once. With SACK a probe brings them, and without only the retransmission timeout does.
+
+    If only one is missing, the peer has acknowledged the rest, and the probe waits the 50 ms of `tail_probe`, as the ACK for
+    one segment may be delayed. Between two losses a message comes whole, as there is no second probe before a round trip was
+    measured (RFC 8985, 7.2). All segments are full, or Nagle's algorithm would hold the last back until Linux's delayed ACK.
+    """
+    def echo(s, message):
+        start, left = time.monotonic(), len(message)
+        s.sendall(message)
+        while left:
+            got = s.recv(left)
+            need(got, "it has ended")
+            left -= len(got)
+        return (time.monotonic() - start) * 1000
+
+    said = []
+    for sack, segments, lost, least, most in ((1, 20, 2, 0, 20), (1, 20, 1, 0, 100), (1, 1, 1, 0, 100), (0, 20, 2, 150, 1000)):
+        with place.peer():
+            run("tc qdisc add dev x1 clsact")
+            try:
+                run(f"tc filter add dev x1 ingress bpf direct-action object-file {place.directory}/tail.o section tc")
+                with open("/proc/sys/net/ipv4/tcp_sack", "w") as file:
+                    file.write(str(sack))
+                with socket.create_connection((US, 7), 3) as s:
+                    s.settimeout(5)
+                    whole = bytes(segments * 1448)
+                    times = []
+                    for _ in range(20):
+                        echo(s, whole)
+                        times.append(echo(s, bytes((segments - lost) * 1448) + (bytes(1447) + b"\xee") * lost))
+            finally:
+                run("tc qdisc del dev x1 clsact")
+                with open("/proc/sys/net/ipv4/tcp_sack", "w") as file:
+                    file.write("1")
+        times.sort()
+        it = f"{lost} of {segments} {'with' if sack else 'without'} SACK: {times[10]:.1f} ms ({times[0]:.1f} to {times[-1]:.1f})"
+        need(least < times[10] < most, it)
+        said.append(it)
+    return ", ".join(said)
 
 
 @check("a peer that comes again and again always connects")
