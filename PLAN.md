@@ -1090,8 +1090,8 @@ What a program should know:
 - While we are in a group, a program of Linux's on this machine that is in it too gets nothing from this card.
 - A program on this machine can't talk to our ports: Linux sends such packets over `lo`, where the filter isn't.
 - A broadcast to a UDP port of ours goes to Linux.
-- Linux and we share the device's queue. If our traffic fills it, the device drops frames of Linux's too. In the tests our bulk TCP over veth cost Linux
-  a ping or an ARP answer now and then, though none when the device dropped nothing.
+- Linux and we share the device's queue. If our traffic fills it, the device drops frames of Linux's too. In one test our bulk TCP over veth cost Linux
+  an ARP answer. When the device dropped nothing, Linux lost nothing.
 - We have one queue. The card has to lead our traffic there, by `ethtool -L DEVICE combined 1` or its flow rules.
 
 **Changing ports and groups** is an update of a map, not a new program. The program asks for it before it sends the report. From the
