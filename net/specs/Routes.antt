@@ -11,10 +11,12 @@ from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 from Rattle.net.types use
     routes-Choice as Choice, routes-Family as Family, routes-Net as Net, routes-Own as Own, routes-Route as Route,
-    routes-Routes as Routes, routes-Way as Way
+    routes-Next as Next, routes-Routes as Routes, routes-Way as Way
+from Rattle.net.types.routes-Next use Direct, Nowhere, Via
 from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
 from Rattle.wire.types.pseudo-Address use V4, V6
 from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -38,9 +40,13 @@ pub record IsOwn (bits : ℕ) (o : Own) : Type 0 where
   pub inside : contains o.net o.address ≡ true
   pub fits : o.address < 2 ^ bits
 
+abbrev pub Fits : (bits : ℕ) → Next → Type 0
+Fits bits (Via gateway) = gateway < 2 ^ bits
+Fits bits _ = ⊤
+
 pub record IsRoute (bits : ℕ) (r : Route) : Type 0 where
   pub net : IsNet bits r.net
-  pub fits : r.gateway < 2 ^ bits
+  pub fits : Fits bits r.next
 
 pub record IsFamily (bits : ℕ) (f : Family) : Type 0 where
   pub own : (i : ℕ) (o : Own) → get_elem? f.own i ≡ some (some o) → IsOwn bits o
@@ -56,6 +62,8 @@ pub record IsEmpty (r : Routes) (own routes : ℕ) : Type 0 where
   pub routes4 : (length r.four.routes ≡ routes) × ((i : ℕ) → i < routes → get_elem? r.four.routes i ≡ some none)
   pub own6 : (length r.six.own ≡ own) × ((i : ℕ) → i < own → get_elem? r.six.own i ≡ some none)
   pub routes6 : (length r.six.routes ≡ routes) × ((i : ℕ) → i < routes → get_elem? r.six.routes i ≡ some none)
+  -- Our own nets are on the link.
+  pub near : (r.four.has_near ≡ true) × (r.six.has_near ≡ true)
 
 -- ---- What is ours
 
@@ -82,7 +90,7 @@ is_broadcast r (V6 address) = false
 -- ---- The next hop
 
 -- Of two ways, the one with the longer prefix. Of two as long, the first.
-abbrev pub longer : (len hop : ℕ) → Option Way → Option Way
+abbrev pub longer : (len : ℕ) (hop : Option ℕ) → Option Way → Option Way
 longer len hop none = some (record { len = len; hop = hop })
 longer len hop (some way) = cond (ltb way.len len) (some (record { len = len; hop = hop })) (some way)
 
@@ -91,22 +99,28 @@ abbrev pub directly : List (Option Own) → (to : ℕ) → Option Way → Option
 directly [] to best = best
 directly (none ∷ rest) to best = directly rest to best
 directly (some own ∷ rest) to best =
-    directly rest to (cond (contains own.net to) (longer own.net.len to best) best)
+    directly rest to (cond (contains own.net to) (longer own.net.len (some to) best) best)
+
+-- A route may also say that nobody is to get it, whatever a shorter prefix says.
+abbrev pub next_hop : Next → (to : ℕ) → Option ℕ
+next_hop Direct to = some to
+next_hop (Via gateway) to = some gateway
+next_hop Nowhere to = none
 
 abbrev pub by_route : List (Option Route) → (to : ℕ) → Option Way → Option Way
 by_route [] to best = best
 by_route (none ∷ rest) to best = by_route rest to best
 by_route (some route ∷ rest) to best =
-    by_route rest to (cond (contains route.net to) (longer route.net.len route.gateway best) best)
+    by_route rest to (cond (contains route.net to) (longer route.net.len (next_hop route.next to) best) best)
 
 abbrev pub hop_of : Option Way → Option ℕ
 hop_of none = none
-hop_of (some way) = some way.hop
+hop_of (some way) = way.hop
 
 abbrev pub way : Family → (to : ℕ) → Option Way
-way f to = by_route f.routes to (directly f.own to none)
+way f to = by_route f.routes to (cond f.has_near (directly f.own to none) none)
 
--- `Lemmas.Routes` shows that no other way to `to` has a longer prefix, and that there is one if this is `some`.
+-- `Lemmas.Routes` shows that no other way to `to` has a longer prefix, and that this is one if it is `some`.
 abbrev pub hop : Family → (to : ℕ) → Option ℕ
 hop f to = hop_of (way f to)
 
@@ -184,7 +198,7 @@ pub record IsRouteOf (bits address len gateway : ℕ) (r : Route) : Type 0 where
   pub route : IsRoute bits r
   pub holds : contains r.net address ≡ true
   pub len_is : r.net.len ≡ len
-  pub gateway_is : r.gateway ≡ gateway
+  pub gateway_is : r.next ≡ Via gateway
 
 abbrev pub AddsRoute : (r r' : Routes) → (net : Address) → (len : ℕ) → (gateway : Address) → Bool → Type 0
 AddsRoute r r' (V4 net) len (V4 gateway) result =

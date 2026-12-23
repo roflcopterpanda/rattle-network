@@ -29,11 +29,21 @@ pub struct Own {
     pub net: Net,
 }
 
-/// A net that is behind a router. The gateway has to be in a net of ours.
+/// What to do with a packet for a net.
+#[derive(Clone, Copy)]
+pub enum Next {
+    /// Its addresses are on our link, though none of ours is in it.
+    Direct,
+    /// It is behind this router, which has to be on our link.
+    Via(u128),
+    /// We must not send there, not even by a route with a shorter prefix.
+    Nowhere,
+}
+
 #[derive(Clone, Copy)]
 pub struct Route {
     pub net: Net,
-    pub gateway: u128,
+    pub next: Next,
 }
 
 /// The tables of IPv4 or of IPv6.
@@ -41,6 +51,8 @@ pub struct Route {
 pub struct Family {
     pub own: Vec<Option<Own>>,
     pub routes: Vec<Option<Route>>,
+    /// Whether the nets of our addresses count as on our link. If not, `routes` has all that is.
+    pub has_near: bool,
 }
 
 #[derive(Drop)]
@@ -53,7 +65,8 @@ pub struct Routes {
 #[derive(Clone, Copy)]
 pub struct Way {
     pub len: u8,
-    pub hop: u128,
+    /// Nobody, if we must not send there.
+    pub hop: Option<u128>,
 }
 
 #[derive(Clone, Copy)]
@@ -129,14 +142,14 @@ impl Route {
         requires { len ≤ 32 }
         ensures { spec.IsRouteOf 32 net len gateway result }
     {
-        Route { net: Net::four(net, len), gateway: gateway as u128 }
+        Route { net: Net::four(net, len), next: Next::Via(gateway as u128) }
     }
 
     pub fn six(net: &[u8; 16], len: u8, gateway: &[u8; 16]) -> Route
         requires { len ≤ 128 }
         ensures { spec.IsRouteOf 128 (of_big_endian net.now) len (of_big_endian gateway.now) result }
     {
-        Route { net: Net::six(net, len), gateway: u128::from_be_bytes(*gateway) }
+        Route { net: Net::six(net, len), next: Next::Via(u128::from_be_bytes(*gateway)) }
     }
 }
 
@@ -163,8 +176,21 @@ fn is_local(address: u128) -> bool
     address / 332306998946228968225951765070086144 == 1018
 }
 
+impl Next {
+    #[inline(always)]
+    fn hop(self, to: u128) -> Option<u128>
+        ensures { result ≡ spec.next_hop self to }
+    {
+        match self {
+            Next::Direct => Some(to),
+            Next::Via(gateway) => Some(gateway),
+            Next::Nowhere => None,
+        }
+    }
+}
+
 #[inline(always)]
-fn longer(len: u8, hop: u128, best: Option<Way>) -> Option<Way>
+fn longer(len: u8, hop: Option<u128>, best: Option<Way>) -> Option<Way>
     ensures { result ≡ spec.longer len hop best }
 {
     match best {
@@ -186,24 +212,26 @@ impl Family {
         false
     }
 
-    /// Who gets a packet for `to`: itself if it is in a net of ours, or a gateway. The longest prefix decides.
+    /// Who gets a packet for `to`: itself if it is on our link, or a gateway. The longest prefix decides.
     #[inline(always)]
     pub fn hop(&self, to: u128) -> Option<u128>
         ensures { result ≡ spec.hop self.now to }
     {
         let mut best: Option<Way> = None;
-        for slot in self.own.iter() {
-            if let Some(own) = slot && own.net.contains(to) {
-                best = longer(own.net.len, to, best);
+        if self.has_near {
+            for slot in self.own.iter() {
+                if let Some(own) = slot && own.net.contains(to) {
+                    best = longer(own.net.len, Some(to), best);
+                }
             }
         }
         for slot in self.routes.iter() {
             if let Some(route) = slot && route.net.contains(to) {
-                best = longer(route.net.len, route.gateway, best);
+                best = longer(route.net.len, route.next.hop(to), best);
             }
         }
         match best {
-            Some(way) => Some(way.hop),
+            Some(way) => way.hop,
             None => None,
         }
     }
@@ -293,8 +321,8 @@ impl Routes {
         ensures empty { spec.IsEmpty result own routes }
     {
         Routes {
-            four: Family { own: repeat(None, own), routes: repeat(None, routes) },
-            six: Family { own: repeat(None, own), routes: repeat(None, routes) },
+            four: Family { own: repeat(None, own), routes: repeat(None, routes), has_near: true },
+            six: Family { own: repeat(None, own), routes: repeat(None, routes), has_near: true },
         }
     }
 

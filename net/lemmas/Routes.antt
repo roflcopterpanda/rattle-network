@@ -4,7 +4,7 @@
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.net.specs.Routes use
-    Adds, IsFamily, IsNet, IsOwn, IsRoute, address_of, better, by_route, choose, contains, directly, has, hop, hop_of, longer, or, rank, source, way
+    Adds, IsFamily, IsNet, IsOwn, IsRoute, address_of, better, by_route, choose, contains, directly, has, hop, hop_of, longer, next_hop, or, rank, source, way
 from Rattle.net.types use
     routes-Choice as Choice, routes-Family as Family, routes-Net as Net, routes-Own as Own, routes-Route as Route, routes-Way as Way
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
@@ -68,16 +68,16 @@ net-block bits len address size b l fits not_all is =
 -- One way to `to`: it is in a net of ours, or a route has it.
 abbrev pub IsWay : Family → (to : ℕ) → Way → Type 0
 IsWay f to w =
-    ((i : ℕ) × (o : Own) × (get_elem? f.own i ≡ some (some o)) × (contains o.net to ≡ true)
-      × (w ≡ record { len = o.net.len; hop = to }))
+    ((f.has_near ≡ true) × (i : ℕ) × (o : Own) × (get_elem? f.own i ≡ some (some o)) × (contains o.net to ≡ true)
+      × (w ≡ record { len = o.net.len; hop = some to }))
     ⊎ ((i : ℕ) × (r : Route) × (get_elem? f.routes i ≡ some (some r)) × (contains r.net to ≡ true)
-      × (w ≡ record { len = r.net.len; hop = r.gateway }))
+      × (w ≡ record { len = r.net.len; hop = next_hop r.next to }))
 
 abbrev AtLeast : ℕ → Option Way → Type 0
 AtLeast n none = ⊥
 AtLeast n (some w) = n ≤ w.len
 
-longer-least : (len to : ℕ) (best : Option Way) → AtLeast len (longer len to best)
+longer-least : (len : ℕ) (to : Option ℕ) (best : Option Way) → AtLeast len (longer len to best)
 longer-least len to none = omega
 longer-least len to (some w) = by_cases (ltb w.len len) refl
   where
@@ -85,7 +85,7 @@ longer-least len to (some w) = by_cases (ltb w.len len) refl
     by_cases true _ = omega
     by_cases false is = let it : len ≤ w.len = grind (is) in it
 
-longer-keeps : (n len to : ℕ) (best : Option Way) → AtLeast n best → AtLeast n (longer len to best)
+longer-keeps : (n len : ℕ) (to : Option ℕ) (best : Option Way) → AtLeast n best → AtLeast n (longer len to best)
 longer-keeps n len to none h = absurd h
 longer-keeps n len to (some w) h = by_cases (ltb w.len len) refl
   where
@@ -93,7 +93,7 @@ longer-keeps n len to (some w) h = by_cases (ltb w.len len) refl
     by_cases true is = let it : n ≤ len = grind (is, h) in it
     by_cases false _ = h
 
-kept : (c : Bool) (n len to : ℕ) (best : Option Way) → AtLeast n best → AtLeast n (cond c (longer len to best) best)
+kept : (c : Bool) (n len : ℕ) (to : Option ℕ) (best : Option Way) → AtLeast n best → AtLeast n (cond c (longer len to best) best)
 kept true n len to best h = longer-keeps n len to best h
 kept false n len to best h = h
 
@@ -101,40 +101,43 @@ directly-keeps : (n : ℕ) (l : List (Option Own)) (to : ℕ) (best : Option Way
 directly-keeps n [] to best h = h
 directly-keeps n (none ∷ l) to best h = directly-keeps n l to best h
 directly-keeps n (some o ∷ l) to best h =
-    directly-keeps n l to (cond (contains o.net to) (longer o.net.len to best) best) (kept (contains o.net to) n o.net.len to best h)
+    directly-keeps n l to (cond (contains o.net to) (longer o.net.len (some to) best) best) (kept (contains o.net to) n o.net.len (some to) best h)
 
 by_route-keeps : (n : ℕ) (l : List (Option Route)) (to : ℕ) (best : Option Way) → AtLeast n best → AtLeast n (by_route l to best)
 by_route-keeps n [] to best h = h
 by_route-keeps n (none ∷ l) to best h = by_route-keeps n l to best h
 by_route-keeps n (some r ∷ l) to best h =
-    by_route-keeps n l to (cond (contains r.net to) (longer r.net.len r.gateway best) best) (kept (contains r.net to) n r.net.len r.gateway best h)
+    by_route-keeps n l to (cond (contains r.net to) (longer r.net.len (next_hop r.next to) best) best) (kept (contains r.net to) n r.net.len (next_hop r.next to) best h)
 
 directly-sees : (l : List (Option Own)) (to i : ℕ) (o : Own) (best : Option Way) → get_elem? l i ≡ some (some o)
     → contains o.net to ≡ true → AtLeast o.net.len (directly l to best)
 directly-sees [] to i o best is _ = absurd (grind is)
 directly-sees (x ∷ l) to zero o best is has =
     rw (let e : x ≡ some o = grind (is) in e)
-      (directly-keeps o.net.len l to (cond (contains o.net to) (longer o.net.len to best) best)
-        (rw has (longer-least o.net.len to best)))
+      (directly-keeps o.net.len l to (cond (contains o.net to) (longer o.net.len (some to) best) best)
+        (rw has (longer-least o.net.len (some to) best)))
 directly-sees (none ∷ l) to (suc i) o best is has = directly-sees l to i o best is has
 directly-sees (some p ∷ l) to (suc i) o best is has =
-    directly-sees l to i o (cond (contains p.net to) (longer p.net.len to best) best) is has
+    directly-sees l to i o (cond (contains p.net to) (longer p.net.len (some to) best) best) is has
 
 by_route-sees : (l : List (Option Route)) (to i : ℕ) (r : Route) (best : Option Way) → get_elem? l i ≡ some (some r)
     → contains r.net to ≡ true → AtLeast r.net.len (by_route l to best)
 by_route-sees [] to i r best is _ = absurd (grind is)
 by_route-sees (x ∷ l) to zero r best is has =
     rw (let e : x ≡ some r = grind (is) in e)
-      (by_route-keeps r.net.len l to (cond (contains r.net to) (longer r.net.len r.gateway best) best)
-        (rw has (longer-least r.net.len r.gateway best)))
+      (by_route-keeps r.net.len l to (cond (contains r.net to) (longer r.net.len (next_hop r.next to) best) best)
+        (rw has (longer-least r.net.len (next_hop r.next to) best)))
 by_route-sees (none ∷ l) to (suc i) r best is has = by_route-sees l to i r best is has
 by_route-sees (some p ∷ l) to (suc i) r best is has =
-    by_route-sees l to i r (cond (contains p.net to) (longer p.net.len p.gateway best) best) is has
+    by_route-sees l to i r (cond (contains p.net to) (longer p.net.len (next_hop p.next to) best) best) is has
+
+abbrev first : Family → (to : ℕ) → Option Way
+first f to = cond f.has_near (directly f.own to none) none
 
 way-least : (f : Family) (to : ℕ) (v : Way) → IsWay f to v → AtLeast v.len (way f to)
-way-least f to v (inl (i, o, is, has, same)) =
-    rw same (by_route-keeps o.net.len f.routes to (directly f.own to none) (directly-sees f.own to i o none is has))
-way-least f to v (inr (i, r, is, has, same)) = rw same (by_route-sees f.routes to i r (directly f.own to none) is has)
+way-least f to v (inl (near, i, o, is, has, same)) =
+    rw same (by_route-keeps o.net.len f.routes to (first f to) (rw near (directly-sees f.own to i o none is has)))
+way-least f to v (inr (i, r, is, has, same)) = rw same (by_route-sees f.routes to i r (first f to) is has)
 
 -- If there is a way, one is taken, and none has a longer prefix.
 pub longest-prefix : (f : Family) (to : ℕ) (w v : Way) → way f to ≡ some w → IsWay f to v → v.len ≤ w.len
@@ -148,7 +151,7 @@ abbrev Good : Family → ℕ → Option Way → Type 0
 Good f to none = Unit {0}
 Good f to (some w) = IsWay f to w
 
-longer-good : (f : Family) (len to' to : ℕ) (best : Option Way) → Good f to best → IsWay f to (record { len = len; hop = to' })
+longer-good : (f : Family) (len : ℕ) (to' : Option ℕ) (to : ℕ) (best : Option Way) → Good f to best → IsWay f to (record { len = len; hop = to' })
     → Good f to (longer len to' best)
 longer-good f len to' to none h new = new
 longer-good f len to' to (some w) h new = by_cases (ltb w.len len)
@@ -157,18 +160,18 @@ longer-good f len to' to (some w) h new = by_cases (ltb w.len len)
     by_cases true = new
     by_cases false = h
 
-directly-good : (f : Family) (l : List (Option Own)) (to : ℕ) (best : Option Way) → Good f to best
+directly-good : (f : Family) (l : List (Option Own)) (to : ℕ) (best : Option Way) → f.has_near ≡ true → Good f to best
     → ((i : ℕ) (o : Own) → get_elem? l i ≡ some (some o) → (j : ℕ) × (get_elem? f.own j ≡ some (some o)))
     → Good f to (directly l to best)
-directly-good f [] to best h _ = h
-directly-good f (none ∷ l) to best h each = directly-good f l to best h (λ i o is. each (suc i) o is)
-directly-good f (some o ∷ l) to best h each =
-    directly-good f l to (cond (contains o.net to) (longer o.net.len to best) best) (by_cases (contains o.net to) refl)
+directly-good f [] to best near h _ = h
+directly-good f (none ∷ l) to best near h each = directly-good f l to best near h (λ i o is. each (suc i) o is)
+directly-good f (some o ∷ l) to best near h each =
+    directly-good f l to (cond (contains o.net to) (longer o.net.len (some to) best) best) near (by_cases (contains o.net to) refl)
       (λ i p is. each (suc i) p is)
   where
-    by_cases : (b : Bool) → contains o.net to ≡ b → Good f to (cond b (longer o.net.len to best) best)
-    by_cases true is = longer-good f o.net.len to to best h
-        (inl (let at = each zero o refl in (at.0, o, at.1, is, refl)))
+    by_cases : (b : Bool) → contains o.net to ≡ b → Good f to (cond b (longer o.net.len (some to) best) best)
+    by_cases true is = longer-good f o.net.len (some to) to best h
+        (inl (let at = each zero o refl in (near, at.0, o, at.1, is, refl)))
     by_cases false _ = h
 
 by_route-good : (f : Family) (l : List (Option Route)) (to : ℕ) (best : Option Way) → Good f to best
@@ -177,17 +180,21 @@ by_route-good : (f : Family) (l : List (Option Route)) (to : ℕ) (best : Option
 by_route-good f [] to best h _ = h
 by_route-good f (none ∷ l) to best h each = by_route-good f l to best h (λ i r is. each (suc i) r is)
 by_route-good f (some r ∷ l) to best h each =
-    by_route-good f l to (cond (contains r.net to) (longer r.net.len r.gateway best) best) (by_cases (contains r.net to) refl)
+    by_route-good f l to (cond (contains r.net to) (longer r.net.len (next_hop r.next to) best) best) (by_cases (contains r.net to) refl)
       (λ i p is. each (suc i) p is)
   where
-    by_cases : (b : Bool) → contains r.net to ≡ b → Good f to (cond b (longer r.net.len r.gateway best) best)
-    by_cases true is = longer-good f r.net.len r.gateway to best h
+    by_cases : (b : Bool) → contains r.net to ≡ b → Good f to (cond b (longer r.net.len (next_hop r.next to) best) best)
+    by_cases true is = longer-good f r.net.len (next_hop r.next to) to best h
         (inr (let at = each zero r refl in (at.0, r, at.1, is, refl)))
     by_cases false _ = h
 
 pub is-a-way : (f : Family) (to : ℕ) (w : Way) → way f to ≡ some w → IsWay f to w
 is-a-way f to w is = subst (Good f to) is
-      (by_route-good f f.routes to (directly f.own to none) (directly-good f f.own to none tt (λ i o at. (i, at))) (λ i r at. (i, at)))
+      (by_route-good f f.routes to (first f to) (by_cases f.has_near refl) (λ i r at. (i, at)))
+  where
+    by_cases : (b : Bool) → f.has_near ≡ b → Good f to (cond b (directly f.own to none) none)
+    by_cases true near = directly-good f f.own to none near tt (λ i o at. (i, at))
+    by_cases false _ = tt
 
 -- ---- New tables
 
