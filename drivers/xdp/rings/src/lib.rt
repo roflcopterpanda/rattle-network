@@ -1,0 +1,66 @@
+#![targets("x86_64-linux")]
+// SPDX-License-Identifier: MIT
+
+//! The four rings that a socket shares with the kernel.
+
+ghost { from native.List use length };
+
+use core::marker::Owns;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// The number of bytes in a chunk.
+pub const CHUNK: usize = 2048;
+
+/// A chunk of the buffer that this program has to itself. It can't be copied or dropped, so none is lost.
+pub struct Chunk {
+    place: *mut [u8; 2048],
+    index: u32,
+}
+
+unsafe impl Owns for Chunk {
+    ghost Value = { specs.Chunk };
+    ghost decode = { λ _ model. specs.chunk_of model };
+    ghost definition = { specs.chunk_definition Self-mir };
+}
+
+unsafe impl Send for Chunk {}
+
+/// One side of a ring.
+pub struct Ring {
+    index: *const AtomicU32,
+    other: *const AtomicU32,
+    entries: *mut u64,
+    base: *mut u8,
+    chunks: u32,
+}
+
+unsafe impl Owns for Ring {
+    ghost Value = { specs.State };
+    ghost decode = { λ _ model. specs.state_of model };
+    ghost definition = { specs.ring_definition Self-mir };
+}
+
+unsafe impl Send for Ring {}
+
+impl Ring {
+    /// Passes on all that has been prepared: entries that were written, or slots that were read.
+    ///
+    /// `to` is what the index becomes, in its lowest 32 bits.
+    #[total]
+    pub fn publish(&mut self, to: u32)
+        requires { to ≡ (self.old.done + length self.old.prepared) % 4294967296 }
+        ensures { self.new ≡ record self.old { done = self.old.done + length self.old.prepared; prepared = [] } }
+    {
+        unsafe { (*self.index).store(to, Ordering::Release) }
+    }
+
+    /// Reads the other side's index, and takes over all that the other side has passed on.
+    ///
+    /// It returns that index: the lowest 32 bits of a number that never wraps.
+    #[total]
+    pub fn look(&mut self) -> u32
+        ensures { specs.Looked self.old self.new result }
+    {
+        unsafe { (*self.other).load(Ordering::Acquire) }
+    }
+}

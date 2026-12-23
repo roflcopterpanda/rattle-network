@@ -1,0 +1,85 @@
+-- SPDX-License-Identifier: MIT
+
+-- A side of a ring is the same to every thread.
+from RattleGenerated.Prelude use ThisTarget
+mod Sending {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Threads.Threadless {𝓁} use in_core
+use Rattle.rings.crate.goals {𝓁} as goals
+from Rattle.rings.specs.Data use Packet, Setup, State, state_of
+from Rattle.rings.specs.Index {𝓁} use Standing, each_from, unread
+from Rattle.rings.specs.Ring {𝓁} use Parts, block, holds, is_free, is_index, is_written, passes, run, side, word
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Message, View
+from RattleOwnership.Formula {𝓁} use Formula
+from RattleOwnership.Marking {𝓁} use IsSend, Known, Rules, Threadless
+from RattleOwnership.Setting {𝓁} use the_base, the_declarations
+from RattleTypes.Rules.Threadless {𝓁} use by_shape, in_both, in_some
+from native.List use length
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+
+mod _ {relied_on : Rules} {K : Known relied_on} ⦃D : Declarations⦄ where
+  in_each : (P : ℕ → Formula) (a count : ℕ)
+      → ((i : ℕ) → Threadless K (P i))
+      → Threadless K (each_from P a count)
+  in_each P a zero _ = hlevel by_shape
+  in_each P a (suc count) each =
+      let rest = in_each P (suc a) count each in hlevel (by_shape, each, rest)
+
+  in_unread : (P : ℕ → Formula) (writer reader : ℕ) (p : Pointer) (born : View) (s : Standing)
+      (messages : List Message)
+      → ((i : ℕ) → Threadless K (P i))
+      → Threadless K (unread P writer reader p born s messages)
+  in_unread P writer reader p born s [] _ = hlevel by_shape
+  in_unread P writer reader p born s (m ∷ older) each =
+      let rest = λ (r : Standing). in_unread P writer reader p born r older each in
+      let some_of = λ (a count : ℕ). in_each P a count each in
+      hlevel (by_shape, rest, some_of)
+
+  mod _ (w : IsSend K word) (b : IsSend K block) (r : Setup) (z : Parts) where
+    in_written : (i address rest : ℕ) → Threadless K (is_written r z i address rest)
+    in_written _ _ _ = hlevel (by_shape, w)
+
+    in_holds : (i : ℕ) (x : Packet) → Threadless K (holds r z i x)
+    in_holds i x = hlevel (by_shape, b, in_written)
+
+    in_passes : (produces : Bool) (i : ℕ) → Threadless K (passes r z produces i)
+    in_passes true _ = hlevel (by_shape, in_holds)
+    in_passes false _ = hlevel (by_shape, w)
+
+    in_run : (produces : Bool) (i : ℕ) (xs : List Packet) → Threadless K (run r z produces i xs)
+    in_run _ _ [] = hlevel by_shape
+    in_run produces i (x ∷ rest) =
+        let others = in_run produces (suc i) rest in hlevel (by_shape, w, in_holds, others)
+
+    in_index : (produces : Bool) (writer reader : ℕ) (p : Pointer) (born : View) (s : Standing)
+        (messages : List Message)
+        → Threadless K (unread (passes r z produces) writer reader p born s messages)
+    in_index produces writer reader p born s messages =
+        in_unread (passes r z produces) writer reader p born s messages (in_passes produces)
+
+    in_shared_index : (p : Pointer) (produces : Bool) (writer reader : ℕ)
+        → Threadless K (is_index r z p produces writer reader)
+    in_shared_index p produces writer reader =
+        let histories = λ (born : View). in_index produces writer reader p born in
+        hlevel (by_shape, histories)
+
+  in_side : (w : IsSend K word) (b : IsSend K block) (z : Parts) (s : State) → Threadless K (side z s)
+  in_side w b z s =
+      let r = s.setup in
+      in_both _ _ (in_shared_index w b r z z.index r.produces z.writer z.reader) (
+        in_both _ _ (in_shared_index w b r z z.other (not r.produces) z.other_writer z.other_reader) (
+          in_both _ _ (hlevel by_shape) (
+            in_both _ _ (hlevel by_shape) (
+              in_both _ _ (in_run w b r z r.produces s.done s.prepared)
+                (in_run w b r z (not r.produces) (s.done + length s.prepared) s.waiting)))))
+
+pub Ring-threads-by_hand : goals.Ring-threads
+Ring-threads-by_hand D K _ =
+    let instance declarations = D in
+    let w : IsSend K word = hlevel by_shape in
+    let b : IsSend K block = hlevel by_shape in
+    (λ m v _. in_both _ _ (in_some _ _ λ x. in_side w b x.lower.0 (state_of m)) (hlevel by_shape),
+      hlevel by_shape, hlevel by_shape)

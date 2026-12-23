@@ -1,0 +1,276 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a ring does to its two indices.
+from RattleGenerated.Prelude use ThisTarget
+mod Methods {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.core.contracts {𝓁} use
+    sync-atomic-plain-impl-Atomic-u32-load-contract as load,
+    sync-atomic-plain-impl-Atomic-u32-load-rows as load_rows,
+    sync-atomic-plain-impl-Atomic-u32-store-contract as store,
+    sync-atomic-plain-impl-Atomic-u32-store-rows as store_rows
+from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
+    calls_down, naming_size, rewriting_latest, scalar_owned, starred_result
+from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
+from Rattle.core.specs.Lemmas.Steps.Unlimited {𝓁} use implementing_plain
+from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use the_row, without_parameters
+from Rattle.core.specs.Lemmas.Threads.AtomicCalls {𝓁} use accessing
+from Rattle.core.specs.Lemmas.Threads.AtomicTypes {𝓁} use value_of_content
+from Rattle.core.specs.Lemmas.Written use asked_possible, to_clause
+from Rattle.core.specs.Lemmas.Threads.AtomicSharing {𝓁} use shared_word_twice
+from Rattle.core.specs.Threads.Atomic use Access, Operation, loads, shared_by, stores
+from Rattle.core.specs.Threads.AtomicWord use History, a_u32, as_number, is_unsigned, u32_kind
+use Rattle.rings.contracts {𝓁} as contracts
+use Rattle.rings.crate.goals {𝓁} as goals
+from Rattle.rings.crate.proofs.Index {𝓁} use each, loading_keeps, storing_keeps
+from Rattle.rings.crate.proofs.Laws {𝓁} use
+    Facts, IsRing, Ring, close_ring, one_field, open_ring, ring_field_types, ring_model, ring_type, run_passes,
+    state_of_model
+from Rattle.rings.crate.proofs.Runs {𝓁} use
+    all_free_again, models_of, only_so_many, packets_kept, passes_run, run_join
+from Rattle.rings.crate.proofs.Steps {𝓁} use naming_u32
+use Rattle.rings.crate.src
+from Rattle.rings.specs.Data use Looked, Packet, Setup, State, lead, packet_of, reach, state_of
+from Rattle.rings.specs.Index {𝓁} use each_from, has_looked, has_read, has_written, passing_on, wraps_at
+from Rattle.rings.specs.Ring {𝓁} use Parts, is_free, is_given, passes, ring_definition, run, side
+use Rattle.rings.types {𝓁} as types
+from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌∗◌, ◌⊢◌
+from RattleContracts.Steps {𝓁, 𝓁} use leaving
+from RattleDescriptions.Rows {𝓁} use calls_rows
+from RattleDescriptions.Use {𝓁} use lower_rank
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Value use Pointer, Value, ptr, unit
+from RattleOwnership.Formula {𝓁} use Formula, ◌⋆◌
+from RattleOwnership.Lifetime use ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use left_of, listed, nil, number, number_of, right_of, unlisted
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.Proofs.Lifetime use ⊑_static, ⊑_trans
+from RattleOwnership.References use mut_name, mut_now
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use halved
+from RattleOwnership.Values use first_value, hides_niche, pointer_of
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Typing use declared_variants
+from RattleSep.Statements.Accesses {𝓁} use loading
+from RattleSep.Statements.Copies {𝓁} use past_copies
+from RattleSep.Statements.Effects {𝓁} use addressing, known_variant
+from RattleSep.Statements.Steps {𝓁} use assigning, returning, rewriting, typing
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, along, applied, first, comm, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, give
+from RattleSpecs.Proofs.SepScript {𝓁} use have, update, ◌>>=◌, ◌>>◌
+from RattleStatements.Proofs.Calls {𝓁} use known_by
+from RattleStatements.Use {𝓁} use calls_function
+from RattleTypes.Lifetime use meet_left, meet_right
+from RattleTypes.Observing use observed_always
+from RattleTyping.Givens {𝓁} use use_among
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map-append, ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev of_index : Operation → Pointer → (order : ℕ) → order < 5 → Access
+of_index action p order is_order =
+    record { action = action; lifetime = []; address = p; order = order; is_order = is_order }
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  index_twice : (p : Pointer) (J : History)
+      → mean (shared_by J [] p) ⊢ mean (shared_by J [] p) ∗ mean (shared_by J [] p)
+  index_twice p J = shared_word_twice [] p _
+
+  after_publishing : (z : Parts) (s : State)
+      → Facts z s
+      → Facts z (record s { done = s.done + length s.prepared; prepared = [] })
+  after_publishing _ _ (is_home, has, sound) =
+      let within = sound.within in
+      let leads = sound.leads in
+      (is_home, has, record {
+        some_slots = sound.some_slots; few_slots = sound.few_slots; within = omega; leads = omega;
+      })
+
+  pub impl-Ring-publish-by_hand : goals.impl-Ring-publish
+  impl-Ring-publish-by_hand G B x uses met _ =
+      let K = known_by G B.callees goals.impl-Ring-publish-uses uses in
+      implementing_plain src.impl-Ring-publish [] contracts.impl-Ring-publish-contract none B x K refl refl
+        λ no_limit (a, _) τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let has = use_among G B.callees goals.impl-Ring-publish-uses uses
+          let is : IsRing =
+              (without_parameters types.Ring-head ring_definition (has contracts.Ring-ownership refl),
+                known_variant {types = ring_field_types} K ring_type 0 refl)
+          let κ = a.ghost.0 0
+          let v = first_value a.values
+          let m = left_of a.models
+          let p = pointer_of v
+          let old = mut_now m
+          let s = state_of old
+          let r = s.setup
+          let to = number_of (left_of (right_of a.models))
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "self", "to" ] itself
+          asked ← learn [ "requires" ] (asked_possible _)
+          update [ "self", "alive" ] [ "opened", "side", "alive" ]
+              (open_ring is τ m v (⊑_trans lasts (meet_left κ _)))
+          z ← obtain "side" itself
+          have [ "side" ] [ "header", "index", "other", "written", "read", "run", "ahead" ] itself
+          is_place ← obtain "index" itself
+          have [ "index" ] [ "again", "index" ] (index_twice z.0.index _)
+          have [ "header" ] [ "field", "header" ] (one_field is p z.0 r.chunks 0 refl)
+          loading _ _ "field" refl itself
+          have [ "field", "header" ] [ "header" ] (comm _ _ ⨾ applied _)
+          addressing refl is_place
+          assigning refl
+          _ ← naming_u32 (left_of (right_of a.models)) G 1 "to" refl
+          let count = length s.prepared
+          have [ "run" ] [ "run" ] (run_passes r z.0 r.produces s.done s.prepared)
+          have [ "written", "run" ] [ "mine" ] itself
+          let J = passing_on (passes r z.0 r.produces) z.0.writer z.0.reader z.0.index
+          let P = has_written z.0.writer s.done ⋆ each_from (passes r z.0 r.produces) s.done count
+          let Q = λ (_ : ℕ). has_written z.0.writer (s.done + count)
+          _ ←
+              accessing (halved τ) t (is_unsigned u32 refl) (of_index (stores to) z.0.index 1 omega) J P Q
+                (storing_keeps (passes r z.0 r.produces) z.0.writer z.0.reader z.0.index s.done count to
+                  (sym asked.1.0))
+                "index" "mine"
+                (the_row G B store store_rows (record {})
+                  (has (calls_rows lower_rank store store_rows) refl) (tt, tt))
+                refl refl ⊑_static (passed_on B t _ suits) (calls_down B 1) itself
+          _ ← obtain "mine" itself
+          let after : State = record s { done = s.done + count; prepared = [] }
+          let ahead = unlisted (left_of (right_of (right_of (right_of old))))
+          let new = ring_model (left_of old) (s.done + count) [] ahead s.looks
+          let is_new : state_of new ≡ after = state_of_model (left_of old) (s.done + count) [] ahead s.looks
+          let same_reach : reach s ≡ reach after = omega
+          have [ "read" ] [ "read" ]
+              (along (λ n. mean (has_read z.0.other_reader (n - lead r) s.looks)) same_reach)
+          have [ "ahead" ] [ "ahead" ] (
+              along {x = s.done + count} {y = s.done + count + 0} (λ n. mean (run r z.0 (not r.produces) n s.waiting)) omega)
+          have [ "again", "other", "mine", "read", "ahead" ] [ "side" ] (
+              mono (give is_place) (mono itself (mono itself (mono itself add_emp))))
+          update [ "opened", "alive", "header", "side" ] [ "self", "alive" ]
+              (close_ring is τ (mut_name m) p z.0 new after is_new (after_publishing z.0 s z.1))
+          returning refl
+          leaving [ "self" ] refl (
+              choosing _ nil (
+                add_emp
+                ⨾ mono (scalar_owned G Ty.unit unit) (to_clause λ π ends. ap state_of ends ∙ is_new)))
+
+  after_looking : (z : Parts) (s : State) (more : List Packet)
+      → Facts z s
+      → length s.prepared + length (s.waiting ++ more) ≤ s.setup.slots
+      → Facts z (record s { waiting = s.waiting ++ more; looks = s.looks + 1 })
+  after_looking _ s more (is_home, has, sound) within =
+      let leads = sound.leads in
+      let longer = length-append s.waiting more in
+      (is_home, has, record {
+        some_slots = sound.some_slots; few_slots = sound.few_slots; within = within; leads = omega;
+      })
+
+  -- What is passed on from a total on lies just past what this side already had.
+  ahead_of : (r : Setup) (z : Parts) (from count : ℕ)
+      → lead r ≤ from
+      → each (passes r z (not r.produces)) (from - lead r) count
+        ⊢ each (passes r z (not r.produces)) from count
+  ahead_of r z from count = by_side r.produces
+    where
+      by_side : (b : Bool)
+          → cond b r.slots 0 ≤ from
+          → each (passes r z (not b)) (from - cond b r.slots 0) count ⊢ each (passes r z (not b)) from count
+      by_side true leads =
+          all_free_again r z (from - r.slots) count
+          ⨾ along {x = from - r.slots + r.slots} {y = from} (λ n. each (is_free r z) n count) omega
+      by_side false _ = along {x = from - 0} {y = from} (λ n. each (is_given r z) n count) omega
+
+  pub impl-Ring-look-by_hand : goals.impl-Ring-look
+  impl-Ring-look-by_hand G B x uses met _ =
+      let K = known_by G B.callees goals.impl-Ring-look-uses uses in
+      implementing_plain src.impl-Ring-look [] contracts.impl-Ring-look-contract none B x K refl refl
+        λ no_limit (a, _) τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let has = use_among G B.callees goals.impl-Ring-look-uses uses
+          let is : IsRing =
+              (without_parameters types.Ring-head ring_definition (has contracts.Ring-ownership refl),
+                known_variant {types = ring_field_types} K ring_type 0 refl)
+          let κ = a.ghost.0 0
+          let v = first_value a.values
+          let m = left_of a.models
+          let p = pointer_of v
+          let old = mut_now m
+          let s = state_of old
+          let r = s.setup
+          have [ "pre" ] [ "self" ] (first _ ⨾ first _)
+          update [ "self", "alive" ] [ "opened", "side", "alive" ]
+              (open_ring is τ m v (⊑_trans lasts (meet_left κ _)))
+          z ← obtain "side" itself
+          have [ "side" ] [ "header", "index", "other", "written", "read", "run", "ahead" ] itself
+          is_place ← obtain "other" itself
+          have [ "other" ] [ "again", "other" ] (index_twice z.0.other _)
+          have [ "header" ] [ "field", "header" ] (one_field is p z.0 r.chunks 1 refl)
+          loading _ _ "field" refl itself
+          have [ "field", "header" ] [ "header" ] (comm _ _ ⨾ applied _)
+          addressing refl is_place
+          assigning refl
+          let total = reach s - lead r
+          let K' = passes r z.0 (not r.produces)
+          let J = passing_on K' z.0.other_writer z.0.other_reader z.0.other
+          _ ←
+              accessing (halved τ) t (is_unsigned u32 refl) (of_index loads z.0.other 2 omega) J
+                (has_read z.0.other_reader total s.looks)
+                (has_looked K' z.0.other_reader total s.looks)
+                (loading_keeps K' z.0.other_writer z.0.other_reader z.0.other total s.looks)
+                "other" "read"
+                (the_row G B load load_rows (record {})
+                  (has (calls_rows lower_rank load load_rows) refl) (tt, tt))
+                refl refl ⊑_static (passed_on B t _ suits) (calls_down B 1) itself
+          found ← obtain "read" itself
+          y ← obtain "read" itself
+          have [ "read" ] [ "read", "more" ] itself
+          more ← obtain "more" (
+              ahead_of r z.0 (reach s) y.0 z.1.2.leads
+              ⨾ passes_run r z.0 (not r.produces) (reach s) y.0)
+          have [ "ahead", "more" ] [ "ahead" ]
+              (run_join r z.0 (not r.produces) (s.done + length s.prepared) s.waiting more.0)
+          within ← learn [ "run", "ahead" ]
+              (only_so_many r z.0 r.produces (not r.produces) s.done s.prepared (s.waiting ++ more.0)
+                z.1.2.some_slots)
+          let after : State = record s { waiting = s.waiting ++ more.0; looks = s.looks + 1 }
+          let first = unlisted (left_of (right_of (right_of old)))
+          let ahead = unlisted (left_of (right_of (right_of (right_of old))))
+          let new = ring_model (left_of old) s.done first (ahead ++ models_of more.0) (s.looks + 1)
+          let is_new : state_of new ≡ after =
+              state_of_model (left_of old) s.done first (ahead ++ models_of more.0) (s.looks + 1)
+              ∙ λ i. record after {
+                waiting =
+                    (map-append packet_of ahead (models_of more.0)
+                      ∙ ap (λ xs. s.waiting ++ xs) (packets_kept more.0)) i;
+              }
+          let longer = length-append s.waiting more.0
+          let leads = z.1.2.leads
+          let same_total : total + y.0 ≡ reach after - lead r = omega (longer, more.1, leads)
+          have [ "read" ] [ "read" ]
+              (along (λ n. mean (has_read z.0.other_reader n (suc s.looks))) same_total
+                ⨾ along {x = suc s.looks} {y = s.looks + 1} (λ n. mean (has_read z.0.other_reader (reach after - lead r) n)) omega)
+          have [ "index", "again", "written", "read", "run", "ahead" ] [ "side" ]
+              (mono itself (mono (give is_place) itself))
+          update [ "opened", "alive", "header", "side" ] [ "self", "alive" ]
+              (close_ring is τ (mut_name m) p z.0 new after is_new
+                (after_looking z.0 s more.0 z.1 within))
+          rewriting_latest refl (sym found.1)
+          past_copies refl
+          returning refl
+          leaving [ "self" ] refl (
+              choosing _ (number found.0) (
+                add_emp
+                ⨾ mono (scalar_owned G (Ty.int u32) (a_u32 found.0)) (
+                    to_clause λ π ends.
+                      subst (λ t. Looked s t found.0) (sym (ap state_of ends ∙ is_new))
+                        (more.0, refl, within, omega (leads, longer),
+                          sym y.1 ∙ ap (λ n. n % wraps_at) same_total))))

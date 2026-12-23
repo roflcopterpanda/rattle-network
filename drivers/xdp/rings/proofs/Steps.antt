@@ -1,0 +1,69 @@
+-- SPDX-License-Identifier: MIT
+
+-- Steps for proofs by hand that the library has for a `usize` alone.
+mod Steps {𝓁} where
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.core.specs.Lemmas.Threads.AtomicTypes {𝓁} use value_of_content
+from Rattle.core.specs.Threads.AtomicWord use a_u32, as_number, is_unsigned, u32_kind
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
+from RattleAssertions.Quantifiers use given
+from RattleDescriptions.Use {𝓁} use Basics
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Value use Value
+from RattleOwnership.Builtin {𝓁} use Scalar
+from RattleOwnership.Meaning {𝓁} use own
+from RattleOwnership.Model use Model, number_of
+from RattleOwnership.References use scalar_model
+from RattleOwnership.Values use HasType
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleSep.Statements.Control {𝓁} use Activation, Position, executing
+from RattleSep.Statements.Steps {𝓁} use rewriting, typing
+from RattleSep.Statements.Symbolic use Assigned, local_value
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, drop_emp, itself, mono, same, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Proof, hypothesis, remove, ◌>>=◌, ◌>>◌
+from RattleTypes.Builtin.Owned {𝓁} use scalar_out
+from std.List use ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev int_u32 : Concrete
+int_u32 = scalar (Ty.int u32)
+
+pub u32_by_model : ⦃D : Declarations⦄ {v : Value} (m : Model)
+    → HasType int_u32 v
+    → scalar_model v ≡ m
+    → v ≡ a_u32 (number_of m)
+u32_by_model {v} m typed is_model =
+    let e = value_of_content (is_unsigned u32 refl) typed in
+    let n : number_of m ≡ as_number v = ap number_of (sym is_model ∙ ap scalar_model e) in
+    e ∙ ap a_u32 (sym n)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  mod _ {X : Activation} {Γ : Hypotheses} {A : Assigned} {position : Position} where
+    -- The argument in local x is a `u32`, and its model says which.
+    pub naming_u32 :
+        {v : Value} {Rest : Assertion} (m : Model) (G : Basics) (x : ℕ) (name : String)
+        → ◌≡◌ {A = Option (Concrete × Value) × Assertion}
+            (local_value A x, hypothesis name Γ)
+            (some (int_u32, v), own (Scalar (Ty.int u32)) m v ∗ Rest)
+        → (Unit {0}
+            → Proof
+                (executing X)
+                ((name, Rest) ∷ remove name Γ)
+                ((x, (int_u32, a_u32 (number_of m))) ∷ A, position))
+        → Proof (executing X) Γ (A, position)
+    naming_u32 {v} {Rest} m G x name e go_on = do
+      is_model ← obtain name (
+          along (λ (z : Option (Concrete × Value) × Assertion). z.1) e
+          ⨾ mono (scalar_out ⦃B = G.runtime.builtins⦄ (Ty.int u32) m v) itself
+          ⨾ (for_each_beside _ _ λ h. drop_emp ⨾ give h)
+          ⨾ same (given (scalar_model v ≡ m) Rest))
+      typed ← typing x λ i. (e i).0
+      rewriting x (λ i. (e i).0) (u32_by_model m typed is_model)
+      go_on tt
