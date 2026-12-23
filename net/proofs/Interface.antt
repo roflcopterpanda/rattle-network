@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Interface ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.net.crate.needs use interface-impl-Interface-deadline-returns-goal
+from Rattle.net.specs.Datagrams use Sound, at, unsent, unsent_count
+from Rattle.net.specs.Lemmas.Datagrams use none-wait
+from Rattle.net.specs.Streams use IsDeadline
+from Rattle.net.types use datagrams-Datagrams as Datagrams
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.List use length
+from std.List use []
+from std.Path use subst, sym, ◌≡◌
+
+-- Whoever has a datagram to send is in line.
+none-unsent : (d : Datagrams) → Sound d → d.ready.count ≡ 0 → (i : ℕ) → i < length d.sockets → unsent d i ≡ []
+none-unsent d sound none_is i lt = elim (none-or-some (unsent_count d i)) [
+    | inl is ↦ none-wait (at d i).outgoing is
+    | inr some_wait ↦ let (k, w) = sound.line.waits i lt some_wait in absurd (omega (w.inside, none_is))
+  ]
+  where
+    none-or-some : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+    none-or-some n = grind
+
+pub interface-impl-Interface-deadline-returns {𝓁} : interface-impl-Interface-deadline-returns-goal {𝓁}
+interface-impl-Interface-deadline-returns known =
+  let n = known.args.self.now in
+  elim known.if-count-ne0.branch [
+    | inl way ↦ inl (way.value-is, omega way.if-count-ne0.is)
+    | inr way ↦ inr (none-unsent n.datagrams known.requires.datagrams way.if-count-ne0.is, subst (λ at. IsDeadline n.streams at) (sym way.value-is) way.deadline.ensures.value)
+  ]

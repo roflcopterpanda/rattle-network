@@ -7,7 +7,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌, ◌/◌
 from Rattle.net.specs.Connection use Goes, HasRank, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
-from Rattle.net.specs.Heap use key
+from Rattle.net.specs.Heap use earliest, key
 from Rattle.net.specs.Heap use Sound as Heap-is-sound
 from Rattle.net.specs.Key use IsUnicast, destination, exact_key
 from Rattle.net.specs.Owners use Binding, IsFirstFree, Keeps, Owns, unbound
@@ -82,9 +82,14 @@ abbrev pub Sleeps : (wake : ℕ) → Connection → Type 0
 Sleeps wake c = c.end.connection.state ≢ Closed
     → (wake ≤ c.end.timer.at) × (wake ≤ c.end.timer.give_up_at) × (wake ≤ c.end.timer.ack_at) × (wake ≤ c.end.timer.tail_at) × (wake ≤ c.leave_at)
 
--- A connection has its turn, or needs none before `wake`.
-abbrev pub Rests : Ready → (wake i : ℕ) → Connection → Type 0
-Rests r wake i c = ((k : ℕ) × Waits r i k) ⊎ Sleeps wake c
+-- A connection has its turn, or needs none before its time in the heap of deadlines. That may be too early, since a timer
+-- that is set anew most often moves on. So the heap changes only for one that is earlier, and when the time has come.
+abbrev pub Rests : Ready → Heap → (i : ℕ) → Connection → Type 0
+Rests r deadlines i c = ((k : ℕ) × Waits r i k) ⊎ Sleeps (key deadlines i) c
+
+-- When the first of them has to be asked.
+abbrev pub wake : Streams → ℕ
+wake s = earliest s.deadlines
 
 -- The heap has each place by how soon it can go to another, so the first is the one that `IsPlace` asks for.
 abbrev pub Ranks : Heap → List Connection → Type 0
@@ -104,8 +109,9 @@ pub record Sound (s : Streams) : Type 0 where
   pub few : length s.listeners ≤ 1073741824
   pub listening : Keeps s.listening (length s.listeners) (listeners_of s)
   pub ready : Ready-is-sound (length s.connections) s.ready
-  -- No connection is forgotten: it has its turn, or none of its timers is due before `wake`.
-  pub rests : (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests s.ready s.wake i c
+  -- No connection is forgotten: it has its turn, or none of its timers is due before its time in the heap.
+  pub deadlines : Heap-is-sound (length s.connections) s.deadlines
+  pub rests : (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests s.ready s.deadlines i c
   pub places : Ranks s.places s.connections
   pub refusals : Refusals-is-sound s.refusals
   pub over : Ready-is-sound (length s.connections) s.over
@@ -342,18 +348,24 @@ pub record IsQuiet (now : ℕ) (s s' : Streams) : Type 0 where
   pub went : (j k : ℕ) → Waits s.ready j k → HasNothing now s s' j
   pub rests : (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true → HasNothing now s s' j ⊎ Sleeps (now + 1) c
 
+-- Whoever has a timer that is due has its turn too: it had nothing, or it is in line now. By `closer` it is then asked within
+-- as many packets of connections as there are places.
+abbrev pub ServesTimers : (now : ℕ) (s s' : Streams) → Type 0
+ServesTimers now s s' = (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true
+    → Sleeps (now + 1) c ⊎ HasNothing now s s' j ⊎ ((k : ℕ) × (k < length s.connections) × Waits s'.ready j k)
+
 -- A RST has its turn after each packet of a connection, or if there is none. So strangers can't take more than every
 -- other packet from the connections, however many RSTs they cause.
 abbrev pub Transmits : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
 Transmits now s s' out none = IsQuiet now s s' × (s.refusals.count ≡ 0)
 Transmits now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s'
     × (((s.was_refusal ≡ false) × SendsRefusal s s' out len)
-      ⊎ (((s.was_refusal ≡ true) ⊎ (s.refusals.count ≡ 0)) × (s'.was_refusal ≡ false) × (s'.refusals ≡ s.refusals) × Sends now s s' out len)
+      ⊎ (((s.was_refusal ≡ true) ⊎ (s.refusals.count ≡ 0)) × (s'.was_refusal ≡ false) × (s'.refusals ≡ s.refusals) × Sends now s s' out len × ServesTimers now s s')
       ⊎ ((mid : Streams) × IsQuiet now s mid × SendsRefusal mid s' out len))
 
 -- Nothing has to be sent before then, if nothing else happens. It is 0 only if something waits, or a host would spin.
 abbrev pub IsDeadline : Streams → ℕ → Type 0
-IsDeadline s at = ((at ≡ 0) × ((0 < s.refusals.count) ⊎ (0 < s.ready.count))) ⊎ ((at ≡ s.wake) × (s.refusals.count ≡ 0) × (s.ready.count ≡ 0)
+IsDeadline s at = ((at ≡ 0) × ((0 < s.refusals.count) ⊎ (0 < s.ready.count))) ⊎ ((at ≡ wake s) × (s.refusals.count ≡ 0) × (s.ready.count ≡ 0)
     × ((i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Sleeps at c))
 
 -- ---- Parts of the calls
@@ -373,7 +385,7 @@ pub record SameButLast (s s' : Streams) : Type 0 where
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
   pub listening : s'.listening ≡ s.listening
-  pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
+  pub ready : (s'.ready ≡ s.ready) × (s'.deadlines ≡ s.deadlines)
   pub places : s'.places ≡ s.places
   pub refusals : (s'.refusals ≡ taking s.refusals none) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
@@ -384,7 +396,7 @@ pub record SameButLists (s s' : Streams) : Type 0 where
   pub configs : (s'.config4 ≡ s.config4) × (s'.config6 ≡ s.config6)
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
-  pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
+  pub ready : (s'.ready ≡ s.ready) × (s'.deadlines ≡ s.deadlines)
   pub places : s'.places ≡ s.places
   pub refusals : (s'.refusals ≡ s.refusals) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
@@ -412,9 +424,9 @@ LeavesRefusals s s' Full = s'.refusals ≡ s.refusals
 
 -- Everybody keeps the place in line, and some may be behind them.
 pub record Wakes (now : ℕ) (s s' : Streams) : Type 0 where
-  pub same : s' ≡ record s { ready = s'.ready; wake = s'.wake }
+  pub same : s' ≡ record s { ready = s'.ready; deadlines = s'.deadlines }
   pub stay : (j k : ℕ) → Waits s.ready j k → Waits s'.ready j k
-  pub wake : now < s'.wake
+  pub later : now < wake s'
 
 -- The first in line, `i`, was asked.
 pub record Asked (now : ℕ) (s s' : Streams) (i : ℕ) (c c' : Connection) : Type 0 where

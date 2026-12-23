@@ -6,15 +6,17 @@ mod Heap ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.net.crate.needs use
+    heap-impl-Heap-earliest-returns-goal, heap-impl-Heap-earliest-returns-then-len-eq0-goal,
+    heap-impl-Heap-due-returns-in_err-first-clause-none-goal, heap-impl-Heap-due-returns-then-time-now-clause-none-goal,
     heap-impl-Heap-first-returns-goal, heap-impl-Heap-is_later-in_bounds-value-2-goal, heap-impl-Heap-is_later-returns-goal,
     heap-impl-Heap-rise-loop-p-preserved-goal, heap-impl-Heap-rise-returns-clause-loose-goal,
     heap-impl-Heap-set-in_bounds-value-2-goal, heap-impl-Heap-set-returns-goal, heap-impl-Heap-set-rise-p-requires-clause-inside-goal,
     heap-impl-Heap-set-rise-p-requires-clause-loose-goal, heap-impl-Heap-set-rise-p-requires-clause-sound-goal,
     heap-impl-Heap-sink-loop-left-preserved-goal, heap-impl-Heap-sink-returns-clause-order-goal,
     heap-impl-Heap-swap-in_bounds-value-5-goal, heap-impl-Heap-swap-in_bounds-value-6-goal, heap-impl-Heap-swap-returns-goal
-from Rattle.net.specs.Heap use IsOrdered, IsTree, nothing, node, weight
+from Rattle.net.specs.Heap use IsFirst, IsOrdered, IsTree, nothing, node, weight
 from Rattle.net.specs.Lemmas.Heap use
-    Chosen, Loose, SameKeys, Swaps, changed-here, changed-loose, changed-others, changed-tree, chosen-least, first-is, loose-fits,
+    Chosen, Loose, SameKeys, Swaps, changed-here, changed-loose, changed-others, changed-tree, chosen-least, earliest-is, earliest-none, first-is, later-first-is, later-none, loose-fits,
     loose-top, risen, same-both, sunk-end, sunk-fits, sunken, swaps
 from Rattle.net.specs.Lemmas.Lists use item-is
 from Rattle.net.types use heap-Entry as Entry, heap-Heap as Heap
@@ -225,3 +227,29 @@ heap-impl-Heap-sink-returns-clause-order known =
         let there : node h.tree p ≡ way.element-value-2.value = item-is h.tree p nothing way.element-value-2.value (grind_qf only (way.deref-3.ensures, way.element-value-2.is)) in
         sunk-fits n h p next sunk least (rw (here, there) (grind_qf only (way.is_before-2.ensures.value.1, way.if-not-is_before.is)))
   ])
+
+pub heap-impl-Heap-earliest-returns-then-len-eq0 {𝓁} : heap-impl-Heap-earliest-returns-then-len-eq0-goal {𝓁}
+heap-impl-Heap-earliest-returns-then-len-eq0 known =
+  sym (earliest-none known.args.self.now (sym known.len.ensures.value ∙ known.if-len-eq0.is))
+
+pub heap-impl-Heap-earliest-returns {𝓁} : heap-impl-Heap-earliest-returns-goal {𝓁}
+heap-impl-Heap-earliest-returns known =
+  let h = known.args.self.now in
+  let is : node h.tree 0 ≡ known.element-value.value = item-is h.tree 0 nothing known.element-value.value (grind_qf only (known.deref-first.ensures, known.element-value.is)) in
+  rw (earliest-is h, is) (elim known.if-rank-eq0.branch [
+      | inl way ↦ rw (way.value-is, way.if-rank-eq0.is) refl
+      | inr way ↦ grind only (way.value-is, way.if-rank-eq0.is)
+    ])
+
+pub heap-impl-Heap-due-returns-in_err-first-clause-none {𝓁} : heap-impl-Heap-due-returns-in_err-first-clause-none-goal {𝓁}
+heap-impl-Heap-due-returns-in_err-first-clause-none known = λ _.
+  let h = known.args.self.old in
+  rw known.end-self (refl, later-none known.args.now h known.requires.soon
+    (subst (λ e. IsFirst (length h.tree) h e) known.in_err-first.is known.first-first.ensures.value))
+
+pub heap-impl-Heap-due-returns-then-time-now-clause-none {𝓁} : heap-impl-Heap-due-returns-then-time-now-clause-none-goal {𝓁}
+heap-impl-Heap-due-returns-then-time-now-clause-none known = λ _.
+  let h = known.args.self.old in
+  rw known.end-self (refl, later-first-is (length h.tree) known.args.now h known.in_ok-first.field-0 known.requires.sound known.requires.soon
+    (subst (λ e. IsFirst (length h.tree) h e) known.in_ok-first.is known.first-first.ensures.value)
+    (elim known.after-if-rank-ne0-2.branch [ | inl way ↦ inl (omega way.if-rank-ne0.is) | inr way ↦ inr way.if-time-now.is ]))

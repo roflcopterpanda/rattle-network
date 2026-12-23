@@ -9,6 +9,7 @@ use tcp::timer::NEVER;
 ghost { from native.List use length };
 ghost { use Rattle.net.specs.Heap as spec };
 ghost { use Rattle.net.specs.Lemmas.Heap as parts };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
 
 #[derive(Clone, Copy)]
 pub struct Entry {
@@ -71,6 +72,33 @@ impl Heap {
     {
         let it = &self.tree[self.at[who as usize] as usize];
         it.rank != 0 || time < it.time
+    }
+
+    /// Makes a number's time no later than this. What is earlier stays.
+    #[inline(always)]
+    pub fn lower(&mut self, who: u32, time: u64)
+        requires { spec.Has self.old who }
+        ensures { spec.Lowers (length self.old.tree) self.old self.new who time }
+    {
+        if self.is_later(who, time) {
+            self.set(who, 0, time);
+        }
+    }
+
+    /// The first number, if its time has come. It has none after that.
+    #[inline(always)]
+    pub fn due(&mut self, now: u64) -> Option<u32>
+        requires sound { spec.Sound (length self.old.tree) self.old }
+        requires soon { now < timer_spec.never }
+        ensures none { result ≡ None → (self.new ≡ self.old) × (now < spec.earliest self.new) }
+        ensures some { (who : ℕ) → result ≡ Some who → spec.TakesDue (length self.old.tree) self.old self.new now who }
+    {
+        let first = self.first()?;
+        if first.rank != 0 || first.time > now {
+            return None;
+        }
+        self.set(first.who, 0, NEVER);
+        Some(first.who)
     }
 
     /// Gives a number another rank and time.

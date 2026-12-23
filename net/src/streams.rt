@@ -59,8 +59,8 @@ pub struct Streams {
     pub was_refusal: bool,
     /// Those that are over, until the application hears of it.
     pub over: Ready,
-    /// No connection that isn't in `ready` has anything to send before this.
-    pub wake: u64,
+    /// When each connection has to be asked, if nothing else happens before. It may be too early.
+    pub deadlines: Heap,
     /// The last segment's key, and whose it was.
     pub last: Key,
     pub last_owner: Option<u32>,
@@ -116,7 +116,7 @@ impl Streams {
     /// `known` and `listening` have to be empty, and `known` has to have more slots than there are connections.
     pub fn new(
         mtu: usize, config4: Config, config6: Config, connections: Vec<Connection>, listeners: Vec<Listener>, known: Table,
-        listening: Table, ready: Ready, over: Ready, places: Heap,
+        listening: Table, ready: Ready, over: Ready, places: Heap, deadlines: Heap,
     ) -> Streams
         requires mtu { mtu ≤ 65535 }
         requires configs { spec.FitsIn mtu 20 config4 × spec.FitsIn mtu 40 config6 }
@@ -128,15 +128,16 @@ impl Streams {
         requires listening { table_spec.Sound listening × ((key : _) (value : ℕ) → ¬ table_spec.Has listening key value) }
         requires ready { ready_spec.Sound (length connections) ready × ready_spec.Sound (length connections) over }
         requires places { heap_spec.Sound (length connections) places × ((i : ℕ) → i < length connections → heap_spec.key places i ≡ 0) }
+        requires deadlines { heap_spec.Sound (length connections) deadlines }
         ensures sound { spec.Sound result }
         ensures value { (result.connections ≡ connections) × (result.listeners ≡ listeners) × (result.mtu ≡ mtu) }
         ensures tables { (result.known ≡ known) × (result.listening ≡ listening) }
         ensures configs { (result.config4 ≡ config4) × (result.config6 ≡ config6) }
-        ensures lines { (result.ready ≡ ready) × (result.over ≡ over) × (result.places ≡ places) × (result.refusals.count ≡ 0) }
+        ensures lines { (result.ready ≡ ready) × (result.over ≡ over) × (result.places ≡ places) × (result.deadlines ≡ deadlines) × (result.refusals.count ≡ 0) }
     {
         Streams {
             mtu, config4, config6, connections, listeners, known, listening, ready, places, refusals: Refusals::new(), was_refusal: false,
-            over, wake: NEVER, last: Key::any(0), last_owner: None,
+            over, deadlines, last: Key::any(0), last_owner: None,
         }
     }
 
@@ -460,7 +461,7 @@ impl Streams {
 
     // ---- Going out
 
-    /// Puts every connection whose time has come in line.
+    /// Puts every connection whose time has come in line, by their times.
     #[inline(never)]
     fn wake_up(&mut self, now: u64)
         requires sound { spec.Sound self.old }
@@ -468,18 +469,9 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures wakes { spec.Wakes now self.old self.new }
     {
-        let mut wake = NEVER;
-        for i in 0..self.connections.len() {
-            if self.connections[i].is_used {
-                let deadline = self.connections[i].deadline();
-                if deadline <= now {
-                    self.ready.push(i as u32);
-                } else if deadline < wake {
-                    wake = deadline;
-                }
-            }
+        while let Some(i) = self.deadlines.due(now) {
+            self.ready.push(i);
         }
-        self.wake = wake;
     }
 
     /// Asks the first in line for a segment.
@@ -491,7 +483,7 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures asks { spec.Asks now self.old self.new out.new result }
-        ensures later { result ≡ None → now < self.old.wake → now < self.new.wake }
+        ensures later { result ≡ None → now < spec.wake self.old → now < spec.wake self.new }
     {
         let i = self.ready.pop();
         let it = &mut self.connections[i as usize];
@@ -501,10 +493,8 @@ impl Streams {
         let config = family(&self.config4, &self.config6, &it.addresses);
         let was_held = it.is_held();
         let Some(segment) = it.next(config, now) else {
-            let deadline = it.deadline();
-            if deadline < self.wake {
-                self.wake = deadline;
-            }
+            let time = it.deadline();
+            self.deadlines.lower(i, time);
             if it.is_known && it.end.is_closed() {
                 it.is_known = false;
                 let key = Key::exact(&swapped(&it.addresses), it.remote_port, it.port);
@@ -532,7 +522,7 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures serves { spec.Serves now self.old self.new out.new result }
-        ensures later { result ≡ None → now < self.old.wake → now < self.new.wake }
+        ensures later { result ≡ None → now < spec.wake self.old → now < spec.wake self.new }
     {
         for _n in 0..self.ready.count {
             if let Some(len) = self.ask(now, out) {
@@ -566,12 +556,13 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits now self.old self.new out.new result }
         // So whoever waits for the deadline won't find it again.
-        ensures later { result ≡ None → now < self.new.wake }
+        ensures later { result ≡ None → now < spec.wake self.new }
     {
         if self.refusals.count != 0 && !self.was_refusal {
             return self.turn_away(out);
         }
-        if self.wake <= now {
+        let wake = self.deadlines.earliest();
+        if wake <= now {
             self.wake_up(now);
         }
         if let Some(len) = self.serve(now, out) {
@@ -603,7 +594,7 @@ impl Streams {
         requires { spec.Sound self.now }
         ensures { spec.IsDeadline self.now result }
     {
-        if self.ready.count != 0 || self.refusals.count != 0 { 0 } else { self.wake }
+        if self.ready.count != 0 || self.refusals.count != 0 { 0 } else { self.deadlines.earliest() }
     }
 
     // ---- For the application

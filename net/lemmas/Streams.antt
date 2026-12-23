@@ -10,7 +10,8 @@ from Rattle.net.specs.Heap use Has as Has_place
 from Rattle.net.specs.Heap use IsFirst as Is_first
 from Rattle.net.specs.Heap use Sound as Heap-is-sound
 from Rattle.net.specs.Heap use key as key_at
-from Rattle.net.specs.Heap use weight
+from Rattle.net.specs.Heap use TakesDue, weight
+from Rattle.net.specs.Lemmas.Heap use earliest-least
 from Rattle.net.specs.Key use destination, exact_key, source
 from Rattle.net.specs.Lemmas.Ready use trues-le
 from Rattle.net.specs.Lemmas.Refusals use latest-is, set-twice
@@ -22,8 +23,8 @@ from Rattle.net.specs.Ready use Sound as Ready-is-sound
 from Rattle.net.specs.Refusals use putting, taking
 from Rattle.net.specs.Refusals use Sound as Refusals-is-sound
 from Rattle.net.specs.Streams use
-    Arrived, Asked, Asks, Begun, Changed, Evicts, GivesWay, IsFirst, Joins, NoneIs, IsPlace, began, waits_until, IsQuiet, NoPlace, SendsRefusal, Settles, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Ranks, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
-    LeavesRefusals, StaysOrQuiets, TakesPlace, Transmits, Unknown, Wakes, binding_of, config_for, config_of, conn, base_of, iss_of, key_of, listener_at, listeners_of,
+    Arrived, Asked, Asks, Begun, Changed, Evicts, GivesWay, IsFirst, Joins, NoneIs, IsPlace, began, waits_until, IsQuiet, NoPlace, SendsRefusal, ServesTimers, Settles, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Ranks, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
+    LeavesRefusals, StaysOrQuiets, TakesPlace, Transmits, Unknown, Wakes, wake, binding_of, config_for, config_of, conn, base_of, iss_of, key_of, listener_at, listeners_of,
     no_listener, refused, refusing, reply_to
 from Rattle.net.specs.Table use Finds, Has, Inserts, IsFull, Removes
 from Rattle.net.specs.Table use Sound as Table-is-sound
@@ -34,8 +35,8 @@ from Rattle.net.types use
 from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Unowned
 from Rattle.tcp.specs.Endpoint use Accepts, Declines, Connects, IsReset, IsSize, Nexts, Tells, header_len, opens, resets, says
 from Rattle.tcp.specs.State use Tcb, max
-from Rattle.tcp.specs.Timer use IsNext
-from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment
+from Rattle.tcp.specs.Timer use IsNext, never
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment, state-State as State
 from Rattle.tcp.types.state-State use Closed
 from Rattle.wire.specs.Tcp use decode
 from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses, tcp-Header as Header
@@ -266,11 +267,11 @@ changed-since old mid new i c c' connections same x = record
 pub kept-by : (old new : Streams) (i : ℕ) (c c' : Connection) → Sound old → Changed old new i c c'
     → Connection-is-sound (config_of old c') c' → IsNamed c' → Knows new.known (set old.connections i c')
     → new.listening ≡ old.listening → Ready-is-sound (length old.connections) new.ready
-    → (c'.is_used ≡ true → Rests new.ready new.wake i c')
-    → ((j : ℕ) → j ≢ i → (d : Connection) → Rests old.ready old.wake j d → Rests new.ready new.wake j d)
+    → Heap-is-sound (length old.connections) new.deadlines → (c'.is_used ≡ true → Rests new.ready new.deadlines i c')
+    → ((j : ℕ) → j ≢ i → j < length old.connections → (d : Connection) → Rests old.ready old.deadlines j d → Rests new.ready new.deadlines j d)
     → Settles (length old.connections) old.places new.places i c'
     → Refusals-is-sound new.refusals → Ready-is-sound (length old.connections) new.over → LastIsRight new → Sound new
-kept-by old new i c c' sound x right named knows listening ready rests rest settles refusals over last = record
+kept-by old new i c c' sound x right named knows listening ready deadlines rests rest settles refusals over last = record
   { mtu = rw x.mtu sound.mtu
   ; configs = rw x.mtu (rw (x.configs.0, x.configs.1) sound.configs)
   ; each = λ j d at. rw (config-same old new d same) (elim (same_or_not j i) [
@@ -287,8 +288,9 @@ kept-by old new i c c' sound x right named knows listening ready rests rest sett
   ; ready = rw same.count ready
   ; rests = λ j d at used. elim (same_or_not j i) [
       | inl is ↦ rw is (rw (this j d at is) (rests (ap (λ c. c.is_used) (sym (this j d at is)) ∙ used)))
-      | inr ne ↦ rest j ne d (sound.rests j d (that j d at ne) used)
+      | inr ne ↦ rest j ne (inside old.connections j d (that j d at ne)) d (sound.rests j d (that j d at ne) used)
     ]
+  ; deadlines = rw same.count deadlines
   ; places = (rw same.count settles.sound, λ j d at. elim (same_or_not j i) [
       | inl is ↦ rw is (rw (this j d at is) settles.here)
       | inr ne ↦ let was = that j d at ne in rw (settles.others j (inside old.connections j d was) ne) (sound.places.1 j d was)
@@ -308,15 +310,15 @@ kept-by old new i c c' sound x right named knows listening ready rests rest sett
 -- The usual step: it is the same connection, and has a turn again.
 pub kept : (old new : Streams) (i : ℕ) (c c' : Connection) → Sound old → Changed old new i c c'
     → Connection-is-sound (config_of old c) c' → SameOwner c c' → c'.is_known ≡ c.is_known → new.known ≡ old.known
-    → new.listening ≡ old.listening → new.wake ≡ old.wake → (new.refusals ≡ old.refusals) × (new.over ≡ old.over) → new.last ≡ old.last
+    → new.listening ≡ old.listening → new.deadlines ≡ old.deadlines → (new.refusals ≡ old.refusals) × (new.over ≡ old.over) → new.last ≡ old.last
     → new.last_owner ≡ old.last_owner → Settles (length old.connections) old.places new.places i c' → Pushes (length old.ready.is_in) old.ready new.ready i → Sound new
 kept old new i c c' sound x right owner known table listening wake refusal last last_owner settles pushed =
   kept-by old new i c c' sound x (rw (ap (family old.config4 old.config6) owner.addresses) right)
     record { pair = rw owner.addresses named.pair; ports = (rw owner.ports.0 named.ports.0, rw owner.ports.1 named.ports.1) }
     (rw table (knows-kept old.known old.connections i c c' sound.knows x.here known
       (rw owner.addresses (rw owner.ports.0 (rw owner.ports.1 refl)))))
-    listening (rw (sym sound.ready.flags) pushed.sound) (λ _. inl pushed.waits)
-    (λ j ne d. λ was. elim was [
+    listening (rw (sym sound.ready.flags) pushed.sound) (rw wake sound.deadlines) (λ _. inl pushed.waits)
+    (λ j ne lt d. λ was. elim was [
       | inl (k, w) ↦ inl (k, pushed.stay j k w)
       | inr sleeps ↦ inr (rw wake sleeps)
     ])
@@ -354,7 +356,7 @@ pub discarded : (old : Streams) (i : ℕ) (c c' : Connection) → Sound old → 
 discarded old i c c' sound here same right =
   kept-by old _ i c c' sound x (rw (ap (λ c. config_of old c) same.rest) right) named
     (knows-kept old.known old.connections i c c' sound.knows here (ap (λ c. c.is_known) same.rest) (ap key_of same.rest))
-    refl sound.ready rests (λ j ne d rests. rests)
+    refl sound.ready sound.deadlines rests (λ j ne lt d rests. rests)
     record { sound = sound.places.0; here = rw same.rest (rank-free c c'.incoming (key_at old.places i) (sound.places.1 i c here)); others = λ j lt ne. refl }
     sound.refusals sound.over sound.last
   where
@@ -362,7 +364,7 @@ discarded old i c c' sound here same right =
     named =
       let was = sound.named i c here in
       rw same.rest record { pair = was.pair; ports = was.ports }
-    rests : c'.is_used ≡ true → Rests old.ready old.wake i c'
+    rests : c'.is_used ≡ true → Rests old.ready old.deadlines i c'
     rests used =
       elim (sound.rests i c here (sym (ap (λ c. c.is_used) same.rest) ∙ used)) [
         | inl waits ↦ inl waits
@@ -374,9 +376,9 @@ discarded old i c c' sound here same right =
 -- Its connections, listeners and tables stay.
 pub looked : (old new : Streams) → Sound old → SameSetup old new → new.connections ≡ old.connections → new.known ≡ old.known
     → new.listening ≡ old.listening → Ready-is-sound (length old.connections) new.ready
-    → ((j : ℕ) (d : Connection) → conn old j ≡ some d → d.is_used ≡ true → Rests new.ready new.wake j d) → new.places ≡ old.places
+    → ((j : ℕ) (d : Connection) → conn old j ≡ some d → d.is_used ≡ true → Rests new.ready new.deadlines j d) → new.places ≡ old.places → Heap-is-sound (length old.connections) new.deadlines
     → Refusals-is-sound new.refusals → Ready-is-sound (length old.connections) new.over → LastIsRight new → Sound new
-looked old new sound same connections known listening ready rests places refusals over last = record
+looked old new sound same connections known listening ready rests places deadlines refusals over last = record
   { mtu = rw same.mtu sound.mtu
   ; configs = rw same.mtu (rw (same.configs.0, same.configs.1) sound.configs)
   ; each = λ j d at. rw (config-same old new d same) (sound.each j d (was j d at))
@@ -387,6 +389,7 @@ looked old new sound same connections known listening ready rests places refusal
   ; ready = rw same.count ready
   ; rests = λ j d at used. rests j d (was j d at) used
   ; places = rw (places, connections) sound.places
+  ; deadlines = rw connections deadlines
   ; refusals = refusals
   ; over = rw same.count over
   ; last = last
@@ -567,6 +570,9 @@ mod _ (now : ℕ) (s woken new : Streams) (sound : Sound woken) (wakes : Wakes n
     ; count = ap (λ s. length s.connections) wakes.same
     }
 
+  awake : (j : ℕ) (c : Connection) → conn woken j ≡ some c → now + 1 ≤ key_at woken.deadlines j
+  awake j c at = omega (wakes.later, earliest-least (length woken.connections) woken.deadlines sound.deadlines j (inside woken.connections j c at))
+
   nothing : (j : ℕ) → HasNothing now woken new j → HasNothing now s new j
   nothing j (c, at, why) = (c, sym (conn_is j) ∙ at, elim why [
       | inl free ↦ inl free
@@ -588,12 +594,13 @@ mod _ (now : ℕ) (s woken new : Streams) (sound : Sound woken) (wakes : Wakes n
     ; went = λ j k w. nothing j (went j k (wakes.stay j k w))
     ; rests = λ j c at used. elim (sound.rests j c (conn_is j ∙ at) used) [
         | inl (k, w) ↦ inl (nothing j (went j k w))
-        | inr sleeps ↦ inr (sleeps-less woken.wake (now + 1) c (omega wakes.wake) sleeps)
+        | inr sleeps ↦ inr (sleeps-less (key_at woken.deadlines j) (now + 1) c (awake j c (conn_is j ∙ at)) sleeps)
       ]
     }
 
-  pub sends-after : (out : List ℕ) (len : ℕ) → Serves now woken new out (some len) → (len ≤ s.mtu) × SameSetup s new × (new.refusals ≡ s.refusals) × Sends now s new out len
-  sends-after out len (short, same, refusal, sends) =
+  pub sends-after : (out : List ℕ) (len : ℕ) → Sound new → Serves now woken new out (some len)
+    → (len ≤ s.mtu) × SameSetup s new × (new.refusals ≡ s.refusals) × Sends now s new out len × ServesTimers now s new
+  sends-after out len after (short, same, refusal, sends) =
     ( omega (short, setup_is.mtu)
     , both-setups s woken new setup_is same
     , refusal ∙ ap (λ s. s.refusals) wakes.same
@@ -612,10 +619,21 @@ mod _ (now : ℕ) (s woken new : Streams) (sound : Sound woken) (wakes : Wakes n
             | inr further ↦ inr further
           ]
         }
+    , λ j c at used. elim (sound.rests j c (conn_is j ∙ at) used) [
+        | inr sleeps ↦ inl (sleeps-less (key_at woken.deadlines j) (now + 1) c (awake j c (conn_is j ∙ at)) sleeps)
+        | inl (k, w) ↦ inr (elim (same_or_not j sends.i) [
+            | inl is ↦ let (k', w') = sends.again in inr (k', in-line k' w', rw is w')
+            | inr ne ↦ elim (sends.closer j k w ne) [ | inl had ↦ inl (nothing j had) | inr (k', _, w') ↦ inr (k', in-line k' w', w') ]
+          ])
+      ]
     )
+    where
+      -- No more are in line than there are.
+      in-line : {j : ℕ} (k : ℕ) → Waits new.ready j k → k < length s.connections
+      in-line k w = omega (w.inside, after.ready.count, trues-le new.ready.is_in, after.ready.flags, same.count, setup_is.count)
 
-pub not-woken : (now : ℕ) (s : Streams) → now < s.wake → Wakes now s s
-not-woken now s lt = record { same = refl; stay = λ j k w. w; wake = lt }
+pub not-woken : (now : ℕ) (s : Streams) → now < wake s → Wakes now s s
+not-woken now s lt = record { same = refl; stay = λ j k w. w; later = lt }
 
 -- ---- Each call, from what the code does
 
@@ -646,7 +664,7 @@ accepts-well g c iss base h e lt small_seq size accepts =
 pub begun : (old new : Streams) (i : ℕ) (c c' : Connection) (key : Key) → Sound old → Changed old new i c c' → c.is_used ≡ false
     → c'.is_used ≡ true → c'.is_known ≡ true → (c'.incoming ≡ c.incoming) × (c'.outgoing ≡ c.outgoing)
     → StartsWell (config_for old c'.addresses) c c'.end → IsNamed c' → key ≡ key_of c' → Inserts old.known new.known key i true
-    → new.listening ≡ old.listening → new.wake ≡ old.wake → (new.refusals ≡ old.refusals) × (new.over ≡ old.over) → new.last_owner ≡ none
+    → new.listening ≡ old.listening → new.deadlines ≡ old.deadlines → (new.refusals ≡ old.refusals) × (new.over ≡ old.over) → new.last_owner ≡ none
     → Settles (length old.connections) old.places new.places i c' → Pushes (length old.ready.is_in) old.ready new.ready i → Sound new
 begun old new i c c' key sound x free used known rings starts named key_is inserts listening wake refusal last settles pushed =
   kept-by old new i c c' sound x
@@ -657,8 +675,8 @@ begun old new i c c' key sound x free used known rings starts named key_is inser
       }
     named
     (knows-begun old.known new.known old.connections i c c' sound.knows x.here unknown known (subst (λ k. Inserts old.known new.known k i true) key_is inserts))
-    listening (rw (sym sound.ready.flags) pushed.sound) (λ _. inl pushed.waits)
-    (λ j ne d. λ was. elim was [
+    listening (rw (sym sound.ready.flags) pushed.sound) (rw wake sound.deadlines) (λ _. inl pushed.waits)
+    (λ j ne lt d. λ was. elim was [
       | inl (k, w) ↦ inl (k, pushed.stay j k w)
       | inr sleeps ↦ inr (rw wake sleeps)
     ])
@@ -683,11 +701,11 @@ one-more : (k : ℕ) → suc k ≡ k + 1
 one-more k = omega
 
 -- The first in line was taken out.
-pub popped-rests : (n : ℕ) (r r' : Ready) (i wake wake' : ℕ) → Pops n r r' i → wake' ≤ wake
-    → (j : ℕ) → j ≢ i → (d : Connection) → Rests r wake j d → Rests r' wake' j d
-popped-rests n r r' i wake wake' popped le j ne d (inl (zero, w)) = absurd (ne (sym w.here ∙ popped.first.here))
-popped-rests n r r' i wake wake' popped le j ne d (inl (suc k, w)) = inl (k, popped.further j k (subst (Waits r j) (one-more k) w))
-popped-rests n r r' i wake wake' popped le j ne d (inr sleeps) = inr (sleeps-less wake wake' d le sleeps)
+pub popped-rests : (n : ℕ) (r r' : Ready) (i : ℕ) (at at' : Heap) → Pops n r r' i
+    → (j : ℕ) → key_at at' j ≤ key_at at j → j ≢ i → (d : Connection) → Rests r at j d → Rests r' at' j d
+popped-rests n r r' i at at' popped j le ne d (inl (zero, w)) = absurd (ne (sym w.here ∙ popped.first.here))
+popped-rests n r r' i at at' popped j le ne d (inl (suc k, w)) = inl (k, popped.further j k (subst (Waits r j) (one-more k) w))
+popped-rests n r r' i at at' popped j le ne d (inr sleeps) = inr (sleeps-less (key_at at j) (key_at at' j) d le sleeps)
 
 pub stay-behind : (n : ℕ) (r r' : Ready) (i j k : ℕ) → Pops n r r' i → Waits r j (k + 1) → Waits r' j k
 stay-behind n r r' i j k popped w = popped.further j k w
@@ -705,6 +723,7 @@ listeners-kept old new l sound same keeps count = record
   ; ready = rw same.connections (rw same.ready.0 sound.ready)
   ; rests = λ j d at used. rw same.ready.0 (rw same.ready.1 (sound.rests j d (was j d at) used))
   ; places = rw (same.places, same.connections) sound.places
+  ; deadlines = rw (same.ready.1, same.connections) sound.deadlines
   ; refusals = rw same.refusals.0 sound.refusals
   ; over = rw same.connections (rw same.over sound.over)
   ; last = λ j is. rw same.known (rw same.last.0 (sound.last j (sym same.last.1 ∙ is)))
@@ -726,33 +745,35 @@ listener-other old new l x is j ne =
 
 -- ---- Putting all who are due in line
 
-pub record Waking (now i : ℕ) (s : Streams) (ready : Ready) (wake : ℕ) : Type 0 where
-  pub flags : length ready.is_in ≡ length s.connections
+pub record Waking (s : Streams) (ready : Ready) (deadlines : Heap) : Type 0 where
   pub sound : Ready-is-sound (length s.connections) ready
+  pub heap : Heap-is-sound (length s.connections) deadlines
   pub stay : (j k : ℕ) → Waits s.ready j k → Waits ready j k
-  pub later : now < wake
-  pub done : (j : ℕ) (c : Connection) → j < i → conn s j ≡ some c → c.is_used ≡ true → Rests ready wake j c
+  pub rests : (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true → Rests ready deadlines j c
 
-pub waking-zero : (now : ℕ) (s : Streams) (wake : ℕ) → Sound s → now < wake → Waking now 0 s s.ready wake
-waking-zero now s wake sound lt = record
-  { flags = sound.ready.flags; sound = sound.ready; stay = λ j k w. w; later = lt; done = λ j c low at used. absurd (omega low) }
+pub waking-none : (s : Streams) → Sound s → Waking s s.ready s.deadlines
+waking-none s sound = record { sound = sound.ready; heap = sound.deadlines; stay = λ j k w. w; rests = sound.rests }
 
-pub waking-step : (now i : ℕ) (s : Streams) (r r' : Ready) (wake wake' : ℕ) → Waking now i s r wake
-    → Ready-is-sound (length s.connections) r' → ((j k : ℕ) → Waits r j k → Waits r' j k) → wake' ≤ wake → now < wake'
-    → ((c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests r' wake' i c) → Waking now (i + 1) s r' wake'
-waking-step now i s r r' wake wake' w sound stay le lt here = record
-  { flags = sound.flags
-  ; sound = sound
-  ; stay = λ j k was. stay j k (w.stay j k was)
-  ; later = lt
-  ; done = λ j c low at used. elim (last-or-not j i low) [
-      | inl less ↦ elim (w.done j c less at used) [
-          | inl (k, waits) ↦ inl (k, stay j k waits)
-          | inr sleeps ↦ inr (sleeps-less wake wake' c le sleeps)
+pub waking-more : (now i : ℕ) (s : Streams) (r r' : Ready) (at at' : Heap) → Waking s r at → TakesDue (length s.connections) at at' now i
+    → Pushes (length s.connections) r r' i → Waking s r' at'
+waking-more now i s r r' at at' w takes pushed = record
+  { sound = pushed.sound
+  ; heap = takes.sets.sound
+  ; stay = λ j k was. pushed.stay j k (w.stay j k was)
+  ; rests = λ j c here used. elim (same_or_not j i) [
+      | inl is ↦ rw is (inl pushed.waits)
+      | inr ne ↦ elim (w.rests j c here used) [
+          | inl (k, waits) ↦ inl (k, pushed.stay j k waits)
+          | inr sleeps ↦ inr (rw (takes.sets.others j (inside s.connections j c here) ne) sleeps)
         ]
-      | inr is ↦ rw is (here c (ap (conn s) (sym is) ∙ at) used)
     ]
   }
+
+pub all-sleep : (s : Streams) → Sound s → s.ready.count ≡ 0 → (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Sleeps (wake s) c
+all-sleep s sound none_wait i c here used = elim (sound.rests i c here used) [
+    | inl (k, w) ↦ absurd (omega (w.inside, none_wait))
+    | inr sleeps ↦ sleeps-less (key_at s.deadlines i) (wake s) c (earliest-least (length s.connections) s.deadlines sound.deadlines i (inside s.connections i c here)) sleeps
+  ]
 
 pub sleeps-until : (c : Connection) (at wake : ℕ)
     → (c.end.connection.state ≢ Closed → (first : ℕ) × IsNext c.end.timer first × (at ≤ first) × (at ≤ c.leave_at)) → wake ≤ at → Sleeps wake c
@@ -781,9 +802,9 @@ fits-mtu s c x sound le = by c.addresses le
 pub forgotten-sound : (g : Config) (c : Connection) → Connection-is-sound g c → Connection-is-sound g (forgotten c)
 forgotten-sound g c sound = record { sizes = sound.sizes; known = λ is. absurd (no-both false is refl); end = λ is. sound.end (grind_qf only (is)) }
 
-pub again-rests : (r r' : Ready) (wake j : ℕ) (d : Connection) → ((j k : ℕ) → Waits r j k → Waits r' j k) → Rests r wake j d → Rests r' wake j d
-again-rests r r' wake j d stay (inl (k, w)) = inl (k, stay j k w)
-again-rests r r' wake j d stay (inr sleeps) = inr sleeps
+pub again-rests : (r r' : Ready) (at : Heap) (j : ℕ) (d : Connection) → ((j k : ℕ) → Waits r j k → Waits r' j k) → Rests r at j d → Rests r' at j d
+again-rests r r' at j d stay (inl (k, w)) = inl (k, stay j k w)
+again-rests r r' at j d stay (inr sleeps) = inr sleeps
 
 -- ---- What the finds say
 
@@ -824,6 +845,7 @@ refusals-sound s r sound right = record
   ; ready = sound.ready
   ; rests = sound.rests
   ; places = sound.places
+  ; deadlines = sound.deadlines
   ; refusals = right
   ; over = sound.over
   ; last = sound.last
@@ -1005,15 +1027,15 @@ has-known s i c sound here known = (sound.knows.has (key_of c) i).1 (c, here, kn
 -- One is gone, and nothing knows it any more.
 pub evicted : (s s' : Streams) (i : ℕ) (c c' : Connection) → Sound s → Changed s s' i c c' → c.is_known ≡ true
     → c' ≡ record c { is_used = false; is_known = false } → Removes s.known s'.known (key_of c)
-    → s'.listening ≡ s.listening → s'.ready ≡ s.ready → s'.wake ≡ s.wake → s'.refusals ≡ s.refusals → s'.over ≡ s.over
+    → s'.listening ≡ s.listening → s'.ready ≡ s.ready → s'.deadlines ≡ s.deadlines → s'.refusals ≡ s.refusals → s'.over ≡ s.over
     → s'.last_owner ≡ none → Settles (length s.connections) s.places s'.places i c' → Sound s' × Evicts s s' i
 evicted s s' i c c' sound x known is removes listening ready wake refusal over last settles =
   ( kept-by s s' i c c' sound x
       (rw is record { sizes = was.sizes; known = λ no. absurd (no-both false no refl); end = λ no. absurd (no-both false no refl) })
       (rw is record { pair = named.pair; ports = named.ports })
       (knows-gone s.known s'.known s.connections i c c' sound.knows x.here known (ap (λ c. c.is_known) is) removes)
-      listening (rw ready sound.ready) (λ used. absurd (no-both false (ap (λ c. c.is_used) (sym is) ∙ used) refl))
-      (λ j ne d rests. rw (ready, wake) rests)
+      listening (rw ready sound.ready) (rw wake sound.deadlines) (λ used. absurd (no-both false (ap (λ c. c.is_used) (sym is) ∙ used) refl))
+      (λ j ne lt d rests. rw (ready, wake) rests)
       settles
       (rw refusal sound.refusals) (rw over sound.over) (λ j owner. absurd (grind_qf only (last, owner)))
   , record
@@ -1065,6 +1087,7 @@ over-sound s r sound right = record
   ; ready = sound.ready
   ; rests = sound.rests
   ; places = sound.places
+  ; deadlines = sound.deadlines
   ; refusals = sound.refusals
   ; over = right
   ; last = sound.last
@@ -1224,3 +1247,23 @@ no-place-by s sound late = ((λ j d at. (is-last j d at).0), (λ j d at. (is-las
 pub all-free : (connections : List Connection) (places : Heap) → Heap-is-sound (length connections) places × ((i : ℕ) → i < length connections → key_at places i ≡ 0)
     → ((i : ℕ) (c : Connection) → get_elem? connections i ≡ some c → c.is_used ≡ false) → Ranks places connections
 all-free connections places zeros free = (zeros.0, λ i c at. inl (free i c at, zeros.1 i (inside connections i c at)))
+
+-- What was asked and had nothing has no timer that is due.
+pub nothing-due : (c : Connection) (now at : ℕ) → now < never → (c.end.connection.state ≡ Closed → at ≡ never)
+    → (c.end.connection.state ≢ Closed → (now < c.leave_at) × (now < c.end.timer.at) × (now < c.end.timer.give_up_at) × (now < c.end.timer.ack_at) × (now < c.end.timer.tail_at))
+    → (c.end.connection.state ≢ Closed → (first : ℕ) × IsNext c.end.timer first × ((at ≡ first) ⊎ (at ≡ c.leave_at))) → now < at
+nothing-due c now at soon closed later exact = elim (closed-or-not c.end.connection.state) [
+    | inl is ↦ rw (closed is) soon
+    | inr isnt ↦ let l = later isnt in elim (exact isnt).2 [
+        | inr is ↦ omega (is, l.0)
+        | inl is ↦ elim (exact isnt).1.one [
+            | inl a ↦ omega (is, a, l.1)
+            | inr (inl a) ↦ omega (is, a, l.2)
+            | inr (inr (inl a)) ↦ omega (is, a, l.3)
+            | inr (inr (inr a)) ↦ omega (is, a, l.4)
+          ]
+      ]
+  ]
+  where
+    closed-or-not : (s : State) → (s ≡ Closed) ⊎ (s ≢ Closed)
+    closed-or-not s = grind
