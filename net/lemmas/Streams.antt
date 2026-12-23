@@ -1,11 +1,16 @@
 -- SPDX-License-Identifier: MIT
 
-from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌, ◌^◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
-from Rattle.net.specs.Connection use IsHalfOpen, IsSpent, SameButFree
-from Rattle.net.specs.Connection use ArePair, Goes, IsNamed, Packs, Quiets, SameOwner, StartsWell, family, forgotten, packet_len, swapped
+from Rattle.net.specs.Connection use HasRank, IsHalfOpen, IsSpent, SameButFree, is_held
+from Rattle.net.specs.Connection use ArePair, Goes, Hears, IsNamed, Packs, Quiets, SameOwner, StartsWell, family, forgotten, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
+from Rattle.net.specs.Heap use Has as Has_place
+from Rattle.net.specs.Heap use IsFirst as Is_first
+from Rattle.net.specs.Heap use Sound as Heap-is-sound
+from Rattle.net.specs.Heap use key as key_at
+from Rattle.net.specs.Heap use weight
 from Rattle.net.specs.Key use destination, exact_key, source
 from Rattle.net.specs.Lemmas.Ready use trues-le
 from Rattle.net.specs.Lemmas.Refusals use latest-is, set-twice
@@ -17,14 +22,14 @@ from Rattle.net.specs.Ready use Sound as Ready-is-sound
 from Rattle.net.specs.Refusals use putting, taking
 from Rattle.net.specs.Refusals use Sound as Refusals-is-sound
 from Rattle.net.specs.Streams use
-    Arrived, Asked, Asks, Begun, Changed, Evicts, GivesWay, IsFirst, Joins, NoneIs, IsPlace, began, waits_until, IsQuiet, NoPlace, SendsRefusal, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
+    Arrived, Asked, Asks, Begun, Changed, Evicts, GivesWay, IsFirst, Joins, NoneIs, IsPlace, began, waits_until, IsQuiet, NoPlace, SendsRefusal, Settles, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Ranks, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
     LeavesRefusals, StaysOrQuiets, TakesPlace, Transmits, Unknown, Wakes, binding_of, config_for, config_of, conn, base_of, iss_of, key_of, listener_at, listeners_of,
     no_listener, refused, refusing, reply_to
 from Rattle.net.specs.Table use Finds, Has, Inserts, IsFull, Removes
 from Rattle.net.specs.Table use Sound as Table-is-sound
 from Rattle.net.types use connection-End as End
 from Rattle.net.types use
-    connection-Connection as Connection, key-Key as Key, ready-Ready as Ready, streams-Event as Event, streams-Listener as Listener, refusals-Refusal as Refusal, refusals-Refusals as Refusals, streams-Streams as Streams,
+    connection-Connection as Connection, heap-Entry as Entry_of, heap-Heap as Heap, key-Key as Key, ready-Ready as Ready, streams-Event as Event, streams-Listener as Listener, refusals-Refusal as Refusal, refusals-Refusals as Refusals, streams-Streams as Streams,
     table-Table as Table
 from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Unowned
 from Rattle.tcp.specs.Endpoint use Accepts, Declines, Connects, IsReset, IsSize, Nexts, Tells, header_len, opens, resets, says
@@ -38,7 +43,7 @@ from Rattle.wire.types.pseudo-Address use V4 as One4, V6 as One6
 from Rattle.wire.types.pseudo-Addresses use V4, V6
 from RattleGenerated.Prelude use Ok, inl, inr, ◌≢◌, ◌⊎◌, ◌↔◌
 from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set, take
-from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -263,8 +268,9 @@ pub kept-by : (old new : Streams) (i : ℕ) (c c' : Connection) → Sound old �
     → new.listening ≡ old.listening → Ready-is-sound (length old.connections) new.ready
     → (c'.is_used ≡ true → Rests new.ready new.wake i c')
     → ((j : ℕ) → j ≢ i → (d : Connection) → Rests old.ready old.wake j d → Rests new.ready new.wake j d)
+    → Settles (length old.connections) old.places new.places i c'
     → Refusals-is-sound new.refusals → Ready-is-sound (length old.connections) new.over → LastIsRight new → Sound new
-kept-by old new i c c' sound x right named knows listening ready rests rest refusals over last = record
+kept-by old new i c c' sound x right named knows listening ready rests rest settles refusals over last = record
   { mtu = rw x.mtu sound.mtu
   ; configs = rw x.mtu (rw (x.configs.0, x.configs.1) sound.configs)
   ; each = λ j d at. rw (config-same old new d same) (elim (same_or_not j i) [
@@ -283,6 +289,10 @@ kept-by old new i c c' sound x right named knows listening ready rests rest refu
       | inl is ↦ rw is (rw (this j d at is) (rests (ap (λ c. c.is_used) (sym (this j d at is)) ∙ used)))
       | inr ne ↦ rest j ne d (sound.rests j d (that j d at ne) used)
     ]
+  ; places = (rw same.count settles.sound, λ j d at. elim (same_or_not j i) [
+      | inl is ↦ rw is (rw (this j d at is) settles.here)
+      | inr ne ↦ let was = that j d at ne in rw (settles.others j (inside old.connections j d was) ne) (sound.places.1 j d was)
+    ])
   ; refusals = refusals
   ; over = rw same.count over
   ; last = last
@@ -299,8 +309,8 @@ kept-by old new i c c' sound x right named knows listening ready rests rest refu
 pub kept : (old new : Streams) (i : ℕ) (c c' : Connection) → Sound old → Changed old new i c c'
     → Connection-is-sound (config_of old c) c' → SameOwner c c' → c'.is_known ≡ c.is_known → new.known ≡ old.known
     → new.listening ≡ old.listening → new.wake ≡ old.wake → (new.refusals ≡ old.refusals) × (new.over ≡ old.over) → new.last ≡ old.last
-    → new.last_owner ≡ old.last_owner → Pushes (length old.ready.is_in) old.ready new.ready i → Sound new
-kept old new i c c' sound x right owner known table listening wake refusal last last_owner pushed =
+    → new.last_owner ≡ old.last_owner → Settles (length old.connections) old.places new.places i c' → Pushes (length old.ready.is_in) old.ready new.ready i → Sound new
+kept old new i c c' sound x right owner known table listening wake refusal last last_owner settles pushed =
   kept-by old new i c c' sound x (rw (ap (family old.config4 old.config6) owner.addresses) right)
     record { pair = rw owner.addresses named.pair; ports = (rw owner.ports.0 named.ports.0, rw owner.ports.1 named.ports.1) }
     (rw table (knows-kept old.known old.connections i c c' sound.knows x.here known
@@ -310,12 +320,33 @@ kept old new i c c' sound x right owner known table listening wake refusal last 
       | inl (k, w) ↦ inl (k, pushed.stay j k w)
       | inr sleeps ↦ inr (rw wake sleeps)
     ])
+    settles
     (rw refusal.0 sound.refusals)
     (rw refusal.1 sound.over)
     (λ j is. rw table (rw last (sound.last j (sym last_owner ∙ is))))
   where
     named : IsNamed c
     named = sound.named i c x.here
+
+-- What bytes lie in its room doesn't count for its rank.
+rank-free : (c : Connection) (incoming : List ℕ) (rank : ℕ) → HasRank c rank → HasRank (record c { incoming = incoming }) rank
+rank-free c incoming rank has = elim has [
+    | inl free ↦ inl free
+    | inr (inl (used, spent, early, is)) ↦ inr (inl (used, spent-free spent, early, is))
+    | inr (inr (inl (used, isnt, half, early, is))) ↦ inr (inr (inl (used, (λ s. isnt (spent-back s)), half-free half, early, is)))
+    | inr (inr (inr (used, isnt, not_half, is))) ↦ inr (inr (inr (used, (λ s. isnt (spent-back s)), (λ h. not_half (half-back h)), is)))
+  ]
+  where
+    c' : Connection
+    c' = record c { incoming = incoming }
+    spent-free : IsSpent c → IsSpent c'
+    spent-free s = record { left = s.left; known = s.known; waits = s.waits }
+    spent-back : IsSpent c' → IsSpent c
+    spent-back s = record { left = s.left; known = s.known; waits = s.waits }
+    half-free : IsHalfOpen c → IsHalfOpen c'
+    half-free h = record { new = h.new; known = h.known }
+    half-back : IsHalfOpen c' → IsHalfOpen c
+    half-back h = record { new = h.new; known = h.known }
 
 -- What `Discards` says keeps the invariant, since it only looks at what is as it was.
 pub discarded : (old : Streams) (i : ℕ) (c c' : Connection) → Sound old → conn old i ≡ some c → SameButFree c c'
@@ -324,6 +355,7 @@ discarded old i c c' sound here same right =
   kept-by old _ i c c' sound x (rw (ap (λ c. config_of old c) same.rest) right) named
     (knows-kept old.known old.connections i c c' sound.knows here (ap (λ c. c.is_known) same.rest) (ap key_of same.rest))
     refl sound.ready rests (λ j ne d rests. rests)
+    record { sound = sound.places.0; here = rw same.rest (rank-free c c'.incoming (key_at old.places i) (sound.places.1 i c here)); others = λ j lt ne. refl }
     sound.refusals sound.over sound.last
   where
     named : IsNamed c'
@@ -342,9 +374,9 @@ discarded old i c c' sound here same right =
 -- Its connections, listeners and tables stay.
 pub looked : (old new : Streams) → Sound old → SameSetup old new → new.connections ≡ old.connections → new.known ≡ old.known
     → new.listening ≡ old.listening → Ready-is-sound (length old.connections) new.ready
-    → ((j : ℕ) (d : Connection) → conn old j ≡ some d → d.is_used ≡ true → Rests new.ready new.wake j d)
+    → ((j : ℕ) (d : Connection) → conn old j ≡ some d → d.is_used ≡ true → Rests new.ready new.wake j d) → new.places ≡ old.places
     → Refusals-is-sound new.refusals → Ready-is-sound (length old.connections) new.over → LastIsRight new → Sound new
-looked old new sound same connections known listening ready rests refusals over last = record
+looked old new sound same connections known listening ready rests places refusals over last = record
   { mtu = rw same.mtu sound.mtu
   ; configs = rw same.mtu (rw (same.configs.0, same.configs.1) sound.configs)
   ; each = λ j d at. rw (config-same old new d same) (sound.each j d (was j d at))
@@ -354,6 +386,7 @@ looked old new sound same connections known listening ready rests refusals over 
   ; listening = rw (listening, same.listeners) sound.listening
   ; ready = rw same.count ready
   ; rests = λ j d at used. rests j d (was j d at) used
+  ; places = rw (places, connections) sound.places
   ; refusals = refusals
   ; over = rw same.count over
   ; last = last
@@ -614,8 +647,8 @@ pub begun : (old new : Streams) (i : ℕ) (c c' : Connection) (key : Key) → So
     → c'.is_used ≡ true → c'.is_known ≡ true → (c'.incoming ≡ c.incoming) × (c'.outgoing ≡ c.outgoing)
     → StartsWell (config_for old c'.addresses) c c'.end → IsNamed c' → key ≡ key_of c' → Inserts old.known new.known key i true
     → new.listening ≡ old.listening → new.wake ≡ old.wake → (new.refusals ≡ old.refusals) × (new.over ≡ old.over) → new.last_owner ≡ none
-    → Pushes (length old.ready.is_in) old.ready new.ready i → Sound new
-begun old new i c c' key sound x free used known rings starts named key_is inserts listening wake refusal last pushed =
+    → Settles (length old.connections) old.places new.places i c' → Pushes (length old.ready.is_in) old.ready new.ready i → Sound new
+begun old new i c c' key sound x free used known rings starts named key_is inserts listening wake refusal last settles pushed =
   kept-by old new i c c' sound x
     record
       { sizes = (rw rings.0 was.sizes.0, rw rings.1 was.sizes.1)
@@ -629,6 +662,7 @@ begun old new i c c' key sound x free used known rings starts named key_is inser
       | inl (k, w) ↦ inl (k, pushed.stay j k w)
       | inr sleeps ↦ inr (rw wake sleeps)
     ])
+    settles
     (rw refusal.0 sound.refusals)
     (rw refusal.1 sound.over)
     (λ j is. absurd (grind_qf only (last, is)))
@@ -670,6 +704,7 @@ listeners-kept old new l sound same keeps count = record
   ; listening = rw count keeps
   ; ready = rw same.connections (rw same.ready.0 sound.ready)
   ; rests = λ j d at used. rw same.ready.0 (rw same.ready.1 (sound.rests j d (was j d at) used))
+  ; places = rw (same.places, same.connections) sound.places
   ; refusals = rw same.refusals.0 sound.refusals
   ; over = rw same.connections (rw same.over sound.over)
   ; last = λ j is. rw same.known (rw same.last.0 (sound.last j (sym same.last.1 ∙ is)))
@@ -788,6 +823,7 @@ refusals-sound s r sound right = record
   ; listening = sound.listening
   ; ready = sound.ready
   ; rests = sound.rests
+  ; places = sound.places
   ; refusals = right
   ; over = sound.over
   ; last = sound.last
@@ -970,14 +1006,15 @@ has-known s i c sound here known = (sound.knows.has (key_of c) i).1 (c, here, kn
 pub evicted : (s s' : Streams) (i : ℕ) (c c' : Connection) → Sound s → Changed s s' i c c' → c.is_known ≡ true
     → c' ≡ record c { is_used = false; is_known = false } → Removes s.known s'.known (key_of c)
     → s'.listening ≡ s.listening → s'.ready ≡ s.ready → s'.wake ≡ s.wake → s'.refusals ≡ s.refusals → s'.over ≡ s.over
-    → s'.last_owner ≡ none → Sound s' × Evicts s s' i
-evicted s s' i c c' sound x known is removes listening ready wake refusal over last =
+    → s'.last_owner ≡ none → Settles (length s.connections) s.places s'.places i c' → Sound s' × Evicts s s' i
+evicted s s' i c c' sound x known is removes listening ready wake refusal over last settles =
   ( kept-by s s' i c c' sound x
       (rw is record { sizes = was.sizes; known = λ no. absurd (no-both false no refl); end = λ no. absurd (no-both false no refl) })
       (rw is record { pair = named.pair; ports = named.ports })
       (knows-gone s.known s'.known s.connections i c c' sound.knows x.here known (ap (λ c. c.is_known) is) removes)
       listening (rw ready sound.ready) (λ used. absurd (no-both false (ap (λ c. c.is_used) (sym is) ∙ used) refl))
       (λ j ne d rests. rw (ready, wake) rests)
+      settles
       (rw refusal sound.refusals) (rw over sound.over) (λ j owner. absurd (grind_qf only (last, owner)))
   , record
       { was = c
@@ -1009,18 +1046,6 @@ dropped c is = ap (λ u. record c { is_used = u; is_known = false }) (none-held 
 pub held : (c : Connection) → c.is_new ≡ false → c.is_left ≡ false → forgotten c ≡ record c { is_known = false }
 held c is is' = ap (λ u. record c { is_used = u; is_known = false }) (all-held c.is_used c.is_new c.is_left is is')
 
-pub is-none : {A : Type 0} (o : Option A) → elim o [ some _ ↦ true | none ↦ false ] ≡ false → o ≡ none
-is-none none is = refl
-is-none (some v) is = absurd (no-both true refl is)
-
-pub some-none : {A : Type 0} {B : Type 0} (o : Option A) → elim o [ some _ ↦ true | none ↦ false ] ≡ true → o ≡ none → B
-some-none none is isnt = absurd (no-both false is refl)
-some-none (some v) is isnt = absurd (grind_qf only (isnt))
-
-pub some-one : (o : Option ℕ) → elim o [ some _ ↦ false | none ↦ true ] ≡ false → o ≢ none
-some-one none is same = no-both true refl is
-some-one (some v) is same = grind_qf only (same)
-
 pub starts-as : (g : Config) (c d : Connection) (e : Endpoint) → c ≡ d → StartsWell g c e
     → StartsWell g (record d { is_used = false; is_known = false }) e
 starts-as g c d e is starts = record { end = rw (sym is) starts.end }
@@ -1039,6 +1064,7 @@ over-sound s r sound right = record
   ; listening = sound.listening
   ; ready = sound.ready
   ; rests = sound.rests
+  ; places = sound.places
   ; refusals = sound.refusals
   ; over = right
   ; last = sound.last
@@ -1082,44 +1108,119 @@ joins-by old new i a p rp is_new at end Starts (c, is, inl b) starts =
 joins-by old new i a p rp is_new at end Starts (c, is, inr (mid, e, b)) starts =
   (c, is, inr (mid, e, begun-by mid new i a p rp is_new at end (record e.was { is_used = false; is_known = false }) Starts e.now b (starts e.was e.here)))
 
--- The first so far of those that are `P`.
-abbrev pub IsFirstOf : (P : Connection → Type 0) (time : Connection → ℕ) (s : Streams) (n first : ℕ) → Option ℕ → Type 0
-IsFirstOf P time s n first none = (j : ℕ) (c : Connection) → conn s j ≡ some c → j < n → ¬ P c
-IsFirstOf P time s n first (some i) = (it : Connection) × (conn s i ≡ some it) × P it × (first ≡ time it)
-    × ((j : ℕ) (c : Connection) → conn s j ≡ some c → j < n → P c → first ≤ time c)
+-- ---- Which place is next
 
-mod _ (P : Connection → Type 0) (time : Connection → ℕ) (s : Streams) where
-  pub first-now : (n first : ℕ) (o : Option ℕ) (c : Connection) → conn s n ≡ some c → P c → IsFirstOf P time s n first o
-      → (o ≡ none) ⊎ (time c < first) → IsFirstOf P time s (n + 1) (time c) (some n)
-  first-now n first o c here half was why = (c, here, half, refl, λ j d at lt is_half. elim (same_or_not j n) [
-      | inl is ↦ rw (one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here) omega
-      | inr ne ↦ before o was why j d at (omega (lt, ne)) is_half
-    ])
-    where
-      before : (o : Option ℕ) → IsFirstOf P time s n first o → (o ≡ none) ⊎ (time c < first)
-          → (j : ℕ) (d : Connection) → conn s j ≡ some d → j < n → P d → time c ≤ time d
-      before none was why j d at lt is_half = absurd (was j d at lt is_half)
-      before (some i) was (inl isnt) j d at lt is_half = absurd (grind_qf only (isnt))
-      before (some i) (_, _, _, _, all) (inr less) j d at lt is_half = omega (less, all j d at lt is_half)
+-- Only the application can let go of what it has.
+held-rank : (c c' : Connection) (rank : ℕ) → is_held c ≡ true → is_held c' ≡ true → c'.is_used ≡ c.is_used → HasRank c rank → HasRank c' rank
+held-rank c c' rank h h' used has = elim has [
+    | inl (free, is) ↦ inl (used ∙ free, is)
+    | inr (inl (_, spent, _, _)) ↦ absurd (not-spent c h spent)
+    | inr (inr (inl (_, _, half, _, _))) ↦ absurd (not-half c h half)
+    | inr (inr (inr (in_use, _, _, is))) ↦ inr (inr (inr (used ∙ in_use, not-spent c' h', not-half c' h', is)))
+  ]
+  where
+    not-spent : (c : Connection) → is_held c ≡ true → ¬ IsSpent c
+    not-spent c h spent = no-both (is_held c) h (grind (spent.left))
+    not-half : (c : Connection) → is_held c ≡ true → ¬ IsHalfOpen c
+    not-half c h half = no-both (is_held c) h (grind (half.new))
 
-  pub first-still : (n first : ℕ) (o : Option ℕ) (c : Connection) → conn s n ≡ some c
-      → (P c → (o ≢ none) × (first ≤ time c)) → IsFirstOf P time s n first o → IsFirstOf P time s (n + 1) first o
-  first-still n first none c here later was = λ j d at lt half. elim (same_or_not j n) [
-      | inl is ↦ (later (subst P (one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here) half)).0 refl
-      | inr ne ↦ was j d at (omega (lt, ne)) half
-    ]
-  first-still n first (some i) c here later (it, there, is_it, first_is, all) = (it, there, is_it, first_is, λ j d at lt half. elim (same_or_not j n) [
-      | inl is ↦ let same = one-item (conn s n) d c (ap (conn s) (sym is) ∙ at) here in rw same (later (subst P same half)).1
-      | inr ne ↦ all j d at (omega (lt, ne)) half
-    ])
+pub can-settle : (s : Streams) (i : ℕ) (c : Connection) → Sound s → conn s i ≡ some c → Has_place s.places i
+can-settle s i c sound here = rw sound.places.0.tree.sizes.0 (sound.places.0, inside s.connections i c here)
 
-  pub first-is : (n first i : ℕ) (o : Option ℕ) → ((j : ℕ) (c : Connection) → conn s j ≡ some c → j < n) → o ≡ some i
-      → IsFirstOf P time s n first o → IsFirst P time s i
-  first-is n first i none all_in is was = absurd (grind_qf only (is))
-  first-is n first i (some k) all_in is was = let (it, there, is_it, time_is, all) = subst (IsFirstOf P time s n first) is was in
-    record { it = it; here = there; is = is_it; first = λ j c at p. rw (sym time_is) (all j c at (all_in j c at) p) }
+pub settled-now : (s : Streams) (i : ℕ) (c' : Connection) (places : Heap) → Sound s
+    → Settles (length s.places.tree) s.places places i c' → Settles (length s.connections) s.places places i c'
+settled-now s i c' places sound settles = subst (λ n. Settles n s.places places i c') sound.places.0.tree.sizes.0 settles
 
-  pub first-none : (n first : ℕ) (o : Option ℕ) → ((j : ℕ) (c : Connection) → conn s j ≡ some c → j < n) → o ≡ none
-      → IsFirstOf P time s n first o → NoneIs P s
-  first-none n first none all_in is was = λ j c at. was j c at (all_in j c at)
-  first-none n first (some k) all_in is was = absurd (grind_qf only (is))
+-- What `settle` did after a step in which the application kept what it had.
+pub settled : (s : Streams) (i : ℕ) (c c' : Connection) (places : Heap) (was_held : Bool) → Sound s → conn s i ≡ some c
+    → was_held ≡ is_held c → (is_held c ≡ true → (is_held c' ≡ true) × (c'.is_used ≡ c.is_used))
+    → (was_held ≡ true → places ≡ s.places) → (was_held ≡ false → Settles (length s.places.tree) s.places places i c')
+    → Settles (length s.connections) s.places places i c'
+settled s i c c' places true sound here is keeps same other = rw (same refl)
+  record { sound = sound.places.0; here = held-rank c c' (key_at s.places i) (sym is) (keeps (sym is)).0 (keeps (sym is)).1 (sound.places.1 i c here); others = λ j lt ne. refl }
+settled s i c c' places false sound here is keeps same other = settled-now s i c' places sound (other refl)
+
+-- A segment doesn't take it from the application, and neither does what we send.
+pub hears-held : (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (c c' : Connection) → Hears config now h text c c' → is_held c ≡ true → is_held c' ≡ true
+hears-held config now h text c c' hears was =
+  let (_, _, n, is, _, _) = hears.step in rw hears.holder.left (still c.is_new c'.is_new c.is_left n.connected was is)
+  where
+    never : (b : Bool) → cond b false false ≡ false
+    never false = refl
+    never true = refl
+    still : (new new' left b : Bool) → not (new || left) ≡ true → new' ≡ cond b false new → not (new' || left) ≡ true
+    still true new' left b was is = absurd (grind_qf only (was))
+    still false new' left b was is = rw (is ∙ never b) was
+
+pub goes-held : (c after c' : Connection) → is_held c ≡ true → after.is_used ≡ c.is_used → (after.is_new ≡ c.is_new) × (after.is_left ≡ c.is_left)
+    → (c' ≡ after) ⊎ (c' ≡ forgotten after) → (is_held c' ≡ true) × (c'.is_used ≡ c.is_used)
+goes-held c after c' was used holder is = elim is [
+    | inl is ↦ rw is (still, used)
+    | inr is ↦ rw is (still, ap (λ b. after.is_used && b) still ∙ and-true after.is_used ∙ used)
+  ]
+  where
+    still : is_held after ≡ true
+    still = rw (holder.0, holder.1) was
+    and-true : (b : Bool) → (b && true) ≡ b
+    and-true false = refl
+    and-true true = refl
+
+at-place : (s : Streams) (i : ℕ) → i < length s.connections → (c : Connection) × (conn s i ≡ some c)
+at-place s i lt = has_some s.connections i lt
+
+-- The first in the heap is free, or else whoever gives way.
+pub place-is : (s : Streams) (e : Entry_of) → Sound s → Is_first (length s.connections) s.places (some e) → e.rank < 3 → (c : Connection) × IsPlace s e.who c
+place-is s e sound (lt, early, is, least) low =
+  let (c, here) = at-place s e.who lt in
+  (c, record { here = here; free = elim (sound.places.1 e.who c here) [
+      | inl (free, _) ↦ inl free
+      | inr (inl (_, spent, _, rank)) ↦ inr
+          ( (λ j d at. used j d at (omega (rank, is)))
+          , inl record { it = c; here = here; is = spent; first = λ j d at p. elim (sound.places.1 j d at) [
+              | inl (_, zero_is) ↦ absurd (omega (below j d at, zero_is, rank, is))
+              | inr (inl (_, _, _, there)) ↦ omega (below j d at, there, rank, is)
+              | inr (inr (inl (_, isnt, _, _, _))) ↦ absurd (isnt p)
+              | inr (inr (inr (_, isnt, _, _))) ↦ absurd (isnt p)
+            ] })
+      | inr (inr (inl (_, _, half, _, rank))) ↦ inr
+          ( (λ j d at. used j d at (omega (rank, is)))
+          , inr ((λ j d at p. elim (sound.places.1 j d at) [
+              | inl (_, zero_is) ↦ omega (below j d at, zero_is, rank, is)
+              | inr (inl (_, _, small, there)) ↦ omega (below j d at, there, small, rank, is)
+              | inr (inr (inl (_, isnt, _, _, _))) ↦ isnt p
+              | inr (inr (inr (_, isnt, _, _))) ↦ isnt p
+            ]), record { it = c; here = here; is = half; first = λ j d at p. elim (sound.places.1 j d at) [
+              | inl (_, zero_is) ↦ absurd (omega (below j d at, zero_is, rank, is))
+              | inr (inl (_, _, small, there)) ↦ absurd (omega (below j d at, there, small, rank, is))
+              | inr (inr (inl (_, _, _, _, there))) ↦ omega (below j d at, there, rank, is)
+              | inr (inr (inr (_, _, isnt, _))) ↦ absurd (isnt p)
+            ] }))
+      | inr (inr (inr (_, _, _, rank))) ↦ absurd (omega (rank, is, low, early))
+    ] })
+  where
+    below : (j : ℕ) (d : Connection) → conn s j ≡ some d → weight e ≤ key_at s.places j
+    below j d at = least j (inside s.connections j d at)
+    used : (j : ℕ) (d : Connection) → conn s j ≡ some d → 0 < weight e → d.is_used ≡ true
+    used j d at pos = elim (sound.places.1 j d at) [
+        | inl (_, zero_is) ↦ absurd (omega (below j d at, zero_is, pos))
+        | inr (inl (is, _, _, _)) ↦ is
+        | inr (inr (inl (is, _, _, _, _))) ↦ is
+        | inr (inr (inr (is, _, _, _))) ↦ is
+      ]
+
+-- If even the first never goes, nobody does.
+pub no-place-by : (s : Streams) → Sound s → ((j : ℕ) → j < length s.connections → 3 * 2 ^ 64 ≤ key_at s.places j) → NoPlace s
+no-place-by s sound late = ((λ j d at. (is-last j d at).0), (λ j d at. (is-last j d at).1), λ j d at. (is-last j d at).2)
+  where
+    is-last : (j : ℕ) (d : Connection) → conn s j ≡ some d → (d.is_used ≡ true) × ¬ IsSpent d × ¬ IsHalfOpen d
+    is-last j d at = elim (sound.places.1 j d at) [
+        | inl (_, zero_is) ↦ absurd (omega (late j (inside s.connections j d at), zero_is))
+        | inr (inl (_, _, small, there)) ↦ absurd (omega (late j (inside s.connections j d at), small, there))
+        | inr (inr (inl (_, _, _, small, there))) ↦ absurd (omega (late j (inside s.connections j d at), small, there))
+        | inr (inr (inr (is, not_spent, not_half, _))) ↦ (is, not_spent, not_half)
+      ]
+
+-- At first all are free, and any may be the first.
+pub all-free : (connections : List Connection) (places : Heap) → Heap-is-sound (length connections) places × ((i : ℕ) → i < length connections → key_at places i ≡ 0)
+    → ((i : ℕ) (c : Connection) → get_elem? connections i ≡ some c → c.is_used ≡ false) → Ranks places connections
+all-free connections places zeros free = (zeros.0, λ i c at. inl (free i c at, zeros.1 i (inside connections i c at)))

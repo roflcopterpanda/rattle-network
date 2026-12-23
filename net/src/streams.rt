@@ -4,6 +4,7 @@
 
 use crate::connection::{self, Connection, End, family, swapped};
 use crate::datagrams::BindError;
+use crate::heap::Heap;
 use crate::key::{Key, is_unicast};
 use crate::owners;
 use crate::ready::Ready;
@@ -18,6 +19,7 @@ use wire::tcp::{self as header, Header};
 ghost { from native.List use get_elem? };
 ghost { from native.List use length };
 ghost { use Rattle.net.specs.Connection as connection_spec };
+ghost { use Rattle.net.specs.Heap as heap_spec };
 ghost { use Rattle.net.specs.Key as key_spec };
 ghost { use Rattle.net.specs.Owners as owners_spec };
 ghost { use Rattle.net.specs.Ready as ready_spec };
@@ -50,6 +52,8 @@ pub struct Streams {
     pub known: Table,
     pub listening: Table,
     pub ready: Ready,
+    /// Which place goes to the next new connection.
+    pub places: Heap,
     pub refusals: Refusals,
     /// Whether the last packet was a refusal, so that a connection comes before the next.
     pub was_refusal: bool,
@@ -95,11 +99,24 @@ pub enum ConnectError {
     NoRoom,
 }
 
+/// Notes how soon this place can go to another. Nothing changes that while the application has the connection.
+#[inline(always)]
+fn settle(places: &mut Heap, was_held: bool, i: u32, it: &Connection)
+    requires { heap_spec.Has places.old i }
+    ensures held { was_held ≡ true → places.new ≡ places.old }
+    ensures other { was_held ≡ false → spec.Settles (length places.old.tree) places.old places.new i it.now }
+{
+    if !was_held {
+        let (rank, time) = it.rank();
+        places.set(i, rank, time);
+    }
+}
+
 impl Streams {
     /// `known` and `listening` have to be empty, and `known` has to have more slots than there are connections.
     pub fn new(
         mtu: usize, config4: Config, config6: Config, connections: Vec<Connection>, listeners: Vec<Listener>, known: Table,
-        listening: Table, ready: Ready, over: Ready,
+        listening: Table, ready: Ready, over: Ready, places: Heap,
     ) -> Streams
         requires mtu { mtu ≤ 65535 }
         requires configs { spec.FitsIn mtu 20 config4 × spec.FitsIn mtu 40 config6 }
@@ -110,14 +127,15 @@ impl Streams {
         requires room { length connections < length known.slots }
         requires listening { table_spec.Sound listening × ((key : _) (value : ℕ) → ¬ table_spec.Has listening key value) }
         requires ready { ready_spec.Sound (length connections) ready × ready_spec.Sound (length connections) over }
+        requires places { heap_spec.Sound (length connections) places × ((i : ℕ) → i < length connections → heap_spec.key places i ≡ 0) }
         ensures sound { spec.Sound result }
         ensures value { (result.connections ≡ connections) × (result.listeners ≡ listeners) × (result.mtu ≡ mtu) }
         ensures tables { (result.known ≡ known) × (result.listening ≡ listening) }
         ensures configs { (result.config4 ≡ config4) × (result.config6 ≡ config6) }
-        ensures lines { (result.ready ≡ ready) × (result.over ≡ over) × (result.refusals.count ≡ 0) }
+        ensures lines { (result.ready ≡ ready) × (result.over ≡ over) × (result.places ≡ places) × (result.refusals.count ≡ 0) }
     {
         Streams {
-            mtu, config4, config6, connections, listeners, known, listening, ready, refusals: Refusals::new(), was_refusal: false,
+            mtu, config4, config6, connections, listeners, known, listening, ready, places, refusals: Refusals::new(), was_refusal: false,
             over, wake: NEVER, last: Key::any(0), last_owner: None,
         }
     }
@@ -172,25 +190,8 @@ impl Streams {
         ensures some { (i : ℕ) → result ≡ Some i → (c : _) × spec.IsPlace self.now i c }
         ensures full { result ≡ None → spec.NoPlace self.now }
     {
-        let mut spent: Option<usize> = None;
-        let mut until = 0;
-        let mut open: Option<usize> = None;
-        let mut began = 0;
-        for i in 0..self.connections.len() {
-            let it = &self.connections[i];
-            if !it.is_used {
-                return Some(i);
-            }
-            if it.is_new && it.is_known && (open.is_none() || it.began_at < began) {
-                open = Some(i);
-                began = it.began_at;
-            }
-            if it.is_spent() && (spent.is_none() || it.end.timer.at < until) {
-                spent = Some(i);
-                until = it.end.timer.at;
-            }
-        }
-        if spent.is_some() { spent } else { open }
+        let first = self.places.first()?;
+        if first.rank < 3 { Some(first.who as usize) } else { None }
     }
 
     /// Forgets a connection that gives way.
@@ -206,6 +207,7 @@ impl Streams {
         let key = Key::exact(&swapped(&it.addresses), it.remote_port, it.port);
         it.is_used = false;
         it.is_known = false;
+        settle(&mut self.places, false, i as u32, it);
         self.known.remove(&key);
         self.last_owner = None;
     }
@@ -238,6 +240,7 @@ impl Streams {
         it.addresses = *addresses;
         it.port = port;
         it.remote_port = remote_port;
+        settle(&mut self.places, false, i as u32, it);
         self.last_owner = None;
         self.ready.push(i as u32);
     }
@@ -367,7 +370,10 @@ impl Streams {
             return self.unknown(now, random, addresses, &key, &header, text.len() as u32);
         };
         let config = family(&self.config4, &self.config6, addresses);
-        self.connections[i as usize].arrives(config, now, &header, text);
+        let it = &mut self.connections[i as usize];
+        let was_held = it.is_held();
+        it.arrives(config, now, &header, text);
+        settle(&mut self.places, was_held, i, it);
         self.ready.push(i);
         Event::Changed(i as usize)
     }
@@ -392,9 +398,12 @@ impl Streams {
         }
         let text = &bytes[header.header_len as usize..];
         let config = family(&self.config4, &self.config6, addresses);
-        if !self.connections[i as usize].arrives_unread(config, now, &header, text, front) {
+        let it = &mut self.connections[i as usize];
+        let was_held = it.is_held();
+        if !it.arrives_unread(config, now, &header, text, front) {
             return Some(Event::Broken);
         }
+        settle(&mut self.places, was_held, i, it);
         self.refusals.pass();
         self.ready.push(i);
         Some(Event::Changed(i as usize))
@@ -490,6 +499,7 @@ impl Streams {
             return None;
         }
         let config = family(&self.config4, &self.config6, &it.addresses);
+        let was_held = it.is_held();
         let Some(segment) = it.next(config, now) else {
             let deadline = it.deadline();
             if deadline < self.wake {
@@ -506,8 +516,10 @@ impl Streams {
                 self.known.remove(&key);
                 self.last_owner = None;
             }
+            settle(&mut self.places, was_held, i, it);
             return None;
         };
+        settle(&mut self.places, was_held, i, it);
         self.ready.push(i);
         Some(it.put(&segment, out))
     }
@@ -606,7 +618,9 @@ impl Streams {
         ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
+        let was_held = it.is_held();
         let count = it.end.write(&mut it.outgoing, text);
+        settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
         count
     }
@@ -621,7 +635,9 @@ impl Streams {
         ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
+        let was_held = it.is_held();
         let count = it.end.read(&it.incoming, out);
+        settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
         count
     }
@@ -634,7 +650,10 @@ impl Streams {
         ensures done { spec.Does self.old self.new i spec.CloseIt }
         ensures turn { spec.HasTurn self.old self.new i }
     {
-        self.connections[i].end.close();
+        let it = &mut self.connections[i];
+        let was_held = it.is_held();
+        it.end.close();
+        settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
     }
 
@@ -647,8 +666,10 @@ impl Streams {
         ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
+        let was_held = it.is_held();
         it.end.abort();
         it.ends(End::Aborted);
+        settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
     }
 
@@ -667,11 +688,13 @@ impl Streams {
         let it = &mut self.connections[i];
         if !it.is_known {
             it.is_used = false;
+            settle(&mut self.places, false, i as u32, it);
             return;
         }
         it.end.close();
         it.is_left = true;
         it.leave_at = now.saturating_add(patience);
+        settle(&mut self.places, false, i as u32, it);
         self.ready.push(i as u32);
     }
 }

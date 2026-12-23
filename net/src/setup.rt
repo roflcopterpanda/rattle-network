@@ -4,6 +4,7 @@
 
 use crate::connection::Connection;
 use crate::datagrams::Datagrams;
+use crate::heap::{Entry, Heap};
 use crate::interface::Interface;
 use crate::key::Seed;
 use crate::ready::Ready;
@@ -15,6 +16,7 @@ use udp::queue::{Queue, no_entry};
 use udp::socket::Socket;
 
 ghost { from native.List use length };
+ghost { use Rattle.net.specs.Heap as heap_spec };
 ghost { use Rattle.net.specs.Interface as spec };
 ghost { use Rattle.net.specs.Lemmas.Setup as setup_spec };
 ghost { use Rattle.net.specs.Ready as ready_spec };
@@ -61,6 +63,20 @@ fn ready(count: usize) -> Ready
     ensures { ready_spec.Sound count result × (result.count ≡ 0) }
 {
     Ready::new(repeat(false, count), vec![0; count])
+}
+
+/// The numbers below `count`, all with this rank and time.
+pub fn heap(count: usize, rank: u32, time: u64) -> Heap
+    requires { count ≤ 268435456 }
+    ensures { heap_spec.Sound count result × ((i : ℕ) → i < count → heap_spec.key result i ≡ rank * 2 ^ 64 + time) }
+{
+    let mut tree = Vec::with_capacity(count);
+    let mut at = Vec::with_capacity(count);
+    for i in 0..count {
+        tree.push(Entry { time, rank, who: i as u32 });
+        at.push(i as u32);
+    }
+    Heap::new(tree, at)
 }
 
 pub fn queue(entries: usize, bytes: usize) -> Queue
@@ -118,7 +134,7 @@ pub fn interface(
     let listeners = repeat(Listener { local: None, port: 0 }, sizes.listeners);
     let streams = Streams::new(
         mtu, config4, config6, connections, listeners, table(second, sizes.connections), table(third, sizes.listeners),
-        ready(sizes.connections), ready(sizes.connections),
+        ready(sizes.connections), ready(sizes.connections), heap(sizes.connections, 0, 0),
     );
     Interface::new(mtu, routes, datagrams, streams)
 }

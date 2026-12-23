@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+
+//! Numbers below some count, each with a rank and a time. The first by rank, and then by time, is at hand, and to give a
+//! number another rank or time takes as many steps as the count has bits. No number ever leaves: what isn't wanted has a
+//! late rank or time.
+
+use tcp::timer::NEVER;
+
+ghost { from native.List use length };
+ghost { use Rattle.net.specs.Heap as spec };
+ghost { use Rattle.net.specs.Lemmas.Heap as parts };
+
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub time: u64,
+    pub rank: u32,
+    pub who: u32,
+}
+
+#[derive(Drop)]
+pub struct Heap {
+    /// A binary tree: below `p` are `2 * p + 1` and `2 * p + 2`, and neither comes before `p`.
+    pub tree: Vec<Entry>,
+    /// Where in the tree each number is.
+    pub at: Vec<u32>,
+}
+
+#[inline(always)]
+fn is_before(a: &Entry, b: &Entry) -> bool
+    ensures { result ≡ true ↔ spec.weight a.now < spec.weight b.now }
+{
+    a.rank < b.rank || (a.rank == b.rank && a.time < b.time)
+}
+
+impl Heap {
+    /// All have the same rank and time, and each number is at its own place.
+    pub fn new(tree: Vec<Entry>, at: Vec<u32>) -> Heap
+        requires { parts.IsFlat tree at }
+        ensures sound { spec.Sound (length tree) result }
+        ensures value { (result.tree ≡ tree) × (result.at ≡ at) }
+    {
+        Heap { tree, at }
+    }
+
+    /// The first of all, if there is any.
+    #[inline(always)]
+    pub fn first(&self) -> Option<Entry>
+        requires { spec.Sound (length self.now.tree) self.now }
+        ensures { spec.IsFirst (length self.now.tree) self.now result }
+    {
+        if self.tree.len() == 0 { None } else { Some(self.tree[0]) }
+    }
+
+    /// The earliest time in rank 0, or `NEVER`.
+    #[inline(always)]
+    pub fn earliest(&self) -> u64
+        ensures { result ≡ spec.earliest self.now }
+    {
+        if self.tree.len() == 0 {
+            return NEVER;
+        }
+        let first = &self.tree[0];
+        if first.rank == 0 { first.time } else { NEVER }
+    }
+
+    /// Whether a number's own is later than this time in rank 0.
+    #[inline(always)]
+    pub fn is_later(&self, who: u32, time: u64) -> bool
+        requires { spec.Has self.now who }
+        ensures { result ≡ true ↔ time < spec.key self.now who }
+    {
+        let it = &self.tree[self.at[who as usize] as usize];
+        it.rank != 0 || time < it.time
+    }
+
+    /// Gives a number another rank and time.
+    #[inline(never)]
+    pub fn set(&mut self, who: u32, rank: u32, time: u64)
+        requires { spec.Has self.old who }
+        ensures { spec.Sets (length self.old.tree) self.old self.new who (rank * 2 ^ 64 + time) }
+    {
+        let p = self.at[who as usize] as usize;
+        self.tree[p] = Entry { time, rank, who };
+        let p = self.rise(p);
+        self.sink(p);
+    }
+
+    /// Two change places in the tree.
+    #[inline(always)]
+    fn swap(&mut self, p: usize, q: usize)
+        requires sound { spec.IsTree (length self.old.tree) self.old }
+        requires inside { (p < length self.old.tree) × (q < length self.old.tree) × (p ≢ q) }
+        ensures { parts.Swaps (length self.old.tree) self.old self.new p q }
+    {
+        let a = self.tree[p];
+        let b = self.tree[q];
+        self.tree[p] = b;
+        self.tree[q] = a;
+        self.at[b.who as usize] = p as u32;
+        self.at[a.who as usize] = q as u32;
+    }
+
+    /// Moves up what may come before those above it, and gives its new place.
+    #[inline(always)]
+    fn rise(&mut self, from: usize) -> usize
+        requires sound { spec.IsTree (length self.old.tree) self.old }
+        requires inside { from < length self.old.tree }
+        requires loose { parts.Loose (length self.old.tree) self.old from }
+        ensures same { parts.SameKeys (length self.old.tree) self.old self.new }
+        ensures inside { result < length self.old.tree }
+        ensures loose { parts.Sunk (length self.old.tree) self.new result }
+    {
+        let mut p = from;
+        while p != 0 {
+            let up = (p - 1) / 2;
+            if !is_before(&self.tree[p], &self.tree[up]) {
+                break;
+            }
+            self.swap(p, up);
+            p = up;
+        }
+        p
+    }
+
+    /// Moves down what may come after those below it.
+    #[inline(always)]
+    fn sink(&mut self, from: usize)
+        requires sound { spec.IsTree (length self.old.tree) self.old }
+        requires inside { from < length self.old.tree }
+        requires loose { parts.Sunk (length self.old.tree) self.old from }
+        ensures same { parts.SameKeys (length self.old.tree) self.old self.new }
+        ensures order { spec.IsOrdered (length self.old.tree) self.new }
+    {
+        let size = self.tree.len();
+        let mut p = from;
+        loop {
+            let left = 2 * p + 1;
+            if left >= size {
+                break;
+            }
+            let right = left + 1;
+            let next = if right < size && is_before(&self.tree[right], &self.tree[left]) { right } else { left };
+            if !is_before(&self.tree[next], &self.tree[p]) {
+                break;
+            }
+            self.swap(p, next);
+            p = next;
+        }
+    }
+}

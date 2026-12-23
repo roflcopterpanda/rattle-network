@@ -103,6 +103,30 @@ impl Connection {
         self.is_left && self.is_known && matches!(self.end.connection.state, State::TimeWait)
     }
 
+    /// Whether the application has it. So it hears of the end, and nobody else gets the place before it lets go.
+    #[inline(always)]
+    pub fn is_held(&self) -> bool
+        ensures { result ≡ spec.is_held self.now }
+    {
+        !(self.is_new || self.is_left)
+    }
+
+    /// How soon its place can go to another: a rank, and in it a time.
+    #[inline(always)]
+    pub fn rank(&self) -> (u32, u64)
+        ensures { spec.HasRank self.now (result.0 * 2 ^ 64 + result.1) }
+    {
+        if !self.is_used {
+            (0, 0)
+        } else if self.is_spent() {
+            (1, self.end.timer.at)
+        } else if self.is_new && self.is_known {
+            (2, self.began_at)
+        } else {
+            (3, 0)
+        }
+    }
+
     /// When `next` may have something to do, if nothing else happens before.
     #[inline(always)]
     pub fn deadline(&self) -> u64

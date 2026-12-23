@@ -5,8 +5,10 @@
 -- they are. So TCP's theorems hold for each connection by itself.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌, ◌/◌
-from Rattle.net.specs.Connection use Goes, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
+from Rattle.net.specs.Connection use Goes, HasRank, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
+from Rattle.net.specs.Heap use key
+from Rattle.net.specs.Heap use Sound as Heap-is-sound
 from Rattle.net.specs.Key use IsUnicast, destination, exact_key
 from Rattle.net.specs.Owners use Binding, IsFirstFree, Keeps, Owns, unbound
 from Rattle.net.specs.Ready use Waits
@@ -19,7 +21,7 @@ from Rattle.net.types use connection-End as End
 from Rattle.net.types.connection-End use Aborted
 from Rattle.net.specs.Table use Sound as Table-is-sound
 from Rattle.net.types use
-    connection-Connection as Connection, datagrams-BindError as BindError, key-Key as Key, ready-Ready as Ready,
+    connection-Connection as Connection, datagrams-BindError as BindError, heap-Heap as Heap, key-Key as Key, ready-Ready as Ready,
     streams-ConnectError as ConnectError, streams-Ending as Ending, streams-Event as Event, streams-Listener as Listener, refusals-Refusal as Refusal, refusals-Refusals as Refusals,
     streams-Streams as Streams, table-Table as Table
 from Rattle.net.types.datagrams-BindError use Full as Is_full, InUse, IsBound, NoPort
@@ -84,6 +86,11 @@ Sleeps wake c = c.end.connection.state ≢ Closed
 abbrev pub Rests : Ready → (wake i : ℕ) → Connection → Type 0
 Rests r wake i c = ((k : ℕ) × Waits r i k) ⊎ Sleeps wake c
 
+-- The heap has each place by how soon it can go to another, so the first is the one that `IsPlace` asks for.
+abbrev pub Ranks : Heap → List Connection → Type 0
+Ranks places connections = Heap-is-sound (length connections) places
+    × ((i : ℕ) (c : Connection) → get_elem? connections i ≡ some c → HasRank c (key places i))
+
 abbrev pub LastIsRight : Streams → Type 0
 LastIsRight s = (i : ℕ) → s.last_owner ≡ some i → Has s.known s.last i
 
@@ -99,6 +106,7 @@ pub record Sound (s : Streams) : Type 0 where
   pub ready : Ready-is-sound (length s.connections) s.ready
   -- No connection is forgotten: it has its turn, or none of its timers is due before `wake`.
   pub rests : (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests s.ready s.wake i c
+  pub places : Ranks s.places s.connections
   pub refusals : Refusals-is-sound s.refusals
   pub over : Ready-is-sound (length s.connections) s.over
   pub last : LastIsRight s
@@ -353,6 +361,12 @@ IsDeadline s at = ((at ≡ 0) × ((0 < s.refusals.count) ⊎ (0 < s.ready.count)
 abbrev pub config_for : Streams → Addresses → Config
 config_for s a = family s.config4 s.config6 a
 
+-- Connection `i` is `c` now, and the heap knows how soon its place can go.
+pub record Settles (n : ℕ) (old new : Heap) (i : ℕ) (c : Connection) : Type 0 where
+  pub sound : Heap-is-sound n new
+  pub here : HasRank c (key new i)
+  pub others : (j : ℕ) → j < n → j ≢ i → key new j ≡ key old j
+
 -- Only the memory of the last segment differs, and that it has its place among those that are refused.
 pub record SameButLast (s s' : Streams) : Type 0 where
   pub setup : SameSetup s s'
@@ -360,6 +374,7 @@ pub record SameButLast (s s' : Streams) : Type 0 where
   pub known : s'.known ≡ s.known
   pub listening : s'.listening ≡ s.listening
   pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
+  pub places : s'.places ≡ s.places
   pub refusals : (s'.refusals ≡ taking s.refusals none) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
 
@@ -370,6 +385,7 @@ pub record SameButLists (s s' : Streams) : Type 0 where
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
   pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
+  pub places : s'.places ≡ s.places
   pub refusals : (s'.refusals ≡ s.refusals) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
   pub last : (s'.last ≡ s.last) × (s'.last_owner ≡ s.last_owner)

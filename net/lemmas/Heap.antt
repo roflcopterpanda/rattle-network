@@ -1,0 +1,364 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.net.specs.Heap use IsFirst, IsOrdered, IsTree, Sound, above, key, node, nothing, weight
+from Rattle.net.types use heap-Entry as Entry, heap-Heap as Heap
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_or_not : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+same_or_not i j = grind
+
+abbrev pub at_node : Heap → ℕ → ℕ
+at_node h p = weight (node h.tree p)
+
+-- Other places in the tree, and the same keys.
+pub record SameKeys (n : ℕ) (old new : Heap) : Type 0 where
+  pub tree : IsTree n new
+  pub keys : (i : ℕ) → i < n → key new i ≡ key old i
+
+pub same-all : (n : ℕ) (h : Heap) → IsTree n h → SameKeys n h h
+same-all n h tree = record { tree = tree; keys = λ i lt. refl }
+
+pub same-both : (n : ℕ) (a b c : Heap) → SameKeys n a b → SameKeys n b c → SameKeys n a c
+same-both n a b c x y = record { tree = y.tree; keys = λ i lt. y.keys i lt ∙ x.keys i lt }
+
+pub record Swaps (n : ℕ) (old new : Heap) (p q : ℕ) : Type 0 where
+  pub same : SameKeys n old new
+  pub first : node new.tree p ≡ node old.tree q
+  pub second : node new.tree q ≡ node old.tree p
+  pub rest : (r : ℕ) → r ≢ p → r ≢ q → node new.tree r ≡ node old.tree r
+
+-- All is in order but maybe `p` with the one above it and those below it. If `p` weren't there, that would be in order too.
+pub record Loose (n : ℕ) (h : Heap) (p : ℕ) : Type 0 where
+  pub edges : (q : ℕ) → 0 < q → q < n → q ≢ p → above q ≢ p → at_node h (above q) ≤ at_node h q
+  pub over : 0 < p → (q : ℕ) → 0 < q → q < n → above q ≡ p → at_node h (above p) ≤ at_node h q
+
+-- All is in order but maybe `p` with those below it.
+pub record Sunk (n : ℕ) (h : Heap) (p : ℕ) : Type 0 where
+  pub edges : (q : ℕ) → 0 < q → q < n → above q ≢ p → at_node h (above q) ≤ at_node h q
+  pub over : 0 < p → (q : ℕ) → 0 < q → q < n → above q ≡ p → at_node h (above p) ≤ at_node h q
+
+-- ---- Two change places
+
+mod _ (n : ℕ) (old new : Heap) (p q : ℕ) (tree : IsTree n old) (lp : p < n) (lq : q < n) (ne : p ≢ q)
+    (tree_is : new.tree ≡ set (set old.tree p (node old.tree q)) q (node old.tree p))
+    (at_is : new.at ≡ set (set old.at (node old.tree q).who p) (node old.tree p).who q) where
+  abbrev a : Entry
+  a = node old.tree p
+
+  abbrev b : Entry
+  b = node old.tree q
+
+  apart : b.who ≢ a.who
+  apart is = ne (sym (tree.back p lp).1 ∙ ap (λ i. get_or old.at i 0) (sym is) ∙ (tree.back q lq).1)
+
+  node-p : node new.tree p ≡ b
+  node-p = ap (λ t. node t p) tree_is ∙ get_or-set-ne (set old.tree p b) q p a nothing (λ is. ne (sym is))
+      ∙ get_or-set_same old.tree p b nothing (omega (lp, tree.sizes.0))
+
+  node-q : node new.tree q ≡ a
+  node-q = ap (λ t. node t q) tree_is
+      ∙ get_or-set_same (set old.tree p b) q a nothing (omega (lq, tree.sizes.0, length-set old.tree p b))
+
+  node-r : (r : ℕ) → r ≢ p → r ≢ q → node new.tree r ≡ node old.tree r
+  node-r r np nq = ap (λ t. node t r) tree_is ∙ get_or-set-ne (set old.tree p b) q r a nothing (λ is. nq (sym is))
+      ∙ get_or-set-ne old.tree p r b nothing (λ is. np (sym is))
+
+  at-a : get_or new.at a.who 0 ≡ q
+  at-a = ap (λ l. get_or l a.who 0) at_is
+      ∙ get_or-set_same (set old.at b.who p) a.who q 0 (omega ((tree.back p lp).0, tree.sizes.1, length-set old.at b.who p))
+
+  at-b : get_or new.at b.who 0 ≡ p
+  at-b = ap (λ l. get_or l b.who 0) at_is ∙ get_or-set-ne (set old.at b.who p) a.who b.who q 0 (λ is. apart (sym is))
+      ∙ get_or-set_same old.at b.who p 0 (omega ((tree.back q lq).0, tree.sizes.1))
+
+  at-i : (i : ℕ) → i ≢ a.who → i ≢ b.who → get_or new.at i 0 ≡ get_or old.at i 0
+  at-i i na nb = ap (λ l. get_or l i 0) at_is ∙ get_or-set-ne (set old.at b.who p) a.who i q 0 (λ is. na (sym is))
+      ∙ get_or-set-ne old.at b.who i p 0 (λ is. nb (sym is))
+
+  -- Whoever else it is, it was at another place, and still is there.
+  far : (i : ℕ) → i < n → i ≢ a.who → i ≢ b.who → (get_or old.at i 0 ≢ p) × (get_or old.at i 0 ≢ q)
+  far i lt na nb =
+    ( (λ is. na (sym (tree.there i lt).1 ∙ ap (λ r. (node old.tree r).who) is))
+    , (λ is. nb (sym (tree.there i lt).1 ∙ ap (λ r. (node old.tree r).who) is)) )
+
+  entry : (i : ℕ) → i < n → (get_or new.at i 0 < n) × (node new.tree (get_or new.at i 0) ≡ node old.tree (get_or old.at i 0))
+  entry i lt = elim (same_or_not i a.who) [
+      | inl is ↦ let new_at : get_or new.at i 0 ≡ q = ap (λ i. get_or new.at i 0) is ∙ at-a in
+          (rw new_at lq, ap (node new.tree) new_at ∙ node-q ∙ ap (node old.tree) (sym (ap (λ i. get_or old.at i 0) is ∙ (tree.back p lp).1)))
+      | inr na ↦ elim (same_or_not i b.who) [
+          | inl is ↦ let new_at : get_or new.at i 0 ≡ p = ap (λ i. get_or new.at i 0) is ∙ at-b in
+              (rw new_at lp, ap (node new.tree) new_at ∙ node-p ∙ ap (node old.tree) (sym (ap (λ i. get_or old.at i 0) is ∙ (tree.back q lq).1)))
+          | inr nb ↦ let same = at-i i na nb in let away = far i lt na nb in
+              (rw same (tree.there i lt).0, ap (node new.tree) same ∙ node-r (get_or old.at i 0) away.0 away.1)
+        ]
+    ]
+
+  back : (r : ℕ) → r < n → ((node new.tree r).who < n) × (get_or new.at (node new.tree r).who 0 ≡ r)
+  back r lt = elim (same_or_not r p) [
+      | inl is ↦ let e : node new.tree r ≡ b = ap (node new.tree) is ∙ node-p in
+          (rw e (tree.back q lq).0, ap (λ e. get_or new.at e.who 0) e ∙ at-b ∙ sym is)
+      | inr np ↦ elim (same_or_not r q) [
+          | inl is ↦ let e : node new.tree r ≡ a = ap (node new.tree) is ∙ node-q in
+              (rw e (tree.back p lp).0, ap (λ e. get_or new.at e.who 0) e ∙ at-a ∙ sym is)
+          | inr nq ↦ let e = node-r r np nq in
+              let was = tree.back r lt in
+              (rw e was.0, ap (λ e. get_or new.at e.who 0) e
+                ∙ at-i (node old.tree r).who
+                    (λ is. np (sym was.1 ∙ ap (λ i. get_or old.at i 0) is ∙ (tree.back p lp).1))
+                    (λ is. nq (sym was.1 ∙ ap (λ i. get_or old.at i 0) is ∙ (tree.back q lq).1))
+                ∙ was.1)
+        ]
+    ]
+
+  pub swaps : Swaps n old new p q
+  swaps = record
+    { same = record
+        { tree = record
+            { small = tree.small
+            ; sizes = (ap length tree_is ∙ length-set (set old.tree p b) q a ∙ length-set old.tree p b ∙ tree.sizes.0,
+                ap length at_is ∙ length-set (set old.at b.who p) a.who q ∙ length-set old.at b.who p ∙ tree.sizes.1)
+            ; there = λ i lt. ((entry i lt).0, ap (λ e. e.who) (entry i lt).1 ∙ (tree.there i lt).1)
+            ; back = back
+            }
+        ; keys = λ i lt. ap weight (entry i lt).1
+        }
+    ; first = node-p
+    ; second = node-q
+    ; rest = node-r
+    }
+
+-- ---- One gets another key
+
+mod _ (n : ℕ) (old new : Heap) (p : ℕ) (e : Entry) (sound : Sound n old) (inside : e.who < n) (p_is : p ≡ get_or old.at e.who 0)
+    (tree_is : new.tree ≡ set old.tree p e) (at_is : new.at ≡ old.at) where
+  lp : p < n
+  lp = rw p_is (sound.tree.there e.who inside).0
+
+  here-p : node new.tree p ≡ e
+  here-p = ap (λ t. node t p) tree_is ∙ get_or-set_same old.tree p e nothing (omega (lp, sound.tree.sizes.0))
+
+  there-r : (r : ℕ) → r ≢ p → node new.tree r ≡ node old.tree r
+  there-r r np = ap (λ t. node t r) tree_is ∙ get_or-set-ne old.tree p r e nothing (λ is. np (sym is))
+
+  who-p : (node old.tree p).who ≡ e.who
+  who-p = ap (λ r. (node old.tree r).who) p_is ∙ (sound.tree.there e.who inside).1
+
+  who-r : (r : ℕ) → (node new.tree r).who ≡ (node old.tree r).who
+  who-r r = elim (same_or_not r p) [
+      | inl is ↦ ap (λ r. (node new.tree r).who) is ∙ ap (λ e. e.who) here-p ∙ sym who-p ∙ ap (λ r. (node old.tree r).who) (sym is)
+      | inr np ↦ ap (λ e. e.who) (there-r r np)
+    ]
+
+  pub changed-tree : IsTree n new
+  changed-tree = record
+    { small = sound.tree.small
+    ; sizes = (ap length tree_is ∙ length-set old.tree p e ∙ sound.tree.sizes.0, ap length at_is ∙ sound.tree.sizes.1)
+    ; there = λ i lt. rw at_is ((sound.tree.there i lt).0, who-r (get_or old.at i 0) ∙ (sound.tree.there i lt).1)
+    ; back = λ r lt. rw (at_is, who-r r) (sound.tree.back r lt)
+    }
+
+  pub changed-here : key new e.who ≡ weight e
+  changed-here = ap (λ l. at_node new (get_or l e.who 0)) at_is ∙ ap (at_node new) (sym p_is) ∙ ap weight here-p
+
+  pub changed-others : (i : ℕ) → i < n → i ≢ e.who → key new i ≡ key old i
+  changed-others i lt ne = ap (λ l. at_node new (get_or l i 0)) at_is ∙ ap weight (there-r (get_or old.at i 0)
+      (λ is. ne (sym (sound.tree.there i lt).1 ∙ ap (λ r. (node old.tree r).who) is ∙ who-p)))
+
+  pub changed-loose : Loose n new p
+  changed-loose = record
+    { edges = λ q pos lt nq na. rw (there-r q nq, there-r (above q) na) (sound.order q pos lt)
+    ; over = λ low q pos lt is.
+        let first = sound.order p low lp in
+        let second : at_node old p ≤ at_node old q = subst (λ r. at_node old r ≤ at_node old q) is (sound.order q pos lt) in
+        rw (there-r (above p) (omega low), there-r q (omega (is, pos))) (omega (first, second))
+    }
+
+-- ---- One moves up, and then down
+
+mod _ (n : ℕ) (old new : Heap) (p : ℕ) (loose : Loose n old p) (low : 0 < p) (lp : p < n)
+    (less : at_node old p < at_node old (above p)) (moved : Swaps n old new p (above p)) where
+  abbrev up : ℕ
+  up = above p
+
+  still : (r : ℕ) → r ≢ p → r ≢ up → at_node new r ≡ at_node old r
+  still r np nu = ap weight (moved.rest r np nu)
+
+  pub risen : Loose n new up
+  risen = record
+    { edges = λ q pos lt nq na. elim (same_or_not q p) [
+        | inl is ↦ absurd (na (ap above is))
+        | inr np ↦ elim (same_or_not (above q) p) [
+            | inl is ↦ rw (ap (at_node new) is ∙ ap weight moved.first, still q np nq) (loose.over low q pos lt is)
+            | inr far ↦ rw (still (above q) far na, still q np nq) (loose.edges q pos lt np far)
+          ]
+      ]
+    ; over = λ high q pos lt is.
+        let top : at_node old (above up) ≤ at_node old up = loose.edges up high (omega (low, lp)) (omega low) (omega low) in
+        let far : at_node new (above up) ≡ at_node old (above up) = still (above up) (omega (low, high)) (omega high) in
+        elim (same_or_not q p) [
+          | inl same ↦ rw (far, ap (at_node new) same ∙ ap weight moved.first) top
+          | inr np ↦
+              let next : at_node old up ≤ at_node old q =
+                  subst (λ r. at_node old r ≤ at_node old q) is (loose.edges q pos lt np (λ e. absurd (omega (e, is, low)))) in
+              rw (far, still q np (omega (is, pos))) (omega (top, next))
+        ]
+    }
+
+pub loose-top : (n : ℕ) (h : Heap) (p : ℕ) → Loose n h p → p ≡ 0 → Sunk n h p
+loose-top n h p loose top = record { edges = λ q pos lt na. loose.edges q pos lt (omega (pos, top)) na; over = loose.over }
+
+pub loose-fits : (n : ℕ) (h : Heap) (p : ℕ) → Loose n h p → at_node h (above p) ≤ at_node h p → Sunk n h p
+loose-fits n h p loose fits = record
+  { edges = λ q pos lt na. elim (same_or_not q p) [
+      | inl is ↦ rw is fits
+      | inr np ↦ loose.edges q pos lt np na
+    ]
+  ; over = loose.over
+  }
+
+mod _ (n : ℕ) (old new : Heap) (p c : ℕ) (sunk : Sunk n old p) (lc : c < n) (low : 0 < c) (is_below : above c ≡ p)
+    (least : (q : ℕ) → 0 < q → q < n → above q ≡ p → at_node old c ≤ at_node old q)
+    (less : at_node old c < at_node old p) (moved : Swaps n old new p c) where
+  stays : (r : ℕ) → r ≢ p → r ≢ c → at_node new r ≡ at_node old r
+  stays r np nc = ap weight (moved.rest r np nc)
+
+  now_p : at_node new p ≡ at_node old c
+  now_p = ap weight moved.first
+
+  pub sunken : Sunk n new c
+  sunken = record
+    { edges = λ q pos lt na. elim (same_or_not (above q) p) [
+        | inl is ↦ rw (ap (at_node new) is ∙ now_p) (elim (same_or_not q c) [
+            | inl same ↦ rw (ap (at_node new) same ∙ ap weight moved.second) (omega less)
+            | inr nc ↦ rw (stays q (omega (is, pos)) nc) (least q pos lt is)
+          ])
+        | inr far ↦ rw (stays (above q) far na) (elim (same_or_not q p) [
+            | inl same ↦ rw (ap (at_node new) same ∙ now_p, ap (λ q. at_node old (above q)) same)
+                (sunk.over (subst (λ q. 0 < q) same pos) c low lc is_below)
+            | inr np ↦ rw (stays q np (λ same. far (ap above same ∙ is_below))) (sunk.edges q pos lt far)
+          ])
+      ]
+    ; over = λ _ q pos lt is.
+        let next : at_node old c ≤ at_node old q = subst (λ r. at_node old r ≤ at_node old q) is
+            (sunk.edges q pos lt (λ e. absurd (omega (e, is, is_below, low)))) in
+        rw (ap (at_node new) is_below ∙ now_p, stays q (λ e. absurd (omega (e, is, is_below, low, pos))) (omega (is, pos))) next
+    }
+
+pub sunk-end : (n : ℕ) (h : Heap) (p : ℕ) → Sunk n h p → n ≤ 2 * p + 1 → IsOrdered n h
+sunk-end n h p sunk end q pos lt = sunk.edges q pos lt (λ is. absurd (omega (is, pos, lt, end)))
+
+pub sunk-fits : (n : ℕ) (h : Heap) (p c : ℕ) → Sunk n h p → ((q : ℕ) → 0 < q → q < n → above q ≡ p → at_node h c ≤ at_node h q)
+    → at_node h p ≤ at_node h c → IsOrdered n h
+sunk-fits n h p c sunk least fits q pos lt = elim (same_or_not (above q) p) [
+    | inl is ↦ rw is (omega (fits, least q pos lt is))
+    | inr na ↦ sunk.edges q pos lt na
+  ]
+
+-- The one below `p` that comes first, of one or two.
+abbrev pub Chosen : (n : ℕ) → Heap → (p next : ℕ) → Type 0
+Chosen n h p next = ((next ≡ 2 * p + 2) × (2 * p + 2 < n) × (at_node h (2 * p + 2) < at_node h (2 * p + 1)))
+    ⊎ ((next ≡ 2 * p + 1) × ((n ≤ 2 * p + 2) ⊎ (at_node h (2 * p + 1) ≤ at_node h (2 * p + 2))))
+
+below : (p q : ℕ) → 0 < q → above q ≡ p → (q ≡ 2 * p + 1) ⊎ (q ≡ 2 * p + 2)
+below p q pos is = elim (same_or_not q (2 * p + 1)) [ | inl first ↦ inl first | inr other ↦ inr (omega (is, pos, other)) ]
+
+pub chosen-least : (n : ℕ) (h : Heap) (p next : ℕ) → 2 * p + 1 < n → Chosen n h p next
+    → (next < n) × (0 < next) × (above next ≡ p) × ((q : ℕ) → 0 < q → q < n → above q ≡ p → at_node h next ≤ at_node h q)
+chosen-least n h p next lt (inl (is, inside, less)) = rw is (inside, omega, omega, λ q pos lq over. elim (below p q pos over) [
+    | inl first ↦ rw first (omega less)
+    | inr second ↦ rw second omega
+  ])
+chosen-least n h p next lt (inr (is, other)) = rw is (lt, omega, omega, λ q pos lq over. elim (below p q pos over) [
+    | inl first ↦ rw first omega
+    | inr second ↦ rw second (elim other [ | inl alone ↦ absurd (omega (alone, lq, second)) | inr le ↦ le ])
+  ])
+
+-- ---- The first
+
+least-by : (n : ℕ) (h : Heap) → IsOrdered n h → (steps p : ℕ) → p < n → p ≤ steps → at_node h 0 ≤ at_node h p
+least-by n h order steps zero lt le = omega
+least-by n h order zero (suc p) lt le = absurd (omega le)
+least-by n h order (suc steps) (suc p) lt le =
+  omega (least-by n h order steps (above (suc p)) (omega lt) (omega le), order (suc p) omega lt)
+
+pub least : (n : ℕ) (h : Heap) → Sound n h → (i : ℕ) → i < n → at_node h 0 ≤ key h i
+least n h sound i lt = least-by n h sound.order (get_or h.at i 0) (get_or h.at i 0) (sound.tree.there i lt).0 omega
+
+pub first-is : (n : ℕ) (h : Heap) → Sound n h → 0 < n → (node h.tree 0).time < 2 ^ 64 → IsFirst n h (some (node h.tree 0))
+first-is n h sound some_one early =
+  let (inside, at) = sound.tree.back 0 some_one in
+  (inside, early, ap (at_node h) at, least n h sound)
+
+-- ---- The start
+
+pub record IsFlat (tree : List Entry) (at : List ℕ) : Type 0 where
+  pub small : length tree ≤ 1073741824
+  pub size : length at ≡ length tree
+  pub each : (i : ℕ) → i < length tree → ((node tree i).who ≡ i) × (get_or at i 0 ≡ i) × (weight (node tree i) ≡ weight (node tree 0))
+
+pub flat : (tree : List Entry) (at : List ℕ) → IsFlat tree at → Sound (length tree) record { tree = tree; at = at }
+flat tree at is = record
+  { tree = record
+      { small = is.small
+      ; sizes = (refl, is.size)
+      ; there = λ i lt. let (who, there, _) = is.each i lt in (rw there lt, ap (λ p. (node tree p).who) there ∙ who)
+      ; back = λ p lt. let (who, there, _) = is.each p lt in (rw who lt, ap (λ i. get_or at i 0) who ∙ there)
+      }
+  ; order = λ p pos lt. omega ((is.each p lt).2, (is.each (above p) (omega lt)).2)
+  }
+
+-- The numbers below `n`, each at its own place, and all with the same key.
+pub record Counts (rank time : ℕ) (tree : List Entry) (at : List ℕ) (n : ℕ) : Type 0 where
+  pub sizes : (length tree ≡ n) × (length at ≡ n)
+  pub each : (i : ℕ) → i < n → (node tree i ≡ record { time = time; rank = rank; who = i }) × (get_or at i 0 ≡ i)
+
+pub counts-none : (rank time : ℕ) → Counts rank time [] [] 0
+counts-none rank time = record { sizes = (refl, refl); each = λ i lt. absurd (omega lt) }
+
+snoc-old : {A : Type 0} (all : List A) (value other : A) (i : ℕ) → i < length all → get_or (all ++ [ value ]) i other ≡ get_or all i other
+snoc-old [] value other i lt = absurd (omega lt)
+snoc-old (x ∷ all) value other zero lt = refl
+snoc-old (x ∷ all) value other (suc i) lt = snoc-old all value other i (omega lt)
+
+snoc-new : {A : Type 0} (all : List A) (value other : A) → get_or (all ++ [ value ]) (length all) other ≡ value
+snoc-new [] value other = refl
+snoc-new (x ∷ all) value other = snoc-new all value other
+
+snoc-length : {A : Type 0} (all : List A) (value : A) → length (all ++ [ value ]) ≡ length all + 1
+snoc-length [] value = refl
+snoc-length (x ∷ all) value = omega (snoc-length all value)
+
+pub counts-more : (rank time : ℕ) (tree tree' : List Entry) (at at' : List ℕ) (n : ℕ) → Counts rank time tree at n
+    → tree' ≡ tree ++ [ record { time = time; rank = rank; who = n } ] → at' ≡ at ++ [ n ] → Counts rank time tree' at' (n + 1)
+counts-more rank time tree tree' at at' n so_far tree_is at_is = rw (tree_is, at_is) record
+  { sizes = (snoc-length tree e ∙ ap (λ k. k + 1) so_far.sizes.0, snoc-length at n ∙ ap (λ k. k + 1) so_far.sizes.1)
+  ; each = λ i lt. elim (same_or_not i n) [
+      | inl is ↦ rw is
+          ( ap (λ k. get_or (tree ++ [ e ]) k nothing) (sym so_far.sizes.0) ∙ snoc-new tree e nothing
+          , ap (λ k. get_or (at ++ [ n ]) k 0) (sym so_far.sizes.1) ∙ snoc-new at n 0 )
+      | inr ne ↦ let low : i < n = omega (lt, ne) in
+          ( snoc-old tree e nothing i (omega (low, so_far.sizes.0)) ∙ (so_far.each i low).0
+          , snoc-old at n 0 i (omega (low, so_far.sizes.1)) ∙ (so_far.each i low).1 )
+    ]
+  }
+  where
+    e : Entry
+    e = record { time = time; rank = rank; who = n }
+
+pub counts-flat : (rank time : ℕ) (tree : List Entry) (at : List ℕ) (n : ℕ) → n ≤ 1073741824 → Counts rank time tree at n → IsFlat tree at
+counts-flat rank time tree at n small all = record
+  { small = omega (small, all.sizes.0)
+  ; size = all.sizes.1 ∙ sym all.sizes.0
+  ; each = λ i lt.
+      let low : i < n = omega (lt, all.sizes.0) in
+      let (here, there) = all.each i low in
+      (ap (λ e. e.who) here, there, ap weight here ∙ sym (ap weight (all.each 0 (omega low)).0))
+  }
+
+pub counts-key : (rank time : ℕ) (h : Heap) (n : ℕ) → Counts rank time h.tree h.at n → (i : ℕ) → i < n → key h i ≡ rank * 2 ^ 64 + time
+counts-key rank time h n all i lt = ap (at_node h) (all.each i lt).1 ∙ ap weight (all.each i lt).0
