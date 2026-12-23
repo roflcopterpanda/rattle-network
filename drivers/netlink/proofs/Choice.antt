@@ -1,0 +1,33 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Choice ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.netlink.crate.needs use choice-add-returns-goal, choice-routes-loop-it-preserved-goal, choice-routes-returns-goal
+from Rattle.netlink.specs.Choice use next, routes
+from Rattle.netlink.types use words-Found as Found
+from RattleGenerated.Prelude use inr, ◌≤◌
+from native.List use length
+from std.List use append-nil, append_assoc, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub choice-add-returns {𝓁} : choice-add-returns-goal {𝓁}
+choice-add-returns known =
+    let size : length known.args.all.old ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value) in
+    inr (λ i f is. known.loop-i.invariant i f (omega (at_bound known.args.all.old i {x = f} is, size)) is, known.push.ensures.value)
+
+pub choice-routes-loop-it-preserved {𝓁} : choice-routes-loop-it-preserved-goal {𝓁}
+choice-routes-loop-it-preserved known =
+    let it = known.in-Some.field-0.now in
+    let one = some (record { net = it.net; next = next it.way }) in
+    let rest = routes known.borrow-next.new in
+    let left : routes known.loop-it.it-iterator ≡ one ∷ rest = grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let more : known.borrow-push.new ≡ known.loop-it.out ++ [ one ] = grind_qf only (known.push.ensures.value, known.next-2.ensures.value) in
+    ap (λ l. l ++ rest) more ∙ append_assoc known.loop-it.out [ one ] rest ∙ ap (λ l. known.loop-it.out ++ l) (sym left) ∙ known.loop-it.invariant
+
+pub choice-routes-returns {𝓁} : choice-routes-returns-goal {𝓁}
+choice-routes-returns known =
+    let left : routes known.loop-it.it-iterator ≡ [] = grind_qf only (known.next.ensures.value, known.in-None.is) in
+    sym (append-nil known.loop-it.out) ∙ ap (λ l. known.loop-it.out ++ l) (sym left) ∙ known.loop-it.invariant

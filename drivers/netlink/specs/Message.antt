@@ -1,0 +1,73 @@
+-- SPDX-License-Identifier: MIT
+
+-- How netlink writes messages and attributes (include/uapi/linux/netlink.h): `nlmsg_len` and `nla_len` count the header and what
+-- is in it, and the next one begins at the next multiple of four.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.netlink.types use message-Head as Head
+from Rattle.wire.specs.Ipv4 use u8_at
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- The lowest byte is first, as on every machine that we run on.
+abbrev pub le16 : List ℕ → ℕ → ℕ
+le16 bytes i = u8_at bytes (i + 1) * 256 + u8_at bytes i
+
+abbrev pub le32 : List ℕ → ℕ → ℕ
+le32 bytes i = le16 bytes (i + 2) * 65536 + le16 bytes i
+
+abbrev pub after : (len : ℕ) → List ℕ → List ℕ
+after len bytes = drop ((len + 3) / 4 * 4) bytes
+
+abbrev pub inside : (front len : ℕ) → List ℕ → Bool
+inside front len bytes = leb front (length bytes) && leb front len && leb len (length bytes)
+
+-- ---- Messages
+
+abbrev pub head : List ℕ → Head
+head bytes = record {
+  len = le32 bytes 0; kind = le16 bytes 4; flags = le16 bytes 6; seq = le32 bytes 8; port = le32 bytes 12 }
+
+abbrev pub split : List ℕ → Option (Head × List ℕ × List ℕ)
+split bytes = cond (inside 16 (le32 bytes 0) bytes)
+    (some (head bytes, take (le32 bytes 0 - 16) (drop 16 bytes), after (le32 bytes 0) bytes)) none
+
+-- ---- Attributes
+
+-- The two highest bits of the kind say that it has attributes itself, or that its number has the highest byte first.
+abbrev pub attribute : List ℕ → Option (ℕ × List ℕ × List ℕ)
+attribute bytes = cond (inside 4 (le16 bytes 0) bytes)
+    (some (le16 bytes 2 % 16384, take (le16 bytes 0 - 4) (drop 4 bytes), after (le16 bytes 0) bytes)) none
+
+abbrev pub find_next : (next : List ℕ → Option (List ℕ) → Option (Option (List ℕ))) (kind : ℕ)
+    → Option (ℕ × List ℕ × List ℕ) → Option (List ℕ) → Option (Option (List ℕ))
+find_next next kind none best = none
+find_next next kind (some (it, body, rest)) best = next rest (cond (eqb it kind) (some body) best)
+
+-- Each one takes four bytes or more, so the number of bytes is enough steps. The last one of the kind counts.
+abbrev pub find_from : (steps kind : ℕ) (bytes : List ℕ) → Option (List ℕ) → Option (Option (List ℕ))
+find_from _ kind [] best = some best
+find_from zero kind (_ ∷ _) best = none
+find_from (suc steps) kind (a ∷ l) best = find_next (find_from steps kind) kind (attribute (a ∷ l)) best
+
+abbrev pub find : (kind : ℕ) → List ℕ → Option (Option (List ℕ))
+find kind bytes = find_from (length bytes) kind bytes none
+
+abbrev pub is_one_of : ℕ → List ℕ → Bool
+is_one_of n [] = false
+is_one_of n (a ∷ l) = eqb n a || is_one_of n l
+
+abbrev pub only_next : (next : List ℕ → Bool) (kinds : List ℕ) → Option (ℕ × List ℕ × List ℕ) → Bool
+only_next next kinds none = false
+only_next next kinds (some (it, _, rest)) = is_one_of it kinds && next rest
+
+abbrev pub only_from : (steps : ℕ) (kinds bytes : List ℕ) → Bool
+only_from _ kinds [] = true
+only_from zero kinds (_ ∷ _) = false
+only_from (suc steps) kinds (a ∷ l) = only_next (only_from steps kinds) kinds (attribute (a ∷ l))
+
+abbrev pub has_only : (kinds bytes : List ℕ) → Bool
+has_only kinds bytes = only_from (length bytes) kinds bytes

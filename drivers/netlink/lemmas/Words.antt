@@ -1,0 +1,31 @@
+-- SPDX-License-Identifier: MIT
+
+-- There is one net only of so many bits that has an address.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.net.specs.Routes use IsNet, contains
+from Rattle.net.types use routes-Net as Net
+from Rattle.netlink.specs.Words use net_of
+from native.Bits use two-pow-pos
+from native.Nat use mod-add-mod, mod-eq_of_lt
+from std.Bool use true
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+rest-of : (first address size : ℕ) → first % size ≡ 0 → first ≤ address → address < first + size → address % size ≡ address - first
+rest-of first address size starts low high =
+    ap (λ a. a % size) (let e : address ≡ first + (address - first) = omega low in e)
+    ∙ sym (mod-add-mod first size (address - first))
+    ∙ ap (λ r. (r + (address - first)) % size) starts
+    ∙ mod-eq_of_lt {n = 0 + (address - first)} (let e : 0 + (address - first) < size = omega (low, high) in e)
+    ∙ (let e : 0 + (address - first) ≡ address - first = omega in e)
+
+pub one-net : (bits address len : ℕ) (n : Net) → IsNet bits n → contains n address ≡ true → n.len ≡ len → n ≡ net_of bits address len
+one-net bits address len n is has same =
+    let size : ℕ = 2 ^ (bits - len) in
+    let starts : n.first % size ≡ 0 = ap (λ l. n.first % 2 ^ (bits - l)) (sym same) ∙ is.begins in
+    let ends : n.last + 1 ≡ n.first + size = is.ends ∙ ap (λ l. n.first + 2 ^ (bits - l)) same in
+    let inside : (n.first ≤ address) × (address ≤ n.last) = grind (has) in
+    let left = rest-of n.first address size starts inside.0 (omega (inside, ends)) in
+    let first : n.first ≡ address - address % size = omega (left, inside) in
+    let last : n.last ≡ address - address % size + (size - 1) = omega (first, ends, two-pow-pos (bits - len)) in
+    λ i. record { first = first i; last = last i; len = same i }
