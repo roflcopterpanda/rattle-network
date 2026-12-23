@@ -64,7 +64,8 @@ class Place(shared.Place):
             time.sleep(0.01)
         self.away = os.open(f"/proc/{self.sleeper.pid}/ns/net", os.O_RDONLY)
         run(f"ip link set {self.far} netns {self.sleeper.pid}")
-        run(f"ethtool -L {self.near} combined {queues}")
+        if queues:
+            run(f"ethtool -L {self.near} combined {queues}")
         self.start(self.near, US, US6, GLOBAL_US)
         with self.peer():
             run("ip link set lo up")
@@ -141,9 +142,9 @@ def ours_on(place, mode, **options):
 
 
 @contextlib.contextmanager
-def running(place, mode):
+def running(place, mode, **options):
     """Our program, that may have ended by itself."""
-    it = Ours(place, mode)
+    it = Ours(place, mode, **options)
     try:
         yield it
     finally:
@@ -162,12 +163,7 @@ def refusal(place, mode, **options):
 
 # What fails for a reason that we know, and that isn't solved. These say `known`, and don't make the whole fail.
 KNOWN = {
-    "native: a card without mergeable buffers": "Linux attaches the program, but such a card never runs it (receive_big). start.c could see that the program gets nothing",
-    "native: a card with spare queues": "with a program, Linux turns on a queue for each processor, for receiving too, and we have only one",
-    "native: traffic for several queues": "we have one queue. Linux gets the rest",
-    "generic: traffic for several queues": "we have one queue. Linux gets the rest",
     "generic: a peer that leaves checksums to its card": "the card tells Linux that a checksum isn't there yet, but not us",
-    "native: a suspend of all devices": "Linux makes the card's queues anew, without the program (virtnet_restore)",
 }
 wanted, is_all, is_good = [], False, True
 
@@ -683,12 +679,14 @@ def chunks(directory):
 # ---- What a card must have
 
 
-def works_or_says(place, mode):
-    """Either all is well, or the starter says why not. The worst is a program that runs and gets nothing."""
-    try:
-        ours = Ours(place, mode)
-    except Wrong as why:
-        return f"refused: {why}".replace("\n", " | ")
+def refuses(place, mode, text, **options):
+    """The starter says why not. The worst is a program that runs and gets nothing."""
+    why = refusal(place, mode, **options)
+    need(why.startswith("start: ") and text in why, why)
+
+
+def works(place, mode):
+    ours = Ours(place, mode)
     try:
         try:
             all_reach(place)
@@ -709,26 +707,113 @@ def down_and_up(place, *commands):
         run(f"ip -6 addr replace {address}/64 dev {place.near} nodad")
 
 
+def count_of(card):
+    return int(re.findall(r"Combined:\s+(\d+)", run(f"ethtool -l {card}"))[1])
+
+
+def table_of(card):
+    """Which queues the card's table names, as Linux says."""
+    lines = run(f"ethtool -x {card}").split("RSS hash key")[0].splitlines()[1:]
+    return {int(it) for line in lines for it in line.split(":")[1].split()}
+
+
+def obeys_table():
+    """Before 6.12, virtio_net tells the card a wrong number of queues along with its table."""
+    return tuple(int(it) for it in os.uname().release.split(".")[:2]) >= (6, 12)
+
+
+def set_table(place):
+    """Linux adds queues for a program, and the starter leads all to ours. Then it leaves no trace."""
+    card = place.near
+    if not obeys_table():
+        return refuses(place, "native", f"has {card} receive by 3 queues instead of one")
+    with ours_on(place, "native"):
+        need(count_of(card) > 1 and table_of(card) == {0}, f"{count_of(card)} queues, and the table names {table_of(card)}")
+        all_reach(place)
+    time.sleep(0.2)
+    need(count_of(card) == 1, "the queues are still there")
+    run(f"ethtool -L {card} combined 4")
+    need((got := table_of(card)) == {0, 1, 2, 3}, f"after the end the table still names {got}")
+
+
+def user_table(place):
+    """Who has several queues on purpose keeps them and his table. Only if that leads all to us, we start."""
+    card = place.near
+    run(f"ethtool -L {card} combined 4")
+    run(f"ethtool -X {card} default")
+    for mode in ("native", "generic"):
+        refuses(place, mode, f"ethtool -X {card} start 0 equal 1" if obeys_table() else f"ethtool -L {card} combined 1")
+        need((got := table_of(card)) == {0, 1, 2, 3}, f"{mode}: a refused start leaves the table {got}")
+    run(f"ethtool -X {card} start 2 equal 1")
+    if not obeys_table():
+        for mode in ("native", "generic"):
+            refuses(place, mode, "queues, and we would get only what comes to queue 2", number="2")
+        return run(f"ethtool -X {card} default")
+    for mode in ("generic", "native", "generic"):  # Linux has the card forget the table when a native program comes and when it goes.
+        refuses(place, mode, "queues, and we would get only what comes to queue 0")
+        with ours_on(place, mode, number="2"):
+            all_reach(place)
+        need((got := table_of(card)) == {2} and count_of(card) == 4, f"{mode}: after the end the table names {got}")
+    # Somebody changes the queues while we run. For native mode Linux refuses that.
+    with running(place, "generic", number="2") as ours:
+        run(f"ethtool -L {card} combined 3")
+        ours.program.wait(5)
+        need("3 queues, and we would get only what comes to queue 2" in (why := ours.program.stderr.read()), why)
+    run(f"ethtool -X {card} default")
+
+
+def warns_on(place):
+    text = "w0 has 2 queues, and we get only what the card leads to queue 0"
+    with running(place, "generic") as ours:
+        os.write(ours.commands, b"quit\n")
+        ours.program.wait(5)
+        need(text in (why := ours.program.stderr.read()), f"no warning: {why}")
+    run("ethtool -L w0 rx 1 tx 1")
+    with running(place, "generic") as ours:
+        time.sleep(1.5)
+        run("ethtool -L w0 rx 2 tx 2")
+        time.sleep(2.5)
+        need(ours.program.poll() is None, "it ends")
+        os.write(ours.commands, b"quit\n")
+        ours.program.wait(5)
+        need((why := ours.program.stderr.read()).count(text) == 1, f"not one warning for a change: {why}")
+
+
+def warns(directory):
+    """Other cards may have flow rules, so there we only warn."""
+    run("ip link add w0 numtxqueues 2 numrxqueues 2 type veth peer name w1 numtxqueues 2 numrxqueues 2")
+    run("ethtool -K w0 rxvlan off rx-vlan-stag-hw-parse off")
+    try:
+        warns_on(Place(directory, "w", None))
+    finally:
+        run("ip link set w0 down")
+        run("ip link del w0")
+
+
 def without_napi(place):
     """The option napi_tx, for the card and for one queue. There the card reads a chunk after we have it back."""
     card = place.near
     need("busy" in subprocess.run(["ethtool", "-C", card, "tx-frames", "0"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout,
          "it can be turned off while the card is up")
-    run(f"ethtool -L {card} combined 2")
+    # The starter wants a table for the second queue, and for those that Linux adds in native mode.
+    numbers, mode = ((0, 1), "native") if obeys_table() else ((0,), "generic")
+    run(f"ethtool -L {card} combined {len(numbers)}")
     one = f"ethtool --per-queue {card} queue_mask %d --coalesce tx-frames %d"
     try:
         for command, back, refused in ((f"ethtool -C {card} tx-frames 0", f"ethtool -C {card} tx-frames 1", (0, 1)),
                                        (one % (1, 0), one % (1, 1), (0,)), (one % (2, 0), one % (2, 1), (1,))):
             down_and_up(place, command)
-            for number in (0, 1):
+            for number in numbers:
+                run(f"ethtool -X {card} start {number} equal 1")  # Or the starter refuses before.
                 if number in refused:
-                    why = refusal(place, "native", number=str(number))
+                    why = refusal(place, mode, number=str(number))
                     need(f"queue {number} of {card} sends without NAPI" in why, f"{command}: {why}")
                 else:
-                    with ours_on(place, "native", number=str(number)):
+                    with ours_on(place, mode, number=str(number)):
                         pass
             down_and_up(place, back)
     finally:
+        run(f"ethtool -X {card} default")
         run(f"ethtool -L {card} combined 1")
 
 
@@ -761,7 +846,7 @@ def long_frames(place, mode):
         if mode == "native":
             run(f"ip link set {place.near} mtu 3507")
             why = refusal(place, mode)
-            need("attach: Invalid argument" in why, why)
+            need("attach: Invalid argument" in why and f"MTU of 3507, which may be too much for native mode: ip link set {place.near} mtu 1500" in why, why)
     finally:
         run(f"ip link set {place.near} mtu 1500")
         with place.peer():
@@ -832,12 +917,24 @@ def processor(place):
         time.sleep(0.2)
 
 
-def suspend(place):
-    """All of a suspend but the sleep: Linux resets the cards and sets them up again. It waits five seconds in between."""
-    with open("/sys/power/pm_test", "w") as file:
-        file.write("devices")
-    with open("/sys/power/state", "w") as file:
-        file.write("freeze")
+def fall_asleep(place, is_real=True):
+    """The machine sleeps until its clock wakes it. Or Linux only does all but the sleep, as some machines' clocks show nothing of it."""
+    for text in ("0", "+4") if is_real else ():
+        with open("/sys/class/rtc/rtc0/wakealarm", "w") as file:
+            file.write(text)
+    for path, text in (("/sys/power/pm_test", "none" if is_real else "devices"), ("/sys/power/state", "mem" if is_real else "freeze")):
+        with open(path, "w") as file:
+            file.write(text)
+
+
+def ends_asleep(place, is_real):
+    """Linux makes the cards' queues anew and loses a native program, but calls it attached (virtnet_restore)."""
+    with running(place, "native") as ours:
+        time.sleep(1.5)
+        fall_asleep(place, is_real)
+        ours.program.wait(8)
+        need("the machine has slept" in (why := ours.program.stderr.read()), f"it says: {why}")
+    works(place, "native")
 
 
 def vanishes(place, mode, how):
@@ -892,30 +989,50 @@ def main():
         attempt(f"{mode}: no frame was lost", ends_well, ours)
         ours.kill()
 
-    attempt("a queue that sends without NAPI is refused", without_napi, place)
     attempt("a queue that isn't there is refused", wrong_queue, place)
     for mode in ("native", "generic"):
         attempt(f"{mode}: long frames", long_frames, place, mode, is_long=mode == "generic")
         for name, event in (("no carrier for a second", carrier), ("down and up again", down_and_up), ("the card's queues are reset", resize),
-                            ("a processor goes and comes", processor), ("a suspend of all devices", suspend)):
-            attempt(f"{mode}: {name}", outlives, place, mode, event, is_long=mode == "generic" or event in (processor, suspend))
+                            ("a processor goes and comes", processor), ("the machine sleeps", fall_asleep)):
+            if mode == "native" and event == fall_asleep:
+                attempt("native: we end when the machine sleeps", ends_asleep, place, True)
+                attempt("native: we end when the machine almost sleeps", ends_asleep, place, False, is_long=True)
+                continue
+            attempt(f"{mode}: {name}", outlives, place, mode, event, is_long=mode == "generic" or event == processor)
     with place.peer():
         run(f"ethtool -K {place.far} tx on")
-    attempt("generic: a peer that leaves checksums to its card", works_or_says, place, "generic")
+    attempt("generic: a peer that leaves checksums to its card", works, place, "generic")
     with place.peer():
         run(f"ethtool -K {place.far} tx off")
     run(f"ethtool -L {place.near} combined 2")
     for mode in ("native", "generic"):
-        attempt(f"{mode}: traffic for several queues", works_or_says, place, mode, is_long=mode == "generic")
+        attempt(f"{mode}: several queues without a table are refused", refuses, place, mode, f"ethtool -L {place.near} combined 1")
     run(f"ethtool -L {place.near} combined 1")
     place.end()
 
-    for pair, name in (("m", "a card with spare queues"), ("b", "a card without mergeable buffers"), ("o", "a card that can't stop its offloads"), ("p", "a card without offloads")):
+    place = Place(directory, "r")
+    with place.peer():
+        run(f"ethtool -K {place.far} tx off")
+    attempt("native: queues that Linux adds, and a card with a table", set_table, place)
+    attempt("several queues, and a table of the user's", user_table, place)
+    attempt("a queue that sends without NAPI is refused", without_napi, place)
+    place.end()
+    attempt("another card with several queues: a warning", warns, directory)
+
+    for pair, name, text in (("m", "queues that Linux adds, and a card without a table", "has m0 receive by 3 queues instead of one"),
+                             ("b", "a card without mergeable buffers", "mrg_rxbuf"), ("q", "a card without mergeable buffers, for a long MTU", "mrg_rxbuf"),
+                             ("o", "a card that can't stop its offloads", "ctrl_guest_offloads"), ("p", "a card without offloads", None)):
+        if pair == "q":
+            run("ip link set q0 mtu 1500")
+            run("ip link set q1 mtu 1500")
         other = Place(directory, pair)
         with other.peer():
             subprocess.run(["ethtool", "-K", other.far, "tx", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for mode in ("native", "generic"):
-            attempt(f"{mode}: {name}", works_or_says, other, mode)
+            if text and mode == "native":
+                attempt(f"native: {name}: refused", refuses, other, mode, text)
+            else:
+                attempt(f"{mode}: {name}", works, other, mode)
         if pair == "m":
             attempt("groups through a switch that listens to reports", switch, other)
         if pair == "p":

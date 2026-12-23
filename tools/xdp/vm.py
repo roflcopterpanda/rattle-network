@@ -39,16 +39,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "../.."))
 TOOLS = {"qemu-system-x86_64": "qemu-system-x86", "busybox": "busybox-static", "clang": "clang", "cc": "gcc", "ip": "iproute2",
          "tc": "iproute2", "ethtool": "ethtool", "ping": "iputils-ping", "unshare": "util-linux", "pgrep": "procps"}
-# virtio_net has zero-copy since 6.13. We don't use it.
 KERNELS = ("6.8.0-163", "6.11.0-29", "6.14.0-37", "6.17.0-42", "7.0.0-56")
 MODULES = ("veth", "cls_bpf", "sch_ingress", "llc", "stp", "bridge", "ifb", "garp", "mrp", "8021q")
 PROCESSORS = 2
 # The pairs of cards: a name, how many pairs of queues each card has, and other options of the device.
 PAIRS = {
     "x": (PROCESSORS, ""),  # As many as processors, which is usual
+    "r": (2 * PROCESSORS, ",rss=on"),  # With a table that says which queue gets what
     "m": (2 * PROCESSORS, ""),  # Enough for the queues that XDP would like for itself
     "o": (1, ",ctrl_guest_offloads=off"),  # The host can't be told to stop leaving checksums and segments to the card
     "b": (1, ",mrg_rxbuf=off"),  # Segments of 64 KB, but no mergeable buffers: Linux has no XDP then
+    "q": (1, ",mrg_rxbuf=off,host_mtu=9000,guest_tso4=off,guest_tso6=off,guest_ecn=off,guest_ufo=off,guest_uso4=off,guest_uso6=off"),  # The same for its MTU
     "p": (1, ",guest_csum=off,guest_tso4=off,guest_tso6=off,guest_ecn=off,guest_ufo=off,guest_uso4=off,guest_uso6=off,mrg_rxbuf=off"),
 }
 MOST_SECONDS = 1200

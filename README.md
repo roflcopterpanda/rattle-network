@@ -135,11 +135,16 @@ their changes.
   Its packets come with checksums that nobody has computed, and we drop them. `counts` in `examples/shared`, `Counts::broken` in the driver, says how many. Turn it off there:
   `ethtool -K DEVICE tx off`. In a virtual machine with virtio_net this is so in generic mode, for TCP and UDP from other machines on the same host, whose default it is. In native mode
   they can reach us.
+- **We have one queue of the card, and Linux gets what comes to another.** Use one (`ethtool -L DEVICE combined 1`), or have the card lead our traffic to ours. On virtio_net the starter refuses to run where frames would get
+  lost, and says what to change. This happens in native mode too if the card has more queues than the machine has processors, as Linux turns more on by itself, and there it takes a table in the card (`rss=on` in QEMU) and Linux 6.12.
+  For other cards the starter only warns.
+- **After the machine has slept, native mode on virtio_net gets no frames.** The starter notices and ends, so have something start it again. Generic mode goes on.
 - **Policy routing, multipath routes, VRFs and more than one interface don't work.** What we can't follow is refused with a reason, but for what PLAN.md lists.
 
 `sudo tools/xdp/check.sh` checks on a veth pair that the kernel does what `drivers/xdp` assumes, and `sudo tools/xdp/shared.py` tests
 `examples/shared` with another Linux, and with Linux's own traffic on the same address. `sudo tools/xdp/routes.py` changes routes and
-neighbors under running connections, and `sudo tools/xdp/timing.py` times all.
+neighbors under running connections, and `sudo tools/xdp/timing.py` times all. `sudo tools/xdp/vm.py` does most of these checks on virtio_net, over IPv4 and IPv6, in a virtual
+machine with one of Ubuntu's kernels. It needs QEMU but no KVM.
 
 `examples/groups` joins, leaves and sends to groups as it is told line by line. `sudo tools/multicast.py` tests it with Linux, and with a
 switch that cuts off a group that isn't reported in time. If you use `multicast`, know that

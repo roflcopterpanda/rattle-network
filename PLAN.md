@@ -22,8 +22,8 @@ As of 23 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `link/`: Ethernet, ARP, neighbor discovery, ICMP and ICMPv6, and `net`'s routes and several addresses | Proved, and tested by random frames given to it and smoltcp, in smoltcp's scenarios, and with smoltcp over a simulated bad Ethernet |
 | `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
 | `fragments/`: splitting and joining for IPv4 and IPv6, and `link`'s host with them | Proved (section 10), and tested against smoltcp over IPv4 both ways, against itself over a simulated bad network, against a model with random and hostile fragments, and with Linux over IPv4 |
-| `multicast/`: groups for IPv4 and IPv6 with IGMPv3, IGMPv2, MLDv2 and MLDv1, for any source or named ones, many sockets for one group, and sending | Proved (section 11), and tested over IPv4 with Linux and with a switch that drops what isn't reported, and over both IP versions against a model of a router and smoltcp. IPv6 isn't tested with Linux, as our test machine's kernel has none |
-| `drivers/xdp`: our side of the rings that an AF_XDP socket shares with Linux, and frames through them | Proved but for one axiom, about what Linux does (section 13). `drivers/xdp/line` joins them to `multicast`, `link` and `net`. `drivers/netlink`, which takes routes and neighbors from Linux, is proved without an axiom. Tested with Linux 6.18 on a veth pair, over IPv4, never with a real card |
+| `multicast/`: groups for IPv4 and IPv6 with IGMPv3, IGMPv2, MLDv2 and MLDv1, for any source or named ones, many sockets for one group, and sending | Proved (section 11), and tested over IPv4 with Linux and with a switch that drops what isn't reported, and over both IP versions against a model of a router and smoltcp. Over IPv6 it is tested with Linux through `drivers/xdp` only: MLDv2 and MLDv1 beside Linux's own groups, and Linux's bridge as the switch |
+| `drivers/xdp`: our side of the rings that an AF_XDP socket shares with Linux, and frames through them | Proved but for one axiom, about what Linux does (section 13). `drivers/xdp/line` joins them to `multicast`, `link` and `net`. `drivers/netlink`, which takes routes and neighbors from Linux, is proved without an axiom. Tested over IPv4 with Linux 6.18 on a veth pair, and over IPv4 and IPv6 with five kernels from 6.8 to 7.0 on virtio_net in an emulator. Never with a card of hardware, and not timed on virtio_net |
 | The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Met over IP packets in memory in the last run, for both IP versions (section 8): round trips and packet rates are well ahead, and so is bulk TCP at MTU 1500. At MTU 9000 and 65535 we lead by 2 to 16%, which is less than the rounds differ. Over Ethernet in memory (section 9) it is the same but for bulk TCP over IPv4 at MTU 9000 and 65535: level by medians, and behind by 16% and 5% by best times. Over TAP both are level within the noise. Ours is a proved program in all of these |
 
 ## 1. What Rattle gives us, and what it doesn't
@@ -92,7 +92,7 @@ Each milestone ends with green proofs **and** green interop tests.
 |---|---|---|
 | **M0** | Toolchain and repo: pinned Rattle, Bazel module, CI, a "hello" crate proved and run, a TAP test harness using Linux network namespaces | `bazel test //...` passes in CI |
 | **M1** (part done, see Status) | `wire/`: Ethernet II, ARP, IPv4 (options parsed but not acted on), IPv6 (the fixed header; extension headers not walked), ICMP and ICMPv6 echo, neighbor discovery (RFC 4861), UDP, the TCP header and options (MSS, window scale, SACK-permitted, timestamps), checksum | P1–P3 proved. Round-trips over a pcap corpus pass. Fuzzed differentially against smoltcp's parsers. |
-| **M2** (done, but IPv6 with Linux isn't tested) | `link/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
+| **M2** (done, but our own neighbor discovery and ICMPv6 aren't tested with Linux: over TAP nothing of IPv6 is, and over AF_XDP Linux does both) | `link/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
 | **M2b** (done) | Routes, a default gateway and several addresses per interface | Our stack reaches a host behind a router. Proved: the longest matching route is taken |
 | **M3** (done, before M2) | UDP sockets, the interface over IP packets, and finding the socket | P8 proved. A UDP echo server answers `nc -u` |
 | **M4** (started before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
@@ -100,7 +100,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M5** (done) | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (it works, section 13, but is only timed on veth), CUBIC (done) | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
-| **M8** (done, but IPv6 with Linux isn't tested) | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast (it is, by 7 to 8 ns) |
+| **M8** (done; IPv6 is tested with Linux over AF_XDP, not over TAP) | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast (it is, by 7 to 8 ns) |
 
 ### The AF_XDP driver shares Linux's address
 
@@ -1089,11 +1089,12 @@ with no call for a frame and no axiom for one.
 - **Whoever can reach into our process or our socket:** a process that may write to our memory (`ptrace`, `/proc/PID/mem`) or take our
   descriptors (`pidfd_getfd`), our own writes to `/proc/self/mem`, and BPF programs of a cgroup that change what `setsockopt` and
   `getsockopt` do. All of that needs root or our own user.
-- **The kernel's version.** The source was read for 6.6 to 6.18 and the tests ran on 6.18. `open.c` refuses kernels before 6.6, since 5.4 and
+- **The kernel's version.** The source was read for 6.6 to 6.18 and the tests ran on 6.18, and on virtio_net on Ubuntu's 6.8, 6.11, 6.14, 6.17 and 7.0. `open.c` refuses kernels before 6.6, since 5.4 and
   5.10 lose a chunk whose frame ends where the chunk does. Nothing checks later versions.
 - **virtio_net's option napi_tx.** Without it, this driver gives a chunk back before the device has read it, and what we write next could go
   out in the old frame. `open.c` asks for our own queue's setting, as each queue can have one of its own, and refuses the device if it is off or unknown. Linux allows a
-  change only while the device is down, and nobody may make it while we run. No machine with such a queue was there to test this.
+  change only while the device is down, and nobody may make it while we run. Early versions of 6.6 answer for the first queue whichever we ask about, so on 6.6 `open.c` takes no
+  other queue of virtio_net. Without this check, on a card that reads late, 500 to 1400 of 70,000 to 150,000 frames went out with what we had written later (6.8 and 7.0).
 
 The wake-up is `sendto` of Rattle's own `os::linux`, with no bytes, so it needs no axiom. What Rattle's library assumes of that
 call it assumes for every program.
@@ -1160,13 +1161,13 @@ The starter ends with the program. If it is told to end, it tells the program, a
 - **Ports.** `start.c` binds a socket of Linux's to each port that we take. So no other program gets the port, and we don't get one that another has. For TCP this socket listens, and
   its filter drops all. Linux gets some segments for our ports: with a tag for priority, in fragments, with IPv6 extension headers. Without a socket that listens it would
   answer with a RST, which ends our connection. As it is, it drops them before anything else, so there is no answer and nothing that a stranger could fill. The tests send 3000 SYNs
-  over IPv4 and see neither. For IPv6 we only read that the source has the same order (`tcp_v6_rcv`), as our test machine's kernel has none.
+  over IPv4 and see neither. Over IPv6 Linux is as silent, for hop-by-hop and destination options, a fragment, and a tag for priority (`tools/xdp/vm.py`).
 - **Fragments.** Only the first has a port, so those to our own address are Linux's, and we get no fragmented unicast UDP over AF_XDP. TCP sees a loss and sends
   again. A path that splits every segment doesn't work, but most senders forbid that with the DF bit.
 - **IPv6 extension headers** before TCP or UDP are rare, and the program would have to walk them. Such frames are Linux's, which drops them. So a peer that sends
   such headers can't use our TCP.
 - **VLANs.** We take only frames without a tag. But if the card takes the tag out, the program can't see that there was one. So `start.c` refuses a card
-  that does, for both kinds of tags (`ethtool -K DEVICE rxvlan off`, and `rx-vlan-stag-hw-parse off`). If that is turned on later, the starter sees it within a second or so of quiet, and ends.
+  that does, for both kinds of tags (`ethtool -K DEVICE rxvlan off`, and `rx-vlan-stag-hw-parse off`). If that is turned on later, the starter sees it within a second or so, and ends.
   On veth it is the peer's `txvlan` that decides, and nothing checks that.
 - **Questions about groups** go to Linux, which answers for its own groups. We read a copy through a packet socket, at least each 10 ms, and answer for ours.
 - **The card** lets a group's Ethernet address in by `PACKET_ADD_MEMBERSHIP`, so that Linux isn't in the group. Leaving takes it out again, unless
@@ -1184,7 +1185,8 @@ What a program should know:
 - A broadcast to a UDP port of ours goes to Linux.
 - Linux and we share the device's queue. If our traffic fills it, the device drops frames of Linux's too. In one test our bulk TCP over veth cost Linux
   an ARP answer. When the device dropped nothing, Linux lost nothing.
-- We have one queue. The card has to lead our traffic there, by `ethtool -L DEVICE combined 1` or its flow rules.
+- We have one queue. The card has to lead our traffic there, by `ethtool -L DEVICE combined 1`, its table (`ethtool -X`) or its flow rules. On virtio_net the starter refuses what would lose some (below). For other
+  cards it only warns if there are several queues and the table doesn't lead all to ours, as it can't judge flow rules.
 
 **Changing ports and groups** is an update of a map, not a new program. The program asks for it before it sends the report. From the
 line that tells `examples/shared` to join or leave, over veth on a machine with other work, the median of 100 rounds and the 99th percentile:
@@ -1237,14 +1239,38 @@ reads nothing that it shouldn't, or what other versions of Linux do.
 
 **What Linux taught us:**
 
-- Without `XDP_COPY`, Linux chooses zero-copy where the driver has it. Then the device writes the chunks, and nothing here was checked
-  for that. So `open.c` asks for copies.
+- Without `XDP_COPY`, Linux chooses zero-copy where the driver has it. Then the device reads and writes the chunks, which none of K1 to K9 was checked for. So `open.c` asks for copies.
 - A frame starts at byte 256 of its chunk or later, so one of more than 1792 bytes is dropped. MTU 1500 fits.
 - In 6.18.0 a chunk with an invalid TX descriptor never comes back, and in 6.18.44 it does. Our contracts allow only valid ones.
 - The kernel reads its own producer back from the shared memory. We must never write it.
 - `send` in copy mode does nothing until `wake`, which sends at most 32 frames at a time and may answer EAGAIN.
 - Chunks can come back in any order.
 - `poll` says nothing when the device goes away. Only a call that sends does (ENXIO).
+
+### virtio_net
+
+This is the card of most virtual machines. `sudo tools/xdp/vm.py` boots Ubuntu's kernels in QEMU, with virtio_net at both ends, and runs the checks there. It passed with 6.8, 6.11, 6.14, 6.17 and 7.0, in native and generic
+mode, over IPv4 and IPv6. The processor is emulated, so there are no times. No other hypervisor was tested, and no card that has virtio in hardware.
+
+`start.c` refuses, with a reason, what would lose our frames without a word:
+
+| | What Linux does | What we do |
+|---|---|---|
+| Native mode, and the card has more queues than it uses | It turns on one more for each processor, for receiving too. After `combined 1` we got a quarter to a half of our connections | With a table (`rss=on` in QEMU) and Linux 6.12 or later, we lead all to our queue, and undo that at the end. Otherwise we refuse. `ethtool -L` is refused while a native program is there |
+| Several queues that the user turned on | The card spreads the traffic | We take that only if the table already leads all to ours, and set it again, as Linux has the card forget it when a native program comes or goes. We never change a table that says something else |
+| Native mode, long frames, but no mergeable buffers | It attaches the program and never runs it (`receive_big`) | We refuse, by the card's features in `/sys` |
+| Native mode, and the card can't stop its offloads | It refuses the program | We say which options of the hypervisor matter |
+| The machine sleeps, in native mode | It makes the queues anew without the program, and calls it attached (`virtnet_restore`) | We see that it slept, by `/sys/power/suspend_stats` or the clocks, and end. Whoever started us has to do so again |
+| An MTU above 3506, in native mode | "Invalid argument" | We name the MTU |
+
+- **The table is taken on trust.** Linux shows its own copy, not the card's. If the card refuses it, only the kernel's log says so. Before 6.12 Linux tells the card a wrong number of queues along with it, and then
+  queue 2 got nothing on 6.8 though `ethtool -x` named it. If the starter is killed, the table stays: `ethtool -X DEVICE default`.
+- **Generic mode and a peer on the same host.** Its card leaves the checksums out, and Linux tells the XDP program nothing of that. We drop these frames and count them. In native mode Linux has the card stop that. Otherwise turn it
+  off at the peer (`ethtool -K DEVICE tx off`), or for our card in the hypervisor (`guest_csum=off`).
+- **MTU.** With one of 3000, frames of up to 1792 bytes reach us. Longer ones for our ports are lost, and Linux gets its own.
+- **What the connections outlived:** a cable that was out for a second, the device down and up, new ring sizes, a processor that goes and comes, and in generic mode a sleep. If the card is pulled out, or its driver lets go, the program ends.
+
+**Zero-copy isn't used.** The device would read and write the chunks itself, and none of K1 to K9 was checked for that. So `open.c` asks for copies.
 
 **Times** (`tools/xdp/timing.py`, December 2026, Linux 6.18 in a virtual machine with 4 processors and other work at times). Linux's own sockets are the
 peer, and the two programs each have a processor. The medians of 9 rounds, in turns:
@@ -1263,5 +1289,5 @@ rounds differ by up to a factor of two, so only the rates of TCP and of the echo
 is for, no interrupt and no copy, isn't there to be seen.
 The table is from before the driver followed Linux's routes and neighbors. Later runs shared the machine with other builds and can't be compared with it.
 
-**To do:** a real card; IPv6 with Linux; zero-copy, which needs its own look at K3 to K7;
+**To do:** a card of hardware; zero-copy (above);
 `XDP_USE_NEED_WAKEUP`; frames in several chunks; more than one queue.
