@@ -31,6 +31,8 @@ pub struct Filter {
     /// How many were answered by an error.
     pub failed: u32,
     pub last_error: u8,
+    /// `failed` when `settle` last looked.
+    known: u32,
 }
 
 fn same(a: &Option<Address>, b: &Option<Address>) -> bool {
@@ -44,7 +46,7 @@ fn same(a: &Option<Address>, b: &Option<Address>) -> bool {
 
 impl Filter {
     pub fn new(socket: u32) -> Filter {
-        Filter { socket, told: Vec::new(), changes: 0, waiting: 0, failed: 0, last_error: 0 }
+        Filter { socket, told: Vec::new(), changes: 0, waiting: 0, failed: 0, last_error: 0, known: 0 }
     }
 
     /// Whether the message went out. If not, the other side is behind, and it has to be sent again.
@@ -89,7 +91,7 @@ impl Filter {
         self.tell(PORT, is_on, if is_tcp { 6 } else { 17 }, port, address)
     }
 
-    /// Waits until all is answered, up to a second, and says whether nothing failed so far.
+    /// Waits until all is answered, up to a second, and says whether nothing failed since the last time.
     #[partial]
     #[unconfined]
     pub fn settle(&mut self) -> bool {
@@ -100,7 +102,9 @@ impl Filter {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        self.waiting == 0 && self.failed == 0
+        let is_good = self.waiting == 0 && self.failed == self.known;
+        self.known = self.failed;
+        is_good
     }
 
     /// Sends what differs between the station's groups and those that were told, and says whether all is told now. If the other
