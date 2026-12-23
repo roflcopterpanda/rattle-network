@@ -7,7 +7,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 if [ -z "${INTEROP:-}" ]; then
-  bazel build //examples/host //examples/groups //drivers/xdp/echo || exit 1
+  bazel build //examples/host //examples/groups //examples/shared //drivers/xdp/echo || exit 1
   if [ "${1:-}" = bulk ]; then
     (cd compare/stack && cargo build --release --features tap --bin tap) || exit 1
   fi
@@ -378,4 +378,5 @@ check "gateway: we get a file of 10 MB from behind it" fetch $FAR4 8000 file "$D
 check "gateway: nobody at the address" no_host 10.2.0.77
 tools/multicast.py || FAILED=1
 tools/xdp/check.sh || FAILED=1
+for mode in generic native; do tools/xdp/shared.py $mode || FAILED=1; done
 exit $FAILED

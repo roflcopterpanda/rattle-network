@@ -42,6 +42,13 @@ def run(command, **options):
     return subprocess.run(command.split(), check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **options).stdout
 
 
+def compile_all(directory):
+    run(f"{os.environ.get('CC', 'cc')} -D_GNU_SOURCE -O2 -Wall -Werror -o {directory}/start {ROOT}/drivers/xdp/filter/start.c")
+    machine = f"/usr/include/{os.uname().machine}-linux-gnu"
+    for name, path in (("ours", f"{ROOT}/drivers/xdp/filter/ours.c"), ("loss", f"{HERE}/loss.c")):
+        run(f"clang -O2 -g0 -Wall -target bpf -I{machine} -c {path} -o {directory}/{name}.o")
+
+
 class Skip(Exception):
     pass
 
@@ -97,6 +104,7 @@ class Ours:
             stdin=read, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
         os.close(read)
         self.refused = 0
+        self.raw = None  # For timing.py: a queue for the lines about datagrams
         self.answers, self.connects, self.got, self.lock = queue.Queue(), queue.Queue(), [], threading.Lock()
         first = self.program.stdout.readline()
         if first != "ready\n":
@@ -112,6 +120,9 @@ class Ours:
                 self.connects.put(line.strip())
             else:
                 socket_, source, group, size, *text = line.rstrip("\n").split(" ", 4)
+                if self.raw is not None:
+                    self.raw.put(line)
+                    continue
                 with self.lock:
                     self.got.append((int(socket_), source, group, int(size), text[0] if text else ""))
 
@@ -772,10 +783,7 @@ def main():
         return 0
     failed, place, ours = False, None, None
     with tempfile.TemporaryDirectory() as directory:
-        run(f"{os.environ.get('CC', 'cc')} -D_GNU_SOURCE -O2 -Wall -Werror -o {directory}/start {ROOT}/drivers/xdp/filter/start.c")
-        machine = f"/usr/include/{os.uname().machine}-linux-gnu"
-        for name, path in (("ours", f"{ROOT}/drivers/xdp/filter/ours.c"), ("loss", f"{HERE}/loss.c")):
-            run(f"clang -O2 -g0 -Wall -target bpf -I{machine} -c {path} -o {directory}/{name}.o")
+        compile_all(directory)
         try:
             place = Place()
             place.directory = directory

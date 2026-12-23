@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 //! smoltcp's side of `tools/interop.sh bulk`: the servers of `examples/host` that it times, on the same TAP device, with
-//! the same buffers. `tap DEVICE ADDRESS`.
+//! the same buffers. `tap DEVICE ADDRESS`. For `tools/xdp/timing.py` it also echoes datagrams at port 7, and prints those that
+//! come to port 5000 of the group 239.1.2.3.
 
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Medium, TunTapInterface, wait};
-use smoltcp::socket::tcp;
+use smoltcp::socket::{tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 
 const BUFFER: usize = 1 << 20;
@@ -24,12 +26,32 @@ fn main() {
         let [rx, tx] = [0, 0].map(|_| tcp::SocketBuffer::new(vec![0; BUFFER]));
         sockets.add(tcp::Socket::new(rx, tx))
     });
+    let datagrams = [7, 5000].map(|port| {
+        let [rx, tx] = [0, 0].map(|_| udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 256], vec![0; 1 << 18]));
+        let mut socket = udp::Socket::new(rx, tx);
+        socket.bind(port).unwrap();
+        sockets.add(socket)
+    });
+    iface.join_multicast_group("239.1.2.3".parse::<IpAddress>().unwrap()).unwrap();
     let mut buffer = vec![0; 65536];
     let body: Vec<u8> = (0..251u8).cycle().take(251 * 261).collect();
     let (mut pending, mut left, mut made) = (vec![], None::<usize>, 0);
     let mut head = vec![];
     loop {
         iface.poll(Instant::now(), &mut device, &mut sockets);
+        let echo = sockets.get_mut::<udp::Socket>(datagrams[0]);
+        while echo.can_recv() && echo.can_send() {
+            let (n, from) = echo.recv_slice(&mut buffer).unwrap();
+            echo.send_slice(&buffer[..n], from.endpoint).unwrap();
+        }
+        let group = sockets.get_mut::<udp::Socket>(datagrams[1]);
+        let mut out = String::new();
+        while let Ok((bytes, from)) = group.recv() {
+            out += &format!("1 {} 239.1.2.3 {} {}\n", from.endpoint.addr, bytes.len(), String::from_utf8_lossy(bytes));
+        }
+        if !out.is_empty() {
+            std::io::stdout().write_all(out.as_bytes()).unwrap();
+        }
         for (port, handle) in ports.into_iter().zip(handles) {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
             if !socket.is_open() {
