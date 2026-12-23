@@ -207,7 +207,7 @@ static void settle(void) {
 
 // Uses up indices with entries that Linux drops: addresses outside of the buffer, and TX descriptors with no length.
 static void near_the_end(uint32_t peer) {
-  const uint32_t goal = -100000u;
+  const uint32_t goal = -100000u, goal_sent = -4000u;  // Fewer frames are sent than come.
   int s = socket(AF_PACKET, SOCK_RAW, 0);
   struct sockaddr_ll to = {.sll_family = AF_PACKET, .sll_ifindex = peer};
   NEED(!bind(s, (struct sockaddr *)&to, sizeof to), "%s", strerror(errno));
@@ -220,8 +220,8 @@ static void near_the_end(uint32_t peer) {
     observe();
   }
   while (fill_seen != given) send(s, frame, sizeof frame, 0), observe();
-  while (sent < goal) {
-    while (sent < goal && sent - sending_seen < SLOTS) put(0, 0, 0);
+  while (sent < goal_sent) {
+    while (sent < goal_sent && sent - sending_seen < SLOTS) put(0, 0, 0);
     __atomic_store_n(it.sending.producer, sent, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < SLOTS / 2; i++) wake();
     observe();
@@ -302,6 +302,7 @@ int main(int argc, char **argv) {
   kill(child, SIGKILL);
   waitpid(child, NULL, 0);
   settle();
+  NEED(!wraps || (fill_seen < 1u << 31 && sending_seen < 1u << 31 && completed_seen < 1u << 31), "not all went past 2^32");
   NEED(count(SENDING) == 0, "%u chunks with a valid descriptor never came back", count(SENDING));
   // What the kernel still has was given, and not used so far.
   printf("frames: %lu whole, %lu short, %lu that made no sense; %lu sent and completed\n", frames, short_frames, strays,

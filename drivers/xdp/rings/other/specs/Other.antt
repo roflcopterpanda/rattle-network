@@ -1,0 +1,33 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the other side of the four rings does in one step.
+mod Other where
+from Prim.Native.Nat use ◌+◌
+from Rattle.other.types use Other
+from Rattle.rings.specs.Data use completed, fill, received, sending
+from Rattle.rings.specs.Port use Is, total
+from Rattle.rings.specs.Queue use Queue
+from std.Bool use Bool, false, true
+from std.Path use ◌≡◌
+
+-- As `Sound` in `rings/specs/Port.antt`, but this side writes what that one reads.
+pub record Sound (o : Other) : Type 0 where
+  pub fill : Is o.fill fill false o.fill.ring.setup
+  pub received : Is o.received received true o.fill.ring.setup
+  pub sending : Is o.sending sending false o.fill.ring.setup
+  pub completed : Is o.completed completed true o.fill.ring.setup
+
+-- One chunk went from the first ring to the second, and both sides are told.
+pub record Moves (from_old from_new to_old to_new : Queue) : Type 0 where
+  pub took : total from_new ≡ total from_old + 1
+  pub gave : total to_new ≡ total to_old + 1
+
+pub record Delivers (old new : Other) (result : Bool) : Type 0 where
+  pub others : new ≡ record old { fill = new.fill; received = new.received }
+  pub moves : result ≡ true → Moves old.fill new.fill old.received new.received
+  pub stays : result ≡ false → total new.received ≡ total old.received
+
+pub record Transmits (old new : Other) (result : Bool) : Type 0 where
+  pub others : new ≡ record old { sending = new.sending; completed = new.completed }
+  pub moves : result ≡ true → Moves old.sending new.sending old.completed new.completed
+  pub stays : result ≡ false → total new.completed ≡ total old.completed

@@ -8,7 +8,8 @@ Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP an
 the other wrote. It has selective acknowledgments both ways, and CUBIC. `udp` and `net` have proved UDP sockets and an interface over raw IPv4 and IPv6 packets, which finds
 the socket or connection that each packet is for, and routes. `link` has proved Ethernet, ARP, IPv6 neighbor discovery
 and ICMP echo and errors. `fragments` has proved splitting and joining of what is too long for a link. `drivers/tap`
-connects that to Linux. `multicast` has proved groups with IGMPv3 and MLDv2, also for named sources only. TCP has SACK and CUBIC. DHCP, DNS
+connects that to Linux. `drivers/xdp` has proved rings for AF_XDP sockets, with one axiom about what Linux does, and isn't joined to
+the rest yet. `multicast` has proved groups with IGMPv3 and MLDv2, also for named sources only. TCP has SACK and CUBIC. DHCP, DNS
 and IPv6 autoconfiguration are left to the host's own kernel. See [PLAN.md](PLAN.md) for what is proved and what isn't.
 
 **Not ready for production, or for networks that you don't trust.** "Proved" means that the code does what our
@@ -85,6 +86,8 @@ echo hello | nc -u -w 1 10.1.0.2 7        # UDP and TCP echo on port 7
 IPv4 and IPv6. Instead of `serve` it also takes `ping ADDRESS BYTES COUNT`, `get ADDRESS PORT PATH`,
 `send ADDRESS PORT BYTES`, `udp ADDRESS PORT TEXT` and `datagram ADDRESS PORT BYTES`. `sudo tools/interop.sh` runs all of it with checks, over a network with
 loss too, and `sudo tools/interop.sh bulk` times it next to smoltcp.
+
+`sudo tools/xdp/check.sh` checks on a veth pair that the kernel does what `drivers/xdp` assumes, and that frames come back whole.
 
 `examples/groups` joins, leaves and sends to groups as it is told line by line. `sudo tools/multicast.py` tests it with Linux, and with a
 switch that cuts off a group that isn't reported in time. If you use `multicast`, know that

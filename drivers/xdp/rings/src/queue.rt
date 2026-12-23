@@ -82,11 +82,11 @@ impl Queue {
         self.left
     }
 
-    /// Gives a chunk to the kernel, to be filled.
+    /// Passes a chunk on: we give one to be filled, or the kernel gives back one that was sent.
     pub fn give(&mut self, chunk: Chunk)
         requires sound { spec.Sound self.old }
         requires { self.old.ring.setup.produces ≡ true }
-        requires is_kind { self.old.ring.setup.kind ≡ ring_spec.fill }
+        requires is_narrow { ring_spec.is_wide self.old.ring.setup.kind ≡ false }
         requires { 0 < length self.old.ring.waiting }
         requires is_ours { chunk.home ≡ self.old.ring.setup.home }
         requires in_buffer { chunk.index < self.old.ring.setup.chunks }
@@ -100,13 +100,14 @@ impl Queue {
         self.left -= 1;
     }
 
-    /// Gives the kernel a chunk of which it sends `len` bytes from `start` on.
+    /// Passes on a chunk with a frame, which is the `len` bytes from `start` on: we give one to be sent, or the kernel one
+    /// that came.
     ///
     /// Linux never gives back a chunk that is sent with bad numbers, so those aren't allowed.
     pub fn send(&mut self, chunk: Chunk, start: u32, len: u32)
         requires sound { spec.Sound self.old }
         requires { self.old.ring.setup.produces ≡ true }
-        requires is_kind { self.old.ring.setup.kind ≡ ring_spec.sending }
+        requires is_two_words { ring_spec.is_wide self.old.ring.setup.kind ≡ true }
         requires { 0 < length self.old.ring.waiting }
         requires is_ours { chunk.home ≡ self.old.ring.setup.home }
         requires in_buffer { chunk.index < self.old.ring.setup.chunks }

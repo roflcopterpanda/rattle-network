@@ -9,7 +9,7 @@ A formally verified, high-performance TCP/UDP stack for IPv4 and IPv6 written in
 
 ## Status
 
-As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, with no axioms or unproved parts.
+As of 23 December 2026. "Proved" means that a full `bazel build` accepts it, with no axioms or unproved parts.
 
 | Part | State |
 |---|---|
@@ -23,6 +23,7 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
 | `fragments/`: splitting and joining for IPv4 and IPv6, and `link`'s host with them | Proved (section 10), and tested against smoltcp over IPv4 both ways, against itself over a simulated bad network, against a model with random and hostile fragments, and with Linux over IPv4 |
 | `multicast/`: groups for IPv4 and IPv6 with IGMPv3, IGMPv2, MLDv2 and MLDv1, for any source or named ones, many sockets for one group, and sending | Proved (section 11), and tested over IPv4 with Linux and with a switch that drops what isn't reported, and over both IP versions against a model of a router and smoltcp. IPv6 isn't tested with Linux, as our test machine's kernel has none |
+| `drivers/xdp`: our side of the rings that an AF_XDP socket shares with Linux, and frames through them | Proved but for one axiom, about what Linux does (section 12). Tested with Linux 6.18 on a veth pair, where `drivers/xdp/echo` sends back what comes. Not joined to `link` yet |
 | The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Met over IP packets in memory in the last run, for both IP versions (section 8): round trips and packet rates are well ahead, and so is bulk TCP at MTU 1500. At MTU 9000 and 65535 we lead by 2 to 16%, which is less than the rounds differ. Over Ethernet in memory (section 9) it is the same but for bulk TCP over IPv4 at MTU 9000 and 65535: level by medians, and behind by 16% and 5% by best times. Over TAP both are level within the noise. Ours is a proved program in all of these |
 
 ## 1. What Rattle gives us, and what it doesn't
@@ -50,7 +51,7 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
             udp/      queues of datagrams, the socket                         total, proved
             fragments/ splitting datagrams, and joining their fragments       total, proved
             wire/     reading and writing headers in &[u8]                    total, proved
-  Linux ◀── drivers/  TAP, AF_PACKET, (later) AF_XDP; the epoll loop          unconfined, thin
+  Linux ◀── drivers/  TAP, AF_XDP, (later) AF_PACKET; the epoll loop          unconfined, thin
             ffi/      C ABI exports, so C and Rust can embed the stack        unproved
 ```
 
@@ -97,11 +98,13 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M4** (started before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
 | **M4b** (done) | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200). Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
 | **M5** (done) | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
-| **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC (done) | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
+| **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (its rings are done, section 12), CUBIC (done) | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
 | **M8** (done, but IPv6 with Linux isn't tested) | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast (it is, by 7 to 8 ns) |
 
 ### The AF_XDP driver shares Linux's address (planned)
+
+What exists of it is in section 12.
 
 Linux keeps the card, the IP address and all that belongs to them. We only take the traffic of our own ports, connections and
 groups.
@@ -175,7 +178,7 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 | Solved: bootstrapping the compiler | The fork's CI built it in 4 h, and its last two stages matched byte for byte. A weekly job that follows upstream and rebuilds is written, and starts once `ci` is the fork's default branch. Rerun the proofs before moving to a new compiler. |
 | Rattle is unmaintained, with known holes in the front end and AnTT | Pin one commit and keep the stack's specs small and reviewable. Keep a "known Rattle issues" list. Interop tests guard against miscompilation. |
 | Proof effort for TCP is large | Prove P1–P4 first (cheap, high value). Develop TCP in the Rust dialect, which gets automatic safety proofs, and then tighten it to full contracts module by module. |
-| Rattle's model leaves out memory shared with the kernel, so no program with AF_XDP can have the theorem about its machine code | Phase 1 uses TAP and AF_PACKET. In phase 2, a small foreign part sets up the socket and the rings, and its contracts are printed as axioms. The verdict is then about MIR, and we trust that part, Linux and the card. The stack's own proofs stay as they are, and we prove our side of the rings: that no buffer is used while the kernel has it. |
+| Rattle's model leaves out memory shared with the kernel, so no program with AF_XDP can have the theorem about its machine code | A small foreign part, `drivers/xdp/open.c`, sets up the socket and the rings, and its contract is the only axiom (section 12). A verdict with it is about MIR, and we trust that part, Linux and the card. The stack's own proofs stay as they are, and our side of the rings is proved. |
 | A spec bug means we prove the wrong thing | Specs are written straight from the RFCs, kept short, reviewed line by line, and tested against real traffic (§5.2). |
 | Licensing | rattle-network is MIT. Rattle (a build dependency, and its std is linked in) is Apache-2.0, which is compatible. smoltcp (0BSD) and packetdrill are used only as test tools. `compare/` copies one private smoltcp function in order to time it. |
 
@@ -986,3 +989,53 @@ takes 1 s longer, with smoltcp too. With a minimum of 200 ms, like Linux's, it t
 - **Undoing a spurious timeout** (RFC 5682, 4015). Timestamps would tell.
 - **RFC 7661** would also make cwnd smaller after a time in which the application sent little. Ours only stops growing.
 - The specs don't say that text is told as a repeat if its segment has the FIN that closes the peer's side.
+
+## 12. AF_XDP
+
+Linux and we share four rings and a buffer of chunks of 2048 bytes. We see the kernel as the other thread of each ring. C opens
+the socket, and its contract hands over our half of the rings with all chunks. After that all is Rattle: atomics with proofs,
+with no call for a frame and no axiom for one.
+
+**What is trusted**, beyond what any proved program here trusts:
+
+- **One axiom, the contract of `xdp_open`.** `drivers/xdp/rings/specs/Kernel.antt` says in eight statements, K1 to K8, what it
+  assumes of Linux, each with its place in the kernel's source, and what it doesn't assume. In short: the kernel moves only its
+  own index of a ring, writes an entry before it publishes it, touches a chunk only while it has it, and gives it back at most once.
+- **`drivers/xdp/open.c`**, some 120 lines of C, which has to keep to what makes that true, and the C compiler and linker.
+- **The machine code.** With foreign code, Rattle's verdict is about MIR. The backend and libc are trusted too.
+- **The XDP program**, but only for which frames reach us. No proof relies on it.
+
+The wake-up is `sendto` of Rattle's own `os::linux`, with no bytes, so it needs no axiom. What Rattle's library assumes of that
+call it assumes for every program.
+
+A verdict lists the axiom, and a binary has to name it in `axioms`. `wire`, `tcp`, `udp`, `net`, `fragments`, `link`, `multicast`
+and `drivers/xdp/rings` have none: only `drivers/xdp` has the foreign function, and only what uses that crate gets the axiom.
+
+**What is proved** (`drivers/xdp/rings`):
+
+- A chunk can't be copied or dropped. It is free, in the caller's hands, or in a ring, so none is lost or given twice, and none is
+  touched while the kernel has it. The compiler refuses a program that drops one.
+- An index never passes the other by more than the ring has slots, and 2^32 may be passed any number of times.
+- `receive` gives a frame if there is one, `reclaim` frees all that came back, and `refill` stops only if no chunk is left or a new
+  look showed the ring to be full. An address or a length that makes no sense is checked, not trusted. The check is one comparison each.
+
+What isn't: that anything ever arrives, which nobody can promise, and that a program calls `flush` and `wake` when it should.
+
+**Why the axiom should be true.** A false one proves anything, and nothing would show it, so there are three checks.
+`opens_met` in `rings/proofs/Met.antt` proves that plain memory becomes both halves of all four rings, so the contract
+contradicts nothing. `drivers/xdp/rings/other` is a proved program that takes the kernel's steps with the kernel's half. And
+`tools/xdp/check.sh` compares a running kernel with K1 to K8, in generic and native mode, with a record of who has each
+chunk. It can't show the memory order, what happens if the device goes away, or what other versions of Linux do.
+
+**What Linux taught us:**
+
+- Without `XDP_COPY`, Linux chooses zero-copy where the driver has it. Then the device writes the chunks, and nothing here was checked
+  for that. So `open.c` asks for copies.
+- A frame starts at byte 256 of its chunk or later, so one of more than 1792 bytes is dropped. MTU 1500 fits.
+- In 6.18.0 a chunk with an invalid TX descriptor never comes back, and in 6.18.44 it does. Our contracts allow only valid ones.
+- The kernel reads its own producer back from the shared memory. We must never write it.
+- `send` in copy mode does nothing until `wake`, which sends at most 32 frames at a time and may answer EAGAIN.
+- Chunks can come back in any order.
+
+**To do:** join it to `link` and `net`; the XDP program that picks our ports and groups; Linux's neighbors and routes over netlink;
+zero-copy, which needs its own look at K3 to K7; `XDP_USE_NEED_WAKEUP`; frames in several chunks; waiting with `poll`; timing.
