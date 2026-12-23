@@ -218,9 +218,10 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
   heard, but the RFC tells it not to (3.8.6).
 - A bare ACK counts even if its number is the one before RCV.NXT (`is_late` in the specs), where the RFC only answers it. If both sides
   probe a window of 0 at once, both make room and take the other's byte or FIN, and the ACKs for these are lost, then all later
-  ACKs of both have that number, and the connection stood still for ever. The answer to an ACK that is new goes out at once. All others,
-  so also those to keep-alives, are among the 10 a second for old segments. Two of ours don't answer each other's for ever (`no-echo` in
-  `lemmas/Machine.antt`).
+  ACKs of both have that number, and the connection stood still for ever. smoltcp goes back with SND.NXT, so its ACKs come from
+  further before. Such a one counts only while we have sent beyond the peer's window, and only if it acknowledges all of it. The answer to an
+  ACK that is new goes out at once. All others, so also those to keep-alives, are among the 10 a second for old segments. Two of ours
+  don't answer each other's for ever (`no-echo` in `lemmas/Machine.antt`).
 - A FIN behind a gap isn't remembered, so the peer sends it again. smoltcp does the same.
 
 **Where `timer` and `congestion` had to choose.**

@@ -287,20 +287,30 @@ is_repeat t g =
 abbrev pub unacceptable_reply : Tcb → Segment → Reply
 unacceptable_reply t g = cond g.rst NoReply (cond (is_repeat t g) Ack Challenge)
 
--- A bare ACK whose number is the one before RCV.NXT, and that passes the fifth check. It isn't acceptable, and yet its ACK
--- counts, and with it its window. RFC 9293 drops it, and that can stop a connection for ever:
+-- A bare ACK from before RCV.NXT that passes the fifth check. It isn't acceptable, and yet its ACK counts, and with it its
+-- window. RFC 9293 drops it, and that can stop a connection for ever:
 --
 -- Both windows are 0, and both sides probe that with the next byte (3.8.6.1). Then both make room and take each other's byte,
 -- but the ACKs that say so get lost. Both still know a window of 0, so their ACKs stay inside of it: they have SND.UNA for a
 -- number, and the other side now expects the one after. If neither took the other's ACK, neither would ever learn of the
 -- window, nor send the number that the other side takes.
 --
--- A probe is one byte or the FIN, so SEG.SEQ is never further behind while the peer takes no window back. Who forges this
--- needs that one number and a good ACK, where a segment in the window has all of its numbers to choose from.
+-- - One number before is enough between two of ours: a probe is one byte or the FIN. A keep-alive looks the same (3.8.4), and
+--   gets the same reply as before.
+-- - smoltcp sets SND.NXT back when it sends again, so its ACKs come from further before, and it drops ours as well. These
+--   count only while they are needed (we have sent beyond the window that we know, so our own ACKs may be refused), and
+--   only if they acknowledge all that we have sent.
 --
--- A keep-alive looks the same (3.8.4), and gets the same reply as before.
+-- Who forges the first needs that one number and a good ACK, where a segment in the window has all of its numbers to choose
+-- from. Who forges the second needs the one right number for the ACK. A peer that takes back a window with more than the probe
+-- in flight isn't helped.
+abbrev pub is_overdue : Tcb → Segment → Bool
+is_overdue t g = ltb g.seq t.rcv && (leb t.rcv (g.seq + largest_window)
+    && (ltb (t.una + t.wnd) t.nxt && eqb g.ack t.nxt))
+
 abbrev pub is_late : Tcb → Segment → Bool
-is_late t g = is_some g.options && (not g.rst && (eqb (size g) 0 && is_repeat t g))
+is_late t g = is_some g.options && (not g.rst && (eqb (size g) 0 && (g.has_ack && (ltb t.iss t.una
+    && (is_ack_acceptable t g && (eqb (g.seq + 1) t.rcv || is_overdue t g))))))
 
 -- What comes of it. It is answered: the other side may still lack our ACK, and who sends a keep-alive wants to know that we are
 -- here. `heard` says that something new was acknowledged. That is at most as often as we send something, so the answer is

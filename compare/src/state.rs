@@ -568,6 +568,24 @@ fn late(m: &Machine) {
         assert_eq!((s.acked(), s.send_window()), (0, 256));
         s.is(Established, 1, 7, 1);
     }
+    // From further before, one counts that acknowledges all, while we have sent beyond the window: it may be all that such a
+    // peer can say. smoltcp goes back with SND.NXT when it sends again.
+    let probing = || {
+        let mut s = m.established();
+        gets!(s, { window: 0 }, Nothing);
+        s.sent(1, false);
+        s
+    };
+    let mut s = probing();
+    gets!(s, { seq: 1u32.wrapping_sub(1160), ack: Some(2), window: 300 }, Ack);
+    assert_eq!((s.acked(), s.send_window()), (1, 300));
+    s.is(Established, 2, 2, 1);
+    for (ack, len, flags) in [(1, 0, 0), (3, 0, 0), (2, 1, 0), (2, 0, FIN)] {
+        let mut s = probing();
+        let reply = if len != 0 || flags != 0 { Ack } else { Challenge };
+        gets!(s, { seq: 1u32.wrapping_sub(1160), ack: Some(ack), len: len, flags: flags, window: 300 }, reply);
+        assert_eq!((s.acked(), s.send_window()), (0, 0));
+    }
     // An ACK of what we never sent, and a RST.
     let mut s = sent();
     gets!(s, { seq: 0, ack: Some(8) }, Challenge);

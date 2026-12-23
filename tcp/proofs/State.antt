@@ -20,7 +20,7 @@ from Rattle.tcp.crate.needs use
     state-impl-Connection-synchronized-returns-then-not-ack-goal,
     state-impl-Connection-synchronized-returns-then-acknowledgment-next-goal,
     state-impl-Connection-synchronized-returns-then-not-is_ack_acceptable-goal,
-    state-impl-Connection-late-returns-goal, state-impl-Connection-late-returns-in-Closed-goal, state-impl-Connection-synchronized-returns-then-matches-goal,
+    state-impl-Connection-is_late-returns-goal, state-impl-Connection-late-returns-goal, state-impl-Connection-late-returns-in-Closed-goal, state-impl-Connection-synchronized-returns-then-is_late-goal,
     state-impl-Connection-proceed-returns-goal, state-impl-Connection-proceed-returns-in-Closed-goal,
     state-impl-Connection-receive-returns-goal, state-impl-Connection-acknowledge-returns-goal,
     state-impl-Connection-update_window-returns-goal,
@@ -30,7 +30,7 @@ from Rattle.tcp.crate.needs use
     state-listen-returns-then-not-syn-clause-declines-goal, state-listen-returns-else-options-clause-declines-goal
 from Rattle.tcp.specs.State.Declined use answers, ignores
 from Rattle.tcp.types.state-Reply use NoReply
-from Rattle.tcp.specs.Lemmas.State use acceptable-is, beyond-is, acked-none, acked-some, is-acknowledged, moved-is, newer-is, window-fits, with_window, with_ack, with_syn, with_text, bytes_of
+from Rattle.tcp.specs.Lemmas.State use acceptable-is, beyond-is, acked-none, acked-some, is-acknowledged, behind-is, moved-is, newer-is, window-fits, with_window, with_ack, with_syn, with_text, bytes_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.State use Segment, Step, Tcb, is_ack_acceptable, is_late, late-ack, late-finished, PassesSyn, no_ack, received-wrong_ack, wrong_ack, Acknowledged, Is, accepts, after_close, after_wait, drops, largest_window, max, one, opened, refuses, closed, finished, is_acceptable, is_admitted, is_only_ack, longest_text, proceeds, segment, size, after_text, takes_fin, not_acceptable, sent-synchronized, inexact_reset, inexact_malformed, exact_reset, exact_malformed
 from native.Bool use eqb, leb, ltb
@@ -214,7 +214,7 @@ state-impl-Connection-proceed-returns-in-Closed known t is seq ack at_seq at_ack
     let before = passes.before.before in
     let covered = known.acknowledge-bytes.ensures.value t is ack at_ack (grind only (passes.acceptable))
       before.synchronized passes.exact in
-    let near : (seq ≤ t.rcv + t.rcv_wnd + 1) × (t.rcv ≤ seq + longest_text + 1)
+    let near : (seq ≤ t.rcv + t.rcv_wnd + 1) × (t.rcv ≤ seq + largest_window + 1)
       = grind only (before.acceptable, passes.before.not_syn, known.requires) in
     let updated = known.update_window.ensures.value (with_ack t ack) covered.0 seq ack at_seq near.0 near.1 grind in
     let bytes = known.acknowledge-bytes.result.0 in
@@ -231,7 +231,7 @@ state-impl-Connection-proceed-returns known t is seq ack at_seq at_ack passes =
     let before = passes.before.before in
     let covered = known.acknowledge-bytes.ensures.value t is ack at_ack (grind only (passes.acceptable))
       before.synchronized passes.exact in
-    let near : (seq ≤ t.rcv + t.rcv_wnd + 1) × (t.rcv ≤ seq + longest_text + 1)
+    let near : (seq ≤ t.rcv + t.rcv_wnd + 1) × (t.rcv ≤ seq + largest_window + 1)
       = grind only (before.acceptable, passes.before.not_syn, known.requires) in
     let updated = known.update_window.ensures.value (with_ack t ack) covered.0 seq ack at_seq near.0 near.1 grind in
     let bytes = known.acknowledge-bytes.result.0 in
@@ -331,8 +331,15 @@ state-listen-returns-else-options-clause-declines known = λ r is.
   answers (grind_qf only (known.if-not-syn.is, known.in-None.is)) (same ∙ known.refuse-else-options.ensures.value)
 
 -- A late ACK.
+pub state-impl-Connection-is_late-returns {𝓁} : state-impl-Connection-is_late-returns-goal {𝓁}
+state-impl-Connection-is_late-returns known t is len seq ack at_seq at_ack empty formed =
+    let behind = behind-is t.rcv known.args.self.now.expected known.args.header.now.sequence seq is.rcv at_seq in
+    let flight : (known.args.self.now.next + 4294967296 - known.args.self.now.unacked) % 4294967296 ≡ t.nxt - t.una = grind in
+    let exact : ack ≤ t.nxt → t.una ≤ ack + t.max_wnd → eqb known.args.header.now.acknowledgment known.args.self.now.next ≡ eqb ack t.nxt = grind in
+    grind
+
 late-means : (t : Tcb) (g : Segment) → is_late t g ≡ true
-    → (g.syn ≡ false) × (g.has_ack ≡ true) × (t.iss < t.una) × (is_ack_acceptable t g ≡ true) × (g.seq + 1 ≡ t.rcv)
+    → (g.syn ≡ false) × (g.has_ack ≡ true) × (t.iss < t.una) × (is_ack_acceptable t g ≡ true) × (g.seq < t.rcv) × (t.rcv ≤ g.seq + largest_window)
 late-means t g is = grind
 
 pub state-impl-Connection-late-returns-in-Closed {𝓁} : state-impl-Connection-late-returns-in-Closed-goal {𝓁}
@@ -367,8 +374,8 @@ state-impl-Connection-late-returns known t is seq ack at_seq at_ack =
     let does : Acknowledged t g u bytes = is-acknowledged t g bytes covered.1 is.valid.updated.2 in
     (u, is_u, late-ack (grind only (known.requires, is.state)) is_it grind does grind)
 
-pub state-impl-Connection-synchronized-returns-then-matches {𝓁} : state-impl-Connection-synchronized-returns-then-matches-goal {𝓁}
-state-impl-Connection-synchronized-returns-then-matches known t is seq ack at_seq at_ack =
+pub state-impl-Connection-synchronized-returns-then-is_late {𝓁} : state-impl-Connection-synchronized-returns-then-is_late-goal {𝓁}
+state-impl-Connection-synchronized-returns-then-is_late known t is seq ack at_seq at_ack =
     let empty : 0 ≡ known.args.len = grind in
     let (u, is_u, does) = known.late.ensures.value t is seq ack at_seq at_ack in
     (u, is_u, subst (λ len. Step t (segment known.args.header.now len seq ack) u known.late.result) empty does)

@@ -467,10 +467,10 @@ impl Connection {
             return closes(told, Reply::NoReply);
         }
         if !is_acceptable(self.expected, self.receive_window, header.sequence, size) && !self.is_only_ack(header) {
-            let reply = self.unacceptable_reply(header, size);
-            if size == 0 && header.options.is_some() && matches!(reply, Reply::Ack) {
+            if size == 0 && header.options.is_some() && self.is_late(header) {
                 return self.late(header);
             }
+            let reply = self.unacceptable_reply(header, size);
             let again = header.fin && !header.rst && !header.syn && is_time_wait(self.state)
                 && header.sequence.wrapping_add(size) == self.expected && matches!(reply, Reply::Ack);
             return only(again, reply);
@@ -532,7 +532,21 @@ impl Connection {
         }
     }
 
-    /// A bare ACK from just before what comes next, which passes the fifth check. See `spec.is_late` for what it is good for.
+    /// Whether a segment without text, SYN or FIN counts for its ACK, though it is from before what comes next. See
+    /// `spec.is_late` for why.
+    fn is_late(&self, header: &Header) -> bool
+        ensures { parts.ChecksLate self.now header.now result }
+    {
+        if header.rst || !header.ack || !self.syn_acked || !self.is_ack_acceptable(header.acknowledgment) {
+            return false;
+        }
+        let behind = self.expected.wrapping_sub(header.sequence);
+        let in_flight = self.next.wrapping_sub(self.unacked);
+        behind == 1
+            || (behind != 0 && behind <= LARGEST_WINDOW && in_flight > self.send_window && header.acknowledgment == self.next)
+    }
+
+    /// Takes the ACK of one that `is_late`.
     #[inline(never)]
     fn late(&mut self, header: &Header) -> Outcome
         requires { spec.is_synchronized self.old.state ≡ true }
