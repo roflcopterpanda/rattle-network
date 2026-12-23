@@ -152,6 +152,28 @@ pub fn is_usual_rule(body: &[u8]) -> bool
     }
 }
 
+/// Whether the main table still decides for our packets if Linux has this rule. A question about all families brings those for multicast
+/// routing too, if the kernel has them (`RTNL_FAMILY_IPMR` and `RTNL_FAMILY_IP6MR`). They say nothing about what we send.
+pub fn allows(body: &[u8]) -> bool
+    ensures { result ≡ spec.allows body.now }
+{
+    if let Some((front, _)) = body.split_first_chunk::<12>() && family(front[0]).is_none() {
+        return true;
+    }
+    is_usual_rule(body)
+}
+
+/// Whether a change that a message speaks of may be one for us. All of them begin with a family, which is 0 for an interface. Others, such
+/// as those of a bridge or of MPLS, aren't ours.
+pub fn is_ours(body: &[u8]) -> bool
+    ensures { result ≡ spec.is_ours body.now }
+{
+    match body.first() {
+        Some(it) => *it == 0 || *it == 2 || *it == 10,
+        None => true,
+    }
+}
+
 /// Whether the message has any of what we don't know to follow: RTA_MULTIPATH, RTA_VIA and RTA_ENCAP.
 fn is_odd(rest: &[u8]) -> Option<bool>
     ensures { result ≡ spec.is_odd rest.now }

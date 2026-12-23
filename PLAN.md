@@ -1178,7 +1178,7 @@ What a program should know:
 
 - **No rule of iptables or nftables, no conntrack and no queueing discipline sees our traffic**, in either direction.
 - A peer that leaves its checksums to a card which isn't there, as over veth or a bridge on one host, can't connect: we drop what has a wrong
-  checksum. `Counts::broken` counts it.
+  checksum. `Counts::broken` counts it. On virtio_net that goes for every peer on the same host that has the default settings, by TCP and UDP, if we are in generic mode. In native mode it can reach us.
 - While we are in a group, a program of Linux's on this machine that is in it too gets nothing from this card.
 - A program on this machine can't talk to our ports: Linux sends such packets over `lo`, where the filter isn't, and the socket that holds the port drops them without a word.
 - A broadcast to a UDP port of ours goes to Linux.
@@ -1208,7 +1208,8 @@ neighbors. Rattle's `os::linux` can read and write it, so the parser is Rattle a
   look after 64 addresses. If there are more, those that aren't known go first.
 - **A stranger's slot is free at once.** SYNs from addresses that nobody has would else fill the 16 slots of `link::neighbors`. Once Linux says that it doesn't know the address, others may have the slot.
   With 2000 such SYNs a second, nearly all of ten newcomers were served within a millisecond in each of ten runs, and in two of them one took its second SYN, a second later.
-- **What is believed.** Only datagrams from number 0, which is Linux. Every length is checked, and what isn't well-formed counts as a loss.
+- **What is believed.** Only datagrams from number 0, which is Linux. We ask for all families at once, and what comes of others than IPv4 and IPv6 counts for nothing: the rules of multicast routing, which many
+  distributions' kernels have, bridge entries and MPLS. A rule for IPv4 refuses IPv6 too, and the other way round. Every length is checked, and what isn't well-formed counts as a loss.
 - **After a loss** (ENOBUFS) Linux drops all further messages until the socket was read empty. So we first read it empty, and then ask for everything
   again. Meanwhile the station has the old routes and addresses. `is_current` says whether all that we were told is in use.
 
@@ -1222,7 +1223,7 @@ neighbors. Rattle's `os::linux` can read and write it, so the parser is Rattle a
 - **Our own address goes away:** nothing new starts (`NoAddress`). Running connections send nothing and wait, and go on if the address is back before their user timeout, a minute in
   `examples/shared`. Then they end. In the test one went on 1.5 s after the address was back.
 - **The device goes down:** connections wait too. If it is removed, the program ends.
-- **Refused, with a reason** for each new connection: an interface in a bridge, a bond or a VRF, any rule besides the three usual ones, multipath and other routes that aren't plain, routes over
+- **Refused, with a reason** for each new connection: an interface in a bridge, a bond or a VRF, any rule for IPv4 or IPv6 besides the three usual ones, multipath and other routes that aren't plain, routes over
   another interface, and more than 256 routes of an IP version or 256 addresses. Connections that run go on if only a rule or a master is new.
 - **Not noticed:** a preferred source address in a route, routes for a type of service only, the router preference of IPv6, a table of one's own without a rule for it, missing usual rules, changes of the MTU, and what Linux learned by ICMP
   redirects. If a table changes all the time, no reading of it is ever complete, and the last one stays in use.
