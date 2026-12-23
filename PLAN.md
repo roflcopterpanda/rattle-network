@@ -1428,8 +1428,10 @@ it had been there before, and one that is taken for half open are refused by `No
 `misuse.c` has a client that gets in by a cookie, with all places taken by open connections and with a flood.
 
 **What isn't proved.**
-- `rn_new` may say `RN_MEMORY` for any valid settings, as far as its contract goes, since the system decides that. `settings::new` is proved to make a stack
-  whenever there is memory.
+- That `rn_new` asks the system for as much as its estimate, and what the system says. The contract has the estimate as a formula, `bytes_of`, and a stack is
+  only made if that is within `memory_limit`. If it is, and `rn_new` still says `RN_MEMORY`, the contract blames the system, but it can't check that,
+  since `Vec::try_reserve` doesn't promise when it succeeds. That the formula is on the high side is measured. `settings::new` is proved to make a stack whenever
+  there is memory.
 - That there are as many places as connections later on. It holds after `rn_new`. If it didn't, `rn_tcp_connect` would say `RN_FULL`, and that is
   in its contract.
 - If frames aren't Ethernet, datagrams for groups that come in fragments are dropped.

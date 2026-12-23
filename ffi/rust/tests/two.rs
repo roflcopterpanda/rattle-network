@@ -153,3 +153,16 @@ fn moves_to_a_thread() {
     .unwrap();
     assert_eq!(Stack::new(&Settings::usual()).err(), Some(Error::Keys));
 }
+
+#[test]
+fn debug_hides_keys() {
+    let mut s = Settings::usual();
+    s.keys = [0x1122334455667788, 0x99aabbccddeeff01, 0x2233445566778899, 0xaabbccddeeff0112];
+    for text in [format!("{s:?}"), format!("{s:#?}"), format!("{s:x?}"), format!("{s:#X?}")] {
+        for key in s.keys {
+            assert!(!text.contains(&key.to_string()), "{text}");
+            assert!(!text.to_lowercase().contains(&format!("{key:x}")), "{text}");
+        }
+        assert!(text.contains("hidden") && text.contains("memory_limit"), "{text}");
+    }
+}

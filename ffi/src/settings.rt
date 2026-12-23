@@ -140,28 +140,46 @@ pub fn refusal(s: &RnSettings) -> Option<Refusal>
     None
 }
 
+/// The bounds are those of valid settings, or wider. Then no sum of a few of these is too large for 64 bits.
 #[inline(always)]
-fn each(count: u32, bytes: u64) -> u64 {
-    (count as u64).saturating_mul(bytes)
+fn each(count: u32, bytes: u64) -> u64
+    requires small { (count ≤ 1048576) × (bytes ≤ 8589934592) }
+    ensures value { result ≡ count * bytes }
+    ensures below { result ≤ 9007199254740992 }
+{
+    count as u64 * bytes
 }
 
 /// About how much memory it takes. In every case that we measured it is more than Linux really gives.
-pub fn bytes(s: &RnSettings) -> u64 {
-    let tcp = each(s.connections, (s.stream_bytes as u64).saturating_mul(2).saturating_add(2112));
-    let queue = each(s.datagrams, 64).saturating_add(s.datagram_bytes as u64);
-    let udp = each(s.sockets, queue.saturating_mul(2).saturating_add(512));
-    let queue = each(s.group_datagrams, 72).saturating_add(s.group_bytes as u64);
-    let groups = each(s.groups, each(s.members, 64).saturating_add(512)).saturating_add(each(s.group_sockets, queue.saturating_mul(2).saturating_add(512)));
-    let link = each(s.waiting, s.mtu as u64 + 128).saturating_add(each(s.neighbors, 128)).saturating_add(each(s.messages, 128));
-    let parts = each(s.parts, (s.part_bytes as u64 + s.part_bytes as u64 / 2 + 4096) * 2).saturating_add(each(s.long_datagrams, 64)).saturating_add(s.long_bytes as u64);
-    tcp.saturating_add(udp).saturating_add(groups).saturating_add(link).saturating_add(parts)
-        .saturating_add((s.message_bytes as u64) * 2).saturating_add(each(s.listeners, 192)).saturating_add(REPLIES as u64 * 128).saturating_add(4194304)
+fn bytes(s: &RnSettings) -> u64
+    requires fits { spec.Fits s.now }
+    ensures { result ≡ spec.bytes_of s.now }
+{
+    let tcp = each(s.connections, 2 * s.stream_bytes as u64 + 2112) + 192 * s.listeners as u64;
+    let udp = each(s.sockets, 2 * (64 * s.datagrams as u64 + s.datagram_bytes as u64) + 512);
+    let groups = each(s.groups, 64 * s.members as u64 + 512)
+        + each(s.group_sockets, 2 * (72 * s.group_datagrams as u64 + s.group_bytes as u64) + 512);
+    let link = each(s.waiting, s.mtu as u64 + 128) + 128 * s.neighbors as u64 + 128 * s.messages as u64 + 2 * s.message_bytes as u64;
+    let part = s.part_bytes as u64;
+    let parts = each(s.parts, 2 * (part + part / 2 + 4096)) + 64 * s.long_datagrams as u64 + s.long_bytes as u64;
+    tcp + udp + groups + link + parts + REPLIES as u64 * 128 + 4194304
 }
 
 /// Whether the system gives so much memory now.
-pub fn has_memory(bytes: u64) -> bool {
+fn has_memory(bytes: u64) -> bool {
     let mut all: Vec<u8> = Vec::new();
     all.try_reserve(bytes as usize).is_ok()
+}
+
+/// Whether the limit allows it, and the system gives it. The system isn't asked for more than the limit, or for bad settings.
+pub fn has_room(s: &RnSettings) -> bool
+    ensures { (gives : _) × (result ≡ (spec.is_within s.now && gives)) }
+{
+    if refusal(s).is_some() {
+        return false;
+    }
+    let bytes = bytes(s);
+    bytes <= s.memory_limit && has_memory(bytes)
 }
 
 fn some_time(time: u64) -> Option<u64>

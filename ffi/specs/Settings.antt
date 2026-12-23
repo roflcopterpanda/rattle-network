@@ -2,7 +2,7 @@
 
 -- Which settings make a stack, and which stack that is.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.ffi.types use settings-RnSettings as RnSettings, stack-Place as Place, stack-Stack as Stack, status-Refusal as Refusal
 from Rattle.ffi.types.status-Refusal use Address, Keys, Memory, Setting, Version
 from Rattle.ffi.specs.Random use hash
@@ -17,9 +17,9 @@ from Rattle.multicast.specs.Groups use without_old_modes
 from Rattle.multicast.types use setup-Sizes as GroupSizes, station-Station as Station
 from Rattle.tcp.types use endpoint-Config as Config, timer-Settings as Timers
 from RattleGenerated.Prelude use Err, Ok, Result, ◌≢◌, ◌⊎◌
-from native.Bool use eqb
+from native.Bool use eqb, leb
 from native.List use get_or, length
-from std.Bool use Bool, cond, false, not, true
+from std.Bool use Bool, ◌&&◌, cond, false, not, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -141,6 +141,33 @@ pub record Builds (s : RnSettings) (t : Stack) : Type 0 where
   pub clock : t.now ≡ 0
   -- Half of the keys are for what others see of us later. The rest made the tables.
   pub random : t.random ≡ record { keys = get_or s.keys 2 0 ∷ get_or s.keys 3 0 ∷ []; count = 0 }
+
+-- ---- About how much memory it takes. Each buffer counts with its full size, and each entry of a table with some bytes more.
+
+-- Two buffers for each connection.
+abbrev pub tcp_bytes : RnSettings → ℕ
+tcp_bytes s = s.connections * (2 * s.stream_bytes + 2112) + 192 * s.listeners
+
+-- Two queues for each socket.
+abbrev pub udp_bytes : RnSettings → ℕ
+udp_bytes s = s.sockets * (2 * (64 * s.datagrams + s.datagram_bytes) + 512)
+
+abbrev pub group_bytes : RnSettings → ℕ
+group_bytes s = s.groups * (64 * s.members + 512) + s.group_sockets * (2 * (72 * s.group_datagrams + s.group_bytes) + 512)
+
+abbrev pub link_bytes : RnSettings → ℕ
+link_bytes s = s.waiting * (s.mtu + 128) + 128 * s.neighbors + 128 * s.messages + 2 * s.message_bytes
+
+-- Both the host and the groups put fragments together.
+abbrev pub part_bytes : RnSettings → ℕ
+part_bytes s = s.parts * (2 * (s.part_bytes + s.part_bytes / 2 + 4096)) + 64 * s.long_datagrams + s.long_bytes
+
+-- The replies and what is always there come last.
+abbrev pub bytes_of : RnSettings → ℕ
+bytes_of s = tcp_bytes s + udp_bytes s + group_bytes s + link_bytes s + part_bytes s + 32768 + 4194304
+
+abbrev pub is_within : RnSettings → Bool
+is_within s = leb (bytes_of s) s.memory_limit
 
 abbrev pub Makes : RnSettings → (has_memory : Bool) → Result Stack Refusal → Type 0
 Makes s has_memory (Ok t) = IsValid s × (has_memory ≡ true) × Builds s t

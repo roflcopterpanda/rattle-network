@@ -19,7 +19,7 @@ pub struct Address {
 
 /// See `rn_settings` for what each is.
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default)]
 pub struct Settings {
     pub version: u32,
     pub is_ethernet: u32,
@@ -59,6 +59,52 @@ pub struct Settings {
     pub mac: [u8; 6],
     pub unused: [u8; 2],
     pub keys: [u64; 4],
+}
+
+/// The keys are secret, so a log must not have them.
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("version", &self.version)
+            .field("is_ethernet", &self.is_ethernet)
+            .field("mtu", &self.mtu)
+            .field("connections", &self.connections)
+            .field("stream_bytes", &self.stream_bytes)
+            .field("listeners", &self.listeners)
+            .field("sockets", &self.sockets)
+            .field("datagrams", &self.datagrams)
+            .field("datagram_bytes", &self.datagram_bytes)
+            .field("groups", &self.groups)
+            .field("members", &self.members)
+            .field("group_sockets", &self.group_sockets)
+            .field("group_datagrams", &self.group_datagrams)
+            .field("group_bytes", &self.group_bytes)
+            .field("neighbors", &self.neighbors)
+            .field("waiting", &self.waiting)
+            .field("messages", &self.messages)
+            .field("message_bytes", &self.message_bytes)
+            .field("parts", &self.parts)
+            .field("part_bytes", &self.part_bytes)
+            .field("long_datagrams", &self.long_datagrams)
+            .field("long_bytes", &self.long_bytes)
+            .field("min_timeout", &self.min_timeout)
+            .field("ack_delay", &self.ack_delay)
+            .field("time_wait", &self.time_wait)
+            .field("tail_probe", &self.tail_probe)
+            .field("user_timeout", &self.user_timeout)
+            .field("keep_alive", &self.keep_alive)
+            .field("timestamps", &self.timestamps)
+            .field("sack", &self.sack)
+            .field("congestion", &self.congestion)
+            .field("cubic", &self.cubic)
+            .field("nagle", &self.nagle)
+            .field("old_modes", &self.old_modes)
+            .field("memory_limit", &self.memory_limit)
+            .field("mac", &self.mac)
+            .field("unused", &self.unused)
+            .field("keys", &format_args!("hidden"))
+            .finish()
+    }
 }
 
 #[repr(C)]

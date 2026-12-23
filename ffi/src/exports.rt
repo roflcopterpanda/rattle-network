@@ -58,14 +58,12 @@ pub extern "C" fn rn_settings_default(settings: Option<&mut RnSettings>) -> i32
 pub extern "C" fn rn_new(settings: Option<&RnSettings>) -> RnMade
     ensures null { settings ≡ None → (result.status ≡ spec.null) × (result.stack ≡ None) }
     ensures done {
-        (s : _) → settings ≡ Some s → (has_memory : _) × (made : _) × settings_spec.Makes s.now has_memory made
+        (s : _) → settings ≡ Some s → (gives : _) × (made : _) × settings_spec.Makes s.now (settings_spec.is_within s.now && gives) made
             × spec.Made made result.status (address_spec.see (λ h. h.old) result.stack)
     }
 {
     let Some(settings) = settings else { return RnMade { status: code(Refusal::Null), stack: None } };
-    let bytes = if settings::refusal(settings).is_none() { settings::bytes(settings) } else { 0 };
-    let has_memory = bytes <= settings.memory_limit && settings::has_memory(bytes);
-    match settings::new(settings, has_memory) {
+    match settings::new(settings, settings::has_room(settings)) {
         Ok(stack) => RnMade { status: 0, stack: Some(Box::leak(Box::new(Handle { stack: Some(Box::new(stack)) }))) },
         Err(why) => RnMade { status: code(why), stack: None },
     }
