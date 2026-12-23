@@ -7,7 +7,7 @@ Usage: tools/tap.py [--loss PERCENT] [--burst FRAMES] [--copy PERCENT] [--late P
 The device's descriptor becomes the program's first argument. Without options the program gets the device itself. With
 one of them it gets a socket instead, and this passes the frames between both while it loses some of them, sends some
 twice, or holds some back for 1 to 10 ms, so that others overtake them. With --burst, whatever is lost takes the next
-frames of that direction with it. --delay is for each direction. --count adds a line to the file at the end: how many
+frames of that direction with it, if they come within 100 ms. --delay is for each direction. --count adds a line to the file at the end: how many
 segments had blocks of selective acknowledgments, first those of the program and then those for it.
 """
 
@@ -45,7 +45,7 @@ def relay(device, end, options):
     """Passes frames both ways until the program ends."""
     late, count = [], 0
     dice = random.Random(options.seed)
-    gone = {device: 0, end: 0}
+    gone, until = {device: 0, end: 0}, {device: 0, end: 0}
     while options.program.poll() is None:
         timeout = max(0, late[0][0] - time.monotonic()) if late else 0.2
         ready, _, _ = select.select([device, end], [], [], timeout)
@@ -61,12 +61,13 @@ def relay(device, end, options):
                     break
                 if options.count and has_blocks(frame):
                     options.blocks[source is device] += 1
-                if gone[source] > 0:
+                # Without a limit in time a single ACK for each of our repeats would be lost, eight times in a row.
+                if gone[source] > 0 and time.monotonic() < until[source]:
                     gone[source] -= 1
                     continue
                 for _ in range(2 if dice.random() * 100 < options.copy else 1):
                     if dice.random() * 100 < options.loss:
-                        gone[source] = options.burst - 1
+                        gone[source], until[source] = options.burst - 1, time.monotonic() + 0.1
                         continue
                     delay = options.delay / 1000
                     if dice.random() * 100 < options.late:
