@@ -1419,8 +1419,13 @@ arguments below the stack pointer. `lemmas/Vector.antt` has the example of SipHa
 
 **Planted bugs.** 24 in the proved part, each with a full build of `//ffi`. 21 were refused by a clause of a contract alone. Two first met stored
 proofs that no longer fit, so we adapted these to the bug. What was left was the clause: `Builds.random` wants the keys 2 and 3 where there were 0
-and 1, and `Accepts` wants a connection that `may_accept` allows. One passed: `release` that takes an earlier time as it is, since `net`'s contract allows
-it. `misuse.c` catches that one. In the unproved part 8 were planted, in the header and in the Rust crate, and the tests in C or Rust caught each.
+and 1, and `Accepts` wants a connection that `may_accept` allows. One passed then: `release` that takes an earlier time as it is. Since `net` says
+exactly how long a released connection has, `Lets_go` refuses it too. In the unproved part 8 were planted, in the header and in the Rust crate, and the
+tests in C or Rust caught each.
+
+Six more came with SYN cookies. An old id that stays good, a connection that is never offered to `rn_tcp_accept`, one that is handled as if
+it had been there before, and one that is taken for half open are refused by `Notes` and `kind_of`. No key, and a fixed key, are refused by `HasSeeds.cookies`.
+`misuse.c` has a client that gets in by a cookie, with all places taken by open connections and with a flood.
 
 **What isn't proved.**
 - `rn_new` may say `RN_MEMORY` for any valid settings, as far as its contract goes, since the system decides that. `settings::new` is proved to make a stack
