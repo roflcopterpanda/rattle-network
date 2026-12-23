@@ -1333,9 +1333,10 @@ calls, and turning addresses and answers into C's. No call copies text or packet
 valgrind sees when the library touches a byte beyond a buffer of C's. Its search for undefined values is off, as Rattle's own routines pass
 arguments below the stack pointer. `lemmas/Vector.antt` has the example of SipHash's authors.
 
-**Planted bugs.** Of 24 in the proved part, trials refused 21 by a clause of a contract. Two were refused only along with stored proofs that no
-longer fit, so they don't count. One passed: `release` that takes an earlier time as it is, since `net`'s contract allows it. `misuse.c`
-catches that one. In the unproved part 8 were planted, in the header and in the Rust crate, and the tests in C or Rust caught each.
+**Planted bugs.** 24 in the proved part, each with a full build of `//ffi`. 21 were refused by a clause of a contract alone. Two first met stored
+proofs that no longer fit, so we adapted these to the bug. What was left was the clause: `Builds.random` wants the keys 2 and 3 where there were 0
+and 1, and `Accepts` wants a connection that `may_accept` allows. One passed: `release` that takes an earlier time as it is, since `net`'s contract allows
+it. `misuse.c` catches that one. In the unproved part 8 were planted, in the header and in the Rust crate, and the tests in C or Rust caught each.
 
 **What isn't proved.**
 - `rn_new` may say `RN_MEMORY` for any valid settings, as far as its contract goes, since the system decides that. `settings::new` is proved to make a stack
