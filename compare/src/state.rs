@@ -544,6 +544,44 @@ fn established(m: &Machine) {
     assert_eq!(s.state(), Closed);
 }
 
+/// From just before the window, a bare ACK counts, and nothing else does.
+fn late(m: &Machine) {
+    let sent = || {
+        let mut s = m.established();
+        s.sent(6, false);
+        s
+    };
+    // With a new ACK, and as a mere keep-alive that brings more room. Both are answered.
+    let mut s = sent();
+    gets!(s, { seq: 0, ack: Some(7), window: 300 }, Ack);
+    assert_eq!((s.acked(), s.send_room()), (6, 300));
+    s.is(Established, 7, 7, 1);
+    let mut s = sent();
+    gets!(s, { seq: 1, ack: Some(1), window: 0 }, Nothing);
+    gets!(s, { seq: 0, ack: Some(1), window: 0 }, Ack);
+    assert_eq!((s.acked(), s.send_window()), (0, 0));
+    s.is(Established, 1, 7, 1);
+    // Two before, with text, or with a FIN: only an answer.
+    for (seq, len, flags) in [(-1i32 as u32, 0, 0), (0, 1, 0), (0, 0, FIN), (-1i32 as u32, 0, FIN)] {
+        let mut s = sent();
+        gets!(s, { seq: seq, len: len, flags: flags, ack: Some(7), window: 300 }, if len != 0 || flags != 0 { Ack } else { Challenge });
+        assert_eq!((s.acked(), s.send_window()), (0, 256));
+        s.is(Established, 1, 7, 1);
+    }
+    // An ACK of what we never sent, and a RST.
+    let mut s = sent();
+    gets!(s, { seq: 0, ack: Some(8) }, Challenge);
+    gets!(s, { seq: 0, ack: Some(7), flags: RST }, Nothing);
+    s.is(Established, 1, 7, 1);
+    // LAST-ACK ends with it.
+    let mut s = m.established();
+    gets!(s, { flags: FIN }, Ack);
+    s.close();
+    s.sent(0, true);
+    gets!(s, { seq: 1, ack: Some(2) }, Nothing);
+    assert_eq!(s.state(), Closed);
+}
+
 fn windows(m: &Machine) {
     // [zero_window_ack] and [zero_window_ack_not_rate_limited]
     let mut s = m.established();
@@ -726,7 +764,7 @@ pub fn test() {
     // smoltcp's own first, and then some where a number wraps, or its sign, within a test.
     let starts = [(10000, -10001i32 as u32), (0, 0), (u32::MAX, u32::MAX), (u32::MAX - 5, i32::MAX as u32 - 3),
         (i32::MAX as u32 - 2, u32::MAX - 40), (1 << 31, 1 << 31)];
-    let scenarios = [listening, options, syn_received, syn_sent, established, windows, closing, around];
+    let scenarios = [listening, options, syn_received, syn_sent, established, late, windows, closing, around];
     for (local, remote) in starts {
         let machine = load(local, remote);
         scenarios.iter().for_each(|scenario| scenario(&machine));

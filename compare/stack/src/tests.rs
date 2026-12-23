@@ -848,26 +848,21 @@ const STREAMS: usize = 6;
 const SOCKETS: usize = 5;
 const SIZES: [usize; 6] = [SOCKETS, 16, 9000, STREAMS, 7000, 1];
 
-/// Streams both ways and datagrams at once. `kinds` says which side is ours.
-///
-/// It gives `None` if a smoltcp keeps text and never sends it again: its timer for retransmission is lost (see below).
-fn network(calls: Calls, v6: bool, kinds: [bool; 2], seed: u64) -> Option<[usize; 4]> {
-    let mut random = Random(seed);
-    let mtu = [1280, 1500, 4000][random.below(3)];
-    let own = [address(v6, 1), address(v6, 2)];
+/// Two sides, of which `kinds` says which is ours. The second one listens at port 80.
+fn pair(calls: Calls, own: &[Vec<u8>; 2], kinds: [bool; 2], mtu: usize, sizes: [usize; 6]) -> Vec<Box<dyn End>> {
     let mut ends: Vec<Box<dyn End>> = vec![];
     for side in 0..2 {
         if kinds[side] {
-            let mut host = Host::new(calls, &own[side], mtu, SIZES);
-            for i in 0..SOCKETS {
+            let mut host = Host::new(calls, &own[side], mtu, sizes);
+            for i in 0..sizes[0] {
                 assert_eq!(host.bind(i, &[], 1000 + i as u16), 0);
             }
             assert!(side == 0 || unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) } == 0);
             ends.push(Box::new(Ours { host, streams: HashMap::new() }));
         } else {
-            let mut other = Other::new(&own[side], mtu, SIZES);
-            (0..SOCKETS).for_each(|i| other.udp(i).bind(1000 + i as u16).unwrap());
-            for i in 0..STREAMS {
+            let mut other = Other::new(&own[side], mtu, sizes);
+            (0..sizes[0]).for_each(|i| other.udp(i).bind(1000 + i as u16).unwrap());
+            for i in 0..sizes[3] {
                 let socket = other.tcp(i);
                 socket.set_timeout(None);
                 socket.set_ack_delay(Some(Duration::from_millis(10)));
@@ -881,6 +876,94 @@ fn network(calls: Calls, v6: bool, kinds: [bool; 2], seed: u64) -> Option<[usize
             ends.push(Box::new(other));
         }
     }
+    ends
+}
+
+/// Both windows are 0, and both sides probe that. The probes are under way when both applications read everything, so
+/// there is room again when they arrive. `lost` says which of the next packets get lost, one bit for each. The probe is a byte of
+/// text, or a FIN.
+///
+/// It gives how long both connections took to end after the last loss, in microseconds, and with how many packets, or `None` if
+/// they didn't within an hour.
+fn crossed_probes(calls: Calls, v6: bool, kinds: [bool; 2], is_fin: bool, lost: u32) -> Option<(u64, u32)> {
+    let own = [address(v6, 1), address(v6, 2)];
+    let mut ends = pair(calls, &own, kinds, 1500, [1, 4, 4096, 1, 4096, 1]);
+    let text: Vec<u8> = (0..if is_fin { 4096 } else { 4196 }).map(|k| (k % 251) as u8).collect();
+    let mut written = [0; 2];
+    let mut got = [vec![], vec![]];
+    let mut is_closed = [false; 2];
+    let mut flying: Vec<(u64, usize, Vec<u8>)> = vec![];
+    let mut probes: Vec<(usize, Vec<u8>)> = vec![];
+    let mut now = 1;
+    // When both have read, how many packets went out since then, and when the last one was lost.
+    let mut since: Option<u64> = None;
+    let mut count = 0;
+    let mut last = 0;
+    ends[0].connect(now, 0, &own[1], 80, 0x1234_5678_9abc);
+    while now < since.unwrap_or(0) + 3_600_000_000 {
+        for side in 0..2 {
+            let Some(i) = ends[side].stream(0).filter(|&i| ends[side].is_open(i) || is_closed[side]) else { continue };
+            // More than fits only goes to the buffer once the window is shut.
+            if written[side] < 4096 || now > 500_000 {
+                written[side] += ends[side].write(i, &text[written[side]..text.len().min(if written[side] < 4096 { 4096 } else { 9999 })]);
+                if written[side] == text.len() && now > 500_000 && !is_closed[side] {
+                    ends[side].close(i);
+                    is_closed[side] = true;
+                }
+            }
+            if since.is_some() {
+                got[side].extend(ends[side].read(i));
+                assert!(text.starts_with(&got[side]));
+            }
+        }
+        if since.is_some() && (0..2).all(|side| got[side] == text && ends[side].stream(0).is_none_or(|i| ends[side].is_over(i))) {
+            return Some((now - last, count));
+        }
+        for side in 0..2 {
+            for packet in ends[side].poll(now) {
+                let tcp = inside(&packet);
+                let len = tcp.len() - (tcp[12] >> 4) as usize * 4;
+                if since.is_some() {
+                    count += 1;
+                    if count <= 32 && lost >> (count - 1) & 1 == 1 {
+                        last = now;
+                        continue;
+                    }
+                } else if now > 500_000 && (len == 1 || len == 0 && tcp[13] & 1 == 1) {
+                    if probes.iter().all(|p| p.0 != side) {
+                        probes.push((side, packet));
+                    }
+                    continue;
+                }
+                flying.push((now + 1000, 1 - side, packet));
+            }
+        }
+        if since.is_none() && probes.len() == 2 {
+            since = Some(now);
+            last = now;
+            // The updates of the window leave first.
+            flying.extend(probes.drain(..).map(|(side, packet)| (now + 5000, 1 - side, packet)));
+            continue;
+        }
+        let timers = ends[0].deadline(now).min(ends[1].deadline(now));
+        now = flying.iter().map(|f| f.0).min().unwrap_or(u64::MAX).min(timers).clamp(now + 1, now + 20_000);
+        while let Some(k) = (0..flying.len()).filter(|&k| flying[k].0 <= now).min_by_key(|&k| flying[k].0) {
+            let (_, side, packet) = flying.remove(k);
+            ends[side].deliver(now, 77, &packet);
+        }
+    }
+    assert!(since.is_some(), "no probes");
+    None
+}
+
+/// Streams both ways and datagrams at once. `kinds` says which side is ours.
+///
+/// It gives `None` if a smoltcp keeps text and never sends it again: its timer for retransmission is lost (see below).
+fn network(calls: Calls, v6: bool, kinds: [bool; 2], seed: u64) -> Option<[usize; 4]> {
+    let mut random = Random(seed);
+    let mtu = [1280, 1500, 4000][random.below(3)];
+    let own = [address(v6, 1), address(v6, 2)];
+    let mut ends = pair(calls, &own, kinds, mtu, SIZES);
     let (loss, spoil) = (random.below(20), random.below(10));
     let texts: [Vec<Vec<u8>>; 2] = [0, 1].map(|_| {
         (0..STREAMS)
@@ -1039,6 +1122,19 @@ pub fn run() {
             "bad network, {name}: 60 runs, {stalls} stalls of smoltcp, {packets} packets, {bytes} bytes in streams, {arrived} \
              arrivals of {datagrams} datagrams"
         );
+    }
+    for (kinds, name) in [([true, true], "ours with ours"), ([true, false], "our client with smoltcp"), ([false, true], "smoltcp's client with ours")] {
+        let (mut slowest, mut most) = (0, 0);
+        for (v6, is_fin, lost) in (0..1024).map(|k| (k & 256 != 0, k & 512 != 0, k & 255)) {
+            let (took, count) = crossed_probes(calls, v6, kinds, is_fin, lost)
+                .unwrap_or_else(|| panic!("crossed probes, {name}, IPv6 {v6}, FIN {is_fin}, lost {lost:08b}: stuck"));
+            slowest = slowest.max(took);
+            most = most.max(count);
+        }
+        println!("crossed probes, {name}: all end, {:.1} s after the last loss at most, with {most} packets at most", slowest as f64 / 1e6);
+        // The timers have doubled a few times by then. smoltcp's start from a second, and probe with ours.
+        assert!(slowest < if kinds == [true, true] { 4_000_000 } else { 17_000_000 });
+        assert!(most <= 40);
     }
     rules(calls);
 }
