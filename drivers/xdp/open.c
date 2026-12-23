@@ -3,7 +3,8 @@
 // Opens an AF_XDP socket, with its buffers and its four rings, and hands over our half of each. What it promises is in
 // rings/specs/Kernel.antt, and no proof checks that. So this file keeps to what makes that true:
 // - The memory is new, only this process has it, and it is never unmapped, closed or given to a child.
-// - The chunks are aligned, there is no shared memory between sockets, and no metadata is asked for.
+// - The chunks are aligned, no socket shares them, and no metadata is asked for.
+// - Frames are copied. No statement was checked for zero-copy, which Linux would choose by itself if not told.
 // - Each call opens another socket, so two calls share nothing.
 // If any step fails, nothing is handed over. What was mapped then stays mapped, since the kernel may still use it.
 
@@ -35,7 +36,7 @@ struct ring {
 };
 
 struct opened {
-  uint32_t status;  // 0, or a negative error number
+  uint32_t status;  // 0, or an error number
   uint32_t socket;
   uint8_t *buffers;
   struct ring fill, received, sending, completed;
@@ -61,11 +62,10 @@ static int map_ring(int fd, int option, uint32_t slots, uint64_t entry, const st
   return 0;
 }
 
-static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t flags, uint32_t map, uint32_t slots,
+static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t map, uint32_t slots,
                    uint32_t chunks, struct opened *it) {
   // Linux rounds the number of slots up to a power of two. This doesn't leave it anything to round.
   if (!slots || slots > MOST_SLOTS || (slots & (slots - 1)) || !chunks || chunks > MOST_CHUNKS) return -EINVAL;
-  if (flags & ~(uint32_t)(XDP_COPY | XDP_ZEROCOPY)) return -EINVAL;
 
   size_t size = (size_t)chunks * CHUNK;
   it->buffers = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
@@ -90,7 +90,7 @@ static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t flags, u
     return status;
 
   struct sockaddr_xdp address = {
-      .sxdp_family = AF_XDP, .sxdp_flags = flags, .sxdp_ifindex = interface, .sxdp_queue_id = queue};
+      .sxdp_family = AF_XDP, .sxdp_flags = XDP_COPY, .sxdp_ifindex = interface, .sxdp_queue_id = queue};
   if (bind(fd, (struct sockaddr *)&address, sizeof address)) return -errno;
 
   if (map != UINT32_MAX) {  // The XDP program finds the socket here.
@@ -105,7 +105,7 @@ static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t flags, u
   return 0;
 }
 
-struct opened xdp_open(uint32_t interface, uint32_t queue, uint32_t flags, uint32_t map, uint32_t slots,
+struct opened xdp_open(uint32_t interface, uint32_t queue, uint32_t map, uint32_t slots,
                        uint32_t chunks) {
   struct opened it;
   memset(&it, 0, sizeof it);
@@ -114,7 +114,7 @@ struct opened xdp_open(uint32_t interface, uint32_t queue, uint32_t flags, uint3
     it.status = errno;
     return it;
   }
-  it.status = -prepare(fd, interface, queue, flags, map, slots, chunks, &it);
+  it.status = -prepare(fd, interface, queue, map, slots, chunks, &it);
   if (it.status) {
     close(fd);
     return it;
