@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use ◌≢◌, inl, inr, ◌⊎◌
 from Rattle.tcp.specs.Seq use min, Acks, is_acceptable as table
 use Rattle.tcp.specs.State as State
 from Rattle.tcp.specs.State use
-    Acknowledged, Is, Near, PassesSyn, Received, Step, Window, is_ack_acceptable, is_acceptable, is_admitted, is_only_ack, is_some, is_synchronized,
+    Acknowledged, Is, Near, PassesSyn, Received, Step, Window, is_ack_acceptable, is_acceptable, is_admitted, is_late, is_only_ack, is_some, is_synchronized,
     unacceptable_reply,
     longest_text, largest_window, segment, size, Segment, Tcb, after_ack, after_fin, after_text, agree, max, one, takes_fin, window_of
 from Rattle.tcp.types use
@@ -128,6 +128,17 @@ Proceeds c h len c' out =
     → PassesAck t (segment h len seq ack)
     → (t' : Tcb) × Is c' t' × Step t (segment h len seq ack) t' out
 
+abbrev pub ChecksLate : Connection → Header → Bool → Type 0
+ChecksLate c h result =
+    (t : Tcb) → Is c t → (len seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
+    → State.size (segment h len seq ack) ≡ 0 → is_some h.options ≡ true → result ≡ is_late t (segment h len seq ack)
+
+-- What `late` gets.
+abbrev pub IsLate : Connection → Header → Type 0
+IsLate c h =
+    (t : Tcb) → Is c t → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
+    → is_late t (segment h 0 seq ack) ≡ true
+
 abbrev pub bytes_of : Tcb → (ack bytes : ℕ) → Type 0
 bytes_of t ack bytes =
     t.una + bytes + one (eqb t.una t.iss && ltb t.una ack)
@@ -142,7 +153,7 @@ Acknowledges c acknowledgment c' bytes current =
 abbrev pub UpdatesWindow : Connection → (sequence window : ℕ) → (current moved : Bool) → Connection → Type 0
 UpdatesWindow c sequence window current moved c' =
     (t : Tcb) → Is c t → (seq ack : ℕ) → Near t.rcv sequence seq
-    → seq ≤ t.rcv + t.rcv_wnd + 1 → t.rcv ≤ seq + longest_text + 1 → (current ≡ true → ack ≤ t.una)
+    → seq ≤ t.rcv + t.rcv_wnd + 1 → t.rcv ≤ seq + largest_window + 1 → (current ≡ true → ack ≤ t.una)
     → Is c' (with_window t seq ack window current moved)
 
 abbrev pub Synchronizes : Connection → Header → Options → Connection → Type 0
@@ -214,6 +225,17 @@ pub beyond-is : (rcv wnd n s p : ℕ) → rcv % 4294967296 ≡ n → Near rcv s 
 beyond-is rcv wnd n s p is near small =
     let there = window-is rcv (wnd + 2) n p is near.1 (omega near.2) (omega small) in
     rw (← near.0) (there ∙ grind)
+
+-- How far a segment is before RCV.NXT, as the code has it.
+pub behind-is : (rcv n s p : ℕ) → rcv % 4294967296 ≡ n → Near rcv s p
+    → (eqb ((n + 4294967296 - s) % 4294967296) 1 ≡ eqb (p + 1) rcv)
+      × ((not (eqb ((n + 4294967296 - s) % 4294967296) 0) && leb ((n + 4294967296 - s) % 4294967296) largest_window)
+          ≡ (ltb p rcv && leb rcv (p + largest_window)))
+behind-is rcv n s p is near =
+    let same : (n + 4294967296 - s) % 4294967296 ≡ (rcv + 4294967296 - p) % 4294967296 = omega (is, near.0) in
+    let ahead : rcv ≤ p → (rcv + 4294967296 - p) % 4294967296 ≡ cond (eqb rcv p) 0 (rcv + 4294967296 - p) = λ le. grind (near.1, near.2) in
+    let before : p < rcv → (rcv + 4294967296 - p) % 4294967296 ≡ rcv - p = λ lt. omega (lt, near.1, near.2) in
+    (rw same grind, rw same grind)
 
 -- Is the segment's position newer than SND.WL1?
 pub newer-is : (wl1 seq a b : ℕ) → wl1 % 4294967296 ≡ a → seq % 4294967296 ≡ b

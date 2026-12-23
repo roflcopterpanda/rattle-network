@@ -4,10 +4,11 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.State use
-    Is, Near, Segment, Step, Tcb, Valid, Arrives, is_ack_acceptable, is_some, after_ack, after_fin, is_admitted, is_receiving, is_synchronized, segment,
+    Is, Near, Segment, Step, Tcb, Valid, Arrives, is_ack_acceptable, is_some, after_ack, after_fin, is_admitted, is_late, is_receiving, is_synchronized, segment,
     closed-refuses, sent-wrong_ack, sent-reset, sent-reset_without_ack, sent-malformed, sent-synchronized,
-    sent-other, not_acceptable, exact_reset, inexact_reset, exact_malformed, inexact_malformed,
+    sent-other, not_acceptable, late-ack, late-finished, exact_reset, inexact_reset, exact_malformed, inexact_malformed,
     unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds
 from Rattle.tcp.types use
     CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, SynReceived, SynSent, TimeWait,
@@ -77,7 +78,9 @@ edges t g t' out valid (sent-reset_without_ack state has rst same is) = grind
 edges t g t' out valid (sent-malformed state right rst is_syn bad same is) = grind
 edges t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
 edges t g t' out valid (sent-other state right rst is_syn same is) = grind
-edges t g t' out valid (not_acceptable sync_t bad no_rst same is) = grind
+edges t g t' out valid (not_acceptable sync_t bad not_late no_rst same is) = grind
+edges t g t' out valid (late-ack sync_l is_late_ lives_l does is) = grind
+edges t g t' out valid (late-finished sync_l is_late_ state closed_l does is) = grind
 edges t g t' out valid (exact_reset sync_t rst exact same is) = grind
 edges t g t' out valid (inexact_reset sync_t good rst exact same is) = grind
 edges t g t' out valid (exact_malformed passes bad exact same is) = grind
@@ -93,28 +96,80 @@ edges t g t' out valid (proceeds passes has right good u alive does received ign
     let second : (t'.state ≡ u.state) ⊎ (leads u.state t'.state ≡ true) = grind (fin-leads u.state) in
     inl (then t.state u.state t'.state first second)
 
--- A segment that isn't admitted changes nothing, unless it is an exact RST, and there is no text to take from it.
-pub outside : (t : Tcb) (g : Segment) (t' : Tcb) (out : Outcome) → is_synchronized t.state ≡ true → is_admitted t g ≡ false
+-- A segment that isn't admitted changes nothing, unless it is an exact RST or a late ACK, and there is no text to take from it.
+pub outside : (t : Tcb) (g : Segment) (t' : Tcb) (out : Outcome) → is_synchronized t.state ≡ true → is_admitted t g ≡ false → is_late t g ≡ false
     → (g.rst ≡ true → g.seq ≢ t.rcv)
     → Step t g t' out → (t' ≡ t) × (out.part.keep ≡ 0) × (out.acked ≡ 0) × (out.closed ≡ false) × (out.heard ≡ false)
-outside t g t' out sync out_of no_rst (closed-refuses state same is) = grind
-outside t g t' out sync out_of no_rst (sent-wrong_ack state has wrong same is) = grind
-outside t g t' out sync out_of no_rst (sent-reset state has right rst same is) = grind
-outside t g t' out sync out_of no_rst (sent-reset_without_ack state has rst same is) = grind
-outside t g t' out sync out_of no_rst (sent-malformed state right rst is_syn bad same is) = grind
-outside t g t' out sync out_of no_rst (sent-synchronized options state right rst is_syn good does is) = grind
-outside t g t' out sync out_of no_rst (sent-other state right rst is_syn same is) = grind
-outside t g t' out sync out_of no_rst (not_acceptable sync_t bad no_rst_t same is) = grind
-outside t g t' out sync out_of no_rst (exact_reset sync_t rst exact same is) = grind
-outside t g t' out sync out_of no_rst (inexact_reset sync_t good rst exact same is) = grind
-outside t g t' out sync out_of no_rst (exact_malformed passes bad exact same is) = grind
-outside t g t' out sync out_of no_rst (inexact_malformed passes bad exact same is) = grind
-outside t g t' out sync out_of no_rst (unexpected_syn passes good is_syn same is) = grind
-outside t g t' out sync out_of no_rst (no_ack passes has same is) = grind
-outside t g t' out sync out_of no_rst (received-wrong_ack passes has state wrong same is) = grind
-outside t g t' out sync out_of no_rst (wrong_ack passes has state bad same is) = grind
-outside t g t' out sync out_of no_rst (finished passes has state good closed does is) = grind
-outside t g t' out sync out_of no_rst (proceeds passes has right good u alive does received ignored told) = grind
+outside t g t' out sync out_of on_time no_rst (closed-refuses state same is) = grind
+outside t g t' out sync out_of on_time no_rst (sent-wrong_ack state has wrong same is) = grind
+outside t g t' out sync out_of on_time no_rst (sent-reset state has right rst same is) = grind
+outside t g t' out sync out_of on_time no_rst (sent-reset_without_ack state has rst same is) = grind
+outside t g t' out sync out_of on_time no_rst (sent-malformed state right rst is_syn bad same is) = grind
+outside t g t' out sync out_of on_time no_rst (sent-synchronized options state right rst is_syn good does is) = grind
+outside t g t' out sync out_of on_time no_rst (sent-other state right rst is_syn same is) = grind
+outside t g t' out sync out_of on_time no_rst (not_acceptable sync_t bad not_late no_rst_t same is) = grind
+outside t g t' out sync out_of on_time no_rst (late-ack sync_l is_late_ lives_l does is) = grind
+outside t g t' out sync out_of on_time no_rst (late-finished sync_l is_late_ state closed_l does is) = grind
+outside t g t' out sync out_of on_time no_rst (exact_reset sync_t rst exact same is) = grind
+outside t g t' out sync out_of on_time no_rst (inexact_reset sync_t good rst exact same is) = grind
+outside t g t' out sync out_of on_time no_rst (exact_malformed passes bad exact same is) = grind
+outside t g t' out sync out_of on_time no_rst (inexact_malformed passes bad exact same is) = grind
+outside t g t' out sync out_of on_time no_rst (unexpected_syn passes good is_syn same is) = grind
+outside t g t' out sync out_of on_time no_rst (no_ack passes has same is) = grind
+outside t g t' out sync out_of on_time no_rst (received-wrong_ack passes has state wrong same is) = grind
+outside t g t' out sync out_of on_time no_rst (wrong_ack passes has state bad same is) = grind
+outside t g t' out sync out_of on_time no_rst (finished passes has state good closed does is) = grind
+outside t g t' out sync out_of on_time no_rst (proceeds passes has right good u alive does received ignored told) = grind
+
+-- Two of ours can't answer each other's late ACKs for ever. `a` answers `g` from `b`, which had RCV.NXT for its ACK. The answer has
+-- SND.NXT for its number, or the end of the window if that is before it (`Says.empty` in Endpoint.antt). For `b` it isn't late.
+pub no-echo : (a : Tcb) (g : Segment) (a' : Tcb) (out : Outcome) (b : Tcb) (answer : Segment) → Valid a
+    → is_synchronized a.state ≡ true → is_late a g ≡ true → Step a g a' out
+    → g.ack ≡ b.rcv → answer.seq ≡ min a'.nxt (a'.una + a'.wnd) → is_late b answer ≡ false
+no-echo a g a' out b answer valid sync late_g (closed-refuses state same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (sent-wrong_ack state has wrong same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (sent-reset state has right rst same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (sent-reset_without_ack state has rst same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (sent-malformed state right rst is_syn bad same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (sent-synchronized options state right rst is_syn good does is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (sent-other state right rst is_syn same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (not_acceptable sync_t bad not_late no_rst_t same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (late-ack sync_l is_late_ lives_l does is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (late-finished sync_l is_late_ state closed_l does is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (exact_reset sync_t rst exact same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (inexact_reset sync_t good rst exact same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (exact_malformed passes bad exact same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (inexact_malformed passes bad exact same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (unexpected_syn passes good is_syn same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (no_ack passes has same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (received-wrong_ack passes has state wrong same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (wrong_ack passes has state bad same is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (finished passes has state good closed does is) has_rcv numbered = grind
+no-echo a g a' out b answer valid sync late_g (proceeds passes has right good u alive does received ignored told) has_rcv numbered = grind
+
+-- And an answer that no limit holds back is for an ACK that moves SND.UNA.
+pub heard-moves : (a : Tcb) (g : Segment) (a' : Tcb) (out : Outcome) → Valid a → is_synchronized a.state ≡ true → is_late a g ≡ true
+    → Step a g a' out → out.heard ≡ true → a.una < a'.una
+heard-moves a g a' out valid sync late_g (closed-refuses state same is) heard = grind
+heard-moves a g a' out valid sync late_g (sent-wrong_ack state has wrong same is) heard = grind
+heard-moves a g a' out valid sync late_g (sent-reset state has right rst same is) heard = grind
+heard-moves a g a' out valid sync late_g (sent-reset_without_ack state has rst same is) heard = grind
+heard-moves a g a' out valid sync late_g (sent-malformed state right rst is_syn bad same is) heard = grind
+heard-moves a g a' out valid sync late_g (sent-synchronized options state right rst is_syn good does is) heard = grind
+heard-moves a g a' out valid sync late_g (sent-other state right rst is_syn same is) heard = grind
+heard-moves a g a' out valid sync late_g (not_acceptable sync_t bad not_late no_rst_t same is) heard = grind
+heard-moves a g a' out valid sync late_g (late-ack sync_l is_late_ lives_l does is) heard = grind
+heard-moves a g a' out valid sync late_g (late-finished sync_l is_late_ state closed_l does is) heard = grind
+heard-moves a g a' out valid sync late_g (exact_reset sync_t rst exact same is) heard = grind
+heard-moves a g a' out valid sync late_g (inexact_reset sync_t good rst exact same is) heard = grind
+heard-moves a g a' out valid sync late_g (exact_malformed passes bad exact same is) heard = grind
+heard-moves a g a' out valid sync late_g (inexact_malformed passes bad exact same is) heard = grind
+heard-moves a g a' out valid sync late_g (unexpected_syn passes good is_syn same is) heard = grind
+heard-moves a g a' out valid sync late_g (no_ack passes has same is) heard = grind
+heard-moves a g a' out valid sync late_g (received-wrong_ack passes has state wrong same is) heard = grind
+heard-moves a g a' out valid sync late_g (wrong_ack passes has state bad same is) heard = grind
+heard-moves a g a' out valid sync late_g (finished passes has state good closed does is) heard = grind
+heard-moves a g a' out valid sync late_g (proceeds passes has right good u alive does received ignored told) heard = grind
 
 -- Neither does a RST that isn't exact (RFC 5961, 3.2).
 pub inexact : (t : Tcb) (g : Segment) (t' : Tcb) (out : Outcome) → is_synchronized t.state ≡ true → g.rst ≡ true → g.seq ≢ t.rcv
@@ -126,7 +181,9 @@ inexact t g t' out sync is_rst not_next (sent-reset_without_ack state has rst sa
 inexact t g t' out sync is_rst not_next (sent-malformed state right rst is_syn bad same is) = grind
 inexact t g t' out sync is_rst not_next (sent-synchronized options state right rst is_syn good does is) = grind
 inexact t g t' out sync is_rst not_next (sent-other state right rst is_syn same is) = grind
-inexact t g t' out sync is_rst not_next (not_acceptable sync_t bad no_rst same is) = grind
+inexact t g t' out sync is_rst not_next (not_acceptable sync_t bad not_late no_rst same is) = grind
+inexact t g t' out sync is_rst not_next (late-ack sync_l is_late_ lives_l does is) = grind
+inexact t g t' out sync is_rst not_next (late-finished sync_l is_late_ state closed_l does is) = grind
 inexact t g t' out sync is_rst not_next (exact_reset sync_t rst exact same is) = grind
 inexact t g t' out sync is_rst not_next (inexact_reset sync_t good rst exact same is) = grind
 inexact t g t' out sync is_rst not_next (exact_malformed passes bad exact same is) = grind
@@ -148,7 +205,9 @@ sent-numbers t g t' out valid (sent-reset_without_ack state has rst same is) = g
 sent-numbers t g t' out valid (sent-malformed state right rst is_syn bad same is) = grind
 sent-numbers t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
 sent-numbers t g t' out valid (sent-other state right rst is_syn same is) = grind
-sent-numbers t g t' out valid (not_acceptable sync_t bad no_rst same is) = grind
+sent-numbers t g t' out valid (not_acceptable sync_t bad not_late no_rst same is) = grind
+sent-numbers t g t' out valid (late-ack sync_l is_late_ lives_l does is) = grind
+sent-numbers t g t' out valid (late-finished sync_l is_late_ state closed_l does is) = grind
 sent-numbers t g t' out valid (exact_reset sync_t rst exact same is) = grind
 sent-numbers t g t' out valid (inexact_reset sync_t good rst exact same is) = grind
 sent-numbers t g t' out valid (exact_malformed passes bad exact same is) = grind
@@ -170,7 +229,9 @@ received-numbers t g t' out valid sync (sent-reset_without_ack state has rst sam
 received-numbers t g t' out valid sync (sent-malformed state right rst is_syn bad same is) = grind
 received-numbers t g t' out valid sync (sent-synchronized options state right rst is_syn good does is) = grind
 received-numbers t g t' out valid sync (sent-other state right rst is_syn same is) = grind
-received-numbers t g t' out valid sync (not_acceptable sync_t bad no_rst same is) = grind
+received-numbers t g t' out valid sync (not_acceptable sync_t bad not_late no_rst same is) = grind
+received-numbers t g t' out valid sync (late-ack sync_l is_late_ lives_l does is) = grind
+received-numbers t g t' out valid sync (late-finished sync_l is_late_ state closed_l does is) = grind
 received-numbers t g t' out valid sync (exact_reset sync_t rst exact same is) = grind
 received-numbers t g t' out valid sync (inexact_reset sync_t good rst exact same is) = grind
 received-numbers t g t' out valid sync (exact_malformed passes bad exact same is) = grind
@@ -196,7 +257,9 @@ counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last
 counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (sent-malformed state right rst is_syn bad same is) = grind
 counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (sent-synchronized options state right rst is_syn good does is) = grind
 counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (sent-other state right rst is_syn same is) = grind
-counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (not_acceptable sync_t bad no_exact same is) = grind
+counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (not_acceptable sync_t bad not_late no_exact same is) = grind
+counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (late-ack sync_l is_late_ lives_l does is) = grind
+counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (late-finished sync_l is_late_ state closed_l does is) = grind
 counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (exact_reset sync_t rst exact same is) = grind
 counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (inexact_reset sync_t good rst exact same is) = grind
 counts t g t' out valid sync opened no_rst no_syn formed has_ack fits first last (exact_malformed passes bad exact same is) = grind
@@ -219,7 +282,9 @@ resets t g t' out valid sync is_rst next (sent-reset_without_ack state has rst s
 resets t g t' out valid sync is_rst next (sent-malformed state right rst is_syn bad same is) = grind
 resets t g t' out valid sync is_rst next (sent-synchronized options state right rst is_syn good does is) = grind
 resets t g t' out valid sync is_rst next (sent-other state right rst is_syn same is) = grind
-resets t g t' out valid sync is_rst next (not_acceptable sync_t bad no_rst same is) = grind
+resets t g t' out valid sync is_rst next (not_acceptable sync_t bad not_late no_rst same is) = grind
+resets t g t' out valid sync is_rst next (late-ack sync_l is_late_ lives_l does is) = grind
+resets t g t' out valid sync is_rst next (late-finished sync_l is_late_ state closed_l does is) = grind
 resets t g t' out valid sync is_rst next (exact_reset sync_t rst exact same is) = grind
 resets t g t' out valid sync is_rst next (inexact_reset sync_t good rst exact same is) = grind
 resets t g t' out valid sync is_rst next (exact_malformed passes bad exact same is) = grind
@@ -243,7 +308,9 @@ unproven t g t' out valid sync new no_rst has_ack other formed (sent-reset_witho
 unproven t g t' out valid sync new no_rst has_ack other formed (sent-malformed state right rst is_syn bad same is) = grind
 unproven t g t' out valid sync new no_rst has_ack other formed (sent-synchronized options state right rst is_syn good does is) = grind
 unproven t g t' out valid sync new no_rst has_ack other formed (sent-other state right rst is_syn same is) = grind
-unproven t g t' out valid sync new no_rst has_ack other formed (not_acceptable sync_t bad no_exact same is) = grind
+unproven t g t' out valid sync new no_rst has_ack other formed (not_acceptable sync_t bad not_late no_exact same is) = grind
+unproven t g t' out valid sync new no_rst has_ack other formed (late-ack sync_l is_late_ lives_l does is) = grind
+unproven t g t' out valid sync new no_rst has_ack other formed (late-finished sync_l is_late_ state closed_l does is) = grind
 unproven t g t' out valid sync new no_rst has_ack other formed (exact_reset sync_t rst exact same is) = grind
 unproven t g t' out valid sync new no_rst has_ack other formed (inexact_reset sync_t good rst exact same is) = grind
 unproven t g t' out valid sync new no_rst has_ack other formed (exact_malformed passes bad exact same is) = grind
