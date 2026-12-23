@@ -43,6 +43,9 @@ int main(int count, char **words) {
   int s = socket(AF_INET, is_udp ? SOCK_DGRAM : SOCK_STREAM, 0);
   need(!connect(s, (void *)&to, sizeof to), "connect");
   if (!is_udp) setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  struct timeval patience = {.tv_sec = 5};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof patience);
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof patience);
   static char data[1 << 20];
   if (!strcmp(what, "round") || !strcmp(what, "udp")) {
     double *times = malloc(most * sizeof *times);

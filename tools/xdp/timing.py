@@ -17,8 +17,9 @@ import tempfile
 import threading
 import time
 
-import shared
-from shared import HERE, PEER, ROOT, US, Ours, Place, run
+sys.dont_write_bytecode = True
+import shared  # noqa: E402
+from shared import HERE, PEER, ROOT, US, Ours, Place, run  # noqa: E402
 
 GROUP, COUNT = "239.1.2.3", 20000
 OURS, CLIENT = 2, 3
@@ -97,12 +98,14 @@ def on(processor):
 
 
 def xdp(results, directory, mode):
+    subprocess.run(["ip", "link", "del", "t0"], stderr=subprocess.DEVNULL)
     place = Place()
     place.directory = directory
-    on(OURS)
-    ours = Ours(place, mode, directory)
-    on(CLIENT)
+    ours = None
     try:
+        on(OURS)
+        ours = Ours(place, mode, directory)
+        on(CLIENT)
         with place.peer():
             sender = sender_at()
         ours.do("bind 1 5000")
@@ -115,7 +118,7 @@ def xdp(results, directory, mode):
             results.measure(f"AF_XDP, {mode}", directory, group, ("round", "udp", "window", "to", "from"))
         ours.stop()
     finally:
-        for it in (ours.program, place.sleeper):
+        for it in ([ours.program] if ours else []) + [place.sleeper]:
             it.kill()
             it.wait()
         for it in (place.home, place.away):
