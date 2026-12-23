@@ -88,6 +88,10 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("old segments draw few ACKs", test_repeats_have_a_limit),
     ("somebody else's SYN ends no connect", test_forged_syn_ends_no_connect),
     ("two that connect to each other get one connection", test_simultaneous_open),
+    ("thousands of places give way in their order", test_order_of_places),
+    ("thousands of timers are served in time in a flood", test_timers_in_flood),
+    ("thousands of timers that are due at once each get a turn", test_timers_at_once),
+    ("a packet costs no more with thousands of connections", test_costs_stay),
 ];
 
 /// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
@@ -359,6 +363,115 @@ fn test_repeats_have_a_limit(calls: Calls) {
     host.receive(now, 77, &text(10, b"more"));
     pass(&mut host, &mut now, 1);
     assert_eq!(read(&mut host, 0), b"textmore");
+}
+
+/// The `n`th of many clients.
+fn client(n: usize) -> [u8; 4] {
+    [10, 1 + (n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
+
+/// How soon a place goes to another, by RFC 9293 and README: a free one first, then the one that has been longest in
+/// TIME-WAIT, and then the half-open one that began first.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+enum Place {
+    Free,
+    Waits(u64),
+    Opens(u64),
+    Held,
+}
+
+fn test_order_of_places(calls: Calls) {
+    const COUNT: usize = 4096;
+    let mut host = Host::new(calls, &HOST, 1500, [1, 4, 256, COUNT, 256, 1]);
+    unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) };
+    let mut places = vec![Place::Free; COUNT];
+    let mut random = Random(5);
+    let mut late = 0;
+    for n in 0..5 * COUNT {
+        // Each at a time of its own, but not in order.
+        let now = 1 + n as u64 * 2 + random.next() % 20 * (2 * 5 * COUNT as u64);
+        let least = places.iter().copied().fold(Place::Held, |a, b| if b < a { b } else { a });
+        let got = match random.next() % 8 {
+            0 if n < 3 * COUNT => {
+                let i = opens_and_ends(&mut host, now, &client(n), 1000, true, true);
+                (i, Place::Waits(now))
+            }
+            1 if n < 3 * COUNT && n % 4 == 0 => {
+                let i = connect(&mut host, now, &client(n), 50_000);
+                (i, Place::Held)
+            }
+            _ => {
+                let got = host.receive(now, 77, &segment(&client(n), 1000, &HOST, 80, [5, 0], SYN, b""));
+                assert_ne!(got & BEGAN, 0, "SYN {n} finds no place: {got}");
+                drain(&mut host, now);
+                (got - BEGAN, Place::Opens(now))
+            }
+        };
+        assert_eq!(places[got.0], least, "the place of connection {n}");
+        late += usize::from(matches!(least, Place::Opens(_)));
+        places[got.0] = got.1;
+    }
+    assert!(late > COUNT, "half-open ones had to give way");
+}
+
+/// Half-open connections that began at times of their own, whose SYN-ACKs have to be sent again after a second.
+fn half_open(calls: Calls, count: usize, apart: u64) -> Host {
+    let mut host = Host::new(calls, &HOST, 1500, [1, 4, 256, count, 256, 1]);
+    unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) };
+    for n in 0..count {
+        let now = 1 + n as u64 * apart;
+        assert_ne!(host.receive(now, 77, &segment(&client(n), 1000, &HOST, 80, [5, 0], SYN, b"")) & BEGAN, 0);
+        assert_eq!(drain(&mut host, now).len(), 1);
+    }
+    host
+}
+
+fn is_syn_ack(packet: &[u8]) -> bool {
+    inside(packet)[13] == SYN | ACK
+}
+
+/// Each SYN-ACK goes out at its time and none before, in the order of their times, while strangers' packets draw a RST each.
+fn test_timers_in_flood(calls: Calls) {
+    const COUNT: usize = 4096;
+    let mut host = half_open(calls, COUNT, 20);
+    let mut sent = 0;
+    for step in 0..COUNT as u64 + 2 {
+        let now = 1_000_001 + step * 20;
+        for k in 0..2 {
+            host.receive(now, 77, &segment(&client(100_000 + k), 1000, &HOST, 81, [5, 0], SYN, b""));
+        }
+        for packet in drain(&mut host, now).iter().filter(|p| is_syn_ack(p)) {
+            assert_eq!(packet[16..20], client(sent), "the next in time");
+            assert_eq!(sent as u64, step, "at {now}");
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, COUNT);
+}
+
+/// After a pause all are due at once. Then each has its turn within as many packets as there are connections.
+fn test_timers_at_once(calls: Calls) {
+    const COUNT: usize = 4096;
+    let mut host = half_open(calls, COUNT, 20);
+    let mut seen = vec![0; COUNT];
+    for _ in 0..COUNT {
+        let packet = host.transmit(1_500_000).expect("a SYN-ACK that is due");
+        assert!(is_syn_ack(&packet));
+        seen[usize::from(packet[18]) * 256 + usize::from(packet[19])] += 1;
+    }
+    assert!(seen.iter().all(|&n| n == 1), "each once");
+    assert_eq!(host.transmit(1_500_000), None);
+    let next = unsafe { (calls.deadline)(host.it) };
+    assert!(next > 1_500_000 && next <= 3_500_000, "{next}");
+}
+
+/// Looking through all of 16384 places took some hundred times as long as through 64. A cache miss or two is fine.
+fn test_costs_stay(calls: Calls) {
+    let best = |count| (0..3).map(|_| costs(calls, count)).fold([f64::MAX; 3], |a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])]);
+    let (few, many) = (best(64), best(16384));
+    for (what, few, many) in [("a SYN", few[1], many[1]), ("a segment", few[2], many[2])] {
+        assert!(many < few * 12.0 + 1000.0, "{what} takes {few:.0} ns with 64 connections and {many:.0} ns with 16384");
+    }
 }
 
 /// What one SYN costs, in ns, when each takes the oldest half-open place, and one segment of an established connection.
