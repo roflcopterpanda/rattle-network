@@ -101,7 +101,7 @@ class Ours:
         os.set_blocking(read, False)
         self.program = subprocess.Popen(
             [f"{directory}/start", mode, "x0", "0", f"{directory}/ours.o", f"{ROOT}/bazel-bin/examples/shared/shared", "@interface", "@queue",
-             "@map", "@filter", "@asks4", "@asks6", place.mac, f"{US}/24", "fe80::2", "-", "-", f"{PEER}={place.peer_mac}"],
+             "@map", "@filter", "@asks4", "@asks6", "@routes", f"{US}/24", "fe80::2"],
             stdin=read, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
         os.close(read)
         self.refused = 0
@@ -144,7 +144,7 @@ class Ours:
 
     def stop(self):
         need(self.program.poll() is None, f"the program has ended with {self.program.poll()}")
-        came, went, bad, lost, unanswered, refused, *_ = self.counts()
+        came, went, bad, lost, losses, strangers, refused, *_ = self.counts()
         os.write(self.commands, b"quit\n")
         need(self.program.wait(5) == 0, "it ended with an error")
         need("xdp" not in run("ip link show x0"), "the XDP program is still there")

@@ -48,9 +48,12 @@ pub record IsRoute (bits : ℕ) (r : Route) : Type 0 where
   pub net : IsNet bits r.net
   pub fits : Fits bits r.next
 
+abbrev pub AreRoutes : (bits : ℕ) → List (Option Route) → Type 0
+AreRoutes bits all = (i : ℕ) (r : Route) → get_elem? all i ≡ some (some r) → IsRoute bits r
+
 pub record IsFamily (bits : ℕ) (f : Family) : Type 0 where
   pub own : (i : ℕ) (o : Own) → get_elem? f.own i ≡ some (some o) → IsOwn bits o
-  pub routes : (i : ℕ) (r : Route) → get_elem? f.routes i ≡ some (some r) → IsRoute bits r
+  pub routes : AreRoutes bits f.routes
 
 pub record Sound (r : Routes) : Type 0 where
   pub four : IsFamily 32 r.four
@@ -208,3 +211,7 @@ AddsRoute r r' (V6 net) len (V6 gateway) result =
     (new : Route) × IsRouteOf 128 (of_big_endian net) len (of_big_endian gateway) new
     × Adds r.six.routes r'.six.routes new result × (r' ≡ record r { six = record r.six { routes = r'.six.routes } })
 AddsRoute r r' _ len _ result = (result ≡ false) × (r' ≡ r)
+
+-- These routes and no others, not even those of our own nets.
+abbrev pub only : Family → List (Option Route) → Family
+only f routes = record f { routes = routes; has_near = false }

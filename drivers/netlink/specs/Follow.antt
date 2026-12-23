@@ -6,6 +6,8 @@
 -- (`Waits`, `finish`). `is_due` says that something has changed or was lost since the reading began. Nothing but the beginning of a
 -- new one, with empty tables, takes that back (`begin`), and as long as it holds, no reading counts. So:
 -- * After a loss `now` stays as it was, and `is_current` is false, until all was read again by a reading that began after the loss.
+-- * Such a reading begins only when the socket was seen empty after the loss (`Requests`), as Linux goes on dropping until then without
+--   saying so.
 -- * Then `now` has nothing from before it.
 -- What Linux knows of a neighbor is asked for again after a loss, one by one (`Loses`). Until the answer is there, the address from
 -- before is used.
@@ -14,6 +16,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.link.specs.Neighbors use later
 from Rattle.link.types use neighbors-Hop as Hop
 from Rattle.net.types use routes-Route as NetRoute
+from Rattle.net.specs.Routes use AreRoutes
 from Rattle.netlink.specs.Choice use Adds, AreFound, Differ
 from Rattle.netlink.specs.Message use le32
 from Rattle.netlink.specs.Wanted use Each, IsGone, lose, pass, refuse
@@ -23,7 +26,7 @@ from Rattle.netlink.types use words-Told as Told
 from Rattle.netlink.types.follow-No use HasMaster, HasRules, NoAddress, NoInterface, NoRoute, NotYet, Route, TooMuch, Unreachable
 from Rattle.netlink.types.follow-Step use Addresses, Interface as Link, Nothing, Routes, Rules
 from Rattle.netlink.types.words-Told use Four, Other, Six
-from RattleGenerated.Prelude use Err, Ok, Result, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -154,7 +157,13 @@ Fails old new now seq =
       × (new ≡ record old { wanted = all }))
 
 abbrev pub Loses : (old new : Follow) (now : ℕ) → Type 0
-Loses old new now = (all : List Wanted) × Each (lose now) old.wanted all × (new ≡ record old { is_due = true; wanted = all })
+Loses old new now = (all : List Wanted) × Each (lose now) old.wanted all × (new ≡ record old { is_due = true; step = Nothing; is_behind = true; wanted = all })
+
+-- Neighbors are asked for again even if something was heard of them since the loss, as what came after that may be lost too.
+abbrev pub CatchesUp : (old new : Follow) (now : ℕ) → Type 0
+CatchesUp old new now =
+    ((old.is_behind ≡ false) × (new ≡ old))
+    ⊎ ((old.is_behind ≡ true) × (all : List Wanted) × Each (lose now) old.wanted all × (new ≡ record old { is_behind = false; wanted = all }))
 
 -- RTM_DELNEIGH is 29.
 abbrev pub NeighborFor : (old new : Follow) (now kind : ℕ) → Option Neighbor → Type 0
@@ -234,10 +243,16 @@ abbrev pub AsksNeighbor : (old new : Follow) (now : ℕ) → Option (List ℕ) �
 AsksNeighbor old new now result = (between : List Wanted) × (all : List Wanted) × (asked : Option (Need × Hop))
     × Each (pass now) old.wanted between × wanted.Asks between all now (number old) asked × AsksFor old new all asked result
 
+abbrev pub RequestsNow : (old new : Follow) (now : ℕ) → Option (List ℕ) → Type 0
+RequestsNow old new now result =
+    (Reads (begin old now) new now result × (result ≢ none))
+    ⊎ (Reads (begin old now) (begin old now) now none × AsksNeighbor (begin old now) new now result)
+
+-- Nothing is asked, and no reading begins, while more may be lost.
 abbrev pub Requests : (old new : Follow) (now : ℕ) → Option (List ℕ) → Type 0
 Requests old new now result =
-    Reads (begin old now) new now result × (result ≢ none)
-    ⊎ (Reads (begin old now) (begin old now) now none × AsksNeighbor (begin old now) new now result)
+    ((old.is_behind ≡ true) × (result ≡ none) × (new ≡ old))
+    ⊎ ((old.is_behind ≡ false) × RequestsNow old new now result)
 
 -- ---- For the station
 
@@ -255,6 +270,10 @@ abbrev pub GivesRoutes : (old new : Follow) → Option (List (Option NetRoute) �
 GivesRoutes old new none = (old.is_new ≡ false) × (new ≡ old)
 GivesRoutes old new (some both) = (old.is_new ≡ true) × (both ≡ given old.now) × (new ≡ record old { is_new = false })
 
+abbrev pub AreUsable : Option (List (Option NetRoute) × List (Option NetRoute)) → Type 0
+AreUsable none = ⊤
+AreUsable (some (four, six)) = AreRoutes 32 four × AreRoutes 128 six
+
 -- ---- Why nothing goes out
 
 abbrev pub first_of : List (Bool × No) → Option No
@@ -266,21 +285,32 @@ general f own = first_of [
   (not f.is_read, NotYet), (not f.now.is_there, NoInterface), (f.now.has_master, HasMaster), (not f.now.is_plain, HasRules),
   (not f.now.is_whole, TooMuch), (not (has f.now.own own), NoAddress) ]
 
-abbrev pub ByHop : Follow → Hop → Option No → Type 0
-ByHop f hop result = (is_gone : Bool) × IsGone f.wanted hop is_gone × (result ≡ cond is_gone (some Unreachable) none)
+abbrev pub by_way : (to : Hop) → Result (Option ℕ) Refusal → Result Hop No
+by_way to (Err why) = Err (Route why)
+by_way to (Ok none) = Ok to
+by_way to (Ok (some gateway)) = Ok (record { is_v6 = to.is_v6; address = gateway })
 
-abbrev pub ByWay : Follow → (to : Hop) → Result (Option ℕ) Refusal → Option No → Type 0
-ByWay f to (Err why) result = result ≡ some (Route why)
-ByWay f to (Ok none) result = ByHop f to result
-ByWay f to (Ok (some gateway)) result = ByHop f (record { is_v6 = to.is_v6; address = gateway }) result
+abbrev pub by_route : (to : Hop) → Option Found → Result Hop No
+by_route to none = Err NoRoute
+by_route to (some it) = by_way to it.way
 
-abbrev pub ByRoute : Follow → (to : Hop) → Option Found → Option No → Type 0
-ByRoute f to none result = result ≡ some NoRoute
-ByRoute f to (some it) result = ByWay f to it.way result
+abbrev pub after_general : Option No → Result Hop No → Result Hop No
+after_general none hop = hop
+after_general (some why) _ = Err why
 
-abbrev pub After : Follow → (to : Hop) → Option No → Option No → Type 0
-After f to (some why) result = result ≡ some why
-After f to none result = ByRoute f to (best f.now to) result
+abbrev pub next_hop : Follow → (own to : Hop) → Result Hop No
+next_hop f own to = after_general (general f own) (by_route to (best f.now to))
+
+abbrev pub RefusesHop : Follow → Result Hop No → Option No → Type 0
+RefusesHop f (Err why) result = result ≡ some why
+RefusesHop f (Ok hop) result = (is_gone : Bool) × IsGone f.wanted hop is_gone × (result ≡ cond is_gone (some Unreachable) none)
 
 abbrev pub Refuses : Follow → (own to : Hop) → Option No → Type 0
-Refuses f own to result = After f to (general f own) result
+Refuses f own to result = RefusesHop f (next_hop f own to) result
+
+abbrev pub OpensHop : (old new : Follow) (now : ℕ) → Result Hop No → Option No → Type 0
+OpensHop old new now (Err why) result = (result ≡ some why) × (new ≡ old)
+OpensHop old new now (Ok hop) result = (result ≡ none) × Wants old new now hop
+
+abbrev pub Opens : (old new : Follow) (now : ℕ) → (own to : Hop) → Option No → Type 0
+Opens old new now own to result = OpensHop old new now (next_hop old own to) result

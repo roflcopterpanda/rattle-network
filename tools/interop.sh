@@ -378,5 +378,5 @@ check "gateway: we get a file of 10 MB from behind it" fetch $FAR4 8000 file "$D
 check "gateway: nobody at the address" no_host 10.2.0.77
 tools/multicast.py || FAILED=1
 tools/xdp/check.sh || FAILED=1
-for mode in generic native; do tools/xdp/shared.py $mode || FAILED=1; done
+for mode in generic native; do tools/xdp/shared.py $mode || FAILED=1; tools/xdp/routes.py $mode || FAILED=1; done
 exit $FAILED

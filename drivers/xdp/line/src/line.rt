@@ -15,18 +15,20 @@
 //!   the wire: TCP sends it again, and nobody promises a datagram.
 
 use crate::filter::{Filter, NONE};
-use crate::hops::{self, Hops};
+use crate::hops;
+use crate::linux::Linux;
 use crate::wake::{Woken, wake};
 use multicast::station::Station;
 use random::Pool;
 use rings::CHUNK;
 use rings::port::{Arrival, Port};
 use std::hint::black_box;
-use std::os::linux;
+use std::os;
 use std::time::Instant;
 
 ghost { from native.List use length };
 ghost { use Rattle.line.specs.Line as spec };
+ghost { use Rattle.line.specs.Linux as linux_spec };
 ghost { use Rattle.multicast.specs.Station as station_spec };
 ghost { use Rattle.rings.specs.Port as port_spec };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
@@ -39,8 +41,10 @@ pub const LONGEST: u64 = 1_000_000;
 pub const SOON: u64 = 100;
 /// How often the kernel is called in a row while it is behind. One call takes at most 32 frames.
 const CALLS: u32 = 8;
-/// How often the packet socket is read at least, in microseconds. Routers wait for an answer at least a tenth of a second.
+/// How often the packet sockets and the netlink socket are read at least, in microseconds. Routers wait for an answer at least a tenth of a second.
 const HEARING: u64 = 10_000;
+/// It sleeps no longer than this while Linux's tables are read, or it looks for a neighbor.
+const TICK: u64 = 50_000;
 const EINTR: isize = -4;
 /// So many chunks aren't given to the kernel for frames to come, so that we can always send, unless as many are on their way
 /// out.
@@ -56,8 +60,6 @@ pub struct Counts {
     pub bad: u64,
     /// Frames of the station's that no chunk can hold.
     pub lost: u64,
-    /// Our questions for neighbors that nobody knows. The packets for them are lost after a while.
-    pub unanswered: u64,
 }
 
 /// A socket's rings, and all else that a station needs of its driver. It can't be dropped, since the port can't.
@@ -70,7 +72,7 @@ pub struct Line {
     is_stuck: bool,
     start: Instant,
     pool: Pool,
-    pub hops: Hops,
+    pub linux: Linux,
     pub filter: Filter,
     /// Packet sockets that see the routers' questions about groups, which Linux gets, for each IP version, or `NONE`.
     questions: [u32; 2],
@@ -103,9 +105,10 @@ fn nap(now: u64, until: u64, is_behind: bool) -> Option<u64>
 
 impl Line {
     #[unconfined]
-    pub fn new(port: Port, hops: Hops, filter: Filter, questions: [u32; 2]) -> Line
+    pub fn new(port: Port, linux: Linux, filter: Filter, questions: [u32; 2]) -> Line
         requires sound { port_spec.Sound port }
         requires enough { 256 < length port.free }
+        requires linux { linux_spec.Sound linux }
         ensures sound { spec.Sound result }
         ensures reserve { 256 ≤ length result.port.free }
     {
@@ -114,8 +117,8 @@ impl Line {
         port.flush();
         let woken = wake(&port);
         Line {
-            port, woken, is_due: false, is_stuck: false, start: Instant::now(), pool: Pool::new(), hops, filter, questions,
-            buffer: vec![0; CHUNK], heard: 0, counts: Counts { received: 0, sent: 0, bad: 0, lost: 0, unanswered: 0 },
+            port, woken, is_due: false, is_stuck: false, start: Instant::now(), pool: Pool::new(), linux, filter, questions,
+            buffer: vec![0; CHUNK], heard: 0, counts: Counts { received: 0, sent: 0, bad: 0, lost: 0 },
         }
     }
 
@@ -147,26 +150,39 @@ impl Line {
         self.port.refill(RESERVE);
         self.hear(now, station);
         let mut count = 0;
-        while count < BATCH {
-            match self.port.receive() {
-                Arrival::Nothing => break,
-                Arrival::Bad => self.counts.bad = self.counts.bad.wrapping_add(1),
-                Arrival::Frame(frame) => {
-                    let mut chunk = frame.chunk;
-                    let bytes = chunk.bytes_mut();
-                    let (start, end) = (frame.start as usize, frame.start as usize + frame.len as usize);
-                    black_box(station.receive(now, now, self.pool.next(), &bytes[start..end]));
-                    self.counts.received = self.counts.received.wrapping_add(1);
-                    self.port.release(chunk);
-                }
-            }
+        while count < BATCH && self.take(now, station) {
             count += 1;
         }
         self.port.refill(RESERVE);
         count
     }
 
-    /// Gives the station the routers' questions, which Linux gets too.
+    /// Gives the station the next frame, if one has come.
+    #[unconfined]
+    #[inline(always)]
+    fn take(&mut self, now: u64, station: &mut Station) -> bool
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+    {
+        match self.port.receive() {
+            Arrival::Nothing => return false,
+            Arrival::Bad => self.counts.bad = self.counts.bad.wrapping_add(1),
+            Arrival::Frame(frame) => {
+                let mut chunk = frame.chunk;
+                let bytes = chunk.bytes_mut();
+                let (start, end) = (frame.start as usize, frame.start as usize + frame.len as usize);
+                black_box(station.receive(now, now, self.pool.next(), &bytes[start..end]));
+                self.counts.received = self.counts.received.wrapping_add(1);
+                self.port.release(chunk);
+            }
+        }
+        true
+    }
+
+    /// Gives the station the routers' questions, which Linux gets too, and what Linux knows of routes and neighbors.
     #[unconfined]
     fn hear(&mut self, now: u64, station: &mut Station)
         requires sound { spec.Sound self.old }
@@ -179,20 +195,57 @@ impl Line {
             return;
         }
         self.heard = now + HEARING;
+        self.follow(now, station);
+        self.hear_routers(now, station);
+    }
+
+    /// Has the station learn what Linux knows of routes and neighbors. `receive` does it often enough, once it runs.
+    #[unconfined]
+    pub fn follow(&mut self, now: u64, station: &mut Station)
+        requires sound { spec.Sound self.old }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+    {
+        self.linux.follow(now, station);
+    }
+
+    #[unconfined]
+    fn hear_routers(&mut self, now: u64, station: &mut Station)
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+    {
         for socket in self.questions {
             if socket == NONE {
                 continue;
             }
             for _ in 0..BATCH {
-                let len = linux::read(socket, &mut self.buffer);
-                if len <= 0 {
+                if !self.hear_one(now, socket, station) {
                     break;
-                }
-                if let Some(frame) = self.buffer.get(..len as usize) {
-                    black_box(station.receive(now, now, self.pool.next(), frame));
                 }
             }
         }
+    }
+
+    #[unconfined]
+    fn hear_one(&mut self, now: u64, socket: u32, station: &mut Station) -> bool
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+    {
+        let len = os::linux::read(socket, &mut self.buffer);
+        if len <= 0 {
+            return false;
+        }
+        if let Some(frame) = self.buffer.get(..len as usize) {
+            black_box(station.receive(now, now, self.pool.next(), frame));
+        }
+        true
     }
 
     /// Lets the station write a batch of frames into chunks, and has the kernel send them. The filter learns first of
@@ -209,18 +262,33 @@ impl Line {
         self.port.reclaim();
         self.is_stuck = !is_told;
         let mut count = 0;
-        while count < BATCH {
-            match self.write(now, station) {
-                Step::Done => {}
-                Step::Nothing => break,
-                Step::Stuck => {
-                    self.is_stuck = true;
-                    break;
-                }
-            }
+        while count < BATCH && self.goes_on(now, station) {
             count += 1;
         }
         self.push();
+        if self.linux.is_asked() {
+            self.follow(now, station);
+        }
+    }
+
+    /// Whether `write` did something, so that there may be more.
+    #[unconfined]
+    #[inline(always)]
+    fn goes_on(&mut self, now: u64, station: &mut Station) -> bool
+        requires loose { spec.Loose self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures loose { spec.Loose self.new }
+        ensures station { station_spec.Sound station.new }
+    {
+        match self.write(now, station) {
+            Step::Done => true,
+            Step::Nothing => false,
+            Step::Stuck => {
+                self.is_stuck = true;
+                false
+            }
+        }
     }
 
     /// Has the station write its next frame into a chunk.
@@ -261,10 +329,7 @@ impl Line {
             let question = hops::question(frame);
             self.port.release(chunk);
             if let Some(it) = question {
-                match self.hops.find(&it.hop) {
-                    Some(mac) => hops::answer(station, now, self.pool.next(), &it, &mac),
-                    None => self.counts.unanswered = self.counts.unanswered.wrapping_add(1),
-                }
+                self.linux.want(now, &it);
             }
             return Step::Done;
         }
@@ -328,25 +393,27 @@ impl Line {
         let Some(micros) = nap(self.now(), station.deadline(), is_behind) else {
             return !self.is_dead();
         };
-        // Five of `struct pollfd`, which wait for POLLIN, and a `struct timespec`. Linux passes over descriptor -1.
+        let micros = if self.linux.is_busy() && TICK < micros { TICK } else { micros };
+        // Six of `struct pollfd`, which wait for POLLIN, and a `struct timespec`. Linux passes over descriptor -1.
         let a = self.questions[0].to_le_bytes();
         let b = self.questions[1].to_le_bytes();
         let c = self.port.socket().to_le_bytes();
         let d = others[0].to_le_bytes();
         let e = others[1].to_le_bytes();
+        let f = self.linux.socket().to_le_bytes();
         let mut entries = [
             a[0], a[1], a[2], a[3], 1, 0, 0, 0, b[0], b[1], b[2], b[3], 1, 0, 0, 0, c[0], c[1], c[2], c[3], 1, 0, 0, 0,
-            d[0], d[1], d[2], d[3], 1, 0, 0, 0, e[0], e[1], e[2], e[3], 1, 0, 0, 0,
+            d[0], d[1], d[2], d[3], 1, 0, 0, 0, e[0], e[1], e[2], e[3], 1, 0, 0, 0, f[0], f[1], f[2], f[3], 1, 0, 0, 0,
         ];
         let mut time: [u8; 16] = [0; 16];
         time[..8].copy_from_slice(&(micros / 1_000_000).to_le_bytes());
         time[8..].copy_from_slice(&(micros % 1_000_000 * 1000).to_le_bytes());
-        let ready = linux::ppoll(&mut entries, 5, Some(&mut time), 0);
+        let ready = os::linux::ppoll(&mut entries, 6, Some(&mut time), 0);
         if ready < 0 && ready != EINTR {
             eprintln!("ppoll gave {ready}");
             std::process::exit(1);
         }
-        if entries[6] != 0 || entries[14] != 0 {
+        if entries[6] != 0 || entries[14] != 0 || entries[46] != 0 {
             self.heard = 0;
         }
         if ready == 0 {

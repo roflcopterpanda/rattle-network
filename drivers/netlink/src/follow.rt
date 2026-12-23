@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Keeps up with Linux's tables. The caller sends what `request` gives, hands each datagram from Linux to `hear`, and says
-//! `lose` when Linux couldn't tell us everything (ENOBUFS), or when a datagram didn't fit.
+//! `lose` when Linux couldn't tell us everything (ENOBUFS), or when a datagram didn't fit. After an ENOBUFS Linux drops all that
+//! it has for us, and says so no more, until we have read what is left in the socket (`netlink_overrun` and `netlink_rcv_wake`). So
+//! nothing is asked until the caller has seen the socket empty, and said so by `catch_up`.
 //!
 //! The tables are read as a whole: the interface, the rules, the addresses and the routes. Linux tells us when any of them
 //! changes, but not of each route that goes with an interface. So whatever changes, all are read again. While that takes, the
@@ -72,6 +74,8 @@ pub struct Follow {
     pub is_unsent: bool,
     /// Something has changed or was lost since the reading began.
     pub is_due: bool,
+    /// Something was lost, and the socket wasn't empty since, so that more may be lost.
+    pub is_behind: bool,
     /// The last request's number, and that of the last one for `step`.
     pub seq: u32,
     pub read: u32,
@@ -218,7 +222,7 @@ impl Follow {
         ensures due { result.is_due ≡ true }
     {
         Follow {
-            interface, port, now: Tables::new(), is_read: false, is_new: false, next: Tables::new(), step: Step::Nothing, is_unsent: false, is_due: true, seq: 0,
+            interface, port, now: Tables::new(), is_read: false, is_new: false, next: Tables::new(), step: Step::Nothing, is_unsent: false, is_due: true, is_behind: false, seq: 0,
             read: 0, start_at: 0, until: 0, wanted: vec![wanted::NOBODY; places],
         }
     }
@@ -241,14 +245,28 @@ impl Follow {
 
     // ---- What Linux says
 
-    /// Something was lost on the way.
+    /// Something was lost on the way. An answer may be among it, so no more is awaited.
     pub fn lose(&mut self, now: u64)
         requires { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Loses self.old self.new now }
     {
         self.is_due = true;
+        self.step = Step::Nothing;
+        self.is_behind = true;
         wanted::lose(&mut self.wanted, now);
+    }
+
+    /// There is nothing more to hear now. What we learn from now on is not from before the loss, if there was one.
+    pub fn catch_up(&mut self, now: u64)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.CatchesUp self.old self.new now }
+    {
+        if self.is_behind {
+            self.is_behind = false;
+            wanted::lose(&mut self.wanted, now);
+        }
     }
 
     /// The reading is over. It counts if it is still right.
@@ -452,6 +470,9 @@ impl Follow {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Requests self.old self.new now result }
     {
+        if self.is_behind {
+            return None;
+        }
         self.begin(now);
         if let Some(it) = self.read_on(now) {
             return Some(it);
@@ -497,6 +518,7 @@ impl Follow {
         requires { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.GivesRoutes self.old self.new result }
+        ensures usable { spec.AreUsable result }
     {
         if !self.is_new {
             return None;
@@ -530,21 +552,45 @@ impl Follow {
         }
     }
 
+    /// Whom a packet from our address `own` to `to` is given to, or why nobody.
+    fn next_hop(&self, own: &Hop, to: &Hop) -> Result<Hop, No>
+        ensures { result ≡ spec.next_hop self.now own.now to.now }
+    {
+        if let Some(why) = self.general(own) {
+            return Err(why);
+        }
+        let Some(it) = self.now.best(to) else {
+            return Err(No::NoRoute);
+        };
+        match it.way {
+            Err(why) => Err(No::Route(why)),
+            Ok(Some(gateway)) => Ok(Hop { is_v6: to.is_v6, address: gateway }),
+            Ok(None) => Ok(*to),
+        }
+    }
+
     /// Why nothing goes from our address `own` to `to`, if so.
     pub fn refusal(&self, own: &Hop, to: &Hop) -> Option<No>
         ensures { spec.Refuses self.now own.now to.now result }
     {
-        if let Some(why) = self.general(own) {
-            return Some(why);
+        match self.next_hop(own, to) {
+            Err(why) => Some(why),
+            Ok(hop) => if wanted::is_unreachable(&self.wanted, &hop) { Some(No::Unreachable) } else { None },
         }
-        let Some(it) = self.now.best(to) else {
-            return Some(No::NoRoute);
-        };
-        let hop = match it.way {
-            Err(why) => return Some(No::Route(why)),
-            Ok(Some(gateway)) => Hop { is_v6: to.is_v6, address: gateway },
-            Ok(None) => *to,
-        };
-        if wanted::is_unreachable(&self.wanted, &hop) { Some(No::Unreachable) } else { None }
+    }
+
+    /// The same before something new goes there. Then Linux looks for the neighbor again, though it didn't find it before.
+    pub fn open(&mut self, now: u64, own: &Hop, to: &Hop) -> Option<No>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Opens self.old self.new now own.now to.now result }
+    {
+        match self.next_hop(own, to) {
+            Err(why) => Some(why),
+            Ok(hop) => {
+                self.want(now, &hop);
+                None
+            }
+        }
     }
 }

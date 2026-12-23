@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, has_some, same_or_not
-from Rattle.net.specs.Routes use IsNet, by_route, contains, hop, hop_of, next_hop
+from Rattle.net.specs.Routes use AreRoutes, IsNet, by_route, contains, hop, hop_of, next_hop
 from Rattle.net.specs.Routes use longer as longer_way
 from Rattle.net.types use routes-Net as Net, routes-Own as Own, routes-Way as Way
 from Rattle.netlink.specs.Choice use Adds, AreFound, Differ, IsFound, best, best_of, longer, next, routes
@@ -291,3 +291,11 @@ differ-more old new it false d (same, _) = rw same d
 differ-more old new it true d adds =
     let whole : Stands old old = record { from = λ i f is. (i, is); covers = λ j g is. (j, g, is, refl, omega); differ = d } in
     (stands-more old old new it whole adds).differ
+
+pub routes-sound : (bits : ℕ) (all : List Found) → AreFound bits all → AreRoutes bits (routes all)
+routes-sound bits [] good i r is = absurd (grind only (is))
+routes-sound bits (it ∷ all) good zero r is =
+    let sound = good zero it refl in
+    let e : r ≡ record { net = it.net; next = next it.way } = grind only (is) in
+    rw e record { net = sound.net; fits = sound.fits }
+routes-sound bits (it ∷ all) good (suc i) r is = routes-sound bits all (λ j f at. good (suc j) f at) i r is

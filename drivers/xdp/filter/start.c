@@ -12,7 +12,8 @@
 //
 // Usage: start generic|native INTERFACE QUEUE OBJECT PROGRAM ARGUMENT...
 // In an argument that is one of these words it puts a number: @interface, @queue, @map (the map for the AF_XDP socket),
-// @filter (the socket to us), @asks4 and @asks6 (packet sockets that see questions about groups).
+// @filter (the socket to us), @asks4 and @asks6 (packet sockets that see questions about groups), @routes (a netlink
+// socket that hears of all changes to interfaces, addresses, routes, rules and neighbors).
 
 #include <arpa/inet.h>
 #include <elf.h>
@@ -24,6 +25,8 @@
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
 #include <linux/if_packet.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <linux/sockios.h>
 #include <net/if.h>
 #include <poll.h>
@@ -223,6 +226,22 @@ static int asks6(void) {  // MLD: hop-by-hop options of 8 bytes, and then ICMPv6
   return asks(ETH_P_IPV6, code, sizeof code / sizeof *code);
 }
 
+// The program reads and writes this itself (drivers/netlink). It needs CAP_NET_ADMIN to have Linux look for a neighbor.
+static int routes(void) {
+  static const int all[] = {
+      RTNLGRP_LINK, RTNLGRP_NEIGH, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV4_RULE, RTNLGRP_IPV6_IFADDR,
+      RTNLGRP_IPV6_ROUTE, RTNLGRP_IPV6_RULE, RTNLGRP_NEXTHOP,
+  };
+  int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE), room = 1 << 20;
+  struct sockaddr_nl address = {.nl_family = AF_NETLINK};  // Linux chooses the number.
+  if (fd < 0 || bind(fd, (void *)&address, sizeof address)) fail("a netlink socket");
+  // With little room more is lost, and then the program reads everything again.
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &room, sizeof room)) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+  for (size_t i = 0; i < sizeof all / sizeof *all; i++)
+    if (setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &all[i], sizeof all[i])) fail("a netlink group");
+  return fd;
+}
+
 static int is_mapped(const __u8 address[16]) {
   static const __u8 start[12] = {[10] = 0xff, [11] = 0xff};
   return !memcmp(address, start, 12);
@@ -311,14 +330,14 @@ int main(int count, char **words) {
   attach(load(words[4]), is_native ? XDP_FLAGS_DRV_MODE : XDP_FLAGS_SKB_MODE);
   members = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, 0);  // Protocol 0: it gets no frames.
   if (members < 0) fail("a packet socket");
-  int four = asks4(), six = asks6(), pair[2];
+  int four = asks4(), six = asks6(), tables = routes(), pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) fail("a pair of sockets");
 
   pid_t parent = getpid(), child = fork();
   if (child < 0) fail("fork");
   if (!child) {
-    int given[] = {sockets, pair[1], four, six};
-    for (int i = 0; i < 4; i++) fcntl(given[i], F_SETFD, 0);
+    int given[] = {sockets, pair[1], four, six, tables};
+    for (int i = 0; i < 5; i++) fcntl(given[i], F_SETFD, 0);
     for (char **word = words + 6; *word; word++) {
       put_number(word, "@interface", interface);
       put_number(word, "@queue", queue);
@@ -326,6 +345,7 @@ int main(int count, char **words) {
       put_number(word, "@filter", pair[1]);
       put_number(word, "@asks4", four);
       put_number(word, "@asks6", six);
+      put_number(word, "@routes", tables);
     }
     // Without us it would get no more frames, so it ends with us.
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != parent) _exit(1);
@@ -336,6 +356,7 @@ int main(int count, char **words) {
   close(pair[1]);
   close(four);
   close(six);
+  close(tables);
 
   signal(SIGPIPE, SIG_IGN);
   struct pollfd wait = {.fd = pair[0], .events = POLLIN};
