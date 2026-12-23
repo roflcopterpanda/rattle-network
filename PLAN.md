@@ -247,7 +247,8 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
 - The window's edge never moves back but by rounding: with window scaling a header can't say the last few bytes.
 - A segment without the agreed timestamps is dropped, but for a RST. An old one gets an ACK, at most one a second.
 - An old segment that a peer may send because our ACK was lost gets an ACK, at most 10 a second.
-- TS.Recent also comes from a segment that ends at Last.ACK.sent, so that a segment sent again has its time echoed.
+- TS.Recent also comes from an old segment that starts before Last.ACK.sent, by at most the ring's length, so that text
+  sent again has its time echoed.
 - What waits behind a gap is forgotten when a FIN arrives, since nothing can come after that.
 - A sender waits at most 200 ms for a window that is large enough (3.8.6.2.1's override timeout), and then sends what fits.
 - Once a peer's timestamps are agreed on, only a segment that is acceptable moves TS.Recent.
@@ -992,6 +993,32 @@ The time in ms until the peer has a message of 1 to 10 segments of which the las
 - For bulk transfers with loss the probe changes nothing up to 3 %. At 10 % goodput is 0 to 19 % higher.
 - `next` works out the time of the probe each time it has nothing more to send. With SACK a round trip in memory takes 3 to
   7 % longer (64 bytes: 208 ns, was 196), and without it up to 3 %. Bulk transfers differ by less than they vary.
+
+**Lost ACKs, and how long RTO stays backed off.** A round trip that an ACK of new data shows sets RTO, and nothing else brings it
+down (`Measures`, `shown`). That is the timed segment's, and while none is timed, as after anything was sent again, the timestamp's.
+- After a lost ACK the peer sends its oldest text again, and gets an ACK for all it sent. RFC 7323, 4.3 takes the timestamp of a
+  segment that doesn't begin after Last.ACK.sent. Our contract asked that the segment span that number, so we echoed the
+  timestamp of the first time, and the peer measured its own timeout. Each lost ACK then made RTO grow by more than it was, up to 60 s.
+- Without timestamps Karn's rule leaves only new text that is acknowledged at the first try. If a flight gets one ACK and a
+  share p of them is lost, RTO doubles again before that with a chance of p + (1 - p) p. From p = 0.29 on this is more than a
+  half, so the mean time has no bound but RTO's 60 s. With timestamps it is p, and so 0.5. We keep the rule: once the path takes
+  longer than RTO, only a measurement tells, and all would go out twice for ever without it.
+- Linux's receiver drops old text before it looks at the timestamp (`tcp_validate_incoming`, 6.12), so towards Linux we
+  still measure the timeout. An ACK that comes with a DSACK would tell. We don't use that yet.
+- A SYN-ACK that comes again gets a challenge ACK with the old timestamp, since anyone may have sent it. That gives one round
+  trip too long at the start of a connection whose ACKs are lost.
+
+Seconds for 200 messages of up to 30 kB one way, ours to ours, with a round trip of 1 ms and an RTO of at least 200 ms: the median of
+ten runs that end after an hour. Without timestamps nothing changed. `tools/compare.sh backoff` gives all cases:
+
+| ACKs lost | No SACK, no timestamps | SACK, no timestamps | Timestamps, before | Timestamps | Both, before | Both |
+|---|---|---|---|---|---|---|
+| 10 % | 15 | 1.4 | 29 | 12 | 1.7 | 1.5 |
+| 30 % | 492 | 41 | 3600 | 111 | 794 | 21 |
+| 50 % | 3600 | 3600 | 3600 | 1000 | 3600 | 372 |
+| 60 % | 3600 | 3600 | 3600 | 3066 | 3600 | 1184 |
+
+If the round trip goes from 1 ms to 3 s and stays, 4 or 5 segments go out twice, and RTO reaches 8.2 s.
 
 **Left out, and why.**
 - **RACK (RFC 8985)** needs the time at which each segment was sent, so a list as long as the flight.
