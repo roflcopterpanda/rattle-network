@@ -3,9 +3,11 @@
 //! All that a program has of a socket: its side of the four rings, and the chunks that are free.
 
 use crate::{CHUNK, Chunk};
+use crate::opened::{Handed, Sides};
 use crate::queue::Queue;
 
 ghost { from native.List use length };
+ghost { from std.Bool use true };
 ghost { use Rattle.rings.specs.Port as spec };
 
 pub struct Port {
@@ -33,6 +35,32 @@ pub enum Arrival {
 }
 
 impl Port {
+    /// Everything that the C function gave. All chunks are free, and nothing went through the rings.
+    pub fn start(handed: Handed, chunks: u32, slots: u32) -> Port
+        requires is_open { handed.is_open ≡ true }
+        requires of_chunks { handed.chunks ≡ chunks }
+        requires of_slots { handed.slots ≡ slots }
+        requires some_slots { 0 < slots }
+        requires few_slots { slots ≤ 2147483648 }
+        requires in_turn { 4294967296 % slots ≡ 0 }
+        ensures sound { spec.Sound result }
+        ensures done { spec.Starts handed result }
+    {
+        let Sides { fill, received, sending, completed, mut fresh, socket: _ } = handed.split();
+        let mut free = Vec::new();
+        for i in 0..chunks {
+            free.push(fresh.next(i + 1, i as usize * CHUNK));
+        }
+        fresh.end();
+        Port {
+            fill: Queue::new(fill, slots, chunks, true, false),
+            received: Queue::new(received, slots, chunks, false, true),
+            sending: Queue::new(sending, slots, chunks, true, true),
+            completed: Queue::new(completed, slots, chunks, false, false),
+            free,
+        }
+    }
+
     /// Something to write a frame into.
     pub fn blank(&mut self) -> Option<Chunk>
         requires sound { spec.Sound self.old }

@@ -5,9 +5,10 @@
 -- A chunk can't be copied or dropped. So each is in one place: free, in the caller's hands, or in a ring, where it is
 -- the kernel's or is told of in an entry not yet read. These contracts say from where to where it goes.
 mod Port where
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.rings.specs.Data use
-    Chunk, Kind, Packet, Setup, State, chunk_bytes, completed, fill, index_in, next_of, prepares, received, sending
+    Chunk, Fresh, Hand, Kind, Packet, Setup, State, chunk_bytes, completed, fill, index_in, next_of, prepares, received, sending, setup_at,
+    unused
 from Rattle.rings.specs.Queue use Queue, Renews, flushed, named, part
 from Rattle.rings.specs.Queue use Sound as Queue-is-sound
 from Rattle.rings.types use port-Arrival as ArrivalOf, port-Frame as FrameOf, port-Port as PortOf
@@ -51,6 +52,25 @@ pub record Sound (p : Port) : Type 0 where
   pub sending : Is p.sending sending true p.fill.ring.setup
   pub completed : Is p.completed completed false p.fill.ring.setup
   pub free : AreOurs p.fill.ring.setup.home p.fill.ring.setup.chunks p.free
+
+-- Every chunk from `first` on, in turn.
+abbrev pub InTurn : (owner : Model) (first : ℕ) → List Chunk → Type 0
+InTurn _ _ [] = Unit {0}
+InTurn owner first (c ∷ rest) = (c.home ≡ owner) × (c.index ≡ first) × InTurn owner (suc first) rest
+
+pub record Making (h : Hand) (rest : Fresh) (free : List Chunk) (i : ℕ) : Type 0 where
+  pub fresh : rest ≡ record { home = h.home; next = i; chunks = h.chunks }
+  pub count : length free ≡ i
+  pub all : InTurn h.home 0 free
+
+pub record Starts (h : Hand) (p : Port) : Type 0 where
+  pub fill : p.fill.ring ≡ unused (setup_at h.home h.chunks h.slots fill true)
+  pub received : p.received.ring ≡ unused (setup_at h.home h.chunks h.slots received false)
+  pub sending : p.sending.ring ≡ unused (setup_at h.home h.chunks h.slots sending true)
+  pub completed : p.completed.ring ≡ unused (setup_at h.home h.chunks h.slots completed false)
+  -- Each chunk of the buffer is there, once.
+  pub count : length p.free ≡ h.chunks
+  pub all : InTurn h.home 0 p.free
 
 abbrev pub with_free : Port → List Chunk → Port
 with_free p more = record p { free = p.free ++ more }
