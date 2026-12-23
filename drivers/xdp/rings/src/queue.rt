@@ -60,8 +60,8 @@ impl Queue {
     /// Tells the other side of all that was put or taken.
     pub fn flush(&mut self)
         requires sound { spec.Sound self.old }
-        ensures { spec.Sound self.new }
-        ensures { self.new.ring ≡ spec.flushed self.old.ring }
+        ensures sound { spec.Sound self.new }
+        ensures ring { self.new.ring ≡ spec.flushed self.old.ring }
     {
         self.ring.publish(self.at);
     }
@@ -69,9 +69,9 @@ impl Queue {
     /// How many slots to write or entries to read there are. If there were none left, it asks the other side.
     pub fn available(&mut self) -> u32
         requires sound { spec.Sound self.old }
-        ensures { spec.Sound self.new }
-        ensures { result ≡ length self.new.ring.waiting }
-        ensures { spec.Renews self.old.ring self.new.ring }
+        ensures sound { spec.Sound self.new }
+        ensures count { result ≡ length self.new.ring.waiting }
+        ensures renews { spec.Renews self.old.ring self.new.ring }
     {
         if self.left == 0 {
             self.flush();
@@ -88,10 +88,10 @@ impl Queue {
         requires { self.old.ring.setup.produces ≡ true }
         requires is_kind { self.old.ring.setup.kind ≡ ring_spec.fill }
         requires { 0 < length self.old.ring.waiting }
-        requires { chunk.home ≡ self.old.ring.setup.home }
-        requires { chunk.index < self.old.ring.setup.chunks }
-        ensures { spec.Sound self.new }
-        ensures { self.new.ring ≡ ring_spec.prepares self.old.ring (spec.whole chunk) }
+        requires is_ours { chunk.home ≡ self.old.ring.setup.home }
+        requires in_buffer { chunk.index < self.old.ring.setup.chunks }
+        ensures sound { spec.Sound self.new }
+        ensures ring { self.new.ring ≡ ring_spec.prepares self.old.ring (spec.whole chunk) }
     {
         let mut chunk = chunk;
         let address = chunk.number() as u64 * CHUNK as u64;
@@ -108,12 +108,12 @@ impl Queue {
         requires { self.old.ring.setup.produces ≡ true }
         requires is_kind { self.old.ring.setup.kind ≡ ring_spec.sending }
         requires { 0 < length self.old.ring.waiting }
-        requires { chunk.home ≡ self.old.ring.setup.home }
-        requires { chunk.index < self.old.ring.setup.chunks }
+        requires is_ours { chunk.home ≡ self.old.ring.setup.home }
+        requires in_buffer { chunk.index < self.old.ring.setup.chunks }
         requires { 0 < len }
         requires { start + len ≤ ring_spec.chunk_bytes }
-        ensures { spec.Sound self.new }
-        ensures { self.new.ring ≡ ring_spec.prepares self.old.ring (spec.part chunk start len) }
+        ensures sound { spec.Sound self.new }
+        ensures ring { self.new.ring ≡ ring_spec.prepares self.old.ring (spec.part chunk start len) }
     {
         let mut chunk = chunk;
         let address = chunk.number() as u64 * CHUNK as u64 + start as u64;
@@ -127,9 +127,9 @@ impl Queue {
         requires sound { spec.Sound self.old }
         requires { self.old.ring.setup.produces ≡ false }
         requires { 0 < length self.old.ring.waiting }
-        ensures { spec.Sound self.new }
-        ensures { self.new.ring ≡ ring_spec.prepares self.old.ring (ring_spec.next_of self.old.ring.waiting) }
-        ensures { spec.Says self.old.ring result }
+        ensures sound { spec.Sound self.new }
+        ensures ring { self.new.ring ≡ ring_spec.prepares self.old.ring (ring_spec.next_of self.old.ring.waiting) }
+        ensures says { spec.Says self.old.ring result }
     {
         let word = word_at(self.at % self.slots, self.is_wide);
         let address = self.ring.read_address(word);

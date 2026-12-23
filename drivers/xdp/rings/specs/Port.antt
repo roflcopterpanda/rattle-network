@@ -1,0 +1,151 @@
+-- SPDX-License-Identifier: MIT
+
+-- All rings of a socket, and the chunks that nobody uses.
+--
+-- A chunk can't be copied or dropped. So each is in one place: free, in the caller's hands, or in a ring, where it is
+-- the kernel's or is told of in an entry not yet read. These contracts say from where to where it goes.
+mod Port where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rings.specs.Data use
+    Chunk, Kind, Packet, Setup, State, chunk_bytes, completed, fill, index_in, next_of, prepares, received, sending
+from Rattle.rings.specs.Queue use Queue, Renews, flushed, named, part
+from Rattle.rings.specs.Queue use Sound as Queue-is-sound
+from Rattle.rings.types use port-Arrival as ArrivalOf, port-Frame as FrameOf, port-Port as PortOf
+from Rattle.rings.types.port-Arrival use Bad, Frame, Nothing
+from RattleGenerated.Prelude use ◌⊎◌
+from RattleOwnership.Model use Model
+from native.Bool use ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Port : Type 0
+Port = PortOf Chunk State
+
+abbrev pub Arrival : Type 0
+Arrival = ArrivalOf Chunk
+
+pub record IsOurs (owner : Model) (chunks : ℕ) (c : Chunk) : Type 0 where
+  pub home : c.home ≡ owner
+  pub index : c.index < chunks
+
+abbrev pub AreOurs : (owner : Model) (chunks : ℕ) → List Chunk → Type 0
+AreOurs _ _ [] = Unit {0}
+AreOurs owner chunks (c ∷ rest) = IsOurs owner chunks c × AreOurs owner chunks rest
+
+pub record Is (q : Queue) (k : Kind) (gives : Bool) (r : Setup) : Type 0 where
+  pub sound : Queue-is-sound q
+  pub kind : q.ring.setup.kind ≡ k
+  pub produces : q.ring.setup.produces ≡ gives
+  pub home : q.ring.setup.home ≡ r.home
+  pub chunks : q.ring.setup.chunks ≡ r.chunks
+
+abbrev pub Ours : Port → Chunk → Type 0
+Ours p = IsOurs p.fill.ring.setup.home p.fill.ring.setup.chunks
+
+pub record Sound (p : Port) : Type 0 where
+  pub fill : Is p.fill fill true p.fill.ring.setup
+  pub received : Is p.received received false p.fill.ring.setup
+  pub sending : Is p.sending sending true p.fill.ring.setup
+  pub completed : Is p.completed completed false p.fill.ring.setup
+  pub free : AreOurs p.fill.ring.setup.home p.fill.ring.setup.chunks p.free
+
+abbrev pub with_free : Port → List Chunk → Port
+with_free p more = record p { free = p.free ++ more }
+
+abbrev pub Lends : (old new : Port) → Option Chunk → Type 0
+Lends old new none = (old.free ≡ []) × (new ≡ old)
+Lends old new (some c) = (old.free ≡ new.free ++ [ c ]) × (new ≡ record old { free = new.free })
+
+-- How many entries went through a ring from its start on.
+abbrev pub total : Queue → ℕ
+total q = q.ring.done + length q.ring.prepared
+
+-- Between two chunks. The ring got just as many as are missing from the free ones.
+pub record Refilling (start now : Port) : Type 0 where
+  pub sound : Sound now
+  pub others : now ≡ record start { fill = now.fill; free = now.free }
+  pub setup : now.fill.ring.setup ≡ start.fill.ring.setup
+  pub count : total now.fill + length now.free ≡ total start.fill + length start.free
+  pub free : now.free ≡ take (length now.free) start.free
+  pub looks : start.fill.ring.looks ≤ now.fill.ring.looks
+
+pub record Refills (old new : Port) : Type 0 where
+  pub others : new ≡ record old { fill = new.fill; free = new.free }
+  pub setup : new.fill.ring.setup ≡ old.fill.ring.setup
+  pub count : total new.fill + length new.free ≡ total old.fill + length old.free
+  pub free : new.free ≡ take (length new.free) old.free
+  -- All is told to the kernel.
+  pub told : new.fill.ring.prepared ≡ []
+  -- It stops only if no chunk is left, or the ring is full, as a new look showed.
+  pub most : (new.free ≡ []) ⊎ ((new.fill.ring.waiting ≡ []) × old.fill.ring.looks < new.fill.ring.looks)
+
+abbrev pub start_of : Packet → ℕ
+start_of x = x.address % chunk_bytes
+
+abbrev pub Arrives : (old new : Port) (seen : State) → Arrival → Type 0
+Arrives old new seen Nothing = (seen.waiting ≡ []) × (new.received.ring ≡ seen) × (new.free ≡ old.free)
+Arrives old new seen (Frame f) =
+    let x = next_of seen.waiting in
+    0 < length seen.waiting
+    × (new.received.ring ≡ prepares seen x)
+    × index_in x < seen.setup.chunks
+    × (f.chunk ≡ named seen.setup x)
+    × (f.start ≡ start_of x)
+    × (f.len ≡ x.rest)
+    × f.start + f.len ≤ chunk_bytes
+    × (new.free ≡ old.free)
+Arrives old new seen Bad =
+    let x = next_of seen.waiting in
+    0 < length seen.waiting
+    × (new.received.ring ≡ prepares seen x)
+    × (((seen.setup.chunks ≤ index_in x) × (new.free ≡ old.free))
+      ⊎ (index_in x < seen.setup.chunks
+        × chunk_bytes < start_of x + x.rest
+        × (new.free ≡ old.free ++ [ named seen.setup x ])))
+
+pub record Receives (old new : Port) (result : Arrival) : Type 0 where
+  pub others : new ≡ record old { received = new.received; free = new.free }
+  pub seen : State
+  pub renews : Renews old.received.ring seen
+  pub arrives : Arrives old new seen result
+
+abbrev pub Goes : (new : Port) (seen : State) (c : Chunk) (start len : ℕ) → Option Chunk → Type 0
+Goes new seen c start len none = 0 < length seen.waiting × (new.sending.ring ≡ prepares seen (part c start len))
+Goes new seen c _ _ (some back) = (seen.waiting ≡ []) × (new.sending.ring ≡ seen) × (back ≡ c)
+
+pub record Sends (old new : Port) (c : Chunk) (start len : ℕ) (result : Option Chunk) : Type 0 where
+  pub others : new ≡ record old { sending = new.sending }
+  pub seen : State
+  pub renews : Renews old.sending.ring seen
+  pub goes : Goes new seen c start len result
+
+pub record Flushes (old new : Port) : Type 0 where
+  pub others : new ≡ record old { sending = new.sending }
+  pub ring : new.sending.ring ≡ flushed old.sending.ring
+
+-- The chunks that entries name.
+abbrev pub chunks_in : Setup → List Packet → List Chunk
+chunks_in _ [] = []
+chunks_in r (x ∷ rest) = cond (ltb (index_in x) r.chunks) [ named r x ] [] ++ chunks_in r rest
+
+pub record Reclaiming (start now : Port) (all i : ℕ) : Type 0 where
+  pub sound : Sound now
+  pub others : now ≡ record start { completed = now.completed; free = now.free }
+  pub seen : State
+  pub renews : Renews start.completed.ring seen
+  pub count : length seen.waiting ≡ all
+  pub ring :
+    now.completed.ring
+      ≡ record seen { prepared = seen.prepared ++ take i seen.waiting; waiting = drop i seen.waiting }
+  pub free : now.free ≡ start.free ++ chunks_in seen.setup (take i seen.waiting)
+
+pub record Reclaims (old new : Port) : Type 0 where
+  pub others : new ≡ record old { completed = new.completed; free = new.free }
+  pub seen : State
+  pub renews : Renews old.completed.ring seen
+  -- Whatever had come back is free.
+  pub ring : new.completed.ring ≡ record seen { prepared = seen.prepared ++ seen.waiting; waiting = [] }
+  pub free : new.free ≡ old.free ++ chunks_in seen.setup seen.waiting

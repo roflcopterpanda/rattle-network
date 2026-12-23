@@ -1,8 +1,10 @@
 #![targets("x86_64-linux")]
+#![total]
 // SPDX-License-Identifier: MIT
 
 //! The four rings that a socket shares with the kernel.
 
+pub mod port;
 pub mod queue;
 
 ghost { from native.List use length };
@@ -30,7 +32,6 @@ unsafe impl Send for Chunk {}
 
 impl Chunk {
     /// Which chunk of the buffer this is.
-    #[total]
     pub fn number(&mut self) -> u32
         ensures is_same { self.new ≡ self.old }
         ensures is_number { result ≡ self.old.index }
@@ -39,7 +40,6 @@ impl Chunk {
     }
 
     /// The bytes, to read or to write.
-    #[total]
     pub fn bytes_mut(&mut self) -> &mut [u8; 2048]
         ensures before { result.old ≡ self.old.bytes }
         ensures after { self.new ≡ record self.old { bytes = result.new } }
@@ -69,7 +69,6 @@ impl Ring {
     /// Passes on all that has been prepared: entries that were written, or slots that were read.
     ///
     /// `to` is what the index becomes, in its lowest 32 bits.
-    #[total]
     pub fn publish(&mut self, to: u32)
         requires { to ≡ (self.old.done + length self.old.prepared) % 4294967296 }
         ensures { self.new ≡ record self.old { done = self.old.done + length self.old.prepared; prepared = [] } }
@@ -80,7 +79,6 @@ impl Ring {
     /// Reads the other side's index, and takes over all that the other side has passed on.
     ///
     /// It returns that index: the lowest 32 bits of a number that never wraps.
-    #[total]
     pub fn look(&mut self) -> u32
         ensures { specs.Looked self.old self.new result }
     {
@@ -88,7 +86,6 @@ impl Ring {
     }
 
     /// Writes an entry of one word into the next empty slot. The chunk goes with it.
-    #[total]
     pub fn put_address(&mut self, word: usize, address: u64, chunk: Chunk)
         requires writes { self.old.setup.produces ≡ true }
         requires is_narrow { specs.is_wide self.old.setup.kind ≡ false }
@@ -104,7 +101,6 @@ impl Ring {
     }
 
     /// Writes an entry of two words, an address and a length, into the next empty slot. The chunk goes with it.
-    #[total]
     pub fn put_packet(&mut self, word: usize, address: u64, rest: u64, chunk: Chunk)
         requires writes { self.old.setup.produces ≡ true }
         requires is_two_words { specs.is_wide self.old.setup.kind ≡ true }
@@ -127,7 +123,6 @@ impl Ring {
     }
 
     /// The first word of the next entry, which stays where it is.
-    #[total]
     pub fn read_address(&mut self, word: usize) -> u64
         requires reads { self.old.setup.produces ≡ false }
         requires has_entry { 0 < length self.old.waiting }
@@ -139,7 +134,6 @@ impl Ring {
     }
 
     /// The second word of the next entry.
-    #[total]
     pub fn read_rest(&mut self, word: usize) -> u64
         requires reads { self.old.setup.produces ≡ false }
         requires is_two_words { specs.is_wide self.old.setup.kind ≡ true }
@@ -152,7 +146,6 @@ impl Ring {
     }
 
     /// Takes the chunk that the next entry names, which leaves an empty slot.
-    #[total]
     pub fn take(&mut self, index: u32, offset: usize) -> Chunk
         requires reads { self.old.setup.produces ≡ false }
         requires has_entry { 0 < length self.old.waiting }
@@ -169,7 +162,6 @@ impl Ring {
     }
 
     /// Passes over an entry that names no chunk of the buffer. So no chunk is lost.
-    #[total]
     pub fn skip(&mut self)
         requires reads { self.old.setup.produces ≡ false }
         requires has_entry { 0 < length self.old.waiting }

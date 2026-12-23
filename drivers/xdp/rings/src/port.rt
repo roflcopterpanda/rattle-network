@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+
+//! All that a program has of a socket: its side of the four rings, and the chunks that are free.
+
+use crate::{CHUNK, Chunk};
+use crate::queue::Queue;
+
+ghost { from native.List use length };
+ghost { use Rattle.rings.specs.Port as spec };
+
+pub struct Port {
+    /// Chunks that we give to be filled, and those that came back with a frame.
+    pub fill: Queue,
+    pub received: Queue,
+    /// Chunks that we give to be sent, and those that came back.
+    pub sending: Queue,
+    pub completed: Queue,
+    pub free: Vec<Chunk>,
+}
+
+/// `len` bytes from `start` on.
+pub struct Frame {
+    pub chunk: Chunk,
+    pub start: u32,
+    pub len: u32,
+}
+
+pub enum Arrival {
+    Nothing,
+    Frame(Frame),
+    /// The entry made no sense, and it is dropped. If it named a chunk, that is free.
+    Bad,
+}
+
+impl Port {
+    /// Something to write a frame into.
+    pub fn blank(&mut self) -> Option<Chunk>
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Lends self.old self.new result }
+    {
+        self.free.pop()
+    }
+
+    /// Takes a chunk back that the caller is done with.
+    pub fn release(&mut self, chunk: Chunk)
+        requires sound { spec.Sound self.old }
+        requires ours { spec.Ours self.old chunk }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.with_free self.old [ chunk ] }
+    {
+        self.free.push(chunk);
+    }
+
+    /// Gives free chunks to the kernel, for frames to come, as many as it has room for.
+    pub fn refill(&mut self)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Refills self.old self.new }
+    {
+        while !self.free.is_empty() {
+            if self.fill.available() == 0 {
+                break;
+            }
+            let Some(chunk) = self.free.pop() else { break };
+            self.fill.give(chunk);
+        }
+        self.fill.flush();
+    }
+
+    /// The next frame that came. Its numbers were checked, and nothing is known about its bytes.
+    pub fn receive(&mut self) -> Arrival
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Receives self.old self.new result }
+    {
+        if self.received.available() == 0 {
+            return Arrival::Nothing;
+        }
+        let entry = self.received.next();
+        let Some(chunk) = entry.chunk else { return Arrival::Bad };
+        let start = entry.address % CHUNK as u64;
+        if entry.rest <= CHUNK as u64 - start {
+            Arrival::Frame(Frame { chunk, start: start as u32, len: entry.rest as u32 })
+        } else {
+            self.free.push(chunk);
+            Arrival::Bad
+        }
+    }
+
+    /// Sends `len` bytes of a chunk from `start` on, once `flush` was called. If there is no room, the chunk comes back.
+    pub fn send(&mut self, chunk: Chunk, start: u32, len: u32) -> Option<Chunk>
+        requires sound { spec.Sound self.old }
+        requires ours { spec.Ours self.old chunk }
+        requires { 0 < len }
+        requires { start + len ≤ 2048 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Sends self.old self.new chunk start len result }
+    {
+        if self.sending.available() == 0 {
+            return Some(chunk);
+        }
+        self.sending.send(chunk, start, len);
+        None
+    }
+
+    /// Tells the kernel of all that was put into `sending`.
+    pub fn flush(&mut self)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Flushes self.old self.new }
+    {
+        self.sending.flush();
+    }
+
+    /// Frees all chunks that were sent.
+    pub fn reclaim(&mut self)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Reclaims self.old self.new }
+    {
+        let count = self.completed.available();
+        for i in 0..count {
+            if let Some(chunk) = self.completed.next().chunk {
+                self.free.push(chunk);
+            }
+        }
+    }
+}
