@@ -341,6 +341,39 @@ impl Neighbors {
         true
     }
 
+    /// Whoever keeps the table for us, as Linux may, says that `hop` is at `mac`. That replaces what we have, asked or not, but
+    /// adds nobody.
+    pub fn tell(&mut self, now: u64, hop: &Hop, mac: &[u8; 6]) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Tells self.old self.new now hop.now mac.now result }
+    {
+        if !is_station(mac) {
+            return false;
+        }
+        let Some(i) = self.find(hop) else {
+            return false;
+        };
+        let is_ours = self.all[i].is_ours;
+        self.put(i, now, hop, mac, is_ours);
+        true
+    }
+
+    /// The same one says that `hop` isn't where we think. We ask when something is to go there.
+    pub fn forget(&mut self, hop: &Hop) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Forgets self.old self.new hop.now result }
+    {
+        let Some(i) = self.find(hop) else {
+            return false;
+        };
+        let mut it = self.all[i];
+        it.until = 0;
+        self.set(i, it);
+        true
+    }
+
     fn put(&mut self, i: usize, now: u64, hop: &Hop, mac: &[u8; 6], is_ours: bool)
         requires sound { spec.Sound self.old }
         requires inside { i < length self.old.all }
