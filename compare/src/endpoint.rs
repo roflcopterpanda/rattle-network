@@ -27,7 +27,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::ffi::c_void;
 use std::mem::transmute;
 
-type Settings = [u64; 12];
+type Settings = [u64; 13];
 type Host = [u64; 128];
 
 #[derive(Clone, Copy)]
@@ -76,8 +76,8 @@ impl Calls {
 const NEVER: u64 = u64::MAX;
 const MS: u64 = 1000;
 /// Minimum RTO, delay of ACKs, TIME-WAIT, user timeout, keep-alive, MSS, usual MSS, timestamps, congestion, Nagle,
-/// selective acknowledgments and CUBIC.
-const PLAIN: Settings = [1000 * MS, 10 * MS, 10_000 * MS, NEVER, NEVER, 1460, 536, 0, 0, 1, 0, 0];
+/// selective acknowledgments, CUBIC, and what a probe of the tail allows for a late ACK.
+const PLAIN: Settings = [1000 * MS, 10 * MS, 10_000 * MS, NEVER, NEVER, 1460, 536, 0, 0, 1, 0, 0, 50 * MS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -461,7 +461,7 @@ fn test_opening() {
         let without = if connects { (NEVER, 65, 3_600_000) } else { (NEVER, 8, 180_000) };
         for (user_timeout, sent, end) in [(5_000, 8, 180_000), without, (200_000, 9, 200_000)] {
             let timeout = if user_timeout == NEVER { NEVER } else { user_timeout * MS };
-            let mut p = Play::new([1000 * MS, 10 * MS, 10_000 * MS, timeout, NEVER, 1460, 536, 0, 0, 1, 0, 0], 64, 64, connects);
+            let mut p = Play::new([1000 * MS, 10 * MS, 10_000 * MS, timeout, NEVER, 1460, 536, 0, 0, 1, 0, 0, NEVER], 64, 64, connects);
             if !connects {
                 p.put(syn());
             }
@@ -622,7 +622,7 @@ fn test_gaps() {
 
 fn test_fast_retransmit() {
     let start = || {
-        let mut p = Play::open_with([1000 * MS, 10 * MS, 10_000 * MS, NEVER, NEVER, 6, 536, 0, 0, 1, 0, 0], 64, 64, syn());
+        let mut p = Play::open_with([1000 * MS, 10 * MS, 10_000 * MS, NEVER, NEVER, 6, 536, 0, 0, 1, 0, 0, NEVER], 64, 64, syn());
         p.end.write(b"xxxxxxyyyyyywwwwwwzzzzzz");
         for (i, c) in [b'x', b'y', b'w', b'z'].into_iter().enumerate() {
             p.expect("PA", L + 6 * i as u32, R, &[c; 6]);
@@ -1208,7 +1208,7 @@ fn test_network() {
                     rings: [0; 4].map(|_| sizes[random.below(if is_attacked { 5 } else { 6 })]),
                     settings: [200 * MS, 10 * MS, 1000 * MS, [NEVER, 300_000 * MS][round / 3 % 2], [NEVER, 1000 * MS][round / 5 % 2], 0,
                         0, (round / 2 % 2) as u64, (round / 4 % 2) as u64, (round / 8 % 2) as u64,
-                        (round / 3 % 2) as u64, (round / 6 % 2) as u64],
+                        (round / 3 % 2) as u64, (round / 6 % 2) as u64, [50 * MS, NEVER][round / 12 % 2]],
                     is_lazy: round % 5 == 4,
                     is_attacked,
                 };
