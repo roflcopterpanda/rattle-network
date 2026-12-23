@@ -4,7 +4,8 @@
 //!
 //! Two hosts pass IP packets to each other in memory. The arguments are what to time (`bulk`, `tcp`, `udp`, `rate` or `open`),
 //! the IP version, the MTU, each buffer's bytes, the bytes a message, the number of sockets, and how many of them take turns
-//! (all, if it is left out). It prints thousandths of Gbit/s, ns a round trip, ns a round trip and millions of datagrams a
+//! (all, if it is left out). The clock goes on by a microsecond with every poll, so for a round trip by about 4, which is much
+//! faster than real time, and timers are due more often. With a last argument of 1 it is 16 times slower. It prints thousandths of Gbit/s, ns a round trip, ns a round trip and millions of datagrams a
 //! second. `open` prints thousandths of a ns for each of so many new connections, at both hosts together.
 
 #![targets("x86_64-linux")]
@@ -85,6 +86,9 @@ struct World {
     out: Wire,
     back: Wire,
     now: u64,
+    /// The clock goes on by a microsecond with every poll, or if this is set with every 16th.
+    is_slow: bool,
+    polls: u64,
     /// Thousandths of a nanosecond that each connection took to open.
     opened: u64,
 }
@@ -116,6 +120,7 @@ struct Case {
     len: usize,
     count: usize,
     busy: usize,
+    is_slow: bool,
 }
 
 fn config(mss: u16) -> Config
@@ -155,6 +160,8 @@ impl World {
             out: Wire::new(case.mtu),
             back: Wire::new(case.mtu),
             now: 0,
+            is_slow: case.is_slow,
+            polls: 0,
             opened: 0,
         };
         for i in 0..sockets {
@@ -207,7 +214,8 @@ impl World {
         requires { spec.Sound self.old.client × spec.Sound self.old.server }
         ensures { spec.Sound self.new.client × spec.Sound self.new.server }
     {
-        self.now = self.now.wrapping_add(1);
+        self.polls = self.polls.wrapping_add(1);
+        self.now = if self.is_slow { self.polls / 16 } else { self.polls };
         if is_server {
             poll(&mut self.server, self.now, &mut self.out, &mut self.back);
         } else {
@@ -390,10 +398,10 @@ fn number(at: usize) -> usize {
 #[unconfined]
 fn main() {
     let kind = std::env::args().nth(1).unwrap_or(String::new());
-    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6), busy: number(7) };
+    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6), busy: number(7), is_slow: number(8) != 0 };
     let case = Case { busy: if case.busy == 0 { case.count } else { case.busy }, ..case };
     if case.mtu < 1280 || case.mtu > 65535 || case.buffer == 0 || case.buffer > 1073741824 || case.count == 0 || case.count > 65536 || case.busy == 0 || case.busy > case.count {
-        println!("usage: whole (bulk | tcp | udp | rate | open) (4 | 6) MTU BUFFER LENGTH SOCKETS [BUSY]");
+        println!("usage: whole (bulk | tcp | udp | rate | open) (4 | 6) MTU BUFFER LENGTH SOCKETS [BUSY [1]]");
         return;
     }
     let is_udp = kind == "udp" || kind == "rate";
