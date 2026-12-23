@@ -31,6 +31,7 @@ ghost { use Rattle.line.specs.Line as spec };
 ghost { use Rattle.line.specs.Linux as linux_spec };
 ghost { use Rattle.multicast.specs.Station as station_spec };
 ghost { use Rattle.rings.specs.Port as port_spec };
+ghost { use Rattle.std.specs.System.Linux as calls };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
 
 /// How many frames go in one direction before the other direction and the application have their turn.
@@ -45,7 +46,6 @@ const CALLS: u32 = 8;
 const HEARING: u64 = 10_000;
 /// It sleeps no longer than this while Linux's tables are read, or it looks for a neighbor.
 const TICK: u64 = 50_000;
-const EINTR: isize = -4;
 /// So many chunks aren't given to the kernel for frames to come, so that we can always send, unless as many are on their way
 /// out.
 pub const RESERVE: usize = 256;
@@ -104,6 +104,32 @@ fn nap(now: u64, until: u64, is_behind: bool, is_stuck: bool) -> Option<u64>
     Some(if until - now < most { until - now } else { most })
 }
 
+/// Six of `struct pollfd`, which wait for POLLIN. Linux passes over descriptor -1.
+fn entries(questions: &[u32; 2], socket: u32, others: &[u32; 2], linux: u32) -> [u8; 48]
+    ensures { result ≡ spec.watched questions.now socket others.now linux }
+    ensures fresh { calls.AreUnanswered result }
+{
+    let a = questions[0].to_le_bytes();
+    let b = questions[1].to_le_bytes();
+    let c = socket.to_le_bytes();
+    let d = others[0].to_le_bytes();
+    let e = others[1].to_le_bytes();
+    let f = linux.to_le_bytes();
+    [
+        a[0], a[1], a[2], a[3], 1, 0, 0, 0, b[0], b[1], b[2], b[3], 1, 0, 0, 0, c[0], c[1], c[2], c[3], 1, 0, 0, 0,
+        d[0], d[1], d[2], d[3], 1, 0, 0, 0, e[0], e[1], e[2], e[3], 1, 0, 0, 0, f[0], f[1], f[2], f[3], 1, 0, 0, 0,
+    ]
+}
+
+/// A `struct timespec`.
+fn timespec(micros: u64) -> [u8; 16]
+    ensures { result ≡ spec.timespec micros }
+{
+    let a = (micros / 1_000_000).to_le_bytes();
+    let b = (micros % 1_000_000 * 1000).to_le_bytes();
+    [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
 impl Line {
     #[unconfined]
     pub fn new(port: Port, linux: Linux, filter: Filter, questions: [u32; 2]) -> Line
@@ -134,6 +160,7 @@ impl Line {
     #[unconfined]
     pub fn now(&self) -> u64
         ensures { result < timer_spec.latest }
+        ensures io { spec.ReadsNow self.now io.old io.new result }
     {
         (self.start.elapsed().as_micros() % (1 << 62)) as u64
     }
@@ -377,6 +404,22 @@ impl Line {
         self.is_stuck || unsent != 0 || is_starved
     }
 
+    /// Sleeps for so long, or until something comes. An error means that a signal came or that Linux has no memory now, and then
+    /// it is as if something had come.
+    #[unconfined]
+    fn sleep(&mut self, others: &[u32; 2], micros: u64) -> isize
+        ensures done { spec.SameButHeard self.old self.new }
+        ensures io { spec.Polls self.old others.now micros io.old io.new result }
+    {
+        let mut entries = entries(&self.questions, self.port.socket(), others, self.linux.socket());
+        let mut time = timespec(micros);
+        let ready = os::linux::ppoll(&mut entries, 6, Some(&mut time), 0);
+        if entries[6] != 0 || entries[14] != 0 || entries[46] != 0 {
+            self.heard = 0;
+        }
+        ready
+    }
+
     /// Sleeps until a frame comes, the station has something to do, or one of the descriptors in `others` can be read. While
     /// the kernel is behind, it sleeps only a little.
     ///
@@ -389,34 +432,14 @@ impl Line {
         requires station { station_spec.Sound station.now }
         ensures sound { spec.Sound self.new }
         ensures works { spec.Works self.new result }
+        ensures io { spec.Waits self.old self.new station.now others.now io.old io.new }
     {
         let is_behind = self.is_behind();
         let Some(micros) = nap(self.now(), station.deadline(), is_behind, self.is_stuck) else {
             return !self.is_dead();
         };
         let micros = if self.linux.is_busy() && TICK < micros { TICK } else { micros };
-        // Six of `struct pollfd`, which wait for POLLIN, and a `struct timespec`. Linux passes over descriptor -1.
-        let a = self.questions[0].to_le_bytes();
-        let b = self.questions[1].to_le_bytes();
-        let c = self.port.socket().to_le_bytes();
-        let d = others[0].to_le_bytes();
-        let e = others[1].to_le_bytes();
-        let f = self.linux.socket().to_le_bytes();
-        let mut entries = [
-            a[0], a[1], a[2], a[3], 1, 0, 0, 0, b[0], b[1], b[2], b[3], 1, 0, 0, 0, c[0], c[1], c[2], c[3], 1, 0, 0, 0,
-            d[0], d[1], d[2], d[3], 1, 0, 0, 0, e[0], e[1], e[2], e[3], 1, 0, 0, 0, f[0], f[1], f[2], f[3], 1, 0, 0, 0,
-        ];
-        let mut time: [u8; 16] = [0; 16];
-        time[..8].copy_from_slice(&(micros / 1_000_000).to_le_bytes());
-        time[8..].copy_from_slice(&(micros % 1_000_000 * 1000).to_le_bytes());
-        let ready = os::linux::ppoll(&mut entries, 6, Some(&mut time), 0);
-        if ready < 0 && ready != EINTR {
-            eprintln!("ppoll gave {ready}");
-            std::process::exit(1);
-        }
-        if entries[6] != 0 || entries[14] != 0 || entries[46] != 0 {
-            self.heard = 0;
-        }
+        let ready = self.sleep(others, micros);
         if ready == 0 {
             // Nothing says that the device has gone away, but the answer to this. So it is known after `LONGEST` at most.
             self.woken = wake(&self.port);
