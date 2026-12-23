@@ -15,6 +15,7 @@
 
 pub mod attacks;
 pub mod backoff;
+mod cookies;
 mod sack;
 
 use crate::transport::{Pair, addresses};
@@ -1258,6 +1259,7 @@ pub fn test() {
     sack::test();
     attacks::test();
     backoff::test();
+    cookies::test();
 }
 
 pub use sack::loss;

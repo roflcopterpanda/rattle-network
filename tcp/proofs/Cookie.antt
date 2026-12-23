@@ -1,0 +1,246 @@
+-- SPDX-License-Identifier: MIT
+
+from Rattle.tcp.specs.Lemmas.Cookie use invited
+from Rattle.tcp.specs.State use ignores
+from std.Option use some-injective
+from RattleGenerated.Prelude use not
+from Rattle.tcp.specs.State use answers
+from Rattle.tcp.types use Nothing
+from Rattle.tcp.specs.Cookie use Redeems
+from Rattle.tcp.specs.Lemmas.Cookie use sent-then
+from RattleGenerated.Prelude use inr
+from std.Path use subst
+from Rattle.tcp.specs.Lemmas.Cookie use no-other
+from Rattle.tcp.specs.Cookie use is_v6
+from RattleGenerated.Prelude use Bool
+from RattleGenerated.Prelude use Ok
+from RattleGenerated.Prelude use false
+from Rattle.tcp.specs.Lemmas.Cookie use as-written
+from RattleGenerated.Prelude use true
+from Rattle.tcp.specs.Lemmas.Cookie use unstamped
+from Rattle.tcp.specs.Lemmas.Cookie use sent-stamp
+from Rattle.tcp.specs.Cookie use stamp
+from RattleGenerated.Prelude use cond
+from Rattle.tcp.specs.Seq use min
+from Rattle.tcp.specs.Lemmas.Cookie use same-ending
+from Rattle.tcp.specs.Cookie use asks_of
+from Rattle.tcp.specs.Cookie use ending
+from Rattle.tcp.specs.Cookie use base
+from Rattle.tcp.specs.Cookie use hash
+from Rattle.tcp.specs.Cookie use number
+from Rattle.tcp.specs.Cookie use unit
+from Rattle.tcp.specs.Lemmas.Cookie use hash-of
+from Rattle.tcp.specs.Cookie use options_of
+from Rattle.tcp.specs.Cookie use index_of
+from Rattle.tcp.specs.Cookie use index_in
+from RattleGenerated.Prelude use eqb
+from RattleGenerated.Prelude use inl
+from native.List use get_elem?
+from RattleGenerated.Prelude use List
+from RattleGenerated.Prelude use ThisTarget
+mod Cookie ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.tcp.crate.needs use
+    cookie-invite-returns-clause-invites-goal, cookie-redeem-returns-in_err-cookie-clause-must-goal, cookie-eight-returns-goal, cookie-is_right-returns-goal, cookie-options_of-returns-goal, cookie-redeem-returns-clause-must-goal,
+    cookie-redeem-returns-clause-opens-goal, cookie-redeem-returns-clause-sent-goal, cookie-redeem-returns-else-accept-clause-must-goal
+from Rattle.tcp.specs.Cookie use no_options, WasSent, before, cookie, is_cookie, less_one, period_of
+from Rattle.tcp.specs.Lemmas.Cookie use again, is-cookie, must-open, one-more
+from Rattle.wire.types use tcp-Options as Options
+from RattleGenerated.Prelude use Option
+from native.List use get_elem?-eq-get_or, get_or, length
+from Rattle.tcp.specs.State use is_some, mss_of
+from Rattle.tcp.specs.Endpoint use Accepts, Declines, HasAgreed, learned
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment
+from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header
+from RattleGenerated.Prelude use Result, ◌&&◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+item : (a : List ℕ) (i : ℕ) {value : ℕ} → i < length a → get_elem? a i ≡ some value → value ≡ get_or a i 0
+item a i lt is = grind_qf only (is, get_elem?-eq-get_or a 0 lt)
+
+pub cookie-eight-returns {𝓁} : cookie-eight-returns-goal {𝓁}
+cookie-eight-returns known =
+  let a = known.args.a.now in
+  let at = known.args.at in
+  known.from_le_bytes.ensures.value.0 ∙ omega only (
+    item known.args.a.now known.args.at (omega (known.requires, known.ranges.a-length)) known.element-a.is, is 1 known.element-a-2.is, is 2 known.element-a-3.is, is 3 known.element-a-4.is,
+    is 4 known.element-a-5.is, is 5 known.element-a-6.is, is 6 known.element-a-7.is, is 7 known.element-a-8.is) where
+  is : (i : ℕ) {value : ℕ} {less : i < 8} → get_elem? known.args.a.now (known.args.at + i) ≡ some value → value ≡ get_or known.args.a.now (known.args.at + i) 0
+  is i {less = less} there = item known.args.a.now (known.args.at + i) (omega (less, known.requires, known.ranges.a-length)) there
+
+pub cookie-options_of-returns {𝓁} : cookie-options_of-returns-goal {𝓁}
+unfolding native.List.replicate
+cookie-options_of-returns known = elim known.match-options.branch [
+    | inl way ↦ way.value-is ∙ sym (ap or_none way.in-Some.is)
+    | inr way ↦ way.value-is ∙ sym (ap or_none way.in-None.is)
+  ] where
+  or_none : Option Options → Options
+  or_none o = elim o [ none ↦ no_options | some o ↦ o ]
+
+
+pub cookie-invite-returns-clause-invites {𝓁} : cookie-invite-returns-clause-invites-goal {𝓁}
+cookie-invite-returns-clause-invites known = λ s is.
+  let c = known.args.config.now in
+  let a = known.args.addresses.now in
+  let key = known.args.key.now in
+  let syn = known.args.header.now in
+  let now = known.args.now in
+  let kept = known.of-kept.ensures in
+  let index : known.of-kept.result.index ≡ index_in c a syn =
+    kept.index ∙ ap (λ b. index_of b (mss_of c.usual_mss (options_of syn).mss)) known.is_v6.ensures.value in
+  let hashed = hash-of c known.args.incoming key a syn (now / unit) known.of-kept.result.index known.of-kept.result.is_stamped known.of-kept.result.asks index kept.stamped kept.asks in
+  let iss : known.cookie-cookie.result.iss ≡ cookie c known.args.incoming key a syn (now / unit) =
+    known.cookie-cookie.ensures.iss ∙ ap (λ n. number n known.of-kept.result.index (now / unit)) hashed ∙ ap (λ i. number (hash c known.args.incoming key a syn (now / unit)) i (now / unit)) index in
+  let from : known.cookie-cookie.result.base ≡ base c known.args.incoming key a syn (now / unit) = known.cookie-cookie.ensures.base ∙ ap (λ n. n / 4294967296) hashed in
+  let clock : known.wrapping_add-ticks.result ≡ (now / 1024 + base c known.args.incoming key a syn (now / unit)) % 4294967296 =
+    known.wrapping_add-ticks.ensures.value ∙ omega only (known.ticks.ensures.value, from) in
+  let value : known.wrapping_sub-value.result ≡ ending ((now / 1024 + base c known.args.incoming key a syn (now / unit)) % 4294967296) (asks_of c syn) =
+    same-ending known.wrapping_add-ticks.result known.of-kept.result.asks known.wrapping_sub-value.result known.wrapping_add-ticks.range kept.small
+      known.wrapping_sub-value.range (omega only (known.wrapping_sub-value.ensures.low_bits, known.wrapping_add-ticks.range))
+      ∙ ap (λ n. ending n known.of-kept.result.asks) clock ∙ ap (ending _) kept.asks in
+  let theirs : known.match-timestamps.theirs ≡ value_of (options_of syn).timestamps = elim known.match-timestamps.branch [
+    | inl way ↦ way.theirs-is ∙ sym (ap value_of (sym (ap (λ (o : Options). o.timestamps) known.options_of.ensures.value) ∙ way.in-Some.is))
+    | inr way ↦ way.theirs-is ∙ sym (ap value_of (sym (ap (λ (o : Options). o.timestamps) known.options_of.ensures.value) ∙ way.in-None.is))
+  ] in
+  let window : known.if-incoming-lt65535.value ≡ min known.args.incoming 65535 = grind_qf in
+  let scale : known.if-asks-eq15.value ≡ cond (eqb (asks_of c syn / 2) 15) none (some known.offer-ours.result.receive_scale) =
+    elim known.if-asks-eq15.branch [
+      | inl way ↦ way.value-is ∙ sym (rw (sym kept.asks) (rw way.if-asks-eq15.is refl))
+      | inr way ↦ way.value-is ∙ sym (rw (sym kept.asks) (rw (unequal way.if-asks-eq15.is) refl))
+    ] in
+  let stamps : known.if-is_stamped.value ≡ stamp c known.args.incoming key a syn now = elim known.if-is_stamped.branch [
+      | inl way ↦ way.value-is ∙ ap (λ n. some (n, known.match-timestamps.theirs)) value ∙ ap (λ n. some (ending ((now / 1024 + base c known.args.incoming key a syn (now / unit)) % 4294967296) (asks_of c syn), n)) theirs ∙ sym (sent-stamp c known.args.incoming key a syn now (sym kept.stamped ∙ way.if-is_stamped.is))
+      | inr way ↦ way.value-is ∙ sym (unstamped c known.args.incoming key a syn now (sym kept.stamped ∙ way.if-is_stamped.is))
+    ] in
+  let permitted : eqb (known.of-kept.result.asks % 2) 1 ≡ eqb (asks_of c syn % 2) 1 = ap (λ n. eqb (n % 2) 1) kept.asks in
+  let next : known.wrapping_add.result ≡ (syn.sequence + 1) % 4294967296 = known.wrapping_add.ensures.value in
+  let has : is_some syn.options ≡ true = grind_qf only (known.if-is_none.is, known.is_none.ensures.value) in
+  ( (known.ranges.header-sequence, known.if-not-syn.is, known.if-ack.is, known.if-rst.is, has)
+  , known.offer-ours.result, known.offer-ours.ensures.value
+  , sym (ok-injective is) ∙ as-written c iss next window scale stamps permitted ∙ invited c known.args.incoming known.offer-ours.result key a syn now ) where
+  value_of : Option (ℕ × ℕ) → ℕ
+  value_of t = elim t [ none ↦ 0 | some (value, _) ↦ value ]
+  unequal : {n m : ℕ} → ¬ (n ≡ m) → eqb n m ≡ false
+  unequal differ = grind
+  ok : Segment → Result Segment (Option Segment)
+  ok s = Ok s
+  ok-injective : {s s' : Segment} → ok s ≡ ok s' → s ≡ s'
+  ok-injective same = grind
+
+pub cookie-redeem-returns-in_err-cookie-clause-must {𝓁} : cookie-redeem-returns-in_err-cookie-clause-must-goal {𝓁}
+cookie-redeem-returns-in_err-cookie-clause-must known =
+  let c = known.args.config.now in
+  let a = known.args.addresses.now in
+  let h = known.args.header.now in
+  let syn : known.before-syn.result ≡ before c a h = known.before-syn.ensures.value a (sym known.is_v6.ensures.value) in
+  no-other c known.args.incoming known.args.key.now a h known.args.now
+    (subst (λ syn. ¬ (cookie c known.args.incoming known.args.key.now a syn (period_of known.args.now (less_one h.acknowledgment)) ≡ less_one h.acknowledgment)) syn
+      (known.recognize-cookie.ensures.wrong known.in_err-cookie.is))
+
+pub cookie-redeem-returns-else-accept-clause-must {𝓁} : cookie-redeem-returns-else-accept-clause-must-goal {𝓁}
+cookie-redeem-returns-else-accept-clause-must known =
+  let a = known.args.addresses.now in
+  let syn : known.before-syn.result ≡ before known.args.config.now a known.args.header.now = known.before-syn.ensures.value a (sym known.is_v6.ensures.value) in
+  absurd (never known.before-syn.result (ap (λ (h : Header). h.syn) syn) (ap (λ (h : Header). is_some h.options) syn) (ap (λ (h : Header). h.rst) syn) (ap (λ (h : Header). h.ack) syn)
+    (known.accept-endpoint.ensures.declines known.in-Err.field-0 known.in-Err.is)) where
+  never : (syn : Header) {len : ℕ} {answer : Option Segment} → syn.syn ≡ true → is_some syn.options ≡ true → syn.rst ≡ false → syn.ack ≡ false → Declines syn len answer → ⊥
+  never syn p q r s (reply, answers which _, _) = grind_qf only (p, q, r, s, which)
+  never syn p q r s (reply, ignores which _, _) = grind_qf only (p, r, s, which)
+
+same-accept : (c : Config) (incoming : ℕ) {iss iss' base' base'' : ℕ} {syn syn' : Header} {result result' : Result Endpoint (Option Segment)}
+    → iss ≡ iss' → base' ≡ base'' → syn ≡ syn' → result ≡ result' → Accepts c incoming iss base' syn result → Accepts c incoming iss' base'' syn' result'
+same-accept c incoming {iss' = iss'} {base' = base'} {base'' = base''} {syn = syn} {syn' = syn'} {result = result} p q r s it =
+  subst (λ x. Accepts c incoming iss' base'' syn' x) s (subst (λ x. Accepts c incoming iss' base'' x result) r
+    (subst (λ x. Accepts c incoming iss' x syn result) q (subst (λ x. Accepts c incoming x base' syn result) p it)))
+
+-- What `recognize` found.
+found : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (h syn : Header) (now iss base' : ℕ) → syn ≡ before c a h → iss ≡ less_one h.acknowledgment
+    → cookie c incoming key a syn (period_of now iss) ≡ iss → base' ≡ base c incoming key a syn (period_of now iss)
+    → (cookie c incoming key a (before c a h) (period_of now (less_one h.acknowledgment)) ≡ less_one h.acknowledgment)
+      × (base' ≡ base c incoming key a (before c a h) (period_of now (less_one h.acknowledgment)))
+found c incoming key a h syn now iss base' p q r s =
+  ( sym (ap (λ x. cookie c incoming key a x (period_of now (less_one h.acknowledgment))) p) ∙ sym (ap (λ n. cookie c incoming key a syn (period_of now n)) q) ∙ r ∙ q
+  , s ∙ ap (λ n. base c incoming key a syn (period_of now n)) q ∙ ap (λ x. base c incoming key a x (period_of now (less_one h.acknowledgment))) p )
+
+pub cookie-redeem-returns-clause-sent {𝓁} : cookie-redeem-returns-clause-sent-goal {𝓁}
+cookie-redeem-returns-clause-sent known = λ e _.
+  let c = known.args.config.now in
+  let key = known.args.key.now in
+  let a = known.args.addresses.now in
+  let h = known.args.header.now in
+  let now = known.args.now in
+  let syn : known.before-syn.result ≡ before c a h = known.before-syn.ensures.value a (sym known.is_v6.ensures.value) in
+  let right = known.recognize-cookie.ensures.right known.in_ok-cookie.field-0 known.in_ok-cookie.is in
+  let both = found c known.args.incoming key a h known.before-syn.result now known.in_ok-cookie.field-0.iss known.in_ok-cookie.field-0.base syn right.0 right.1 right.2 in
+  sent-then c known.args.incoming key a h now known.ranges.header-sequence known.ranges.header-acknowledgment both.0
+
+pub cookie-redeem-returns-clause-opens {𝓁} : cookie-redeem-returns-clause-opens-goal {𝓁}
+cookie-redeem-returns-clause-opens known = λ e is-e.
+  let c = known.args.config.now in
+  let key = known.args.key.now in
+  let a = known.args.addresses.now in
+  let h = known.args.header.now in
+  let now = known.args.now in
+  let syn : known.before-syn.result ≡ before c a h = known.before-syn.ensures.value a (sym known.is_v6.ensures.value) in
+  let right = known.recognize-cookie.ensures.right known.in_ok-cookie.field-0 known.in_ok-cookie.is in
+  let both = found c known.args.incoming key a h known.before-syn.result now known.in_ok-cookie.field-0.iss known.in_ok-cookie.field-0.base syn right.0 right.1 right.2 in
+  let first = known.in-Ok.field-0 in
+  let is = known.in-Ok.is in
+  let accept = known.accept-endpoint.ensures in
+  let redeems : Redeems c known.args.incoming key a h now first (record first { answer = Nothing }) = record {
+    accepts = same-accept c known.args.incoming right.0 both.1 syn is accept.value;
+    patience = accept.ends first is;
+    untouched = accept.untouched first is;
+    agrees = subst (λ h. HasAgreed c known.args.incoming h first.connection.terms) syn (accept.agrees first is);
+    learns = (let l = accept.learns first is in (l.0, l.1 ∙ both.1, l.2 ∙ ap (learned l.0 now first.connection.terms.timestamps) syn));
+    but = refl;
+  } in
+  let checks : is_cookie c known.args.incoming key a h now ≡ true = passes known.if-not-ack.is known.if-syn.is known.if-rst.is both.0 in
+  (checks, (first, subst (Redeems c known.args.incoming key a h now first) (some-injective _ _ is-e) redeems)) where
+  passes : {ack syn rst : Bool} {n m : ℕ} → ack ≡ true → syn ≡ false → rst ≡ false → n ≡ m → ack && (not syn && (not rst && eqb n m)) ≡ true
+  passes p q r s = grind
+
+pub cookie-redeem-returns-clause-must {𝓁} : cookie-redeem-returns-clause-must-goal {𝓁}
+cookie-redeem-returns-clause-must known =
+  let c = known.args.config.now in
+  let key = known.args.key.now in
+  let a = known.args.addresses.now in
+  let h = known.args.header.now in
+  let now = known.args.now in
+  let syn : known.before-syn.result ≡ before c a h = known.before-syn.ensures.value a (sym known.is_v6.ensures.value) in
+  let right = known.recognize-cookie.ensures.right known.in_ok-cookie.field-0 known.in_ok-cookie.is in
+  let both = found c known.args.incoming key a h known.before-syn.result now known.in_ok-cookie.field-0.iss known.in_ok-cookie.field-0.base syn right.0 right.1 right.2 in
+  let first = known.in-Ok.field-0 in
+  let is = known.in-Ok.is in
+  let accept = known.accept-endpoint.ensures in
+  let redeems : Redeems c known.args.incoming key a h now first (record first { answer = Nothing }) = record {
+    accepts = same-accept c known.args.incoming right.0 both.1 syn is accept.value;
+    patience = accept.ends first is;
+    untouched = accept.untouched first is;
+    agrees = subst (λ h. HasAgreed c known.args.incoming h first.connection.terms) syn (accept.agrees first is);
+    learns = (let l = accept.learns first is in (l.0, l.1 ∙ both.1, l.2 ∙ ap (learned l.0 now first.connection.terms.timestamps) syn));
+    but = refl;
+  } in
+  must-open c known.args.incoming key a h now first _ redeems
+
+pub cookie-is_right-returns {𝓁} : cookie-is_right-returns-goal {𝓁}
+cookie-is_right-returns known = by-case known.recognize.result refl where
+  syn : known.before-2.result ≡ before known.args.config.now known.args.addresses.now known.args.header.now
+  syn = known.before-2.ensures.value known.args.addresses.now (sym known.is_v6.ensures.value)
+  all : {ack syn rst b : Bool} → ack ≡ true → syn ≡ false → rst ≡ false → ack && (not syn && (not rst && b)) ≡ b
+  all p q r = grind
+  differ : {n m : ℕ} → ¬ (n ≡ m) → eqb n m ≡ false
+  differ ne = grind
+  equal : {n m : ℕ} → n ≡ m → eqb n m ≡ true
+  equal is = grind
+  by-case : (r : _) → known.recognize.result ≡ r → known.is_some.result ≡ is_cookie known.args.config.now known.args.incoming known.args.key.now known.args.addresses.now known.args.header.now known.args.now
+  by-case none is = known.is_some.ensures.value ∙ ap (λ r. elim r [ some _ ↦ true | none ↦ false ]) is
+    ∙ sym (all known.if-not-ack.is known.if-syn.is known.if-rst.is ∙ differ
+      (subst (λ syn. ¬ (cookie known.args.config.now known.args.incoming known.args.key.now known.args.addresses.now syn (period_of known.args.now (less_one known.args.header.now.acknowledgment)) ≡ less_one known.args.header.now.acknowledgment)) syn (known.recognize.ensures.wrong is)))
+  by-case (some k) is =
+    let right = known.recognize.ensures.right k is in
+    let both = found known.args.config.now known.args.incoming known.args.key.now known.args.addresses.now known.args.header.now known.before-2.result known.args.now k.iss k.base syn right.0 right.1 right.2 in
+    known.is_some.ensures.value ∙ ap (λ r. elim r [ some _ ↦ true | none ↦ false ]) is
+      ∙ sym (all known.if-not-ack.is known.if-syn.is known.if-rst.is ∙ equal both.0)

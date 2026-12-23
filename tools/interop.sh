@@ -310,6 +310,32 @@ else
   echo "skip  random bytes: no strace"
 fi
 
+# examples/host has 64 places. During a flood that fills them all the time, Linux gets in, from near and from 200 ms away.
+in_a_flood() {  # RATE
+  tools/flood.py $OURS4 80 "$1" 12 &
+  local flood=$! failed=0
+  sleep 1
+  for _ in 1 2 3 4 5; do curl -sS -m 5 --connect-timeout 0.9 http://$OURS4/ | grep -q Hello || failed=$((failed + 1)); done
+  get $OURS4 100000 || failed=$((failed + 1))
+  tcp_echo $OURS4 100000 5 || failed=$((failed + 1))
+  kill -0 $flood || { echo "the flood was over too soon"; failed=1; }
+  kill $flood
+  wait $flood 2> /dev/null
+  echo "$failed failed"
+  [ $failed = 0 ]
+}
+for DELAY in 0 100; do
+  WIRE=()
+  [ $DELAY = 0 ] || WIRE=(--delay $DELAY)
+  device
+  GATEWAY=$LINUX4
+  serve
+  check "a flood of SYNs, $((DELAY * 2)) ms away: Linux gets in" in_a_flood $([ $DELAY = 0 ] && echo 20000 || echo 3000)
+  stop
+  GATEWAY=
+done
+WIRE=()
+
 linux_count() { python3 - "$1" <<'P'
 import sys
 lines = [line.split() for line in open("/proc/net/netstat") if line.startswith("TcpExt:")]

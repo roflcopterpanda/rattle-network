@@ -159,13 +159,21 @@ pub fn refuse(header: &Header, len: u32) -> Reply
     }
 }
 
+/// The most text that the peer takes in a segment, where `usual` is for a peer that doesn't say.
+#[inline(always)]
+pub fn mss_of(usual: u16, mss: Option<u16>) -> u16
+    ensures { result ≡ spec.mss_of usual mss }
+{
+    match mss {
+        None => usual,
+        Some(mss) => if mss == 0 { usual } else if mss < 48 { 48 } else { mss },
+    }
+}
+
 fn agree(ours: Terms, options: &Options) -> Terms
     ensures { result ≡ spec.agree ours options.now }
 {
-    let mss = match options.mss {
-        None => ours.mss,
-        Some(mss) => if mss == 0 { ours.mss } else if mss < 48 { 48 } else { mss },
-    };
+    let mss = mss_of(ours.mss, options.mss);
     let (send_scale, receive_scale) = match options.window_scale {
         None => (0, 0),
         Some(scale) => (if scale < 14 { scale } else { 14 }, ours.receive_scale),
@@ -198,6 +206,14 @@ pub fn listen(window: u32, terms: Terms, iss: u32, header: &Header, len: u32) ->
     let mut connection = Connection::open(iss, window, terms);
     connection.synchronize(header, options);
     Ok(connection)
+}
+
+/// What a listener replies to a segment that isn't a SYN.
+pub fn declined(header: &Header, len: u32) -> Reply
+    requires { header.now.syn && not header.now.ack && not header.now.rst && spec.is_some header.now.options ≡ false }
+    ensures { spec.Declined header.now len result }
+{
+    if header.rst || header.ack || header.syn { refuse(header, len) } else { Reply::NoReply }
 }
 
 impl Connection {

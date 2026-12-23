@@ -1,0 +1,307 @@
+-- SPDX-License-Identifier: MIT
+
+-- An ACK of a cookie gives the SYN back, as far as the cookie has it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.tcp.specs.Cookie use
+    Answers, Invites, IsSyn, Keeps, MustOpen, Redeems, WasSent, asked, asks_of, base, before, cookie, echo_of, ending, hash, hash_of, index_in, index_of, invitation,
+    is_stamped, is_v6, less_one, number, options_of, period_of, scale_in, size, stamp, unit, with_addresses, words
+from Rattle.tcp.specs.Endpoint use IsOffer, learned, learned_from
+from Rattle.tcp.specs.Seq use min
+from Rattle.tcp.specs.State use agree, is_some, max, mss_of, one, scale_of
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment, endpoint-Stamps as Stamps, state-Terms as Terms
+from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header, tcp-Options as Options
+from native.Bool use eqb, leb
+from native.List use replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], List
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The parts of a cookie
+
+pub index-small : (v6 : Bool) (mss : ℕ) → index_of v6 mss < 4
+index-small v6 mss = grind
+
+pub index-again : (v6 : Bool) (usual mss : ℕ) → index_of v6 (mss_of usual (some (size v6 (index_of v6 mss)))) ≡ index_of v6 mss
+index-again false usual mss = grind
+index-again true usual mss = grind
+
+pub size-fits : (v6 : Bool) (mss : ℕ) → 48 ≤ mss → size v6 (index_of v6 mss) ≤ mss
+size-fits false mss big = grind
+size-fits true mss big = grind
+
+pub number-small : (h index period : ℕ) → index < 4 → number h index period < 4294967296
+number-small h index period small = omega
+
+pub number-index : (h index period : ℕ) → index < 4 → number h index period / 2 % 4 ≡ index
+number-index h index period small = omega
+
+pub less-one : (n : ℕ) → n < 4294967296 → less_one ((n + 1) % 4294967296) ≡ n
+less-one n small = omega
+
+pub one-more : (n : ℕ) → n < 4294967296 → (less_one n + 1) % 4294967296 ≡ n
+one-more n small = omega
+
+pub period-again : (h index now sent : ℕ) → sent ≤ now → now < sent + unit → period_of now (number h index (sent / unit)) ≡ sent / unit
+period-again h index now sent from to = omega
+
+pub ending-ends : (ticks asks : ℕ) → asks < 32 → ending ticks asks % 32 ≡ asks
+ending-ends ticks asks small = omega
+
+pub goes-on : (now sent from asks : ℕ) → sent ≤ now
+    → (now / 1024 + from + 4294967296 - ending ((sent / 1024 + from) % 4294967296) asks) % 4294967296 < now / 1024 - sent / 1024 + 32
+goes-on now sent from asks le = omega
+
+-- ---- What was asked
+
+pub asks-small : (c : Config) (syn : Header) → asks_of c syn < 32
+asks-small c syn = grind
+
+abbrev pub asking : (c_sack permitted : Bool) → Option ℕ → ℕ
+asking c_sack permitted scale = one (c_sack && permitted) + 2 * elim scale [ none ↦ 15 | some n ↦ min n 14 ]
+
+pub asking-again : (c_sack permitted : Bool) (scale : Option ℕ)
+    → asking c_sack (eqb (asking c_sack permitted scale % 2) 1) (scale_in (asking c_sack permitted scale)) ≡ asking c_sack permitted scale
+asking-again c_sack permitted none = grind
+asking-again c_sack permitted (some n) = grind
+
+-- ---- The SYN again
+
+-- What a cookie and the timestamp with it say, and what `before` makes of the ACK `h`.
+pub record Again (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (syn h : Header) (now sent : ℕ) : Type 0 where
+  pub iss : less_one h.acknowledgment ≡ cookie c incoming key a syn (sent / unit)
+  pub period : period_of now (less_one h.acknowledgment) ≡ sent / unit
+  pub stamped : is_stamped c (before c a h) ≡ is_stamped c syn
+  pub asked : asked c h ≡ asks_of c syn
+  pub index : less_one h.acknowledgment / 2 % 4 ≡ index_in c a syn
+  pub hash : hash c incoming key a (before c a h) (sent / unit) ≡ hash c incoming key a syn (sent / unit)
+  pub cookie : cookie c incoming key a (before c a h) (sent / unit) ≡ cookie c incoming key a syn (sent / unit)
+
+pub stamped-again : (c : Config) (a : Addresses) (h : Header) → is_stamped c (before c a h) ≡ is_stamped c h
+stamped-again c a h = grind
+
+pub asks-on : (c : Config) (syn : Header) → is_stamped c syn ≡ true
+    → asks_of c syn ≡ asking c.sack (options_of syn).sack_permitted (options_of syn).window_scale
+asks-on c syn on = rw on refl
+
+pub unasked : (c : Config) (syn : Header) → is_stamped c syn ≡ false → asks_of c syn ≡ 30
+unasked c syn off = rw off refl
+
+pub sent-stamp : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (syn : Header) (sent : ℕ) → is_stamped c syn ≡ true → stamp c incoming key a syn sent
+    ≡ some ( ending ((sent / 1024 + base c incoming key a syn (sent / unit)) % 4294967296) (asks_of c syn)
+           , elim (options_of syn).timestamps [ none ↦ 0 | some (value, _) ↦ value ])
+sent-stamp c incoming key a syn sent on = rw on refl
+
+pub asks-again : (c : Config) (a : Addresses) (syn h : Header) → is_stamped c h ≡ is_stamped c syn → asked c h ≡ asks_of c syn
+    → asks_of c (before c a h) ≡ asks_of c syn
+asks-again c a syn h stamped same = by-case (is_stamped c syn) refl where
+  by-case : (b : Bool) → is_stamped c syn ≡ b → asks_of c (before c a h) ≡ asks_of c syn
+  by-case false is = let e : is_stamped c (before c a h) ≡ false = stamped-again c a h ∙ stamped ∙ is in grind
+  by-case true is =
+    let e : is_stamped c (before c a h) ≡ true = stamped-again c a h ∙ stamped ∙ is in
+    let what : asks_of c syn ≡ asking c.sack (options_of syn).sack_permitted (options_of syn).window_scale = asks-on c syn is in
+    let first : asks_of c (before c a h) ≡ asking c.sack (eqb (asked c h % 2) 1) (scale_in (asked c h)) = asks-on c (before c a h) e in
+    first ∙ ap (λ n. asking c.sack (eqb (n % 2) 1) (scale_in n)) (same ∙ what)
+      ∙ asking-again c.sack (options_of syn).sack_permitted (options_of syn).window_scale ∙ sym what
+
+pub again : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (syn h : Header) (s : Segment) (now sent : ℕ)
+    → Invites c incoming key a syn sent s → Answers c syn s h → sent ≤ now → now < sent + unit → Again c incoming key a syn h now sent
+again c incoming key a syn h s now sent (is-syn, ours, offers, is-s) answers from to =
+  let P = sent / unit in
+  let small : index_in c a syn < 4 = index-small (is_v6 a) (mss_of c.usual_mss (options_of syn).mss) in
+  let sequence : s.control.sequence ≡ cookie c incoming key a syn P = ap (λ (s : Segment). s.control.sequence) is-s in
+  let iss : less_one h.acknowledgment ≡ cookie c incoming key a syn P =
+    ap less_one (answers.numbers.1 ∙ ap (λ n. (n + 1) % 4294967296) sequence)
+      ∙ less-one (cookie c incoming key a syn P) (number-small (hash c incoming key a syn P) (index_in c a syn) P small) in
+  let has : is_some s.timestamps ≡ is_stamped c syn = ap (λ (s : Segment). is_some s.timestamps) is-s ∙ grind in
+  let stamped : is_stamped c h ≡ is_stamped c syn = ap (λ b. c.timestamps && b) (answers.stamps.0 ∙ has) ∙ grind in
+  let same : asked c h ≡ asks_of c syn = echoed c incoming key a syn h s sent (ap (λ (s : Segment). s.timestamps) is-s) answers.stamps.1 stamped in
+  let index : less_one h.acknowledgment / 2 % 4 ≡ index_in c a syn =
+    ap (λ n. n / 2 % 4) iss ∙ number-index (hash c incoming key a syn P) (index_in c a syn) P small in
+  let index' : index_in c a (before c a h) ≡ index_in c a syn =
+    ap (λ n. index_of (is_v6 a) (mss_of c.usual_mss (some (size (is_v6 a) n)))) index
+      ∙ index-again (is_v6 a) c.usual_mss (mss_of c.usual_mss (options_of syn).mss) in
+  let stamped' : is_stamped c (before c a h) ≡ is_stamped c syn = stamped-again c a h ∙ stamped in
+  let asks' : asks_of c (before c a h) ≡ asks_of c syn = asks-again c a syn h stamped same in
+  let sequence' : (before c a h).sequence ≡ syn.sequence = ap less_one answers.numbers.0 ∙ less-one syn.sequence is-syn.0 in
+  let words' : hash_of incoming key a (before c a h) P (index_in c a syn) (is_stamped c syn) (asks_of c syn) ≡ hash c incoming key a syn P = grind_qf in
+  let hash' : hash c incoming key a (before c a h) P ≡ hash c incoming key a syn P =
+    ap (λ i. hash_of incoming key a (before c a h) P i (is_stamped c (before c a h)) (asks_of c (before c a h))) index'
+      ∙ ap (λ b. hash_of incoming key a (before c a h) P (index_in c a syn) b (asks_of c (before c a h))) stamped'
+      ∙ ap (hash_of incoming key a (before c a h) P (index_in c a syn) (is_stamped c syn)) asks' ∙ words' in
+  record {
+    iss = iss;
+    period = ap (period_of now) iss ∙ period-again (hash c incoming key a syn P) (index_in c a syn) now sent from to;
+    stamped = stamped';
+    asked = same;
+    index = index;
+    hash = hash';
+    cookie = ap (λ n. number n (index_in c a (before c a h)) P) hash' ∙ ap (λ i. number (hash c incoming key a syn P) i P) index';
+  } where
+  echoed : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (syn h : Header) (s : Segment) (sent : ℕ) → s.timestamps ≡ stamp c incoming key a syn sent
+      → ((ours theirs : ℕ) → s.timestamps ≡ some (ours, theirs) → echo_of h ≡ ours) → is_stamped c h ≡ is_stamped c syn → asked c h ≡ asks_of c syn
+  echoed c incoming key a syn h s sent is echoes stamped = by-case (is_stamped c syn) refl where
+    by-case : (b : Bool) → is_stamped c syn ≡ b → asked c h ≡ asks_of c syn
+    by-case false off = ap (λ b. cond b (echo_of h % 32) 30) (stamped ∙ off) ∙ sym (unasked c syn off)
+    by-case true on =
+      ap (λ b. cond b (echo_of h % 32) 30) (stamped ∙ on)
+        ∙ ap (λ n. n % 32) (echoes _ _ (is ∙ sent-stamp c incoming key a syn sent on))
+        ∙ ending-ends _ (asks_of c syn) (asks-small c syn)
+
+-- ---- What we agree on
+
+pub scale-again : (sack permitted : Bool) (scale : Option ℕ)
+    → (scale_of (scale_in (asking sack permitted scale)) ≡ scale_of scale) × (is_some (scale_in (asking sack permitted scale)) ≡ is_some scale)
+      × (eqb (asking sack permitted scale % 2) 1 ≡ (sack && permitted))
+scale-again sack permitted none = grind
+scale-again sack permitted (some n) = grind
+
+abbrev pub terms_with : (mss send_scale receive_scale : ℕ) → (sack timestamps : Bool) → Terms
+terms_with mss send_scale receive_scale sack timestamps = record {
+  mss = mss; send_scale = send_scale; receive_scale = receive_scale; sack = sack; timestamps = timestamps;
+}
+
+pub same-terms : {m a a' b b' : ℕ} {s s' t t' : Bool} → a ≡ a' → b ≡ b' → s ≡ s' → t ≡ t' → terms_with m a b s t ≡ terms_with m a' b' s' t'
+same-terms p q r w = ap (λ x. terms_with _ x _ _ _) p ∙ ap (λ x. terms_with _ _ x _ _) q ∙ ap (λ x. terms_with _ _ _ x _) r ∙ ap (terms_with _ _ _ _) w
+
+pub usual-mss : (usual : ℕ) (mss : Option ℕ) → 48 ≤ usual → 48 ≤ mss_of usual mss
+usual-mss usual none big = big
+usual-mss usual (some mss) big = grind
+
+pub kept-mss : (v6 : Bool) (usual : ℕ) (mss : Option ℕ) → 48 ≤ usual
+    → mss_of usual (some (size v6 (index_of v6 (mss_of usual mss)))) ≤ mss_of usual mss
+kept-mss v6 usual mss big =
+  let m = mss_of usual mss in
+  let fits : size v6 (index_of v6 m) ≤ m = size-fits v6 m (usual-mss usual mss big) in
+  let big' : 48 ≤ m = usual-mss usual mss big in
+  let least : 48 ≤ size v6 (index_of v6 m) = grind in
+  grind_qf
+
+abbrev pub kept_options : Config → Addresses → Header → Options
+kept_options c a h = options_of (before c a h)
+
+pub keeps : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (syn h : Header) (now sent : ℕ) (ours : Terms)
+    → Again c incoming key a syn h now sent → IsOffer c incoming ours → Keeps c ours (agree ours (kept_options c a h)) syn
+keeps c incoming key a syn h now sent ours same offers = record {
+    less = λ big. rw offers.mss (rw same.index (kept-mss (is_v6 a) c.usual_mss (options_of syn).mss big));
+    with_stamps = λ on.
+      let asked' : asked c h ≡ asking c.sack (options_of syn).sack_permitted (options_of syn).window_scale = same.asked ∙ asks-on c syn on in
+      let known = scale-again c.sack (options_of syn).sack_permitted (options_of syn).window_scale in
+      same-terms (ap (λ n. scale_of (scale_in n)) asked' ∙ known.0)
+        (ap (λ n. cond (is_some (scale_in n)) ours.receive_scale 0) asked' ∙ ap (λ b. cond b ours.receive_scale 0) known.1)
+        (rw offers.sack (ap (λ n. c.sack && eqb (n % 2) 1) asked' ∙ ap (λ b. c.sack && b) known.2 ∙ grind))
+        (ap (λ b. b && is_some (cond c.timestamps (options_of h).timestamps none)) offers.timestamps ∙ same.stamped ∙ sym (ap (λ b. b && _) offers.timestamps));
+    without = λ off.
+      let asked' : asked c h ≡ 30 = same.asked ∙ unasked c syn off in
+      same-terms (ap (λ n. scale_of (scale_in n)) asked') (ap (λ n. cond (is_some (scale_in n)) ours.receive_scale 0) asked')
+        (ap (λ n. ours.sack && eqb (n % 2) 1) asked' ∙ grind)
+        (ap (λ b. b && is_some (cond c.timestamps (options_of h).timestamps none)) offers.timestamps ∙ same.stamped ∙ off);
+  }
+
+-- ---- What `redeem` promises
+
+pub unstamped : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (syn : Header) (sent : ℕ) → is_stamped c syn ≡ false → stamp c incoming key a syn sent ≡ none
+unstamped c incoming key a syn sent off = rw off refl
+
+pub is-cookie : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (syn h : Header) (now sent : ℕ) → Again c incoming key a syn h now sent
+    → cookie c incoming key a (before c a h) (period_of now (less_one h.acknowledgment)) ≡ less_one h.acknowledgment
+is-cookie c incoming key a syn h now sent same = ap (cookie c incoming key a (before c a h)) same.period ∙ same.cookie ∙ sym same.iss
+
+pub same-base : (stamps : Stamps) (now : ℕ) (agreed : Bool) (h : Header) → (learned stamps now agreed h).base ≡ stamps.base
+same-base stamps now false h = refl
+same-base stamps now true h = by-options h.options refl where
+  by-options : (o : Option Options) → h.options ≡ o → (learned stamps now true h).base ≡ stamps.base
+  by-options none is = rw is refl
+  by-options (some o) is = rw is (by-stamps o.timestamps) where
+    by-stamps : (t : Option (ℕ × ℕ)) → (learned_from stamps now t).base ≡ stamps.base
+    by-stamps none = refl
+    by-stamps (some (value, echo)) = refl
+
+pub must-open : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (h : Header) (now : ℕ) (first e : Endpoint)
+    → Redeems c incoming key a h now first e → MustOpen c incoming key a h now (some e)
+must-open c incoming key a h now first e redeems syn sent s invites answers from to =
+  let same = again c incoming key a syn h s now sent invites answers from to in
+  let agreed = redeems.agrees in
+  let terms : e.connection.terms ≡ first.connection.terms = ap (λ (e : Endpoint). e.connection.terms) redeems.but in
+  let options : agreed.2 ≡ kept_options c a h = some-injective _ _ (sym agreed.3) in
+  let is : e.connection.terms ≡ agree agreed.0 (kept_options c a h) = terms ∙ agreed.4 ∙ ap (agree agreed.0) options in
+  let based : e.stamps.base ≡ base c incoming key a syn (sent / unit) =
+    ap (λ (e : Endpoint). e.stamps.base) redeems.but ∙ ap (λ (s : Stamps). s.base) redeems.learns.2
+      ∙ same-base redeems.learns.0 now first.connection.terms.timestamps (before c a h) ∙ redeems.learns.1
+      ∙ ap (base c incoming key a (before c a h)) same.period ∙ ap (λ n. n / 4294967296) same.hash in
+  ( e, refl, agreed.0, agreed.1
+  , subst (λ t. Keeps c agreed.0 t syn) (sym is) (keeps c incoming key a syn h now sent agreed.0 same agreed.1)
+  , λ value theirs stamped. by-case value theirs based (sym (ap (λ (s : Segment). s.timestamps) invites.3) ∙ stamped) (is_stamped c syn) refl
+  ) where
+  by-case : (value theirs : ℕ) → e.stamps.base ≡ base c incoming key a syn (sent / unit) → stamp c incoming key a syn sent ≡ some (value, theirs)
+      → (b : Bool) → is_stamped c syn ≡ b
+      → (now / 1024 + e.stamps.base + 4294967296 - value) % 4294967296 < now / 1024 - sent / 1024 + 32
+  by-case value theirs based is false off = absurd (none-ne-some _ (sym (unstamped c incoming key a syn sent off) ∙ is))
+  by-case value theirs based is true on =
+    let v : ending ((sent / 1024 + base c incoming key a syn (sent / unit)) % 4294967296) (asks_of c syn) ≡ value =
+      ap (λ (p : ℕ × ℕ). p.0) (some-injective _ _ (sym (sent-stamp c incoming key a syn sent on) ∙ is)) in
+    rw based (rw (sym v) (goes-on now sent (base c incoming key a syn (sent / unit)) (asks_of c syn) from))
+
+-- ---- Nobody else's cookie
+
+pub twice : (b b' : Bool) (n n' : ℕ) → one b + 2 * n ≡ one b' + 2 * n' → (b ≡ b') × (n ≡ n')
+twice b b' n n' same = grind
+
+-- What is hashed for two clients, or at two times, or for two sets of options, differs. So their cookies have nothing to do with each other.
+pub tells-apart : (a a' : Addresses) (syn syn' : Header) (period period' what what' : ℕ)
+    → syn.source_port < 65536 → syn'.source_port < 65536 → syn.destination_port < 65536 → syn'.destination_port < 65536
+    → words a syn period what ≡ words a' syn' period' what'
+    → (with_addresses a [] ≡ with_addresses a' []) × (is_v6 a ≡ is_v6 a') × (syn.source_port ≡ syn'.source_port) × (syn.destination_port ≡ syn'.destination_port)
+      × (syn.sequence ≡ syn'.sequence) × (period ≡ period') × (what ≡ what')
+tells-apart a a' syn syn' period period' what what' s s' d d' same = grind
+
+-- ---- How the code gets there
+
+pub sent-then : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (h : Header) (now : ℕ) → h.sequence < 4294967296 → h.acknowledgment < 4294967296
+    → cookie c incoming key a (before c a h) (period_of now (less_one h.acknowledgment)) ≡ less_one h.acknowledgment → WasSent c incoming key a h now
+sent-then c incoming key a h now sequence acknowledgment same =
+  let p = period_of now (less_one h.acknowledgment) in
+  let from : p * unit ≤ now = omega in
+  let to : now < p * unit + 2 * unit = omega in
+  let at : p * unit / unit ≡ p = omega in
+  let smaller : less_one h.sequence < 4294967296 = omega in
+  ( p * unit, from, to, before c a h, (smaller, refl, refl, refl, refl), refl, refl, one-more h.sequence sequence
+  , ap (λ n. (cookie c incoming key a (before c a h) n + 1) % 4294967296) at ∙ ap (λ n. (n + 1) % 4294967296) same ∙ one-more h.acknowledgment acknowledgment )
+
+pub no-other : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (h : Header) (now : ℕ)
+    → ¬ (cookie c incoming key a (before c a h) (period_of now (less_one h.acknowledgment)) ≡ less_one h.acknowledgment) → MustOpen c incoming key a h now none
+no-other c incoming key a h now wrong syn sent s invites answers from to =
+  absurd (wrong (is-cookie c incoming key a syn h now sent (again c incoming key a syn h s now sent invites answers from to)))
+
+pub same-ending : (ticks asks result : ℕ) → ticks < 4294967296 → asks < 32
+    → result < 4294967296 → (result + (ticks % 32 + 32 - asks) % 32) % 4294967296 ≡ ticks → result ≡ ending ticks asks
+same-ending ticks asks result small few fits is =
+  let same : (ticks % 32 + 32 - asks) % 32 ≡ (ticks + 32 - asks) % 32 = omega only (few) in
+  let less : (ticks + 32 - asks) % 32 < 32 = omega in
+  omega only (small, fits, is, same, less)
+
+abbrev pub written : Config → (sequence acknowledgment window : ℕ) → (scale : Option ℕ) → (stamps : Option (ℕ × ℕ)) → (permitted : Bool) → Segment
+written c sequence acknowledgment window scale stamps permitted = record {
+  control = record { sequence = sequence; acknowledgment = acknowledgment; syn = true; ack = true; rst = false; };
+  fin = false; window = window; mss = some c.mss; window_scale = scale; timestamps = stamps; sack_permitted = permitted;
+  blocks = 0; edges = replicate 8 0; offset = 0; count = 0;
+}
+
+pub as-written : (c : Config) {a a' b b' w w' : ℕ} {s s' : Option ℕ} {t t' : Option (ℕ × ℕ)} {p p' : Bool}
+    → a ≡ a' → b ≡ b' → w ≡ w' → s ≡ s' → t ≡ t' → p ≡ p' → written c a b w s t p ≡ written c a' b' w' s' t' p'
+as-written c e f g h i j = ap (λ x. written c x _ _ _ _ _) e ∙ ap (λ x. written c _ x _ _ _ _) f ∙ ap (λ x. written c _ _ x _ _ _) g
+  ∙ ap (λ x. written c _ _ _ x _ _) h ∙ ap (λ x. written c _ _ _ _ x _) i ∙ ap (written c _ _ _ _ _) j
+
+-- The parts of the hash as the code has them.
+pub hash-of : (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (syn : Header) (period index : ℕ) (stamped : Bool) (asks : ℕ)
+    → index ≡ index_in c a syn → stamped ≡ is_stamped c syn → asks ≡ asks_of c syn → hash_of incoming key a syn period index stamped asks ≡ hash c incoming key a syn period
+hash-of c incoming key a syn period index stamped asks p q r =
+  ap (λ x. hash_of incoming key a syn period x stamped asks) p ∙ ap (λ x. hash_of incoming key a syn period (index_in c a syn) x asks) q
+    ∙ ap (hash_of incoming key a syn period (index_in c a syn) (is_stamped c syn)) r
+
+pub invited : (c : Config) (incoming : ℕ) (ours : Terms) (key : List ℕ) (a : Addresses) (syn : Header) (now : ℕ)
+    → written c (cookie c incoming key a syn (now / unit)) ((syn.sequence + 1) % 4294967296) (min incoming 65535)
+        (cond (eqb (asks_of c syn / 2) 15) none (some ours.receive_scale)) (stamp c incoming key a syn now) (eqb (asks_of c syn % 2) 1)
+      ≡ invitation c incoming ours key a syn now
+invited c incoming ours key a syn now = refl
