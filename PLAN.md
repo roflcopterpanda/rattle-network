@@ -995,7 +995,7 @@ The time in ms until the peer has a message of 1 to 10 segments of which the las
   7 % longer (64 bytes: 208 ns, was 196), and without it up to 3 %. Bulk transfers differ by less than they vary.
 
 **Lost ACKs, and how long RTO stays backed off.** A round trip that an ACK of new data shows sets RTO, and nothing else brings it
-down (`Measures`, `shown`). That is the timed segment's, and while none is timed, as after anything was sent again, the timestamp's.
+down (`Measures`, `shown`), but for RFC 6298's 3 seconds after a lost SYN. That is the timed segment's, and while none is timed, as after anything was sent again, the timestamp's.
 - After a lost ACK the peer sends its oldest text again, and gets an ACK for all it sent. RFC 7323, 4.3 takes the timestamp of a
   segment that doesn't begin after Last.ACK.sent. Our contract asked that the segment span that number, so we echoed the
   timestamp of the first time, and the peer measured its own timeout. Each lost ACK then made RTO grow by more than it was, up to 60 s.
