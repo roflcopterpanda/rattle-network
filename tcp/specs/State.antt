@@ -265,7 +265,8 @@ is_ack_acceptable t g = leb t.una (g.ack + t.max_wnd) && leb g.ack t.nxt
 --
 -- So an ACK counts too if it comes with SEG.SEQ just behind the window: its sender has filled our window, and maybe sent
 -- one byte more to probe it. The same goes for a window that isn't zero, since a segment before its end may be lost.
--- Nothing else of such a segment is taken. The fifth check still has to accept its ACK.
+-- Nothing else of such a segment is taken. The fifth check still has to accept its ACK. For one just before the window, see
+-- `is_late`.
 abbrev pub is_only_ack : Tcb → Segment → Bool
 is_only_ack t g =
     not g.rst && (not g.syn && (is_some g.options && (g.has_ack && (ltb t.iss t.una
@@ -285,6 +286,38 @@ is_repeat t g =
 
 abbrev pub unacceptable_reply : Tcb → Segment → Reply
 unacceptable_reply t g = cond g.rst NoReply (cond (is_repeat t g) Ack Challenge)
+
+-- A bare ACK whose number is the one before RCV.NXT, and that passes the fifth check. It isn't acceptable, and yet its ACK
+-- counts, and with it its window. RFC 9293 drops it, and that can stop a connection for ever:
+--
+-- Both windows are 0, and both sides probe that with the next byte (3.8.6.1). Then both make room and take each other's byte,
+-- but the ACKs that say so get lost. Both still know a window of 0, so their ACKs stay inside of it: they have SND.UNA for a
+-- number, and the other side now expects the one after. If neither took the other's ACK, neither would ever learn of the
+-- window, nor send the number that the other side takes.
+--
+-- A probe is one byte or the FIN, so SEG.SEQ is never further behind while the peer takes no window back. Who forges this
+-- needs that one number and a good ACK, where a segment in the window has all of its numbers to choose from.
+--
+-- A keep-alive looks the same (3.8.4), and gets the same reply as before.
+abbrev pub is_late : Tcb → Segment → Bool
+is_late t g = is_some g.options && (not g.rst && (eqb (size g) 0 && is_repeat t g))
+
+-- What comes of it. It is answered: the other side may still lack our ACK, and who sends a keep-alive wants to know that we are
+-- here. `heard` says that something new was acknowledged. That is at most as often as we send something, so the answer is
+-- due at once, and the timers run as after any other ACK. Without that it may be a copy, or the next of many keep-alives. Then
+-- it is as good as any old segment: no timer hears of it, and it draws an ACK only within the limit for those.
+abbrev pub catches_up : (is_new is_over : Bool) → (acked : ℕ) → Outcome
+catches_up is_new is_over acked = record {
+  reply = Ack;
+  acked = acked;
+  part = nothing;
+  connected = false;
+  peer_closed = false;
+  reset = false;
+  closed = false;
+  time_wait = is_over;
+  heard = is_new;
+}
 
 -- 3.10.7.4, fifth: the ACK.
 
@@ -509,8 +542,14 @@ pub data Step (t : Tcb) (g : Segment) (t' : Tcb) (out : Outcome) : Type 0 where
     → t' ≡ t → out ≡ only false NoReply → Step t g t' out
 
   -- 3.10.7.4, the synchronized states. First: the sequence number.
-  not_acceptable : is_synchronized t.state ≡ true → is_admitted t g ≡ false → (g.rst ≡ true → g.seq ≢ t.rcv)
+  not_acceptable : is_synchronized t.state ≡ true → is_admitted t g ≡ false → is_late t g ≡ false → (g.rst ≡ true → g.seq ≢ t.rcv)
     → t' ≡ t → out ≡ only (is_again t g) (unacceptable_reply t g) → Step t g t' out
+  -- But for the ACK of one that is late. In LAST-ACK it may be the end, as with `finished`.
+  late-ack : is_synchronized t.state ≡ true → is_late t g ≡ true
+    → t'.state ≢ Closed → Acknowledged t g t' out.acked
+    → out ≡ catches_up (ltb t.una g.ack) (is_time_wait t'.state && not (is_time_wait t.state)) out.acked → Step t g t' out
+  late-finished : is_synchronized t.state ≡ true → is_late t g ≡ true → t.state ≡ LastAck
+    → t'.state ≡ Closed → Acknowledged t g t' out.acked → out ≡ finishes out.acked → Step t g t' out
   -- Second: a RST counts only if it is exactly the next one, and then always, also with text for which there is no room:
   -- "A TCP receiver MUST process the RST and URG fields of all incoming segments, even when the receive window is zero"
   -- (3.4, MUST-66). Another in the window gets a challenge ACK.

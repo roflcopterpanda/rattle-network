@@ -468,6 +468,9 @@ impl Connection {
         }
         if !is_acceptable(self.expected, self.receive_window, header.sequence, size) && !self.is_only_ack(header) {
             let reply = self.unacceptable_reply(header, size);
+            if size == 0 && header.options.is_some() && matches!(reply, Reply::Ack) {
+                return self.late(header);
+            }
             let again = header.fin && !header.rst && !header.syn && is_time_wait(self.state)
                 && header.sequence.wrapping_add(size) == self.expected && matches!(reply, Reply::Ack);
             return only(again, reply);
@@ -527,6 +530,31 @@ impl Connection {
         } else {
             Reply::Challenge
         }
+    }
+
+    /// A bare ACK from just before what comes next, which passes the fifth check. See `spec.is_late` for what it is good for.
+    #[inline(never)]
+    fn late(&mut self, header: &Header) -> Outcome
+        requires { spec.is_synchronized self.old.state ≡ true }
+        requires late { parts.IsLate self.old header.now }
+        ensures { spec.Arrives self.old header.now 0 self.new result }
+    {
+        let waited = is_time_wait(self.state);
+        let unacked = self.unacked;
+        let (bytes, current) = self.acknowledge(header.acknowledgment);
+        let moved = self.unacked != unacked;
+        self.update_window(header.sequence, header.window, current, moved);
+        let mut out = only(false, Reply::Ack);
+        out.acked = bytes;
+        if let State::Closed = self.state {
+            out.reply = Reply::NoReply;
+            out.heard = true;
+            out.closed = true;
+            return out;
+        }
+        out.heard = moved;
+        out.time_wait = is_time_wait(self.state) && !waited;
+        out
     }
 
     /// RFC 5961, 5.
