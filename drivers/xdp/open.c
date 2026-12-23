@@ -36,7 +36,7 @@ struct ring {
 
 struct opened {
   uint32_t status;  // 0, or a negative error number
-  int32_t socket;
+  uint32_t socket;
   uint8_t *buffers;
   struct ring fill, received, sending, completed;
 };
@@ -61,7 +61,7 @@ static int map_ring(int fd, int option, uint32_t slots, uint64_t entry, const st
   return 0;
 }
 
-static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t flags, int32_t map, uint32_t slots,
+static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t flags, uint32_t map, uint32_t slots,
                    uint32_t chunks, struct opened *it) {
   // Linux rounds the number of slots up to a power of two. This doesn't leave it anything to round.
   if (!slots || slots > MOST_SLOTS || (slots & (slots - 1)) || !chunks || chunks > MOST_CHUNKS) return -EINVAL;
@@ -93,7 +93,7 @@ static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t flags, i
       .sxdp_family = AF_XDP, .sxdp_flags = flags, .sxdp_ifindex = interface, .sxdp_queue_id = queue};
   if (bind(fd, (struct sockaddr *)&address, sizeof address)) return -errno;
 
-  if (map >= 0) {  // The XDP program finds the socket here.
+  if (map != UINT32_MAX) {  // The XDP program finds the socket here.
     uint32_t value = fd;
     union bpf_attr entry;
     memset(&entry, 0, sizeof entry);
@@ -105,11 +105,10 @@ static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t flags, i
   return 0;
 }
 
-struct opened xdp_open(uint32_t interface, uint32_t queue, uint32_t flags, int32_t map, uint32_t slots,
+struct opened xdp_open(uint32_t interface, uint32_t queue, uint32_t flags, uint32_t map, uint32_t slots,
                        uint32_t chunks) {
   struct opened it;
   memset(&it, 0, sizeof it);
-  it.socket = -1;
   int fd = socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0);
   if (fd < 0) {
     it.status = errno;
