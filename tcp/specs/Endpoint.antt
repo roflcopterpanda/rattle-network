@@ -199,16 +199,16 @@ taken_from s now (some (value, echo)) = with_recent s now value
 -- SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent (see Section 4.3), then record its timestamp in TS.Recent" (RFC 7323,
 -- 5.3). So a segment that we drop is forgotten, whichever check drops it. Otherwise one forged segment with a late
 -- timestamp would have PAWS drop all that the peer sends from then on.
-abbrev pub taken : Stamps → (now : ℕ) → Header → Outcome → Stamps
-taken s now h out = cond (is_credible out) (elim h.options [ none ↦ s | some o ↦ taken_from s now o.timestamps ]) s
+abbrev pub taken : Stamps → (now : ℕ) → Header → (credible : Bool) → Stamps
+taken s now h credible = cond credible (elim h.options [ none ↦ s | some o ↦ taken_from s now o.timestamps ]) s
 
 -- RFC 7323, 4.3: "If SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent, then SEG.TSval is copied to TS.Recent; otherwise, it
 -- is ignored". A segment that ends before Last.ACK.sent counts as well. It came again since our ACK was lost, and the ACK that
 -- it draws takes all of the text at once, so with an older timestamp the peer would take its own timeout for a round trip.
 -- But nothing comes from further back than `room`, the length of the ring, which is all that a peer may have under way.
-abbrev pub remembered : Stamps → (now : ℕ) → Header → (room : ℕ) → Outcome → Stamps
-remembered s now h room out =
-    cond (s.is_on && cond (ltb room ((s.acked + 4294967296 - h.sequence) % 4294967296)) false true) (taken s now h out) s
+abbrev pub remembered : Stamps → (now : ℕ) → Header → (room : ℕ) → (credible : Bool) → Stamps
+remembered s now h room credible =
+    cond (s.is_on && cond (ltb room ((s.acked + 4294967296 - h.sequence) % 4294967296)) false true) (taken s now h credible) s
 
 -- RFC 7323, 3.2: "Once TSopt has been successfully negotiated, that is both <SYN> and <SYN,ACK> contain TSopt, the TSopt
 -- MUST be sent in every non-<RST> segment". The SYN's value is the first TS.Recent.
@@ -409,7 +409,7 @@ pub record IsOpened (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) : Ty
 
 pub record Answers (c : Config) (now incoming : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   pub replies : Replies c now e.timer e' out
-  pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h incoming out
+  pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h incoming (is_credible out)
   pub dropped : is_credible out ≡ false → out.closed ≡ false → Lasts e e'
   pub opens : e.connection.state ≡ SynSent → e'.connection.state ≢ SynSent → e'.connection.state ≢ Closed → IsOpened c now e e' h
   pub measures : Measures c now e e' h

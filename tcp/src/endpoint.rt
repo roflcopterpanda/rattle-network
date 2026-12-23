@@ -567,8 +567,8 @@ impl Endpoint {
             let is_quiet = count == 0 && len == 0 && !header.fin && window == self.connection.send_window;
             self.selective(header, is_quiet);
         }
-        if self.stamps.is_on && self.stamps.acked.wrapping_sub(header.sequence) <= incoming.len() as u32 {
-            self.remember(now, header, &out);
+        if self.stamps.is_on {
+            self.remember(now, header, incoming.len(), out.heard || matches!(out.reply, Reply::Ack));
         }
         self.answers(config, now, &out, readable);
         if repeat.is_some() && (out.heard || (matches!(out.reply, Reply::Ack) && self.timer.ack_at <= now)) {
@@ -651,15 +651,16 @@ impl Endpoint {
 
     /// TS.Recent, by RFC 7323, 4.3: from a segment that doesn't begin after Last.ACK.sent. This may be an old one that came
     /// again, since our ACK for it was lost. If its timestamp weren't echoed, the peer would take its timeout for a round
-    /// trip. But a segment that we drop leaves nothing behind.
+    /// trip. But a segment that we drop leaves nothing behind, nor does one from further back than the ring has `room`.
     #[inline(always)]
-    fn remember(&mut self, now: u64, header: &Header, out: &Outcome)
+    fn remember(&mut self, now: u64, header: &Header, room: usize, is_credible: bool)
+        requires on { self.old.stamps.is_on ≡ true }
         ensures same { parts.Keeps self.old self.new × (self.new.timer ≡ self.old.timer) × (self.new.resend ≡ self.old.resend) }
         ensures repeat { self.new.repeat ≡ self.old.repeat }
-        ensures stamps { self.new.stamps ≡ spec.taken self.old.stamps now header.now out.now }
+        ensures stamps { self.new.stamps ≡ spec.remembered self.old.stamps now header.now room is_credible }
         ensures trip { self.new.trip ≡ self.old.trip }
     {
-        if !(out.heard || matches!(out.reply, Reply::Ack)) {
+        if self.stamps.acked.wrapping_sub(header.sequence) as usize > room || !is_credible {
             return;
         }
         if let Some(options) = &header.options
