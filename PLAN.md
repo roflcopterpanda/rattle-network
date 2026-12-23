@@ -1129,6 +1129,9 @@ some 45 planted bugs of this kind are refused:
 - `wait` says when the device has gone away. It asks each second, also while something else wakes it all the time, as Linux wakes nobody then. The chunks in the rings are lost, and the
   process has to end.
 
+A limit of these contracts: for `ppoll`, the clock and the wake-up they speak of the calls that were really made. For what goes to and comes from the starter, netlink and the packet sockets they
+use the standard library's `Made`, which only says that Linux could have answered so. Such a call that is left out breaks our proofs, but another proof might get by.
+
 What isn't: that anything ever arrives or a chunk ever comes back, which nobody can promise, what `examples/shared` does between the steps, and what the filter, the starter and Linux's sockets do.
 
 **Stopping.** A socket stops when its process ends. Closing its descriptor doesn't stop it, since the mapped rings keep it, and to unmap
