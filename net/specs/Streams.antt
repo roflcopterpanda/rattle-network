@@ -4,7 +4,7 @@
 -- listener, and otherwise it may be refused. A connection then does what TCP's contracts say, and all others stay as
 -- they are. So TCP's theorems hold for each connection by itself.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌, ◌/◌
 from Rattle.net.specs.Connection use Goes, HasRank, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Heap use earliest, key
@@ -480,10 +480,13 @@ abbrev pub AbortIt : (c c' : Connection) → Type 0
 AbortIt c c' = Ends c.end c'.end (λ old new. new ≡ closed old)
     × (c' ≡ record c { end = c'.end; reason = first_reason c.reason Aborted })
 
--- What is over is free, and anything else has a time at which it is (`Timely`, `forgotten`).
+-- What is over is free. Anything else has all of `patience` to send and to hear what is left, from the last call on, and is over
+-- then (`Timely`, `forgotten`). Until then its place goes to nobody else (`GivesWay`), but for two: one in TIME-WAIT, whose peer
+-- has all, and one that a listener got and whose handshake isn't over. That one gives way whether it was released or not, and
+-- with it any text that was written to it this early.
 abbrev pub Releases : (now patience : ℕ) (c c' : Connection) → Type 0
 Releases now patience c c' = ((c.is_known ≡ false) × (c' ≡ record c { is_used = false }))
-    ⊎ ((c.is_known ≡ true) × Ends c.end c'.end Closes × (c'.leave_at ≤ now + patience)
+    ⊎ ((c.is_known ≡ true) × Ends c.end c'.end Closes × (c'.leave_at ≡ min (now + patience) never)
         × (c' ≡ record c { end = c'.end; is_left = true; leave_at = c'.leave_at }))
 
 -- The next that is over. It was the first of those who are, or nobody before it still is.
