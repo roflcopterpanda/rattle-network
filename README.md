@@ -52,6 +52,21 @@ tools/compare.sh stack tails              # how long messages take whose last se
 sudo tools/tails.py                       # the same with Linux, as sender and receiver
 ```
 
+## Using it from your own project
+
+The module is `rattle_network`. Each [release](https://github.com/roflcopterpanda/rattle-network/releases) has an archive for
+Bazel, and the unofficial registry [Rattle on Legs](https://rattle.onle.gs), which isn't ours, may list it by name. In your
+`MODULE.bazel`:
+
+```starlark
+bazel_dep(name = "rattle_network", version = "0.1.0")
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "../rattle/rattle")   # with its compiler, see Building
+```
+
+Then depend on what you need, such as `@rattle_network//net` or `@rattle_network//link`. If you don't use a registry that lists
+it, add an `archive_override` with the release's archive. Versions below 1.0 may change any interface.
+
 ## Calling it
 
 The proofs hold for callers that keep to each function's `requires`. A caller in Rattle that is proved itself can't break
