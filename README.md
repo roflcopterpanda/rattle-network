@@ -8,7 +8,7 @@ Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP an
 the other wrote. It has selective acknowledgments both ways, and CUBIC. `udp` and `net` have proved UDP sockets and an interface over raw IPv4 and IPv6 packets, which finds
 the socket or connection that each packet is for, and routes. `link` has proved Ethernet, ARP, IPv6 neighbor discovery
 and ICMP echo and errors. `fragments` has proved splitting and joining of what is too long for a link. `drivers/tap`
-connects that to Linux. `multicast` has proved groups with IGMPv3 and MLDv2, also for named sources only. TCP has SACK and CUBIC. DHCP, DNS
+connects that to Linux. `multicast` has proved groups with IGMPv3 and MLDv2, also for named sources only. `ffi` has a C interface to all of it. DHCP, DNS
 and IPv6 autoconfiguration are left to the host's own kernel. See [PLAN.md](PLAN.md) for what is proved and what isn't.
 
 **Not ready for production, or for networks that you don't trust.** "Proved" means that the code does what our
@@ -35,7 +35,7 @@ Then:
 
 ```sh
 bazel build --output_groups=code //wire   # compile without proving
-bazel build //wire //tcp //udp //net //fragments //link //multicast   # prove; the first run also checks Rattle's library
+bazel build //wire //tcp //udp //net //fragments //link //multicast //ffi   # prove; the first run also checks Rattle's library
 tools/check-specs.sh                      # only the specs and lemmas of wire and udp, with AnTT (`cargo build` in ../rattle/antt)
 tools/compare.sh                          # test and time against smoltcp
 tools/compare.sh test                     # only test, whole stacks too
@@ -56,7 +56,7 @@ sudo tools/tails.py                       # the same with Linux, as sender and r
 
 The proofs hold for callers that keep to each function's `requires`. A caller in Rattle that is proved itself can't break
 them. **Anybody else has to check them, since the code doesn't**, and what happens otherwise can be a read or write
-outside of memory. Make everything with the functions in `net::setup` and `link::setup`. Then:
+outside of memory. (Or call `ffi`, which checks them: see below.) Make everything with the functions in `net::setup` and `link::setup`. Then:
 
 - An index is one that the library gave you, or is below the number of sockets or listeners. `write`, `read`, `close`, `abort`
   and `release` take only a connection that is in use, so not after `release`, or `close` and its end.
@@ -67,6 +67,30 @@ outside of memory. Make everything with the functions in `net::setup` and `link:
   sequence numbers. Nothing can prove this, so it is in no contract. `drivers/tap` stops if Linux gives none.
 - The user timeout is off by default. Without one, a peer that keeps answering, or never closes, holds its connection as
   long as it likes. A server needs a user timeout, and a limit of its own for idle connections, which it aborts.
+
+## From C, Rust or Python
+
+`ffi` has a C interface for callers that prove nothing. **It checks at run time what `requires` asks for above**, so a wrong index, an old
+connection, a time that goes back or a short buffer gives an error. One command makes the library and its header in `build/ffi`:
+
+```sh
+tools/ffi.sh                              # build/ffi/librattle_network.so and build/ffi/rattle_network.h
+cc -Ibuild/ffi ffi/c/pair.c -o pair -Lbuild/ffi -lrattle_network -Wl,-rpath,$PWD/build/ffi && ./pair
+tools/ffi.sh test                         # every misuse that we could think of, arbitrary calls, and the wrappers
+sudo tools/ffi.sh linux                   # a host in C on a TAP device, against Linux
+tools/ffi.sh bench                        # what a call from C costs
+```
+
+There is no `librattle_network.a`: Rattle joins its code only to an image that is linked. The library needs x86-64 Linux with AVX2, and libc.
+
+- [`rattle_network.h`](ffi/include/rattle_network.h) says what each call does, and what the caller must keep to: pointers that are good for
+  their length, a stack that `rn_new` gave, and one thread at a time for each stack. Nothing can check these.
+- `ffi/c/pair.c` is the smallest example, and `ffi/c/host.c` is a host for a TAP device.
+- `ffi/rust` is a safe Rust crate around it. `RATTLE_NETWORK_DIR` says where the library is, if not in `build/ffi`.
+- `ffi/python/rattle_network.py` shows it with `ctypes`.
+
+The keys in the settings have to come from the system's generator. The library refuses zeros and can tell nothing else about them. The
+interface may change until version 1.0, and `rn_version` says which one it is. [PLAN.md](PLAN.md), section 13, lists what is trusted.
 
 ## Trying it with Linux
 

@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: MIT
+
+//! The functions that C calls. `rattle_network.h` says what each does. None has a `requires`: a contract says what happens for
+//! any arguments. What C must keep to is only what Rust's types say here: a pointer is null where `Option` allows it, or else it
+//! is good for its length, and nobody else uses what it points to during the call.
+
+use crate::address::{read, read_local, RnAddress};
+use crate::answers::{self, RnDatagram, RnEnded, RnEvent, RnId, RnInfo};
+use crate::settings::{self, RnSettings, VERSION};
+use crate::stack::Stack;
+use crate::status::{code, Refusal};
+use udp::queue::Path;
+use wire::pseudo::Address;
+
+ghost { from native.List use length };
+ghost { use Rattle.ffi.specs.Address as address_spec };
+ghost { use Rattle.ffi.specs.Answers as answers_spec };
+ghost { use Rattle.ffi.specs.Exports as spec };
+ghost { use Rattle.ffi.specs.Own as own_spec };
+ghost { use Rattle.ffi.specs.Packets as packets_spec };
+ghost { use Rattle.ffi.specs.Settings as settings_spec };
+ghost { use Rattle.ffi.specs.Sockets as sockets_spec };
+ghost { use Rattle.ffi.specs.Stack as stack_spec };
+ghost { use Rattle.net.specs.Streams as streams_spec };
+
+/// What C has a pointer to. It stays when the stack is freed, so that a later call is refused.
+#[derive(Drop)]
+pub struct Handle {
+    stack: Option<Box<Stack>>,
+}
+
+#[repr(C)]
+pub struct RnMade {
+    pub status: i32,
+    pub stack: Option<&'static mut Handle>,
+}
+
+/// The version of this interface, for `RnSettings`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_version() -> u32
+    ensures { result ≡ 1 }
+{
+    VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_settings_default(settings: Option<&mut RnSettings>) -> i32
+    ensures null { settings ≡ None → result ≡ spec.null }
+    ensures done { (s : _) → settings ≡ Some s → (result ≡ spec.fine) × settings_spec.IsNearlyValid s.new }
+{
+    let Some(settings) = settings else { return code(Refusal::Null) };
+    *settings = settings::defaults();
+    0
+}
+
+/// Makes a stack.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_new(settings: Option<&RnSettings>) -> RnMade
+    ensures null { settings ≡ None → (result.status ≡ spec.null) × (result.stack ≡ None) }
+    ensures done {
+        (s : _) → settings ≡ Some s → (has_memory : _) × (made : _) × settings_spec.Makes s.now has_memory made
+            × spec.Made made result.status (address_spec.see (λ h. h.old) result.stack)
+    }
+{
+    let Some(settings) = settings else { return RnMade { status: code(Refusal::Null), stack: None } };
+    let bytes = if settings::refusal(settings).is_none() { settings::bytes(settings) } else { 0 };
+    let has_memory = bytes <= settings.memory_limit && settings::has_memory(bytes);
+    match settings::new(settings, has_memory) {
+        Ok(stack) => RnMade { status: 0, stack: Some(Box::leak(Box::new(Handle { stack: Some(Box::new(stack)) }))) },
+        Err(why) => RnMade { status: code(why), stack: None },
+    }
+}
+
+/// Gives the memory back, but for the few bytes of the handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_free(stack: Option<&mut Handle>) -> i32
+    ensures null { stack ≡ None → result ≡ spec.null }
+    ensures freed { (h : _) → stack ≡ Some h → h.old.stack ≡ None → (result ≡ spec.freed) × (h.new ≡ h.old) }
+    ensures done { (h s : _) → stack ≡ Some h → h.old.stack ≡ Some s → (result ≡ spec.fine) × (h.new.stack ≡ None) }
+{
+    let Some(handle) = stack else { return code(Refusal::Null) };
+    if handle.stack.is_none() {
+        return code(Refusal::Freed);
+    }
+    handle.stack = None;
+    0
+}
+
+/// How long the buffer for `rn_transmit` must be.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_buffer_bytes(stack: Option<&Handle>) -> i64
+    ensures { spec.Tells (address_spec.see (λ h. h.now) stack) spec.IsRoom (spec.Is answers_spec.count_of) result }
+{
+    let Some(handle) = stack else { return answers::count(Err(Refusal::Null)) };
+    let Some(stack) = &handle.stack else { return answers::count(Err(Refusal::Freed)) };
+    answers::count(Ok(stack.buffer_bytes()))
+}
+
+/// The address behind a pointer that must not be null.
+fn address(given: Option<&RnAddress>) -> Result<Address, Refusal>
+    ensures { result ≡ address_spec.address_in (address_spec.see (λ a. a.now) given) }
+{
+    match given {
+        Some(it) => read(it),
+        None => Err(Refusal::Address),
+    }
+}
+
+/// A frame or an IP packet has come.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_receive(stack: Option<&mut Handle>, now: u64, packet: &[u8]) -> RnEvent
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. packets_spec.Receives s t now packet.now r)
+            (spec.Is answers_spec.event_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::event(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::event(Err(Refusal::Freed)) };
+    answers::event(stack.receive(now, packet))
+}
+
+/// Writes the next frame or IP packet to `buffer`, and gives its length, or 0 if there is none now.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_transmit(stack: Option<&mut Handle>, now: u64, buffer: &mut [u8]) -> i64
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. packets_spec.Transmits s t now buffer.old buffer.new r)
+            (spec.Is answers_spec.length_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::length(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::length(Err(Refusal::Freed)) };
+    answers::length(stack.transmit(now, buffer))
+}
+
+/// When to call `rn_transmit` again if nothing else happens. It is 2^64 - 1 if nothing is due, or if there is no stack.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_deadline(stack: Option<&Handle>) -> u64
+    ensures null { stack ≡ None → result ≡ 2 ^ 64 - 1 }
+    ensures freed { (h : _) → stack ≡ Some h → h.now.stack ≡ None → result ≡ 2 ^ 64 - 1 }
+    ensures done { (h s : _) → stack ≡ Some h → h.now.stack ≡ Some s → packets_spec.Wakes s result }
+{
+    let Some(handle) = stack else { return u64::MAX };
+    let Some(stack) = &handle.stack else { return u64::MAX };
+    stack.deadline()
+}
+
+/// Gives us an address. What shares its first `prefix` bits with it is on the link.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_add_address(stack: Option<&mut Handle>, own: Option<&RnAddress>, prefix: u8) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.address_in (address_spec.see (λ a. a.now) own)) s t (λ own r. own_spec.Owns s t own prefix r) r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    let own = match address(own) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    answers::status(stack.add_address(&own, prefix))
+}
+
+/// What shares its first `prefix` bits with `net` goes to `gateway`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_add_route(stack: Option<&mut Handle>, net: Option<&RnAddress>, prefix: u8, gateway: Option<&RnAddress>) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.address_in (address_spec.see (λ a. a.now) net)) s t (λ net r. spec.With (address_spec.address_in (address_spec.see (λ a. a.now) gateway)) s t (λ gateway r. own_spec.Leads s t net prefix gateway r) r) r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    let net = match address(net) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    let gateway = match address(gateway) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    answers::status(stack.add_route(&net, prefix, &gateway))
+}
+
+/// Opens a connection to `remote_port` of `to`, from `port` or any free one if that is 0. It gives the id at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_connect(
+    stack: Option<&mut Handle>, now: u64, to: Option<&RnAddress>, port: u16, remote_port: u16,
+) -> RnId
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.address_in (address_spec.see (λ a. a.now) to)) s t (λ to r. spec.Connects s t now to port remote_port r) r)
+            (spec.Is answers_spec.id_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::id(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::id(Err(Refusal::Freed)) };
+    let to = match address(to) {
+        Ok(it) => it,
+        Err(why) => return answers::id(Err(why)),
+    };
+    answers::id(stack.connect(now, &to, port, remote_port))
+}
+
+/// Listens at `port` of `local`, or of any address of ours if that is null.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_listen(stack: Option<&mut Handle>, listener: u32, local: Option<&RnAddress>, port: u16) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.local_in (address_spec.see (λ a. a.now) local)) s t (λ local r. stack_spec.Listens s t listener local port r) r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    let local = match read_local(local) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    answers::status(stack.listen(listener as usize, local, port))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_unlisten(stack: Option<&mut Handle>, listener: u32) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. stack_spec.Unlistens s t listener r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.unlisten(listener as usize))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_accept(stack: Option<&mut Handle>) -> RnId
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. stack_spec.Accepts s t r)
+            (spec.Is answers_spec.id_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::id(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::id(Err(Refusal::Freed)) };
+    answers::id(stack.accept())
+}
+
+/// Takes as much of `text` as there is room for, and gives its length.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_write(stack: Option<&mut Handle>, id: u64, text: &[u8]) -> i64
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. stack_spec.Writes s t id text.now r)
+            (spec.Is answers_spec.count_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::count(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::count(Err(Refusal::Freed)) };
+    answers::count(stack.write(id, text))
+}
+
+/// Moves what has come to `buffer`, and gives its length.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_read(stack: Option<&mut Handle>, id: u64, buffer: &mut [u8]) -> i64
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. stack_spec.Reads s t id buffer.old buffer.new r)
+            (spec.Is answers_spec.count_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::count(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::count(Err(Refusal::Freed)) };
+    answers::count(stack.read(id, buffer))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_close(stack: Option<&mut Handle>, id: u64) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. stack_spec.Steps s t id streams_spec.CloseIt r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.close(id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_abort(stack: Option<&mut Handle>, id: u64) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. stack_spec.Steps s t id streams_spec.AbortIt r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.abort(id))
+}
+
+/// The id is no good after that.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_release(stack: Option<&mut Handle>, now: u64, id: u64, patience: u64) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. stack_spec.Lets_go s t now id patience r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.release(now, id, patience))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_ended(stack: Option<&mut Handle>) -> RnEnded
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. stack_spec.Tells s t r)
+            (spec.Is answers_spec.ended_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::ended(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::ended(Err(Refusal::Freed)) };
+    answers::ended(stack.ended())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_tcp_info(stack: Option<&Handle>, id: u64) -> RnInfo
+    ensures { spec.Tells (address_spec.see (λ h. h.now) stack) (λ s r. stack_spec.Shows s id r) answers_spec.Informs result }
+{
+    let Some(handle) = stack else { return answers::info(Err(Refusal::Null)) };
+    let Some(stack) = &handle.stack else { return answers::info(Err(Refusal::Freed)) };
+    answers::info(stack.info(id))
+}
+
+/// Gives the port, which is `port` or any free one if that is 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_udp_bind(stack: Option<&mut Handle>, socket: u32, local: Option<&RnAddress>, port: u16) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.local_in (address_spec.see (λ a. a.now) local)) s t (λ local r. sockets_spec.Opens s t socket local port r) r)
+            (spec.Is answers_spec.number_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::port(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::port(Err(Refusal::Freed)) };
+    let local = match read_local(local) {
+        Ok(it) => it,
+        Err(why) => return answers::port(Err(why)),
+    };
+    answers::port(stack.bind(socket as usize, local, port))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_udp_unbind(stack: Option<&mut Handle>, socket: u32) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. sockets_spec.Shuts s t socket r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.unbind(socket as usize))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_udp_set_hop_limit(stack: Option<&mut Handle>, socket: u32, hops: u8) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. sockets_spec.Limits_hops s t socket hops r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.limit_hops(socket as usize, hops))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_udp_send(stack: Option<&mut Handle>, socket: u32, to: Option<&RnAddress>, port: u16, text: &[u8]) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.address_in (address_spec.see (λ a. a.now) to)) s t (λ to r. sockets_spec.Mails s t socket to port text.now r) r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    let to = match address(to) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    answers::status(stack.send(socket as usize, &to, port, text))
+}
+
+/// UDP's datagrams have no time.
+fn timeless<'a>(given: Result<(Path, &'a [u8]), Refusal>) -> Result<(Path, u64, &'a [u8]), Refusal>
+    ensures { spec.Is_timeless (sockets_spec.heard (λ r. (r.0, r.1.now)) given) (sockets_spec.heard (λ r. (r.0, r.1, r.2.now)) result) }
+{
+    match given {
+        Ok((path, text)) => Ok((path, 0, text)),
+        Err(why) => Err(why),
+    }
+}
+
+/// Takes the next datagram.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_udp_receive<'a>(stack: Option<&'a mut Handle>, socket: u32) -> RnDatagram<'a>
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack) (λ s t r. spec.Takes s t socket r) answers_spec.Datagram result
+    }
+{
+    let Some(handle) = stack else { return answers::datagram(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::datagram(Err(Refusal::Freed)) };
+    answers::datagram(timeless(stack.take(socket as usize)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_group_bind(stack: Option<&mut Handle>, socket: u32, port: u16) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. sockets_spec.Opens_group s t socket port r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.bind_group(socket as usize, port))
+}
+
+/// Leaves all its groups too.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_group_unbind(stack: Option<&mut Handle>, now: u64, socket: u32) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. sockets_spec.Shuts_group s t now socket r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.unbind_group(now, socket as usize))
+}
+
+/// How far its datagrams go, and whether our own sockets get them too: not if `loops` is 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_group_tune(stack: Option<&mut Handle>, socket: u32, hops: u8, loops: u32) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. sockets_spec.Tunes_group s t socket hops (settings_spec.is_on loops) r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    answers::status(stack.tune_group(socket as usize, hops, loops != 0))
+}
+
+/// Joins a group, or only what `source` sends to it if that isn't null.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_group_join(
+    stack: Option<&mut Handle>, now: u64, socket: u32, group: Option<&RnAddress>, source: Option<&RnAddress>,
+) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.address_in (address_spec.see (λ a. a.now) group)) s t (λ group r. spec.With (address_spec.local_in (address_spec.see (λ a. a.now) source)) s t (λ source r. sockets_spec.Joins s t now socket group source r) r) r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    let group = match address(group) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    let source = match read_local(source) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    answers::status(stack.join_group(now, socket as usize, &group, &source))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_group_leave(
+    stack: Option<&mut Handle>, now: u64, socket: u32, group: Option<&RnAddress>, source: Option<&RnAddress>,
+) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.address_in (address_spec.see (λ a. a.now) group)) s t (λ group r. spec.With (address_spec.local_in (address_spec.see (λ a. a.now) source)) s t (λ source r. sockets_spec.Quits s t now socket group source r) r) r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    let group = match address(group) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    let source = match read_local(source) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    answers::status(stack.leave_group(now, socket as usize, &group, &source))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_group_send(
+    stack: Option<&mut Handle>, now: u64, socket: u32, group: Option<&RnAddress>, port: u16, text: &[u8],
+) -> i32
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack)
+            (λ s t r. spec.With (address_spec.address_in (address_spec.see (λ a. a.now) group)) s t (λ group r. sockets_spec.Mails_group s t now socket group port text.now r) r)
+            (spec.Is answers_spec.status_of) result
+    }
+{
+    let Some(handle) = stack else { return answers::status(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::status(Err(Refusal::Freed)) };
+    let group = match address(group) {
+        Ok(it) => it,
+        Err(why) => return answers::status(Err(why)),
+    };
+    answers::status(stack.send_group(now, socket as usize, &group, port, text))
+}
+
+/// Takes the next datagram for a group of this socket.
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_group_receive<'a>(stack: Option<&'a mut Handle>, socket: u32) -> RnDatagram<'a>
+    ensures {
+        spec.Acts (address_spec.see (λ h. h.old) stack) (address_spec.see (λ h. h.new) stack) (λ s t r. sockets_spec.Hands_out_group s t socket r) answers_spec.Datagram result
+    }
+{
+    let Some(handle) = stack else { return answers::datagram(Err(Refusal::Null)) };
+    let Some(stack) = &mut handle.stack else { return answers::datagram(Err(Refusal::Freed)) };
+    answers::datagram(stack.take_group(socket as usize))
+}

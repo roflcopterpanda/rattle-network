@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT
+
+//! UDP for callers that prove nothing.
+
+use crate::stack::Stack;
+use crate::status::Refusal;
+use net::datagrams::{BindError, SendError};
+use udp::queue::Path;
+use wire::pseudo::Address;
+
+ghost { use Rattle.ffi.specs.Sockets as spec };
+ghost { use Rattle.ffi.specs.Stack as stack_spec };
+
+fn unbound(why: BindError) -> Refusal
+    ensures { result ≡ spec.unbound why }
+{
+    match why {
+        BindError::NoPort => Refusal::Port,
+        BindError::IsBound => Refusal::InUse,
+        BindError::InUse => Refusal::InUse,
+        BindError::Full => Refusal::Full,
+    }
+}
+
+fn unsent(why: SendError) -> Refusal
+    ensures { result ≡ spec.unsent why }
+{
+    match why {
+        SendError::NotBound => Refusal::NotBound,
+        SendError::NoAddress => Refusal::Unreachable,
+        SendError::NoPort => Refusal::Port,
+        SendError::TooLong => Refusal::TooLong,
+        SendError::Full => Refusal::Full,
+    }
+}
+
+impl Stack {
+    /// The port to bind to: `asked`, or any free one if that is 0.
+    fn ask(&mut self, local: &Option<Address>, asked: u16) -> Option<u16>
+        ensures same { stack_spec.SameButRandom self.old self.new }
+        ensures asks { spec.Asks self.old local.now asked result }
+    {
+        if asked != 0 {
+            return Some(asked);
+        }
+        let random = self.random.next();
+        self.station.link.host.ip.datagrams.free_port(local, random)
+    }
+
+    /// Lets a socket have what comes to a port of `local`, or of any address of ours. It gives the port.
+    pub fn bind(&mut self, socket: usize, local: Option<Address>, asked: u16) -> Result<u16, Refusal>
+        ensures { spec.Opens self.old self.new socket local asked result }
+    {
+        if socket >= self.station.link.host.ip.datagrams.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        let Some(port) = self.ask(&local, asked) else { return Err(Refusal::InUse) };
+        match self.station.link.host.ip.datagrams.bind(socket, local, port) {
+            Ok(()) => (),
+            Err(why) => return Err(unbound(why)),
+        }
+        Ok(port)
+    }
+
+    /// What was sent before still goes out.
+    pub fn unbind(&mut self, socket: usize) -> Result<(), Refusal>
+        ensures { spec.Shuts self.old self.new socket result }
+    {
+        if socket >= self.station.link.host.ip.datagrams.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        self.station.link.host.ip.datagrams.close(socket);
+        Ok(())
+    }
+
+    pub fn limit_hops(&mut self, socket: usize, hops: u8) -> Result<(), Refusal>
+        ensures { spec.Limits_hops self.old self.new socket hops result }
+    {
+        if socket >= self.station.link.host.ip.datagrams.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        if hops == 0 {
+            return Err(Refusal::Setting);
+        }
+        self.station.link.host.ip.datagrams.set_hop_limit(socket, hops);
+        Ok(())
+    }
+
+    /// Takes the next datagram. Its bytes stay where they are until the next call.
+    pub fn take(&mut self, socket: usize) -> Result<(Path, &[u8]), Refusal>
+        ensures { spec.Hands_out self.old self.new socket (spec.heard (λ r. (r.0, r.1.now)) result) }
+    {
+        if socket >= self.station.link.host.ip.datagrams.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        match self.station.link.host.ip.datagrams.receive(socket) {
+            Some(it) => Ok(it),
+            None => Err(Refusal::Nothing),
+        }
+    }
+
+    pub fn send(&mut self, socket: usize, to: &Address, port: u16, text: &[u8]) -> Result<(), Refusal>
+        ensures { spec.Mails self.old self.new socket to.now port text.now result }
+    {
+        if socket >= self.station.link.host.ip.datagrams.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        match self.station.link.host.send(socket, to, port, text) {
+            Ok(()) => (),
+            Err(why) => return Err(unsent(why)),
+        }
+        Ok(())
+    }
+}

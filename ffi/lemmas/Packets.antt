@@ -1,0 +1,35 @@
+-- SPDX-License-Identifier: MIT
+
+mod Packets where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.ffi.specs.Packets use Hears, Notes, HearsPacket, kind_of, lists
+from Rattle.ffi.specs.Random use hash
+from Rattle.ffi.specs.Stack use SameButClock, clock, drawn, streams
+from Rattle.ffi.types use packets-Event as Event, stack-Stack as Stack
+from Rattle.multicast.specs.Station use Receives as Station-receives
+from Rattle.multicast.types use station-Got as Got
+from std.Bool use false, true
+from std.List use List
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `t` is the stack once the time is taken, `m` once the packet is, and `s'` when all is noted.
+pub heard : (s t m s' : Stack) (now : ℕ) (bytes : List ℕ) (got : Got) (e : Event) → now < 2 ^ 63 → SameButClock s t → t.now ≡ clock s now
+    → (t.is_ethernet ≡ true → Station-receives t.station m.station t.now t.now (drawn t) bytes got)
+    → (t.is_ethernet ≡ false → HearsPacket t.station m.station t.now (drawn t) bytes got)
+    → lists m ≡ lists t → m.is_ethernet ≡ t.is_ethernet → m.now ≡ t.now
+    → Notes (streams m) (lists m) (lists s') (kind_of got) e
+    → (s'.station ≡ m.station) × (s'.now ≡ m.now) × (s'.is_ethernet ≡ m.is_ethernet) → Hears s s' now bytes e
+heard s t m s' now bytes got e early ticks at_is frame packet lists_is ethernet_is now_is notes (station_is, now_same, ethernet_same) = record
+  { early = early
+  ; got = got
+  ; frame = λ is. rw (station_is, sym at_is, sym ticks.station, sym drawn_is) (frame (ticks.rest.0 ∙ is))
+  ; packet = λ is. rw (station_is, sym at_is, sym ticks.station, sym drawn_is) (packet (ticks.rest.0 ∙ is))
+  ; notes = subst (λ x. Notes x (lists s) (lists s') (kind_of got) e) (ap (λ x. x.link.host.ip.streams) (sym station_is))
+      (subst (λ l. Notes (streams m) l (lists s') (kind_of got) e) (lists_is ∙ same_lists) notes)
+  ; rest = (now_same ∙ now_is ∙ at_is, ethernet_same ∙ ethernet_is ∙ ticks.rest.0) }
+  where
+    drawn_is : drawn t ≡ drawn s
+    drawn_is = ap (λ r. hash r.keys r.count) ticks.rest.1
+    same_lists : lists t ≡ lists s
+    same_lists = grind only (ticks.places, ticks.rest)

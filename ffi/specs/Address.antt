@@ -1,0 +1,35 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌
+from Rattle.ffi.types use address-RnAddress as RnAddress, status-Refusal as Refusal
+from Rattle.ffi.types.status-Refusal use Address as Bad_address
+from Rattle.wire.types use pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.specs.Ipv4 use u8_at
+from native.Bool use eqb
+from std.Bool use cond
+from std.Option use Option, none, some
+from RattleGenerated.Prelude use Result, Ok, Err
+
+abbrev pub read : RnAddress → Result Address Refusal
+read a = cond (eqb a.version 6) (Ok (V6 a.bytes))
+    (cond (eqb a.version 4)
+        (Ok (V4 (u8_at a.bytes 0 * 16777216 + u8_at a.bytes 1 * 65536 + u8_at a.bytes 2 * 256 + u8_at a.bytes 3)))
+        (Err Bad_address))
+
+abbrev pub some_of : {A : Type 0} → Result A Refusal → Result (Option A) Refusal
+some_of (Ok it) = Ok (some it)
+some_of (Err why) = Err why
+
+abbrev pub see : {A B : Type 0} → (A → B) → Option A → Option B
+see f none = none
+see f (some a) = some (f a)
+
+abbrev pub address_in : Option RnAddress → Result Address Refusal
+address_in none = Err Bad_address
+address_in (some a) = read a
+
+-- Null is for every address of ours, or for every source.
+abbrev pub local_in : Option RnAddress → Result (Option Address) Refusal
+local_in none = Ok none
+local_in (some a) = some_of (read a)

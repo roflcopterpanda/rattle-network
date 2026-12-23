@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT
+
+//! What comes and what goes out, as frames or as IP packets.
+
+use crate::stack::{Place, Stack};
+use crate::status::Refusal;
+use link::host::Heard;
+use multicast::look::Seen;
+use multicast::station::{Got, Station};
+use net::datagrams::Arrival;
+use net::interface::Received;
+use net::streams::Event as Change;
+
+ghost { from native.List use get_elem?, length };
+ghost { use Rattle.ffi.specs.Packets as spec };
+ghost { use Rattle.ffi.specs.Stack as stack_spec };
+ghost { use Rattle.link.types as link_types };
+ghost { use Rattle.multicast.specs.Station as station_spec };
+
+/// What C is told of a packet.
+#[derive(Clone, Copy)]
+pub enum Event {
+    Nothing,
+    /// Something happened to the connection with this id.
+    Tcp(u64),
+    /// A connection waits for `accept`.
+    Accept,
+    /// This socket has a datagram.
+    Udp(usize),
+    /// This socket had no room for one.
+    Dropped(usize),
+    /// A datagram came for a group.
+    Group,
+}
+
+/// What a packet is to us.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Changed(usize),
+    /// A connection has just begun here.
+    Fresh(usize),
+    Taken(usize),
+    Full_socket(usize),
+    Grouped,
+    Other,
+}
+
+fn kind(got: &Got) -> Kind
+    ensures { result ≡ spec.kind_of got.now }
+{
+    match got {
+        Got::Link(link::station::Got::Host(Heard::Ip(Received::Tcp(Change::Changed(i))))) => Kind::Changed(*i),
+        Got::Link(link::station::Got::Host(Heard::Ip(Received::Tcp(Change::Began(i))))) => Kind::Fresh(*i),
+        Got::Link(link::station::Got::Host(Heard::Ip(Received::Udp(Arrival::Taken(i))))) => Kind::Taken(*i),
+        Got::Link(link::station::Got::Host(Heard::Ip(Received::Udp(Arrival::Dropped(i))))) => Kind::Full_socket(*i),
+        Got::Group(Seen::Data(_)) => Kind::Grouped,
+        Got::Joined { start: _, end: _, seen: Seen::Data(_) } => Kind::Grouped,
+        _ => Kind::Other,
+    }
+}
+
+fn is_left(heard: &Heard) -> bool
+    ensures { result ≡ station_spec.is_left (link_types.station-Got.Host heard.now) }
+{
+    matches!(heard, Heard::Ignored | Heard::Ip(Received::Foreign) | Heard::Ip(Received::Other))
+}
+
+/// An IP packet, without Ethernet.
+fn hear(it: &mut Station, now: u64, random: u64, packet: &[u8]) -> Got
+    requires sound { station_spec.Sound it.old }
+    requires soon { now < 2 ^ 63 }
+    ensures sound { station_spec.Sound it.new }
+    ensures done { spec.HearsPacket it.old it.new now random packet.now result }
+{
+    let heard = it.link.host.receive(now, random, packet);
+    if !is_left(&heard) {
+        return Got::Link(link::station::Got::Host(heard));
+    }
+    let seen = it.groups.receive(now, now, random, &it.link.host.ip.routes, packet);
+    if let Seen::Other = seen {
+        return Got::Link(link::station::Got::Host(heard));
+    }
+    Got::Group(seen)
+}
+
+fn send_host(it: &mut Station, now: u64, out: &mut [u8]) -> Option<usize>
+    requires sound { station_spec.Sound it.old }
+    requires soon { now < 2 ^ 63 }
+    requires room { it.old.link.host.ip.mtu ≤ length out.old }
+    ensures sound { station_spec.Sound it.new }
+    ensures done { spec.HostSends it.old it.new now out.new result }
+{
+    it.had_group = false;
+    it.link.host.transmit(now, out)
+}
+
+fn send_groups(it: &mut Station, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+    requires sound { station_spec.Sound it.old }
+    requires soon { now < 2 ^ 63 }
+    requires room { it.old.groups.mtu ≤ length out.old }
+    ensures sound { station_spec.Sound it.new }
+    ensures done { spec.GroupsSend it.old it.new now out.new result }
+{
+    let sent = it.groups.transmit(now, random, out);
+    it.had_group = sent.is_some();
+    sent
+}
+
+/// Writes the next IP packet to `out`, without Ethernet.
+fn send(it: &mut Station, now: u64, random: u64, out: &mut [u8]) -> Option<usize>
+    requires sound { station_spec.Sound it.old }
+    requires soon { now < 2 ^ 63 }
+    requires room { (it.old.link.host.ip.mtu ≤ length out.old) × (it.old.groups.mtu ≤ length out.old) }
+    ensures sound { station_spec.Sound it.new }
+    ensures done { spec.SendsPacket it.old it.new now out.new result }
+{
+    if it.had_group {
+        if let Some(len) = send_host(it, now, out) {
+            return Some(len);
+        }
+        return send_groups(it, now, random, out);
+    }
+    if let Some(len) = send_groups(it, now, random, out) {
+        return Some(len);
+    }
+    send_host(it, now, out)
+}
+
+impl Stack {
+    /// Something happened to the connection in this place.
+    fn notice(&mut self, i: usize) -> Event
+        ensures notes { spec.Notes (stack_spec.streams self.old) (spec.lists self.old) (spec.lists self.new) (types.packets-Kind.Changed i) result }
+        ensures same { (self.new.station ≡ self.old.station) × (self.new.now ≡ self.old.now) × (self.new.is_ethernet ≡ self.old.is_ethernet) }
+    {
+        let Some(it) = self.station.link.host.ip.streams.connections.get(i) else { return Event::Nothing };
+        if !it.is_used || it.is_new || it.is_left {
+            return Event::Nothing;
+        }
+        let Some(place) = self.places.get(i) else { return Event::Nothing };
+        if place.is_taken {
+            return Event::Tcp(place.id);
+        }
+        self.accepts.push(i as u32);
+        Event::Accept
+    }
+
+    fn note(&mut self, kind: Kind) -> Event
+        ensures notes { spec.Notes (stack_spec.streams self.old) (spec.lists self.old) (spec.lists self.new) kind result }
+        ensures same { (self.new.station ≡ self.old.station) × (self.new.now ≡ self.old.now) × (self.new.is_ethernet ≡ self.old.is_ethernet) }
+    {
+        if let Kind::Changed(i) = kind {
+            return self.notice(i);
+        }
+        if let Kind::Taken(i) = kind {
+            return Event::Udp(i);
+        }
+        if let Kind::Full_socket(i) = kind {
+            return Event::Dropped(i);
+        }
+        // It may have used the random number.
+        self.random.next();
+        if let Kind::Fresh(i) = kind {
+            if i >= self.places.len() {
+                return Event::Nothing;
+            }
+            self.places[i].is_taken = false;
+            return Event::Nothing;
+        }
+        if let Kind::Grouped = kind {
+            return Event::Group;
+        }
+        Event::Nothing
+    }
+
+    /// A frame or a packet has come.
+    pub fn receive(&mut self, now: u64, bytes: &[u8]) -> Result<Event, Refusal>
+        ensures { spec.Receives self.old self.new now bytes.now result }
+    {
+        if !self.tick(now) {
+            return Err(Refusal::Time);
+        }
+        let random = self.random.peek();
+        if self.is_ethernet {
+            let got = self.station.receive(self.now, self.now, random, bytes);
+            return Ok(self.note(kind(&got)));
+        }
+        let got = hear(&mut self.station, self.now, random, bytes);
+        Ok(self.note(kind(&got)))
+    }
+
+    /// Writes the next frame or packet to `out`, and gives its length. It gives `None` if there is none now.
+    pub fn transmit(&mut self, now: u64, out: &mut [u8]) -> Result<Option<usize>, Refusal>
+        ensures { spec.Transmits self.old self.new now out.old out.new result }
+    {
+        let head = if self.is_ethernet { 14 } else { 0 };
+        if out.len() < head || out.len() - head < self.station.link.host.ip.mtu || out.len() - head < self.station.groups.mtu {
+            return Err(Refusal::Buffer);
+        }
+        if !self.tick(now) {
+            return Err(Refusal::Time);
+        }
+        let random = self.random.peek();
+        let sent = if self.is_ethernet { self.station.transmit(self.now, random, out) } else { send(&mut self.station, self.now, random, out) };
+        if self.station.had_group {
+            self.random.next();
+        }
+        Ok(sent)
+    }
+
+    /// How long a buffer `transmit` asks for.
+    pub fn buffer_bytes(&self) -> usize
+        ensures { spec.IsRoomy self.now result × (result ≤ 65549) }
+    {
+        let head = if self.is_ethernet { 14 } else { 0 };
+        let (host, groups) = (self.station.link.host.ip.mtu, self.station.groups.mtu);
+        head + if host < groups { groups } else { host }
+    }
+
+    /// When `transmit` may have something, if nothing else happens before. Nothing is due if it is 2^64 - 1.
+    pub fn deadline(&self) -> u64
+        ensures { spec.Wakes self.now result }
+    {
+        if self.is_ethernet {
+            return self.station.deadline();
+        }
+        let host = self.station.link.host.deadline();
+        let groups = self.station.groups.deadline();
+        if host < groups { host } else { groups }
+    }
+}

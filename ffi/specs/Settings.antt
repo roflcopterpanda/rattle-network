@@ -1,0 +1,146 @@
+-- SPDX-License-Identifier: MIT
+
+-- Which settings make a stack, and which stack that is.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ffi.types use settings-RnSettings as RnSettings, stack-Place as Place, stack-Stack as Stack, status-Refusal as Refusal
+from Rattle.ffi.types.status-Refusal use Address, Keys, Memory, Setting, Version
+from Rattle.ffi.specs.Random use hash
+from Rattle.ffi.types use random-Random as Random
+from Rattle.net.types use key-Seed as Seed
+from Rattle.ffi.specs.Stack use ip, streams
+from Rattle.link.specs.Neighbors use is_station
+from Rattle.net.specs.Lemmas.Setup use AreAll, HasRoom
+from Rattle.net.types use setup-Sizes as Sizes
+from Rattle.multicast.specs.Lemmas.Setup use HasRoom as HasGroups
+from Rattle.multicast.specs.Groups use without_old_modes
+from Rattle.multicast.types use setup-Sizes as GroupSizes, station-Station as Station
+from Rattle.tcp.types use endpoint-Config as Config, timer-Settings as Timers
+from RattleGenerated.Prelude use Err, Ok, Result, ◌≢◌, ◌⊎◌
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub most : ℕ
+most = 1048576
+
+abbrev pub IsRoom : ℕ → Type 0
+IsRoom bytes = bytes ≤ 1073741824
+
+abbrev pub IsSome_count : ℕ → Type 0
+IsSome_count n = (0 < n) × (n ≤ most)
+
+pub record Fits (s : RnSettings) : Type 0 where
+  pub mtu : (1280 ≤ s.mtu) × (s.mtu ≤ 65535)
+  pub tcp : (s.connections ≤ most) × (0 < s.stream_bytes) × IsRoom s.stream_bytes × (s.listeners ≤ most)
+  pub udp : (s.sockets ≤ most) × IsSome_count s.datagrams × IsRoom s.datagram_bytes
+  pub groups : (s.groups ≤ most) × (s.members ≤ 64) × (s.group_sockets ≤ most) × IsSome_count s.group_datagrams × IsRoom s.group_bytes
+  pub link : (s.neighbors ≤ most) × (s.waiting ≤ most) × IsSome_count s.messages × IsRoom s.message_bytes
+  pub parts : IsSome_count s.parts × (s.part_bytes < 65536) × IsSome_count s.long_datagrams × IsRoom s.long_bytes
+
+pub record IsTimely (s : RnSettings) : Type 0 where
+  pub min_timeout : (0 < s.min_timeout) × (s.min_timeout ≤ 60000000)
+  pub ack_delay : s.ack_delay < 500000
+  pub time_wait : 0 < s.time_wait
+  pub user_timeout : s.user_timeout ≤ 4611686018427387904
+  pub keep_alive : s.keep_alive ≤ 4611686018427387904
+
+-- Each half of them is a key.
+abbrev pub HasKeys : List ℕ → Type 0
+HasKeys k = ((get_or k 0 0 ≢ 0) ⊎ (get_or k 1 0 ≢ 0)) × ((get_or k 2 0 ≢ 0) ⊎ (get_or k 3 0 ≢ 0))
+
+abbrev pub HasMac : RnSettings → Type 0
+HasMac s = (s.is_ethernet ≡ 0) ⊎ (is_station s.mac ≡ true)
+
+pub record IsValid (s : RnSettings) : Type 0 where
+  pub version : s.version ≡ 1
+  pub fits : Fits s
+  pub timely : IsTimely s
+  pub mac : HasMac s
+  pub keys : HasKeys s.keys
+
+abbrev pub IsWrong : RnSettings → Refusal → Type 0
+IsWrong s Version = s.version ≢ 1
+IsWrong s Setting = ¬ Fits s ⊎ ¬ IsTimely s
+IsWrong s Address = ¬ HasMac s
+IsWrong s Keys = ¬ HasKeys s.keys
+IsWrong s _ = ⊥
+
+-- With keys, and with a card's address if there are frames, the defaults make a stack.
+pub record IsNearlyValid (s : RnSettings) : Type 0 where
+  pub version : s.version ≡ 1
+  pub fits : Fits s
+  pub timely : IsTimely s
+  pub packets : s.is_ethernet ≡ 0
+
+abbrev pub is_on : ℕ → Bool
+is_on flag = not (eqb flag 0)
+
+abbrev pub some_time : ℕ → Option ℕ
+some_time time = cond (eqb time 0) none (some time)
+
+abbrev pub config_of : RnSettings → (mss usual_mss : ℕ) → Config
+config_of s mss usual_mss = record
+    { timers = record { min_timeout = s.min_timeout; ack_delay = s.ack_delay; time_wait = s.time_wait; user_timeout = some_time s.user_timeout
+                      ; keep_alive = some_time s.keep_alive; tail_probe = some_time s.tail_probe }
+    ; mss = mss; usual_mss = usual_mss; timestamps = is_on s.timestamps; sack = is_on s.sack; is_congestion_on = is_on s.congestion
+    ; is_cubic = is_on s.cubic; nagle = is_on s.nagle }
+
+abbrev pub sizes_of : RnSettings → Sizes
+sizes_of s = record { sockets = s.sockets; datagrams = s.datagrams; datagram_bytes = s.datagram_bytes; connections = s.connections
+                    ; stream_bytes = s.stream_bytes; listeners = s.listeners }
+
+abbrev pub group_sizes_of : RnSettings → GroupSizes
+group_sizes_of s = record { groups = s.groups; members = s.members; sockets = s.group_sockets; datagrams = s.group_datagrams; bytes = s.group_bytes
+                          ; outgoing = s.group_datagrams; outgoing_bytes = s.group_bytes; parts = s.parts; part_bytes = s.part_bytes }
+
+abbrev pub unused_place : Place
+unused_place = record { id = 0; is_taken = false }
+
+abbrev pub after : (count : ℕ) → Random → Random
+after count r = record { keys = r.keys; count = (r.count + count) % 2 ^ 64 }
+
+-- The number that comes after `count` others.
+abbrev pub number : Random → (count : ℕ) → ℕ
+number r count = hash r.keys ((r.count + count) % 2 ^ 64)
+
+abbrev pub seed_from : Random → Seed
+seed_from r = record { words = number r 0 ∷ number r 1 ∷ number r 2 ∷ number r 3 ∷ number r 4 ∷ number r 5 ∷ []
+                     ; last = number r 6 * 18446744073709551616 + number r 7 }
+
+abbrev pub first_random : RnSettings → Random
+first_random s = record { keys = get_or s.keys 0 0 ∷ get_or s.keys 1 0 ∷ []; count = 0 }
+
+-- Each table has a seed of its own, and the numbers of fragments have keys of their own.
+pub record HasSeeds (r : Random) (t : Stack) : Type 0 where
+  pub datagrams : (ip t).datagrams.table.seed ≡ seed_from r
+  pub known : (streams t).known.seed ≡ seed_from (after 8 r)
+  pub listening : (streams t).listening.seed ≡ seed_from (after 16 r)
+  pub idents : t.station.link.host.sender.idents.keys ≡ number r 24 ∷ number r 25 ∷ number r 26 ∷ number r 27 ∷ []
+  pub groups : t.station.groups.interface.table.seed ≡ seed_from (after 28 r)
+
+abbrev pub HasModes : Station → (has_old_modes : Bool) → Station → Type 0
+HasModes s has_old_modes t = t ≡ record s { groups = cond has_old_modes s.groups (without_old_modes s.groups) }
+
+-- It is as large as was asked for, behaves so, and no id is good.
+pub record Builds (s : RnSettings) (t : Stack) : Type 0 where
+  pub room : HasRoom (sizes_of s) (ip t)
+  pub mtu : ((ip t).mtu ≡ s.mtu) × (t.station.groups.mtu ≡ s.mtu)
+  pub config4 : (streams t).config4 ≡ config_of s (s.mtu - 40) 536
+  pub config6 : (streams t).config6 ≡ config_of s (s.mtu - 60) 1220
+  pub ethernet : t.is_ethernet ≡ is_on s.is_ethernet
+  pub mac : t.station.link.mac ≡ s.mac
+  pub places : (length t.places ≡ s.connections) × AreAll unused_place t.places
+  pub modes : (t.station.groups.four.has_old_modes ≡ is_on s.old_modes) × (t.station.groups.six.has_old_modes ≡ is_on s.old_modes)
+  pub accepts : t.accepts.count ≡ 0
+  pub clock : t.now ≡ 0
+  -- Half of the keys are for what others see of us later. The rest made the tables.
+  pub random : t.random ≡ record { keys = get_or s.keys 2 0 ∷ get_or s.keys 3 0 ∷ []; count = 0 }
+
+abbrev pub Makes : RnSettings → (has_memory : Bool) → Result Stack Refusal → Type 0
+Makes s has_memory (Ok t) = IsValid s × (has_memory ≡ true) × Builds s t
+Makes s has_memory (Err Memory) = IsValid s × (has_memory ≡ false)
+Makes s has_memory (Err why) = IsWrong s why

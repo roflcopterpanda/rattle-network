@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT
+
+//! Times the same turns as `ffi/c/bench.c`, with the same functions but C's between them left out.
+
+#![targets("x86_64-linux")]
+
+use ffi::settings::{self, RnSettings};
+use ffi::stack::Stack;
+use std::hint::black_box;
+use std::time::Instant;
+use wire::pseudo::Address;
+
+const TURNS: u64 = 1_000_000;
+const TIMES: usize = 7;
+
+fn host(last: u32) -> Stack {
+    let s = RnSettings { keys: [1, 2, 3, last as u64], user_timeout: 0, ..settings::defaults() };
+    let Ok(mut it) = settings::new(&s, true) else { panic!("no stack") };
+    if it.add_address(&Address::V4(167772160 + last), 24).is_err() {
+        panic!("no address");
+    }
+    it
+}
+
+/// One packet, if there is one.
+#[inline(always)]
+fn pass(from: &mut Stack, to: &mut Stack, now: u64, packet: &mut [u8]) {
+    if let Ok(Some(len)) = from.transmit(now, packet) {
+        black_box(to.receive(now, &packet[..len]).is_ok());
+    }
+}
+
+fn nothing(a: &mut Stack) {
+    for _ in 0..TURNS {
+        black_box(black_box(&mut *a).deadline());
+    }
+}
+
+fn udp(a: &mut Stack, b: &mut Stack, now: &mut u64, packet: &mut [u8], text: &mut [u8]) -> u64 {
+    let mut came = 0;
+    for _ in 0..TURNS {
+        *now += 1;
+        black_box(a.send(0, &Address::V4(167772162), 7, &text[..32]).is_ok());
+        pass(a, b, *now, packet);
+        if let Ok((_, got)) = b.take(0) {
+            came += (got.len() == 32) as u64;
+        }
+    }
+    came
+}
+
+fn tcp(a: &mut Stack, b: &mut Stack, ours: u64, theirs: u64, now: &mut u64, packet: &mut [u8], text: &mut [u8]) -> u64 {
+    let mut came = 0;
+    for _ in 0..TURNS {
+        *now += 1;
+        black_box(a.write(ours, &text[..32]).is_ok());
+        pass(a, b, *now, packet);
+        black_box(b.read(theirs, text).is_ok());
+        black_box(b.write(theirs, &text[..32]).is_ok());
+        pass(b, a, *now, packet);
+        if let Ok(n) = a.read(ours, text) {
+            came += (n >= 32) as u64;
+        }
+    }
+    came
+}
+
+fn main() {
+    let (mut a, mut b) = (host(1), host(2));
+    let mut packet = vec![0; 1500];
+    let mut text = vec![0; 1500];
+    let mut now = 1;
+    let _ = a.bind(0, None, 9);
+    let _ = b.bind(0, None, 7);
+    let _ = b.listen(0, None, 7);
+    let Ok(ours) = a.connect(now, &Address::V4(167772162), 0, 7) else { panic!("no connection") };
+    for _ in 0..4 {
+        pass(&mut a, &mut b, now, &mut packet);
+        pass(&mut b, &mut a, now, &mut packet);
+    }
+    let Ok(theirs) = b.accept() else { panic!("nobody came") };
+    let mut best = [u64::MAX; 3];
+    let mut came = 0;
+    for _ in 0..TIMES {
+        for k in 0..3 {
+            let start = Instant::now();
+            match k {
+                0 => nothing(&mut a),
+                1 => came += udp(&mut a, &mut b, &mut now, &mut packet, &mut text),
+                _ => came += tcp(&mut a, &mut b, ours, theirs, &mut now, &mut packet, &mut text),
+            }
+            let time = start.elapsed().as_nanos() as u64;
+            if time < best[k] {
+                best[k] = time;
+            }
+        }
+    }
+    let [one, two, three] = best;
+    println!("rn_deadline {} ps, UDP, 4 calls {} ps, TCP, 8 calls {} ps", one * 1000 / TURNS, two * 1000 / TURNS, three * 1000 / TURNS);
+    if came < TURNS / 100 * 99 * 2 * TIMES as u64 {
+        println!("only {} turns gave something", came);
+    }
+}

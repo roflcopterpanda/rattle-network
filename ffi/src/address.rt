@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+
+//! Addresses as C has them.
+
+use crate::status::Refusal;
+use wire::pseudo::{Address, Addresses};
+
+ghost { use Rattle.ffi.specs.Address as spec };
+
+/// An address of either IP version. An IPv4 address is in the first four bytes, in the order of the network.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RnAddress {
+    /// 4 or 6.
+    pub version: u8,
+    pub bytes: [u8; 16],
+}
+
+pub fn read(address: &RnAddress) -> Result<Address, Refusal>
+    ensures { result ≡ spec.read address.now }
+{
+    if address.version == 6 {
+        return Ok(Address::V6(address.bytes));
+    }
+    if address.version != 4 {
+        return Err(Refusal::Address);
+    }
+    let [a, b, c, d, ..] = address.bytes;
+    Ok(Address::V4(a as u32 * 16777216 + b as u32 * 65536 + c as u32 * 256 + d as u32))
+}
+
+/// It gives what `read` took.
+pub fn written(address: &Address) -> RnAddress
+    ensures { spec.read result ≡ Ok address.now }
+{
+    match address {
+        Address::V6(bytes) => RnAddress { version: 6, bytes: *bytes },
+        Address::V4(a) => {
+            let (a, b, c, d) = ((*a / 16777216) as u8, (*a / 65536 % 256) as u8, (*a / 256 % 256) as u8, (*a % 256) as u8);
+            RnAddress { version: 4, bytes: [a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+        }
+    }
+}
+
+/// `None` is for every address of ours.
+pub fn read_local(address: Option<&RnAddress>) -> Result<Option<Address>, Refusal>
+    ensures { result ≡ spec.local_in (spec.see (λ a. a.now) address) }
+{
+    match address {
+        None => Ok(None),
+        Some(address) => match read(address) {
+            Ok(it) => Ok(Some(it)),
+            Err(why) => Err(why),
+        },
+    }
+}

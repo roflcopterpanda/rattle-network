@@ -1,0 +1,199 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the calls do to UDP's sockets and to those of the groups. Each either gives a reason and changes nothing but the
+-- clock and the random numbers, or does what the function of `net`, `link` or `multicast` promises.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.ffi.specs.Stack use SameButClock, SameButRandom, clock, drawn, ip, routes
+from Rattle.ffi.types use stack-Stack as Stack, status-Refusal as Refusal
+from Rattle.ffi.types.status-Refusal use
+    Address as Bad_address, Full, InUse, Index, NeedsSource, NotBound, NotMember, Nothing, Port, Setting, Time, TooLong, Unreachable
+from Rattle.link.specs.Host use Sent
+from Rattle.link.types use host-Host as Host
+from Rattle.multicast.specs.Groups use Binds, Closes as Leaves_all, Counts, Sends as Group_sends, Takes, Tunes
+from Rattle.multicast.specs.Interface use Joined, Left
+from Rattle.multicast.types use groups-Groups as Groups, groups-SendError as GroupError, group-JoinError as JoinError, station-Station as Station
+from Rattle.multicast.types.group-JoinError use BadSource, IsMember, ManyGroups, ManyMembers, NoGroup
+from Rattle.multicast.types.group-JoinError use NeedsSource as Needs_source
+from Rattle.multicast.types.groups-SendError use Full as Group_full, NoGroup as Not_group, NoPort as Group_no_port, TooLong as Group_too_long
+from Rattle.net.specs.Datagrams use Bound, CantBind, Closes, IsFreePort, Limits, Received
+from Rattle.net.specs.Interface use SameSetup
+from Rattle.net.specs.Routes use addresses_to
+from Rattle.net.types use datagrams-BindError as BindError, datagrams-Datagrams as Datagrams, datagrams-SendError as SendError
+from Rattle.net.types.datagrams-BindError use IsBound, NoPort as Bind_no_port
+from Rattle.net.types.datagrams-BindError use Full as Bind_full, InUse as Bind_in_use
+from Rattle.net.types.datagrams-SendError use NoAddress, NoPort, NotBound as Not_bound
+from Rattle.net.types.datagrams-SendError use Full as Is_full, TooLong as Too_long
+from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub datagrams : Stack → Datagrams
+datagrams s = (ip s).datagrams
+
+abbrev pub host : Stack → Host
+host s = s.station.link.host
+
+abbrev pub groups : Stack → Groups
+groups s = s.station.groups
+
+abbrev pub with_datagrams : Station → Datagrams → Station
+with_datagrams s x = record s { link = record s.link { host = record s.link.host { ip = record s.link.host.ip { datagrams = x } } } }
+
+abbrev pub with_host : Station → Host → Station
+with_host s h = record s { link = record s.link { host = h } }
+
+abbrev pub with_groups : Station → Groups → Station
+with_groups s g = record s { groups = g }
+
+-- What isn't in the station.
+pub record SameTables (s s' : Stack) : Type 0 where
+  pub places : s'.places ≡ s.places
+  pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.accepts ≡ s.accepts)
+
+pub record SameButUdp (s s' : Stack) : Type 0 where
+  pub station : s'.station ≡ with_datagrams s.station (datagrams s')
+  pub tables : SameTables s s'
+
+pub record SameButGroups (s s' : Stack) : Type 0 where
+  pub station : s'.station ≡ with_groups s.station (groups s')
+  pub tables : SameTables s s'
+
+abbrev pub HasSocket : Stack → ℕ → Type 0
+HasSocket s i = i < length (datagrams s).sockets
+
+abbrev pub HasMember : Stack → ℕ → Type 0
+HasMember s i = i < length (groups s).sockets
+
+-- ---- UDP
+
+abbrev pub unbound : BindError → Refusal
+unbound Bind_no_port = Port
+unbound IsBound = InUse
+unbound Bind_in_use = InUse
+unbound Bind_full = Full
+
+-- With 0, any port that is free, from 49152 on.
+abbrev pub Asks : (s : Stack) → Option Address → (asked : ℕ) → Option ℕ → Type 0
+Asks s local asked (some port) = ((asked ≢ 0) × (port ≡ asked)) ⊎ ((asked ≡ 0) × IsFreePort (datagrams s) local (drawn s) (some port))
+Asks s local asked none = (asked ≡ 0) × IsFreePort (datagrams s) local (drawn s) none
+
+abbrev pub Opens : (s s' : Stack) (i : ℕ) (local : Option Address) (asked : ℕ) → Result ℕ Refusal → Type 0
+Opens s s' i local asked (Ok port) = HasSocket s i × Asks s local asked (some port)
+    × Bound (datagrams s) (datagrams s') i record { local = local; port = port } (Ok tt) × SameButUdp s s' × (s'.now ≡ s.now)
+Opens s s' i local asked (Err Index) = (length (datagrams s).sockets ≤ i) × (s' ≡ s)
+Opens s s' i local asked (Err why) = HasSocket s i × SameButRandom s s'
+    × ((Asks s local asked none × (why ≡ InUse)) ⊎ ((port : ℕ) × (e : BindError) × Asks s local asked (some port) × CantBind (datagrams s) i record { local = local; port = port } e × (why ≡ unbound e)))
+
+abbrev pub Shuts : (s s' : Stack) (i : ℕ) → Result ⊤ Refusal → Type 0
+Shuts s s' i (Ok _) = HasSocket s i × Closes (datagrams s) (datagrams s') i × SameButUdp s s' × (s'.now ≡ s.now)
+Shuts s s' i (Err why) = (length (datagrams s).sockets ≤ i) × (why ≡ Index) × (s' ≡ s)
+
+abbrev pub Limits_hops : (s s' : Stack) (i hops : ℕ) → Result ⊤ Refusal → Type 0
+Limits_hops s s' i hops (Ok _) = HasSocket s i × (hops ≢ 0) × Limits (datagrams s) (datagrams s') i hops × SameButUdp s s' × (s'.now ≡ s.now)
+Limits_hops s s' i hops (Err Index) = (length (datagrams s).sockets ≤ i) × (s' ≡ s)
+Limits_hops s s' i hops (Err Setting) = (hops ≡ 0) × (s' ≡ s)
+Limits_hops s s' i hops (Err _) = ⊥
+
+-- The datagram's bytes are where they came, and nothing is copied.
+abbrev pub Hands_out : (s s' : Stack) (i : ℕ) → Result (Path × List ℕ) Refusal → Type 0
+Hands_out s s' i (Ok (path, text)) = HasSocket s i × Received (datagrams s) (datagrams s') i (some (path, text)) × SameButUdp s s' × (s'.now ≡ s.now)
+Hands_out s s' i (Err Index) = (length (datagrams s).sockets ≤ i) × (s' ≡ s)
+Hands_out s s' i (Err Nothing) = HasSocket s i × Received (datagrams s) (datagrams s') i none × SameButUdp s s' × (s'.now ≡ s.now)
+Hands_out s s' i (Err _) = ⊥
+
+abbrev pub unsent : SendError → Refusal
+unsent Not_bound = NotBound
+unsent NoAddress = Unreachable
+unsent NoPort = Port
+unsent Too_long = TooLong
+unsent Is_full = Full
+
+-- What doesn't fit the link goes out in fragments.
+abbrev pub Mails : (s s' : Stack) (i : ℕ) (to : Address) (port : ℕ) (text : List ℕ) → Result ⊤ Refusal → Type 0
+Mails s s' i to port text (Ok _) = HasSocket s i × Sent (host s) (host s') i (addresses_to (routes s) to) port text (Ok tt)
+    × (s'.station ≡ with_host s.station (host s')) × SameTables s s' × (s'.now ≡ s.now)
+Mails s s' i to port text (Err Index) = (length (datagrams s).sockets ≤ i) × (s' ≡ s)
+Mails s s' i to port text (Err why) = HasSocket s i × (e : SendError) × (why ≡ unsent e) × Sent (host s) (host s') i (addresses_to (routes s) to) port text (Err e)
+    × (s'.station ≡ with_host s.station (host s')) × SameTables s s' × (s'.now ≡ s.now)
+
+-- ---- Groups
+
+abbrev pub Opens_group : (s s' : Stack) (i port : ℕ) → Result ⊤ Refusal → Type 0
+Opens_group s s' i port (Ok _) = HasMember s i × Binds (groups s) (groups s') i port true × SameButGroups s s' × (s'.now ≡ s.now)
+Opens_group s s' i port (Err Index) = (length (groups s).sockets ≤ i) × (s' ≡ s)
+Opens_group s s' i port (Err Port) = HasMember s i × (port ≡ 0) × (s' ≡ s)
+Opens_group s s' i port (Err InUse) = HasMember s i × (port ≢ 0) × Binds (groups s) (groups s') i port false × (s'.station ≡ s.station) × SameTables s s'
+Opens_group s s' i port (Err _) = ⊥
+
+abbrev pub Tunes_group : (s s' : Stack) (i hops : ℕ) (loops : Bool) → Result ⊤ Refusal → Type 0
+Tunes_group s s' i hops loops (Ok _) = HasMember s i × Tunes (groups s) (groups s') i hops loops true × SameButGroups s s' × (s'.now ≡ s.now)
+Tunes_group s s' i hops loops (Err Index) = (length (groups s).sockets ≤ i) × (s' ≡ s)
+Tunes_group s s' i hops loops (Err Setting) = HasMember s i × (hops ≡ 0) × (s'.station ≡ s.station) × SameTables s s'
+Tunes_group s s' i hops loops (Err _) = ⊥
+
+abbrev pub unjoined : JoinError → Refusal
+unjoined NoGroup = Bad_address
+unjoined Needs_source = NeedsSource
+unjoined BadSource = Bad_address
+unjoined IsMember = InUse
+unjoined ManyMembers = Full
+unjoined ManyGroups = Full
+
+-- A time that isn't one, or a socket that isn't there.
+abbrev pub IsWrong : (s s' : Stack) (now i : ℕ) → Refusal → Type 0
+IsWrong s s' now i Time = (2 ^ 63 ≤ now) × (s' ≡ s)
+IsWrong s s' now i Index = (length (groups s).sockets ≤ i) × (s' ≡ s)
+IsWrong s s' now i _ = ⊥
+
+pub record IsRight (s s' : Stack) (now i : ℕ) : Type 0 where
+  pub early : now < 2 ^ 63
+  pub inside : HasMember s i
+  pub same : SameButGroups s s'
+  pub clock_is : s'.now ≡ clock s now
+
+abbrev pub Joins : (s s' : Stack) (now i : ℕ) (group : Address) (source : Option Address) → Result ⊤ Refusal → Type 0
+Joins s s' now i group source (Ok _) = IsRight s s' now i × Joined (groups s).interface (groups s').interface (clock s now) i group source (Ok tt)
+Joins s s' now i group source (Err why) = IsWrong s s' now i why
+    ⊎ (IsRight s s' now i × (e : JoinError) × (why ≡ unjoined e) × Joined (groups s).interface (groups s').interface (clock s now) i group source (Err e))
+
+abbrev pub Quits : (s s' : Stack) (now i : ℕ) (group : Address) (source : Option Address) → Result ⊤ Refusal → Type 0
+Quits s s' now i group source (Ok _) = IsRight s s' now i × Left (groups s).interface (groups s').interface (clock s now) i group source true
+Quits s s' now i group source (Err NotMember) = IsRight s s' now i × Left (groups s).interface (groups s').interface (clock s now) i group source false
+Quits s s' now i group source (Err why) = IsWrong s s' now i why
+
+abbrev pub Shuts_group : (s s' : Stack) (now i : ℕ) → Result ⊤ Refusal → Type 0
+Shuts_group s s' now i (Ok _) = IsRight s s' now i × Leaves_all (groups s) (groups s') (clock s now) i
+Shuts_group s s' now i (Err why) = IsWrong s s' now i why
+
+abbrev pub Hands_out_group : (s s' : Stack) (i : ℕ) → Result (Path × ℕ × List ℕ) Refusal → Type 0
+Hands_out_group s s' i (Ok it) = HasMember s i × Takes (groups s) (groups s') i (some it) × SameButGroups s s' × (s'.now ≡ s.now)
+Hands_out_group s s' i (Err Index) = (length (groups s).sockets ≤ i) × (s' ≡ s)
+Hands_out_group s s' i (Err Nothing) = HasMember s i × Takes (groups s) (groups s') i none × SameButGroups s s' × (s'.now ≡ s.now)
+Hands_out_group s s' i (Err _) = ⊥
+
+abbrev pub ungrouped : GroupError → Refusal
+ungrouped Group_no_port = Port
+ungrouped Not_group = Bad_address
+ungrouped Group_too_long = TooLong
+ungrouped Group_full = Full
+
+-- From the address of ours that `routes` has for the group.
+abbrev pub Mails_group : (s s' : Stack) (now i : ℕ) (group : Address) (port : ℕ) (text : List ℕ) → Result ⊤ Refusal → Type 0
+Mails_group s s' now i group port text (Ok _) = IsRight s s' now i
+    × (a : Addresses) × (addresses_to (routes s) group ≡ some a) × Group_sends (groups s) (groups s') (clock s now) i a port text (Ok tt)
+Mails_group s s' now i group port text (Err why) = IsWrong s s' now i why
+    ⊎ ((why ≡ Unreachable) × (now < 2 ^ 63) × HasMember s i × SameButClock s s' × (addresses_to (routes s) group ≡ none))
+    ⊎ (IsRight s s' now i × (a : Addresses) × (e : GroupError) × (why ≡ ungrouped e) × (addresses_to (routes s) group ≡ some a)
+      × Group_sends (groups s) (groups s') (clock s now) i a port text (Err e))
+
+-- ---- Of borrowed bytes, a contract has the values
+
+abbrev pub heard : {A B E : Type 0} → (A → B) → Result A E → Result B E
+heard f (Ok a) = Ok (f a)
+heard f (Err e) = Err e

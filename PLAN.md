@@ -23,6 +23,7 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
 | `fragments/`: splitting and joining for IPv4 and IPv6, and `link`'s host with them | Proved (section 10), and tested against smoltcp over IPv4 both ways, against itself over a simulated bad network, against a model with random and hostile fragments, and with Linux over IPv4 |
 | `multicast/`: groups for IPv4 and IPv6 with IGMPv3, IGMPv2, MLDv2 and MLDv1, for any source or named ones, many sockets for one group, and sending | Proved (section 11), and tested over IPv4 with Linux and with a switch that drops what isn't reported, and over both IP versions against a model of a router and smoltcp. IPv6 isn't tested with Linux, as our test machine's kernel has none |
+| `ffi/`: the C interface, with `rattle_network.h` and wrappers for Rust and Python | The functions that C calls are proved for any arguments (section 13). What joins them to C is trusted, and tested with every misuse that we could think of, with arbitrary calls, and with Linux over IPv4 |
 | The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Met over IP packets in memory in the last run, for both IP versions (section 8): round trips and packet rates are well ahead, and so is bulk TCP at MTU 1500. At MTU 9000 and 65535 we lead by 2 to 16%, which is less than the rounds differ. Over Ethernet in memory (section 9) it is the same but for bulk TCP over IPv4 at MTU 9000 and 65535: level by medians, and behind by 16% and 5% by best times. Over TAP both are level within the noise. Ours is a proved program in all of these |
 
 ## 1. What Rattle gives us, and what it doesn't
@@ -51,7 +52,7 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
             fragments/ splitting datagrams, and joining their fragments       total, proved
             wire/     reading and writing headers in &[u8]                    total, proved
   Linux ◀── drivers/  TAP, AF_PACKET, (later) AF_XDP; the epoll loop          unconfined, thin
-            ffi/      C ABI exports, so C and Rust can embed the stack        unproved
+            ffi/      the C interface: checks what C can get wrong            total, proved
 ```
 
 `wire/`, `tcp/`, `udp/` and `net/` exist (`net` was to be `core`, which is the name of Rattle's own library). Each crate has its own `specs/` (what is claimed, from the RFCs: review these), `lemmas/`,
@@ -98,7 +99,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M4b** (done) | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200). Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
 | **M5** (done) | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC (done) | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
-| **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
+| **M7** (done but for the threat model) | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
 | **M8** (done, but IPv6 with Linux isn't tested) | Multicast: joining and leaving groups by IGMPv3 and MLDv2, also for certain sources only (RFC 4607), many sockets for one group, and sending | Each works against its Linux counterpart, and receiving is no slower than unicast (it is, by 7 to 8 ns) |
 
 ### Features, against smoltcp 0.14.0
@@ -1029,3 +1030,78 @@ If the round trip goes from 1 ms to 3 s and stays, 4 or 5 segments go out twice,
 - **Undoing a spurious timeout** (RFC 5682, 4015). Timestamps would tell.
 - **RFC 7661** would also make cwnd smaller after a time in which the application sent little. Ours only stops growing.
 - The specs don't say that text is told as a repeat if its segment has the FIN that closes the peer's side.
+
+## 13. Design: the C interface (M7)
+
+A proof holds for callers that keep to each `requires`, and C proves nothing. So `ffi` stands between: **no function that C calls has a
+`requires`.** Each contract says what happens for any arguments, and since the crate is `#![total]`, that includes that the call ends and
+doesn't panic. The verdict of `//ffi` has no axioms.
+
+**How it is built.** `Stack` in `ffi/src/stack.rt` holds a `multicast` station, the last time, a source of random numbers and the ids. Four ghost
+fields keep what the crates below ask for: the station is sound, its time is below 2^63, the list of connections to accept is sound, and there
+are at most 2^20 places. So nobody has to ask for them, and each method only checks its own arguments. `ffi/src/exports.rt` is the thin rest:
+it turns null, freed stacks and C's addresses into errors, and answers into C's structs.
+
+- **Types.** Rattle lets `extern "C"` functions take `Option<&mut T>` (null is `None`) and `&[u8]` (an address and a length), and give back
+  `#[repr(C)]` structs. So our source has no raw pointer and no `unsafe` but the attribute `#[unsafe(no_mangle)]`.
+- **Ids.** An id is `generation * 2^20 + place`. The place remembers its last id, and whether it is still good. `release` and a new connection in the
+  same place end that, and the next id has the next generation. `lemmas/Stale.antt` has it as theorems: at most one id is good in a place
+  (`only`), a new one is good and differs from the last and from 0 (`works`, `another`), none is good after `release` (`forgotten`), and
+  with one that isn't good each call says `Stale` and changes nothing (`no_write`, `no_read`, `no_step`, `no_info`). Generations start
+  again after 2^44 connections in one place, which takes half a year at a million a second.
+- **Time.** An earlier time counts as the last one. From 2^63 on it is refused.
+- **Freed stacks.** `rn_free` gives the memory back but for the handle, which stays and says that the stack is gone. So a second `rn_free` and any use
+  after it are errors and not undefined. The price is a few bytes for each stack that a program ever makes.
+- **Random numbers.** C gives 32 bytes. SipHash-2-4 makes the seeds of the tables from the first half and all later numbers (ports, sequence
+  numbers, delays of reports) from the second. So C can't forget to pass a new one.
+- **Settings** have a version, and limits with which everything can be made (`specs/Settings.antt`, `IsValid`). A valid one gives a stack that is as large as
+  was asked for and behaves so (`Builds`).
+- **UDP's bytes** are passed on without a copy: they are good until the next call. `rn_tcp_read` and `rn_tcp_write` copy once, as in Rattle.
+- An AF_XDP driver can hand its frames to `rn_receive` and `rn_transmit` as they are. Sharing its memory with the stack would need new calls.
+
+**What is trusted.** Whoever calls has to keep to these, since they can't be asked at run time:
+
+| | |
+|---|---|
+| Each pointer is null where the header allows it, or is good for its length, and aligned | Rust's types in the signature say the same, and Rattle's logic takes them as given |
+| Buffers don't overlap each other or the stack, and nobody else writes to them during a call | the same |
+| A `rn_stack *` is null or from `rn_new`, and two threads don't use it at once | the same, for `&mut Handle` |
+
+And this is ours or Rattle's, without a proof:
+
+| Part | Why we trust it |
+|---|---|
+| `ffi/library`: `rattle_exports`, the linker and `rattle_join` | Rattle makes the adapters between C's calling convention and its own, and joins the machine code. No verdict covers the joined file. The tests go through it |
+| `whole_program` and `o3`: the code is compiled again for the library | The same optimizer as for our proved programs, but its output here has no theorem |
+| `ffi/include/rattle_network.h`: the signatures, the structs and the numbers in it are those of `exports.rt`, `answers.rt`, `settings.rt` and `status.rt` | Written by hand, 270 lines. `ffi/c/misuse.c` has the sizes and offsets, and calls each function |
+| `ffi/rust/src/sys.rs` (the header again), and the `unsafe` in `lib.rs` | Each `unsafe` is one call with a pointer that Rust's types vouch for, or the slice of a datagram, which borrows the stack |
+| There is memory, and the call stack is deep enough | A `total` contract doesn't speak of either. `rn_new` asks for all that the settings need in one piece first, by an estimate that is on the high side, and gives `RN_MEMORY` if it doesn't get it. Another thread could take it in between, and Linux can promise more than it has. Then the process ends. No other call allocates. Rattle's adapters switch to a call stack of their own in each thread. The library takes 256 MiB of address space when it is loaded, and memory only where that is used |
+| The keys, and SipHash | Nothing can prove that numbers are hard to guess |
+
+**What a call costs.** `tools/ffi.sh bench` times turns between two stacks from C, and the same turns in a program in Rattle. The best of five runs of each
+on the development machine, which others used too:
+
+| | C | Rattle | More for each call |
+|---|---|---|---|
+| `rn_deadline` | 9.4 ns | 1.3 ns | 8 ns |
+| UDP, 32 bytes one way: send, transmit, receive, take | 146 ns | 86 ns | 15 ns |
+| TCP, 32 bytes there and back: 8 calls | 385 ns | 257 ns | 16 ns |
+
+About 8 ns are the way in and out of Rattle: the adapter changes the call stack and saves registers. The rest is that the compiler can't join the
+calls, and turning addresses and answers into C's. No call copies text or packets for the sake of C.
+
+**Tests.** `tools/ffi.sh test` runs 11,000 checks of misuse in C, a random caller, both again under valgrind, two stacks through the Rust crate, and Python.
+valgrind sees when the library touches a byte beyond a buffer of C's. Its search for undefined values is off, as Rattle's own routines pass
+arguments below the stack pointer. `lemmas/Vector.antt` has the example of SipHash's authors.
+
+**Planted bugs.** Of 24 in the proved part, trials refused 21 by a clause of a contract. Two were refused only along with stored proofs that no
+longer fit, so they don't count. One passed: `release` that takes an earlier time as it is, since `net`'s contract allows it. `misuse.c`
+catches that one. In the unproved part 8 were planted, in the header and in the Rust crate, and the tests in C or Rust caught each.
+
+**What isn't proved.**
+- `rn_new` may say `RN_MEMORY` for any valid settings, as far as its contract goes, since the system decides that. `settings::new` is proved to make a stack
+  whenever there is memory.
+- That there are as many places as connections later on. It holds after `rn_new`. If it didn't, `rn_tcp_connect` would say `RN_FULL`, and that is
+  in its contract.
+- `net`'s contract for `release` only says that the connection is given up after `patience` at the latest.
+- If frames aren't Ethernet, datagrams for groups that come in fragments are dropped.

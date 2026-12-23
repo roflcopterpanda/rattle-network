@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT
+
+//! Multicast for callers that prove nothing. Its sockets are others than UDP's.
+
+use crate::stack::Stack;
+use crate::status::Refusal;
+use multicast::group::JoinError;
+use multicast::groups::SendError;
+use udp::queue::Path;
+use wire::pseudo::Address;
+
+ghost { use Rattle.ffi.specs.Sockets as spec };
+
+fn unjoined(why: JoinError) -> Refusal
+    ensures { result ≡ spec.unjoined why }
+{
+    match why {
+        JoinError::NoGroup => Refusal::Address,
+        JoinError::NeedsSource => Refusal::NeedsSource,
+        JoinError::BadSource => Refusal::Address,
+        JoinError::IsMember => Refusal::InUse,
+        JoinError::ManyMembers => Refusal::Full,
+        JoinError::ManyGroups => Refusal::Full,
+    }
+}
+
+fn ungrouped(why: SendError) -> Refusal
+    ensures { result ≡ spec.ungrouped why }
+{
+    match why {
+        SendError::NoPort => Refusal::Port,
+        SendError::NoGroup => Refusal::Address,
+        SendError::TooLong => Refusal::TooLong,
+        SendError::Full => Refusal::Full,
+    }
+}
+
+impl Stack {
+    pub fn bind_group(&mut self, socket: usize, port: u16) -> Result<(), Refusal>
+        ensures { spec.Opens_group self.old self.new socket port result }
+    {
+        if socket >= self.station.groups.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        if port == 0 {
+            return Err(Refusal::Port);
+        }
+        if !self.station.groups.bind(socket, port) {
+            return Err(Refusal::InUse);
+        }
+        Ok(())
+    }
+
+    /// How far its datagrams go, and whether our own sockets get them too.
+    pub fn tune_group(&mut self, socket: usize, hops: u8, loops: bool) -> Result<(), Refusal>
+        ensures { spec.Tunes_group self.old self.new socket hops loops result }
+    {
+        if socket >= self.station.groups.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        if !self.station.groups.tune(socket, hops, loops) {
+            return Err(Refusal::Setting);
+        }
+        Ok(())
+    }
+
+    pub fn join_group(&mut self, now: u64, socket: usize, group: &Address, source: &Option<Address>) -> Result<(), Refusal>
+        ensures { spec.Joins self.old self.new now socket group.now source.now result }
+    {
+        if socket >= self.station.groups.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        if !self.tick(now) {
+            return Err(Refusal::Time);
+        }
+        match self.station.groups.join(self.now, socket, group, source) {
+            Ok(()) => (),
+            Err(why) => return Err(unjoined(why)),
+        }
+        Ok(())
+    }
+
+    pub fn leave_group(&mut self, now: u64, socket: usize, group: &Address, source: &Option<Address>) -> Result<(), Refusal>
+        ensures { spec.Quits self.old self.new now socket group.now source.now result }
+    {
+        if socket >= self.station.groups.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        if !self.tick(now) {
+            return Err(Refusal::Time);
+        }
+        if !self.station.groups.leave(self.now, socket, group, source) {
+            return Err(Refusal::NotMember);
+        }
+        Ok(())
+    }
+
+    /// Leaves all its groups and gives its port back.
+    pub fn unbind_group(&mut self, now: u64, socket: usize) -> Result<(), Refusal>
+        ensures { spec.Shuts_group self.old self.new now socket result }
+    {
+        if socket >= self.station.groups.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        if !self.tick(now) {
+            return Err(Refusal::Time);
+        }
+        self.station.groups.close(self.now, socket);
+        Ok(())
+    }
+
+    /// Takes the next datagram, with the time when it came. Its bytes stay where they are until the next call.
+    pub fn take_group(&mut self, socket: usize) -> Result<(Path, u64, &[u8]), Refusal>
+        ensures { spec.Hands_out_group self.old self.new socket (spec.heard (λ r. (r.0, r.1, r.2.now)) result) }
+    {
+        if socket >= self.station.groups.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        match self.station.groups.take(socket) {
+            Some(it) => Ok(it),
+            None => Err(Refusal::Nothing),
+        }
+    }
+
+    pub fn send_group(&mut self, now: u64, socket: usize, group: &Address, port: u16, text: &[u8]) -> Result<(), Refusal>
+        ensures { spec.Mails_group self.old self.new now socket group.now port text.now result }
+    {
+        if socket >= self.station.groups.sockets.len() {
+            return Err(Refusal::Index);
+        }
+        if !self.tick(now) {
+            return Err(Refusal::Time);
+        }
+        let Some(addresses) = self.station.link.host.ip.routes.addresses_to(group) else { return Err(Refusal::Unreachable) };
+        match self.station.groups.send(self.now, socket, &addresses, port, text) {
+            Ok(()) => (),
+            Err(why) => return Err(ungrouped(why)),
+        }
+        Ok(())
+    }
+}

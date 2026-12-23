@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+
+//! What C gets from a call.
+
+use crate::address::{written, RnAddress};
+use crate::packets::Event;
+use crate::status::{code, Refusal};
+use crate::tcp::Info;
+use net::connection::End;
+use tcp::state::State;
+use udp::queue::Path;
+use wire::pseudo::{Address, Addresses};
+
+ghost { use Rattle.ffi.specs.Answers as spec };
+ghost { use Rattle.ffi.specs.Sockets as sockets_spec };
+
+/// The longest count that fits. No buffer is longer.
+const MOST: usize = 9223372036854775807;
+
+/// A status is 0 or a code of `Refusal`. If it isn't 0, all else is 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RnId {
+    pub status: i32,
+    pub id: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RnEvent {
+    pub status: i32,
+    /// 0 is nothing, 1 is for a connection, 2 is one to accept, 3 is for a UDP socket, 4 is one that had no room, 5 is for groups.
+    pub kind: u32,
+    /// The connection or the socket.
+    pub id: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RnEnded {
+    pub status: i32,
+    /// 1 is done, 2 is reset, 3 is timed out, 4 is aborted.
+    pub reason: u32,
+    /// 0 if C never had it.
+    pub id: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RnInfo {
+    pub status: i32,
+    /// From 1 for SYN-SENT to 10 for CLOSED, in the order of `State`.
+    pub state: u32,
+    /// As in `RnEnded`, or 0 if it isn't over.
+    pub reason: u32,
+    pub port: u16,
+    pub remote_port: u16,
+    /// How many bytes can be read now, and how many can be written.
+    pub readable: u64,
+    pub room: u64,
+    pub local: RnAddress,
+    pub remote: RnAddress,
+}
+
+/// The bytes are the stack's. They are good until its next call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RnDatagram<'a> {
+    pub status: i32,
+    pub port: u16,
+    pub from_port: u16,
+    /// When it came, for groups. It is 0 for others.
+    pub time: u64,
+    pub text: &'a [u8],
+    pub from: RnAddress,
+    pub to: RnAddress,
+}
+
+pub fn status(given: Result<(), Refusal>) -> i32
+    ensures { result ≡ spec.status_of (given) }
+{
+    match given {
+        Ok(()) => 0,
+        Err(why) => code(why),
+    }
+}
+
+pub fn port(given: Result<u16, Refusal>) -> i32
+    ensures { result ≡ spec.number_of given }
+{
+    match given {
+        Ok(port) => port as i32,
+        Err(why) => code(why),
+    }
+}
+
+pub fn count(given: Result<usize, Refusal>) -> i64
+    ensures { result ≡ spec.count_of given }
+{
+    match given {
+        Ok(n) => if n < MOST { n as i64 } else { MOST as i64 },
+        Err(why) => code(why) as i64,
+    }
+}
+
+/// A length of 0 is for `None`. No packet is so short.
+pub fn length(given: Result<Option<usize>, Refusal>) -> i64
+    ensures { result ≡ spec.length_of given }
+{
+    match given {
+        Ok(None) => 0,
+        Ok(Some(n)) => count(Ok(n)),
+        Err(why) => code(why) as i64,
+    }
+}
+
+pub fn id(given: Result<u64, Refusal>) -> RnId
+    ensures { result ≡ spec.id_of given }
+{
+    match given {
+        Ok(id) => RnId { status: 0, id },
+        Err(why) => RnId { status: code(why), id: 0 },
+    }
+}
+
+pub fn event(given: Result<Event, Refusal>) -> RnEvent
+    ensures { result ≡ spec.event_of given }
+{
+    match given {
+        Ok(Event::Nothing) => RnEvent { status: 0, kind: 0, id: 0 },
+        Ok(Event::Tcp(id)) => RnEvent { status: 0, kind: 1, id },
+        Ok(Event::Accept) => RnEvent { status: 0, kind: 2, id: 0 },
+        Ok(Event::Udp(i)) => RnEvent { status: 0, kind: 3, id: i as u64 },
+        Ok(Event::Dropped(i)) => RnEvent { status: 0, kind: 4, id: i as u64 },
+        Ok(Event::Group) => RnEvent { status: 0, kind: 5, id: 0 },
+        Err(why) => RnEvent { status: code(why), kind: 0, id: 0 },
+    }
+}
+
+fn reason(end: End) -> u32
+    ensures { result ≡ spec.reason_of end }
+{
+    match end {
+        End::Done => 1,
+        End::Reset => 2,
+        End::TimedOut => 3,
+        End::Aborted => 4,
+    }
+}
+
+pub fn ended(given: Result<(u64, End), Refusal>) -> RnEnded
+    ensures { result ≡ spec.ended_of given }
+{
+    match given {
+        Ok((id, end)) => RnEnded { status: 0, reason: reason(end), id },
+        Err(why) => RnEnded { status: code(why), reason: 0, id: 0 },
+    }
+}
+
+fn state(state: State) -> u32
+    ensures { result ≡ spec.state_of state }
+{
+    match state {
+        State::SynSent => 1,
+        State::SynReceived => 2,
+        State::Established => 3,
+        State::FinWait1 => 4,
+        State::FinWait2 => 5,
+        State::CloseWait => 6,
+        State::Closing => 7,
+        State::LastAck => 8,
+        State::TimeWait => 9,
+        State::Closed => 10,
+    }
+}
+
+const NOBODY: RnAddress = RnAddress { version: 0, bytes: [0; 16] };
+
+/// The source and the destination.
+fn both(addresses: &Addresses) -> (RnAddress, RnAddress)
+    ensures { spec.AreBoth addresses.now result }
+{
+    match addresses {
+        Addresses::V4 (source, destination) => (written(&Address::V4(*source)), written(&Address::V4(*destination))),
+        Addresses::V6 (source, destination) => (written(&Address::V6(*source)), written(&Address::V6(*destination))),
+    }
+}
+
+pub fn info(given: Result<Info, Refusal>) -> RnInfo
+    ensures { spec.Informs given result }
+{
+    match given {
+        Ok(it) => {
+            let (local, remote) = both(&it.addresses);
+            RnInfo {
+                status: 0, state: state(it.state), reason: match it.reason { Some(end) => reason(end), None => 0 }, port: it.port,
+                remote_port: it.remote_port, readable: it.readable as u64, room: it.room as u64, local, remote,
+            }
+        }
+        Err(why) => RnInfo {
+            status: code(why), state: 0, reason: 0, port: 0, remote_port: 0, readable: 0, room: 0, local: NOBODY, remote: NOBODY,
+        },
+    }
+}
+
+pub fn datagram<'a>(given: Result<(Path, u64, &'a [u8]), Refusal>) -> RnDatagram<'a>
+    ensures { spec.Datagram (sockets_spec.heard (λ r. (r.0, r.1, r.2.now)) given) result }
+{
+    match given {
+        Ok((path, time, text)) => {
+            let (from, to) = both(&path.addresses);
+            RnDatagram { status: 0, port: path.destination_port, from_port: path.source_port, time, text, from, to }
+        }
+        Err(why) => RnDatagram { status: code(why), port: 0, from_port: 0, time: 0, text: &[], from: NOBODY, to: NOBODY },
+    }
+}

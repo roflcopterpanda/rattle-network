@@ -1,0 +1,73 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the functions for C do, by what the stack's do.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ffi.specs.Packets use IsRoomy
+from Rattle.ffi.specs.Sockets use Hands_out
+from Rattle.ffi.specs.Stack use Dials, SameButClock
+from Rattle.ffi.specs.Status use code
+from Rattle.ffi.types use exports-Handle as Handle, stack-Stack as Stack, status-Refusal as Refusal
+from Rattle.ffi.types.status-Refusal use Freed, Null, Port, Time
+from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.types use pseudo-Address as Address
+from RattleGenerated.Prelude use Err, Ok, Result, ◌≢◌, ◌⊎◌
+from RattleIntegers.Integer use pos, ℤ
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub fine : ℤ
+fine = pos 0
+
+abbrev pub null : ℤ
+null = code Null
+
+abbrev pub freed : ℤ
+freed = code Freed
+
+abbrev pub nothing : List ℕ
+nothing = []
+
+abbrev pub Is : {R C : Type 0} → (R → C) → R → C → Type 0
+Is f r c = c ≡ f r
+
+-- What a call does to the stack behind the handle, and what C gets for that. There is a refusal of its own for no handle, and for
+-- one whose stack was freed.
+abbrev pub Acts : {R C : Type 0} → (old new : Option Handle) → (Does : (s t : Stack) → Result R Refusal → Type 0)
+    → (Out : Result R Refusal → C → Type 0) → C → Type 0
+Acts none new Does Out c = Out (Err Null) c
+Acts (some (record { stack = none })) new Does Out c = (new ≡ some record { stack = none }) × Out (Err Freed) c
+Acts {R = R} (some (record { stack = some s })) new Does Out c = (t : Stack) × (new ≡ some record { stack = some t }) × (r : Result R Refusal) × Does s t r × Out r c
+
+abbrev pub Tells : {R C : Type 0} → Option Handle → (Does : Stack → Result R Refusal → Type 0) → (Out : Result R Refusal → C → Type 0) → C → Type 0
+Tells none Does Out c = Out (Err Null) c
+Tells (some (record { stack = none })) Does Out c = Out (Err Freed) c
+Tells {R = R} (some (record { stack = some s })) Does Out c = (r : Result R Refusal) × Does s r × Out r c
+
+-- With so long a buffer, `rn_transmit` never says that it is too short. No stack asks for more than 65549 bytes.
+abbrev pub IsRoom : Stack → Result ℕ Refusal → Type 0
+IsRoom s (Ok n) = IsRoomy s n × (n ≤ 65549)
+IsRoom s (Err _) = ⊥
+
+-- A bad address changes nothing, and a good one is what the stack gets.
+abbrev pub With : {A B : Type 0} → Result A Refusal → (s t : Stack) → (Does : A → Result B Refusal → Type 0) → Result B Refusal → Type 0
+With (Ok a) s t Does r = Does a r
+With (Err why) s t Does r = (r ≡ Err why) × (t ≡ s)
+
+abbrev pub Made : Result Stack Refusal → (status : ℤ) → Option Handle → Type 0
+Made (Ok s) status h = (status ≡ fine) × (h ≡ some record { stack = some s })
+Made (Err why) status h = (status ≡ code why) × (h ≡ none)
+
+abbrev pub Connects : (s t : Stack) (now : ℕ) (to : Address) (port remote_port : ℕ) → Result ℕ Refusal → Type 0
+Connects s t now to port remote_port r =
+    ((2 ^ 63 ≤ now) × (r ≡ Err Time) × (t ≡ s))
+    ⊎ ((now < 2 ^ 63) × (remote_port ≡ 0) × (r ≡ Err Port) × SameButClock s t)
+    ⊎ ((now < 2 ^ 63) × (remote_port ≢ 0) × Dials s t now to port remote_port r)
+
+abbrev pub Is_timeless : Result (Path × List ℕ) Refusal → Result (Path × ℕ × List ℕ) Refusal → Type 0
+Is_timeless (Ok (path, text)) r = r ≡ Ok (path, 0, text)
+Is_timeless (Err why) r = r ≡ Err why
+
+abbrev pub Takes : (s t : Stack) (socket : ℕ) → Result (Path × ℕ × List ℕ) Refusal → Type 0
+Takes s t socket r = (given : Result (Path × List ℕ) Refusal) × Hands_out s t socket given × Is_timeless given r

@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: MIT
+
+-- What C gets from a call.
+
+from Prim.Native.Nat use min, ℕ
+from Rattle.ffi.specs.Address use read
+from Rattle.ffi.specs.Status use code
+from Rattle.ffi.types use
+    address-RnAddress as RnAddress, answers-RnDatagram as RnDatagram, answers-RnEnded as RnEnded, answers-RnEvent as RnEvent,
+    answers-RnId as RnId, answers-RnInfo as RnInfo, packets-Event as Event, status-Refusal as Refusal, tcp-Info as Info
+from Rattle.ffi.types.packets-Event use Accept, Dropped as For_dropped, Group as For_group, Nothing as No_event, Tcp as For_tcp, Udp as For_udp
+from Rattle.net.types use connection-End as End
+from Rattle.net.types.connection-End use Aborted, Done, Reset, TimedOut
+from Rattle.tcp.types use state-State as State
+from Rattle.tcp.types.state-State use
+    CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, SynReceived, SynSent, TimeWait
+from Rattle.udp.types use queue-Path as Path
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from Rattle.wire.types.pseudo-Address use V4, V6
+from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleIntegers.Integer use pos, ℤ
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub status_of : Result ⊤ Refusal → ℤ
+status_of (Ok _) = pos 0
+status_of (Err why) = code why
+
+abbrev pub number_of : Result ℕ Refusal → ℤ
+number_of (Ok n) = pos n
+number_of (Err why) = code why
+
+abbrev pub count_of : Result ℕ Refusal → ℤ
+count_of (Ok n) = pos (min n 9223372036854775807)
+count_of (Err why) = code why
+
+abbrev pub length_of : Result (Option ℕ) Refusal → ℤ
+length_of (Ok none) = pos 0
+length_of (Ok (some n)) = pos (min n 9223372036854775807)
+length_of (Err why) = code why
+
+abbrev pub id_of : Result ℕ Refusal → RnId
+id_of (Ok id) = record { status = pos 0; id = id }
+id_of (Err why) = record { status = code why; id = 0 }
+
+abbrev pub event_is : (kind id : ℕ) → RnEvent
+event_is kind id = record { status = pos 0; kind = kind; id = id }
+
+abbrev pub event_of : Result Event Refusal → RnEvent
+event_of (Ok No_event) = event_is 0 0
+event_of (Ok (For_tcp id)) = event_is 1 id
+event_of (Ok Accept) = event_is 2 0
+event_of (Ok (For_udp i)) = event_is 3 i
+event_of (Ok (For_dropped i)) = event_is 4 i
+event_of (Ok For_group) = event_is 5 0
+event_of (Err why) = record { status = code why; kind = 0; id = 0 }
+
+abbrev pub reason_of : End → ℕ
+reason_of Done = 1
+reason_of Reset = 2
+reason_of TimedOut = 3
+reason_of Aborted = 4
+
+abbrev pub reason_in : Option End → ℕ
+reason_in none = 0
+reason_in (some end) = reason_of end
+
+abbrev pub ended_of : Result (ℕ × End) Refusal → RnEnded
+ended_of (Ok (id, end)) = record { status = pos 0; reason = reason_of end; id = id }
+ended_of (Err why) = record { status = code why; reason = 0; id = 0 }
+
+abbrev pub state_of : State → ℕ
+state_of SynSent = 1
+state_of SynReceived = 2
+state_of Established = 3
+state_of FinWait1 = 4
+state_of FinWait2 = 5
+state_of CloseWait = 6
+state_of Closing = 7
+state_of LastAck = 8
+state_of TimeWait = 9
+state_of Closed = 10
+
+-- The source and the destination.
+abbrev pub AreBoth : Addresses → RnAddress × RnAddress → Type 0
+AreBoth (Both4 source destination) (a, b) = (read a ≡ Ok (V4 source)) × (read b ≡ Ok (V4 destination))
+AreBoth (Both6 source destination) (a, b) = (read a ≡ Ok (V6 source)) × (read b ≡ Ok (V6 destination))
+
+abbrev pub Informs : Result Info Refusal → RnInfo → Type 0
+Informs (Ok i) c = (c.status ≡ pos 0) × (c.state ≡ state_of i.state) × (c.reason ≡ reason_in i.reason) × (c.port ≡ i.port)
+    × (c.remote_port ≡ i.remote_port) × (c.readable ≡ i.readable) × (c.room ≡ i.room) × AreBoth i.addresses (c.local, c.remote)
+Informs (Err why) c = c.status ≡ code why
+
+abbrev pub Datagram : Result (Path × ℕ × List ℕ) Refusal → RnDatagram → Type 0
+Datagram (Ok (path, time, text)) c = (c.status ≡ pos 0) × (c.port ≡ path.destination_port) × (c.from_port ≡ path.source_port) × (c.time ≡ time)
+    × (c.text.now ≡ text) × AreBoth path.addresses (c.from, c.to)
+Datagram (Err why) c = (c.status ≡ code why) × (c.text.now ≡ [])

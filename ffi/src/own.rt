@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+
+//! Our addresses and routes.
+
+use crate::stack::Stack;
+use crate::status::Refusal;
+use net::key::is_unicast;
+use wire::pseudo::Address;
+
+ghost { use Rattle.ffi.specs.Own as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+
+fn longest(address: &Address) -> u8
+    ensures { result ≡ routes_spec.bits_of address.now }
+{
+    match address {
+        Address::V4(_) => 32,
+        Address::V6(_) => 128,
+    }
+}
+
+fn is_same_version(a: &Address, b: &Address) -> bool
+    ensures { result ≡ spec.is_same_version a.now b.now }
+{
+    match (a, b) {
+        (Address::V4(_), Address::V4(_)) => true,
+        (Address::V6(_), Address::V6(_)) => true,
+        _ => false,
+    }
+}
+
+impl Stack {
+    /// We have this address, and what shares its first `len` bits is on the link.
+    pub fn add_address(&mut self, address: &Address, len: u8) -> Result<(), Refusal>
+        ensures { spec.Owns self.old self.new address.now len result }
+    {
+        if !is_unicast(address) {
+            return Err(Refusal::Address);
+        }
+        if len > longest(address) {
+            return Err(Refusal::Prefix);
+        }
+        if self.station.link.host.ip.routes.is_ours(address) {
+            return Err(Refusal::InUse);
+        }
+        if !self.station.link.host.ip.routes.add_own(address, len) {
+            return Err(Refusal::Full);
+        }
+        self.speak_as(address);
+        Ok(())
+    }
+
+    /// Reports of our groups come from our first IPv4 address, and from our first link-local one of IPv6.
+    fn speak_as(&mut self, address: &Address)
+        ensures { spec.Speaks self.old self.new address.now }
+    {
+        match address {
+            Address::V4(a) => if self.station.groups.own4 == 0 { self.station.groups.own4 = *a },
+            Address::V6(a) => {
+                if a[0] == 254 && a[1] / 64 == 2 && self.station.groups.own6[0] != 254 {
+                    self.station.groups.own6 = *a;
+                }
+            }
+        }
+    }
+
+    /// What shares its first `len` bits with `net` goes to `gateway`.
+    pub fn add_route(&mut self, net: &Address, len: u8, gateway: &Address) -> Result<(), Refusal>
+        ensures { spec.Leads self.old self.new net.now len gateway.now result }
+    {
+        if !is_same_version(net, gateway) || !is_unicast(gateway) {
+            return Err(Refusal::Address);
+        }
+        if len > longest(net) {
+            return Err(Refusal::Prefix);
+        }
+        if !self.station.link.host.ip.routes.add_route(net, len, gateway) {
+            return Err(Refusal::Full);
+        }
+        Ok(())
+    }
+}

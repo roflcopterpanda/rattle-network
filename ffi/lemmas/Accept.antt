@@ -1,0 +1,60 @@
+-- SPDX-License-Identifier: MIT
+
+-- `accept` goes along the line. Whoever it has passed can't be had.
+
+mod Accept where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ffi.specs.Stack use is_open, is_untaken, may_accept
+from Rattle.ffi.types use stack-Stack as Stack
+from Rattle.net.specs.Ready use Pops, Waits
+from Rattle.net.specs.Streams use conn
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.List use get_elem?
+from std.Bool use false, true, ◌&&◌
+from std.Path use ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Skipping (first s : Stack) : Type 0 where
+  pub passed : ℕ
+  pub station : s.station ≡ first.station
+  pub places : s.places ≡ first.places
+  pub now_is : s.now ≡ first.now
+  pub back : (j k : ℕ) → Waits s.accepts j k → Waits first.accepts j (k + passed)
+  pub left : (j k : ℕ) → Waits first.accepts j (k + passed) → Waits s.accepts j k
+  pub none : (j n : ℕ) → n < passed → Waits first.accepts j n → may_accept first j ≡ false
+
+pub starts : (s : Stack) → Skipping s s
+starts s = record { passed = 0; station = refl; places = refl; now_is = refl; back = λ j k w. subst (Waits s.accepts j) (omega) w; left = λ j k w. subst (Waits s.accepts j) (omega) w; none = λ j n lt w. absurd (omega lt) }
+
+before-or-not : (n passed : ℕ) → (n < passed) ⊎ ((m : ℕ) × (n ≡ m + passed))
+before-or-not n passed = elim (cut n passed) [ | inl lt ↦ inl lt | inr le ↦ inr (n - passed, omega le) ]
+  where
+    cut : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    cut a b = grind
+
+pub skips : (first s s' : Stack) (sockets i : ℕ) → Skipping first s → Pops sockets s.accepts s'.accepts i → s'.station ≡ s.station → s'.places ≡ s.places
+    → s'.now ≡ s.now → may_accept first i ≡ false → Skipping first s'
+skips first s s' sockets i sk pops station places now_is cant = record
+  { passed = 1 + sk.passed
+  ; station = station ∙ sk.station; places = places ∙ sk.places; now_is = now_is ∙ sk.now_is
+  ; back = λ j k w. subst (Waits first.accepts j) (omega) (sk.back j (k + 1) (pops.only j k w))
+  ; left = λ j k w. pops.further j k (sk.left j (k + 1) (subst (Waits first.accepts j) (omega) w))
+  ; none = λ j n lt w. elim (before-or-not n sk.passed) [
+      | inl low ↦ sk.none j n low w
+      | inr (m, is) ↦
+          (let zero_is : m ≡ 0 = omega (lt, is) in
+           let there : Waits s.accepts j 0 = sk.left j 0 (subst (Waits first.accepts j) (omega (is, zero_is)) w) in
+           rw (sym there.here ∙ pops.first.here) cant) ] }
+
+pub nobody : (first s : Stack) → Skipping first s → s.accepts.count ≡ 0 → (j n : ℕ) → Waits first.accepts j n → may_accept first j ≡ false
+nobody first s sk empty j n w = elim (before-or-not n sk.passed) [
+    | inl low ↦ sk.none j n low w
+    | inr (m, is) ↦ (let there = sk.left j m (subst (Waits first.accepts j) is w) in absurd (omega (there.inside, empty))) ]
+
+pub may-same : (first s : Stack) → Skipping first s → (i : ℕ) → may_accept s i ≡ may_accept first i
+may-same first s sk i = ap₂ (λ t p. is_open (conn t.link.host.ip.streams i) && is_untaken (get_elem? p i)) sk.station sk.places
+
+-- The first in line can be had, and all before it couldn't.
+pub finds : (first s : Stack) (i : ℕ) → Skipping first s → Waits s.accepts i 0 → may_accept s i ≡ true
+    → (k : ℕ) × Waits first.accepts i k × (may_accept first i ≡ true) × ((j n : ℕ) → n < k → Waits first.accepts j n → may_accept first j ≡ false)
+finds first s i sk front may = (sk.passed, subst (Waits first.accepts i) (omega) (sk.back i 0 front), sym (may-same first s sk i) ∙ may, sk.none)

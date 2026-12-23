@@ -1,0 +1,151 @@
+-- SPDX-License-Identifier: MIT
+
+-- What comes and what goes out: Ethernet frames, or IP packets if there is no Ethernet.
+
+from Prim.Native.Nat use max, min, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.ffi.specs.Stack use clock, drawn, is_open, streams
+from Rattle.ffi.types use random-Random as Random
+from Rattle.ffi.types use packets-Event as Event, packets-Kind as Kind, stack-Place as Place, stack-Stack as Stack, status-Refusal as Refusal
+from Rattle.ffi.types.packets-Event use Accept, Dropped, Group as For_group, Nothing, Tcp as For_tcp, Udp as For_udp
+from Rattle.ffi.types.packets-Kind use Changed, Fresh, Full_socket, Grouped, Other as Else, Taken as Texted
+from Rattle.ffi.types.status-Refusal use Buffer, Time
+from Rattle.link.specs.Host use IsNextTime as Host-next-time, Receives as Host-receives, Transmits as Host-transmits
+from Rattle.link.types use host-Heard as Heard, host-Host as Host, station-Got as LinkGot
+from Rattle.link.types.host-Heard use Ip
+from Rattle.link.types.station-Got use Host as Is_host
+from Rattle.multicast.specs.Groups use IsDeadline as Groups-deadline, Receives as Groups-receives, Transmits as Groups-transmits
+from Rattle.multicast.specs.Station use IsDeadline as Station-deadline, Receives as Station-receives, Transmits as Station-transmits, is_left
+from Rattle.multicast.types use groups-Groups as Groups, look-Seen as Seen, station-Got as Got, station-Station as Station
+from Rattle.multicast.types.look-Seen use Data, Other
+from Rattle.multicast.types.station-Got use Group, Joined, Link
+from Rattle.net.specs.Ready use Pushes
+from Rattle.net.specs.Streams use conn
+from Rattle.net.types use ready-Ready as Ready, streams-Streams as Streams
+from Rattle.net.types.datagrams-Arrival use Dropped as Was_dropped, Taken
+from Rattle.net.types.interface-Received use Tcp, Udp
+from Rattle.net.types.streams-Event use Began, Changed as Was_changed
+from RattleGenerated.Prelude use Err, Ok, Result, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.ffi.specs.Random as random
+
+-- ---- What came
+
+abbrev pub with_both : Station → Host → Groups → Station
+with_both s h g = record s { link = record s.link { host = h }; groups = g }
+
+-- An IP packet. The groups look at it only if the host has no use for it. They get no datagram in fragments that way.
+pub record HearsPacket (s s' : Station) (now random : ℕ) (packet : List ℕ) (got : Got) : Type 0 where
+  pub heard : Heard
+  pub host : Host
+  pub hears : Host-receives s.link.host host now random packet heard
+  pub used : is_left (Is_host heard) ≡ false → (s' ≡ with_both s host s.groups) × (got ≡ Link (Is_host heard))
+  pub left : is_left (Is_host heard) ≡ true → (seen : Seen) × (groups : Groups) × Groups-receives s.groups groups now now host.ip.routes packet seen
+      × (s' ≡ with_both s host groups) × (((seen ≡ Other) × (got ≡ Link (Is_host heard))) ⊎ ((seen ≢ Other) × (got ≡ Group seen)))
+
+-- ---- What C hears of it
+
+abbrev pub kind_of : Got → Kind
+kind_of (Link (Is_host (Ip (Tcp (Was_changed i))))) = Changed i
+kind_of (Link (Is_host (Ip (Tcp (Began i))))) = Fresh i
+kind_of (Link (Is_host (Ip (Udp (Taken i))))) = Texted i
+kind_of (Link (Is_host (Ip (Udp (Was_dropped i))))) = Full_socket i
+kind_of (Group (Data _)) = Grouped
+kind_of (Joined _ _ (Data _)) = Grouped
+kind_of _ = Else
+
+-- What `accept` and the ids need to know, and the random numbers.
+pub record Lists : Type 0 where
+  pub places : List Place
+  pub accepts : Ready
+  pub random : Random
+
+abbrev pub lists : Stack → Lists
+lists s = record { places = s.places; accepts = s.accepts; random = s.random }
+
+pub record SameLists (l l' : Lists) : Type 0 where
+  pub places : l'.places ≡ l.places
+  pub accepts : l'.accepts ≡ l.accepts
+
+-- A place whose connection is C's, or can be.
+abbrev pub Notices : (l l' : Lists) (i : ℕ) → Option Place → Event → Type 0
+Notices l l' i none e = (e ≡ Nothing) × SameLists l l'
+Notices l l' i (some p) e = ((p.is_taken ≡ true) × (e ≡ For_tcp p.id) × SameLists l l')
+    ⊎ ((p.is_taken ≡ false) × (e ≡ Accept) × (l'.places ≡ l.places) × Pushes (length l.accepts.is_in) l.accepts l'.accepts i)
+
+-- `x` are the connections as they are after the packet.
+abbrev pub Notes : (x : Streams) (l l' : Lists) → Kind → Event → Type 0
+Notes x l l' (Changed i) e = (l'.random ≡ l.random)
+    × (((is_open (conn x i) ≡ false) × (e ≡ Nothing) × SameLists l l')
+      ⊎ ((is_open (conn x i) ≡ true) × Notices l l' i (get_elem? l.places i) e))
+-- Another connection has the place now. No old id is good for it.
+Notes x l l' (Fresh i) e = (e ≡ Nothing) × (l'.random ≡ random.moved l.random) × (l'.accepts ≡ l.accepts)
+    × (((get_elem? l.places i ≡ none) × (l'.places ≡ l.places))
+      ⊎ ((p : Place) × (get_elem? l.places i ≡ some p) × (l'.places ≡ set l.places i record { id = p.id; is_taken = false })))
+Notes x l l' (Texted i) e = (e ≡ For_udp i) × (l'.random ≡ l.random) × SameLists l l'
+Notes x l l' (Full_socket i) e = (e ≡ Dropped i) × (l'.random ≡ l.random) × SameLists l l'
+Notes x l l' Grouped e = (e ≡ For_group) × (l'.random ≡ random.moved l.random) × SameLists l l'
+Notes x l l' Else e = (e ≡ Nothing) × (l'.random ≡ random.moved l.random) × SameLists l l'
+
+pub record Hears (s s' : Stack) (now : ℕ) (bytes : List ℕ) (e : Event) : Type 0 where
+  pub early : now < 2 ^ 63
+  pub got : Got
+  pub frame : s.is_ethernet ≡ true → Station-receives s.station s'.station (clock s now) (clock s now) (drawn s) bytes got
+  pub packet : s.is_ethernet ≡ false → HearsPacket s.station s'.station (clock s now) (drawn s) bytes got
+  pub notes : Notes (streams s') (lists s) (lists s') (kind_of got) e
+  pub rest : (s'.now ≡ clock s now) × (s'.is_ethernet ≡ s.is_ethernet)
+
+abbrev pub Receives : (s s' : Stack) (now : ℕ) (bytes : List ℕ) → Result Event Refusal → Type 0
+Receives s s' now bytes (Ok e) = Hears s s' now bytes e
+Receives s s' now bytes (Err why) = (why ≡ Time) × (2 ^ 63 ≤ now) × (s' ≡ s)
+
+-- ---- What goes out
+
+-- How long a buffer has to be.
+abbrev pub head : Stack → ℕ
+head s = cond s.is_ethernet 14 0
+
+abbrev pub IsRoomy : Stack → (len : ℕ) → Type 0
+IsRoomy s len = (head s + s.station.link.host.ip.mtu ≤ len) × (head s + s.station.groups.mtu ≤ len)
+
+pub record HostSends (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub sends : Host-transmits now s.link.host s'.link.host out result
+  pub rest : s' ≡ record (with_both s s'.link.host s.groups) { had_group = false }
+
+abbrev pub is_some : Option ℕ → Bool
+is_some none = false
+is_some (some _) = true
+
+pub record GroupsSend (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub sends : Groups-transmits s.groups s'.groups now out result
+  pub rest : s' ≡ record (with_both s s.link.host s'.groups) { had_group = is_some result }
+
+-- The two take turns, as with frames, and neither waits while the other has nothing.
+pub data SendsPacket (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  first_groups : s.had_group ≡ false → GroupsSend s s' now out result → result ≢ none → SendsPacket s s' now out result
+  then_host : (mid : Station) (o : List ℕ) → s.had_group ≡ false → GroupsSend s mid now o none → HostSends mid s' now out result
+    → SendsPacket s s' now out result
+  first_host : s.had_group ≡ true → HostSends s s' now out result → result ≢ none → SendsPacket s s' now out result
+  then_groups : (mid : Station) (o : List ℕ) → s.had_group ≡ true → HostSends s mid now o none → GroupsSend mid s' now out result
+    → SendsPacket s s' now out result
+
+pub record Sends (s s' : Stack) (now : ℕ) (out : List ℕ) (result : Option ℕ) : Type 0 where
+  pub early : now < 2 ^ 63
+  pub roomy : IsRoomy s (length out)
+  pub frame : s.is_ethernet ≡ true → Station-transmits s.station s'.station (clock s now) out result
+  pub packet : s.is_ethernet ≡ false → SendsPacket s.station s'.station (clock s now) out result
+  pub same : SameLists (lists s) (lists s')
+  pub rest : (s'.now ≡ clock s now) × (s'.is_ethernet ≡ s.is_ethernet)
+
+abbrev pub Transmits : (s s' : Stack) (now : ℕ) (out out' : List ℕ) → Result (Option ℕ) Refusal → Type 0
+Transmits s s' now out out' (Ok result) = Sends s s' now out' result
+Transmits s s' now out out' (Err Time) = (2 ^ 63 ≤ now) × (s' ≡ s) × (out' ≡ out)
+Transmits s s' now out out' (Err Buffer) = (¬ IsRoomy s (length out)) × (s' ≡ s) × (out' ≡ out)
+Transmits s s' now out out' (Err _) = ⊥
+
+abbrev pub Wakes : Stack → ℕ → Type 0
+Wakes s at = (s.is_ethernet ≡ true → Station-deadline s.station at)
+    × (s.is_ethernet ≡ false → (host : ℕ) × (groups : ℕ) × Host-next-time s.station.link.host host × Groups-deadline s.station.groups groups × (at ≡ min host groups))

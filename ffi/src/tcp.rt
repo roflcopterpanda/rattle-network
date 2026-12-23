@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT
+
+//! TCP for callers that prove nothing.
+
+use crate::stack::{give, live, Place, Stack};
+use crate::status::Refusal;
+use net::connection::End;
+use net::datagrams::BindError;
+use net::streams::ConnectError;
+use tcp::state::State;
+use wire::pseudo::{Address, Addresses};
+
+ghost { from native.List use get_elem?, length };
+ghost { use Rattle.ffi.specs.Stack as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+ghost { use Rattle.net.specs.Streams as streams_spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+
+#[derive(Clone, Copy)]
+pub struct Info {
+    pub state: State,
+    /// Why it is over, once it is.
+    pub reason: Option<End>,
+    /// How many bytes can be read now, and how many can be written.
+    pub readable: usize,
+    pub room: usize,
+    /// Ours and the peer's.
+    pub addresses: Addresses,
+    pub port: u16,
+    pub remote_port: u16,
+}
+
+#[inline(always)]
+fn takes_text(state: &State) -> bool
+    ensures { result ≡ spec.takes_text state.now }
+{
+    matches!(state, State::Established | State::CloseWait | State::SynSent | State::SynReceived)
+}
+
+/// Whether all that the peer sends has come, and with it its FIN.
+#[inline(always)]
+fn has_ended(state: &State) -> bool
+    ensures { result ≡ endpoint_spec.has_ended state.now }
+{
+    matches!(state, State::CloseWait | State::Closing | State::LastAck | State::TimeWait)
+}
+
+fn unopened(why: ConnectError) -> Refusal
+    ensures { result ≡ spec.unopened why }
+{
+    match why {
+        ConnectError::NoAddress => Refusal::Unreachable,
+        ConnectError::NoPort => Refusal::Port,
+        ConnectError::InUse => Refusal::InUse,
+        ConnectError::NoRoom => Refusal::Full,
+    }
+}
+
+/// The id of the connection in this place, or 0 if nobody has it.
+#[inline(always)]
+fn id_in(places: &[Place], i: usize) -> u64
+    ensures { result ≡ spec.id_at (get_elem? places.now i) }
+{
+    match places.get(i) {
+        Some(place) => if place.is_taken { place.id } else { 0 },
+        None => 0,
+    }
+}
+
+impl Stack {
+    /// Takes as much of `text` as there is room for.
+    pub fn write(&mut self, id: u64, text: &[u8]) -> Result<usize, Refusal>
+        ensures { spec.Writes self.old self.new id text.now result }
+    {
+        let streams = &mut self.station.link.host.ip.streams;
+        let Some(i) = live(&self.places, &streams.connections, id) else { return Err(Refusal::Stale) };
+        if !takes_text(&streams.connections[i].end.connection.state) {
+            return Err(Refusal::Closed);
+        }
+        Ok(streams.write(i, text))
+    }
+
+    /// Moves what has come to `out`, as far as it fits. `End` says that the peer has closed and all is read, and `Closed` that
+    /// the connection is over, whether all has come or not.
+    pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<usize, Refusal>
+        ensures { spec.Reads self.old self.new id out.old out.new result }
+    {
+        let streams = &mut self.station.link.host.ip.streams;
+        let Some(i) = live(&self.places, &streams.connections, id) else { return Err(Refusal::Stale) };
+        let end = &streams.connections[i].end;
+        if end.receive.len == 0 && has_ended(&end.connection.state) {
+            return Err(Refusal::End);
+        }
+        if end.receive.len == 0 && end.is_closed() {
+            return Err(Refusal::Closed);
+        }
+        Ok(streams.read(i, out))
+    }
+
+    /// Nothing more will be written. The peer may go on.
+    pub fn close(&mut self, id: u64) -> Result<(), Refusal>
+        ensures { spec.Steps self.old self.new id streams_spec.CloseIt result }
+    {
+        let streams = &mut self.station.link.host.ip.streams;
+        let Some(i) = live(&self.places, &streams.connections, id) else { return Err(Refusal::Stale) };
+        streams.close(i);
+        Ok(())
+    }
+
+    /// Ends it at once, with a RST for the peer. The id stays good.
+    pub fn abort(&mut self, id: u64) -> Result<(), Refusal>
+        ensures { spec.Steps self.old self.new id streams_spec.AbortIt result }
+    {
+        let streams = &mut self.station.link.host.ip.streams;
+        let Some(i) = live(&self.places, &streams.connections, id) else { return Err(Refusal::Stale) };
+        streams.abort(i);
+        Ok(())
+    }
+
+    /// Done with it. What is written still goes out, for `patience` microseconds at most. The id is no good after that.
+    pub fn release(&mut self, now: u64, id: u64, patience: u64) -> Result<(), Refusal>
+        ensures { spec.Lets_go self.old self.new now id patience result }
+    {
+        if !self.tick(now) {
+            return Err(Refusal::Time);
+        }
+        let streams = &mut self.station.link.host.ip.streams;
+        let Some(i) = live(&self.places, &streams.connections, id) else { return Err(Refusal::Stale) };
+        streams.release(self.now, i, patience);
+        self.places[i].is_taken = false;
+        Ok(())
+    }
+
+    pub fn info(&self, id: u64) -> Result<Info, Refusal>
+        ensures { spec.Shows self.now id result }
+    {
+        let streams = &self.station.link.host.ip.streams;
+        let Some(i) = live(&self.places, &streams.connections, id) else { return Err(Refusal::Stale) };
+        let it = &streams.connections[i];
+        Ok(Info {
+            state: it.end.connection.state, reason: it.reason, readable: it.end.receive.len as usize,
+            room: it.outgoing.len().saturating_sub(it.end.send.len as usize), addresses: it.addresses, port: it.port, remote_port: it.remote_port,
+        })
+    }
+    /// Lets a listener have what comes to `port` of `local`, or of any address of ours.
+    pub fn listen(&mut self, listener: usize, local: Option<Address>, port: u16) -> Result<(), Refusal>
+        ensures { spec.Listens self.old self.new listener local port result }
+    {
+        let streams = &mut self.station.link.host.ip.streams;
+        if listener >= streams.listeners.len() {
+            return Err(Refusal::Index);
+        }
+        match streams.listen(listener, local, port) {
+            Ok(()) => Ok(()),
+            Err(BindError::NoPort) => Err(Refusal::Port),
+            Err(BindError::IsBound) => Err(Refusal::InUse),
+            Err(BindError::InUse) => Err(Refusal::InUse),
+            Err(BindError::Full) => Err(Refusal::Full),
+        }
+    }
+
+    pub fn unlisten(&mut self, listener: usize) -> Result<(), Refusal>
+        ensures { spec.Unlistens self.old self.new listener result }
+    {
+        let streams = &mut self.station.link.host.ip.streams;
+        if listener >= streams.listeners.len() {
+            return Err(Refusal::Index);
+        }
+        streams.unlisten(listener);
+        Ok(())
+    }
+
+    /// The port to connect from: `asked`, or any free one if that is 0.
+    fn pick(&mut self, to: &Address, asked: u16, remote_port: u16) -> Result<u16, Refusal>
+        ensures same { spec.SameButRandom self.old self.new }
+        ensures picks { spec.Picks self.old (routes_spec.addresses_to (spec.routes self.old) to.now) asked remote_port result }
+    {
+        if asked != 0 {
+            return Ok(asked);
+        }
+        let Some(addresses) = self.station.link.host.ip.routes.addresses_to(to) else { return Err(Refusal::Unreachable) };
+        let random = self.random.next();
+        match self.station.link.host.ip.streams.free_port(&addresses, remote_port, random) {
+            Some(port) => Ok(port),
+            None => Err(Refusal::InUse),
+        }
+    }
+
+    /// Opens a connection and gives its id. The time was taken.
+    fn open(&mut self, to: &Address, port: u16, remote_port: u16) -> Result<u64, Refusal>
+        requires port { (port ≢ 0) × (remote_port ≢ 0) }
+        ensures known { result ≢ Err types.status-Refusal.Time × result ≢ Err types.status-Refusal.Port }
+        ensures done { spec.OpensFrom self.old self.new to.now (routes_spec.addresses_to (spec.routes self.old) to.now) port remote_port result }
+    {
+        let random = self.random.next();
+        let i = match self.station.link.host.ip.connect(self.now, to, port, remote_port, random) {
+            Ok(i) => i,
+            Err(why) => return Err(unopened(why)),
+        };
+        if i >= self.places.len() {
+            return Err(Refusal::Full);
+        }
+        Ok(give(&mut self.places, i))
+    }
+
+    /// Opens a connection to `remote_port` of `to`, from `asked` or any free port if that is 0. It gives the id.
+    pub fn connect(&mut self, now: u64, to: &Address, asked: u16, remote_port: u16) -> Result<u64, Refusal>
+        ensures time { 2 ^ 63 ≤ now ↔ result ≡ Err types.status-Refusal.Time }
+        ensures late { 2 ^ 63 ≤ now → self.new ≡ self.old }
+        ensures port { now < 2 ^ 63 → (remote_port ≡ 0 ↔ result ≡ Err types.status-Refusal.Port) }
+        ensures nowhere { now < 2 ^ 63 → remote_port ≡ 0 → spec.SameButClock self.old self.new }
+        ensures done { now < 2 ^ 63 → remote_port ≢ 0 → spec.Dials self.old self.new now to.now asked remote_port result }
+    {
+        if !self.tick(now) {
+            return Err(Refusal::Time);
+        }
+        if remote_port == 0 {
+            return Err(Refusal::Port);
+        }
+        // The port and the sequence number come of a number each.
+        let port = match self.pick(to, asked, remote_port) {
+            Ok(port) => port,
+            Err(why) => return Err(why),
+        };
+        self.open(to, port, remote_port)
+    }
+
+    /// Whether an application can have the connection in this place, and none has it.
+    #[inline(always)]
+    fn may_accept(&self, i: usize) -> bool
+        ensures { result ≡ spec.may_accept self.now i }
+    {
+        let Some(it) = self.station.link.host.ip.streams.connections.get(i) else { return false };
+        let Some(place) = self.places.get(i) else { return false };
+        it.is_used && !it.is_new && !it.is_left && !place.is_taken
+    }
+
+    /// The next connection of a listener. It gives the id.
+    pub fn accept(&mut self) -> Result<u64, Refusal>
+        ensures { spec.Accepts self.old self.new result }
+    {
+        while self.accepts.count > 0 {
+            let i = self.accepts.pop() as usize;
+            if self.may_accept(i) {
+                return Ok(give(&mut self.places, i));
+            }
+        }
+        Err(Refusal::Nothing)
+    }
+
+    /// The next connection that is over, and why. Its id is good until `release`. It is 0 for one that nobody has.
+    pub fn ended(&mut self) -> Result<(u64, End), Refusal>
+        ensures { spec.Tells self.old self.new result }
+    {
+        let Some(it) = self.station.link.host.ip.streams.ended() else { return Err(Refusal::Nothing) };
+        let id = id_in(&self.places, it.connection);
+        Ok((id, it.reason))
+    }
+}

@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT
+
+//! Numbers that nobody else can guess, from the caller's keys: SipHash-2-4 (Aumasson and Bernstein, 2012) of a counter.
+
+ghost { use Rattle.ffi.specs.Random as spec };
+
+#[derive(Clone, Copy)]
+pub struct Random {
+    pub keys: [u64; 2],
+    pub count: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Words {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+/// One of the four parts of SipRound.
+#[inline(always)]
+fn part(x: u64, y: u64, by: u32) -> (u64, u64)
+    requires { by < 64 }
+    ensures sum { result.0 ≡ spec.add x y }
+    ensures other { result.1 ≡ spec.other by x y }
+{
+    let sum = x.wrapping_add(y);
+    (sum, y.rotate_left(by) ^ sum)
+}
+
+#[inline(always)]
+fn halves(x: u64) -> u64
+    ensures { result ≡ spec.turn 32 x }
+{
+    x.rotate_left(32)
+}
+
+#[inline(always)]
+fn mix(w: Words) -> Words
+    ensures { result ≡ spec.mix w }
+{
+    let (a, b) = part(w.a, w.b, 13);
+    let (c, d) = part(w.c, w.d, 16);
+    let (a, d) = part(halves(a), d, 21);
+    let (c, b) = part(c, b, 17);
+    Words { a, b, c: halves(c), d }
+}
+
+/// SipHash-2-4 of the eight bytes of `text`, the lowest first.
+#[inline(never)]
+pub fn hash(keys: &[u64; 2], text: u64) -> u64
+    ensures { result ≡ spec.hash keys.now text }
+{
+    let [k0, k1] = *keys;
+    let start = Words { a: k0 ^ 8317987319222330741, b: k1 ^ 7237128888997146477, c: k0 ^ 7816392313619706465, d: k1 ^ 8387220255154660723 ^ text };
+    let w = mix(mix(start));
+    // The last word has nothing but the length, 8.
+    let w = mix(mix(Words { a: w.a ^ text, b: w.b, c: w.c, d: w.d ^ 576460752303423488 }));
+    let w = mix(mix(mix(mix(Words { a: w.a ^ 576460752303423488, b: w.b, c: w.c ^ 255, d: w.d }))));
+    w.a ^ w.b ^ w.c ^ w.d
+}
+
+impl Random {
+    /// What `next` gives, which it gives again.
+    #[inline(always)]
+    pub fn peek(&self) -> u64
+        ensures { result ≡ spec.hash self.now.keys self.now.count }
+    {
+        hash(&self.keys, self.count)
+    }
+
+    pub fn next(&mut self) -> u64
+        ensures value { result ≡ spec.hash self.old.keys self.old.count }
+        ensures moves { self.new ≡ spec.moved self.old }
+    {
+        let value = hash(&self.keys, self.count);
+        self.count = self.count.wrapping_add(1);
+        value
+    }
+}

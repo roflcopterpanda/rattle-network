@@ -1,0 +1,71 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Tcp ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ffi.crate.needs use
+    tcp-id_in-returns-goal, tcp-impl-Stack-connect-returns-clause-done-goal, tcp-impl-Stack-open-returns-in-Err-clause-done-goal, tcp-impl-Stack-accept-loop-self-preserved-goal, tcp-impl-Stack-accept-returns-goal,
+    tcp-impl-Stack-accept-returns-then-may_accept-goal,
+    tcp-impl-Stack-may_accept-returns-else-get-2-goal, tcp-impl-Stack-may_accept-returns-else-get-goal
+from Rattle.ffi.specs.Lemmas.Accept use finds, may-same, nobody, skips
+from Rattle.ffi.specs.Lemmas.Dial use SameButIp, ready, unopened-is
+from Rattle.ffi.specs.Stack use Gives, OpensFrom, Picks, ip, may_accept, routes
+from Rattle.net.specs.Interface use Opens
+from Rattle.net.specs.Routes use addresses_to
+from RattleGenerated.Prelude use inr
+from native.List use get_elem?-eq-none, length
+from std.Bool use false, true
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub tcp-impl-Stack-may_accept-returns-else-get {𝓁} : tcp-impl-Stack-may_accept-returns-else-get-goal {𝓁}
+tcp-impl-Stack-may_accept-returns-else-get known = grind only (known, get_elem?-eq-none)
+
+pub tcp-impl-Stack-may_accept-returns-else-get-2 {𝓁} : tcp-impl-Stack-may_accept-returns-else-get-2-goal {𝓁}
+tcp-impl-Stack-may_accept-returns-else-get-2 known = grind only (known, get_elem?-eq-none)
+
+pub tcp-id_in-returns {𝓁} : tcp-id_in-returns-goal {𝓁}
+tcp-id_in-returns known = grind only (known, get_elem?-eq-none)
+
+pub tcp-impl-Stack-accept-loop-self-preserved {𝓁} : tcp-impl-Stack-accept-loop-self-preserved-goal {𝓁}
+tcp-impl-Stack-accept-loop-self-preserved known =
+  let first = known.args.self.old in
+  let s = record first { accepts = known.loop-self.self-accepts } in
+  let cant : may_accept s known.pop.result ≡ false = grind only (known.may_accept.ensures, known.if-may_accept, known.i) in
+  skips first s (record first { accepts = known.borrow-pop.new }) (length s.accepts.is_in) known.pop.result known.loop-self.invariant known.pop.ensures.value refl refl refl
+    (sym (may-same first s known.loop-self.invariant known.pop.result) ∙ cant)
+
+pub tcp-impl-Stack-accept-returns {𝓁} : tcp-impl-Stack-accept-returns-goal {𝓁}
+tcp-impl-Stack-accept-returns known =
+  let first = known.args.self.old in
+  let s = record first { accepts = known.loop-self.self-accepts } in
+  rw known.end-self (refl, refl, nobody first s known.loop-self.invariant (grind_qf))
+
+pub tcp-impl-Stack-accept-returns-then-may_accept {𝓁} : tcp-impl-Stack-accept-returns-then-may_accept-goal {𝓁}
+tcp-impl-Stack-accept-returns-then-may_accept known =
+  let first = known.args.self.old in
+  let s = record first { accepts = known.loop-self.self-accepts } in
+  let may : may_accept s known.pop.result ≡ true = grind only (known.may_accept.ensures, known.if-may_accept, known.i) in
+  let (k, waits, can, before) = finds first s known.pop.result known.loop-self.invariant known.pop.ensures.value.first may in
+  rw known.end-self (refl, refl, known.pop.result, k, waits, can, before, subst (λ i. Gives first.places known.borrow-give.new i known.give.result) (known.i.is) known.give.ensures.value)
+
+pub tcp-impl-Stack-open-returns-in-Err-clause-done {𝓁} : tcp-impl-Stack-open-returns-in-Err-clause-done-goal {𝓁}
+tcp-impl-Stack-open-returns-in-Err-clause-done known =
+  let s = known.args.self.old in
+  let s' = known.args.self.new in
+  let same : SameButIp s s' = rw known.end-self record { station = refl; places = refl; rest = (refl, refl, refl) } in
+  rw known.unopened.ensures.value (unopened-is s s' known.args.to.now (addresses_to (routes s) known.args.to.now) known.args.port known.args.remote_port known.next-random.result
+    known.in-Err.field-0 known.requires.port.0 known.requires.port.1 same
+    (rw known.end-self (subst (Opens (ip s) known.borrow-connect.new s.now known.args.to.now (addresses_to (routes s) known.args.to.now) known.args.port known.args.remote_port known.next-random.result) known.in-Err.is known.connect.ensures.done)))
+
+pub tcp-impl-Stack-connect-returns-clause-done {𝓁} : tcp-impl-Stack-connect-returns-clause-done-goal {𝓁}
+tcp-impl-Stack-connect-returns-clause-done known early some_port =
+  let s = known.args.self.old in
+  let t = known.borrow-tick.new in
+  let mid = known.borrow-pick.new in
+  let to = known.args.to.now in
+  let right = known.tick.ensures.right known.if-not-tick.is in
+  let routes_is : routes mid ≡ routes s = ap (λ x. x.link.host.ip.routes) (known.pick.ensures.same.station ∙ known.tick.ensures.same.station) in
+  inr (mid, known.in-Ok.field-0
+    , ready s t mid known.args.now to known.args.asked known.args.remote_port known.in-Ok.field-0 early known.tick.ensures.same right.1 known.pick.ensures.same
+        (subst (Picks t (addresses_to (routes t) to) known.args.asked known.args.remote_port) known.in-Ok.is known.pick.ensures.picks)
+    , subst (λ x. OpensFrom mid known.args.self.new to (addresses_to x to) known.in-Ok.field-0 known.args.remote_port known.open.result) routes_is known.open.ensures.done)

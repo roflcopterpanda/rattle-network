@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT
+
+//! How large a stack is and how it behaves, and the checks that all of it can be so.
+
+use crate::random::Random;
+use crate::stack::{Place, Stack};
+use crate::status::Refusal;
+use link::neighbors::is_station;
+use multicast::station::Station;
+use net::key::Seed;
+use net::ready::Ready;
+use net::routes::Routes;
+use net::setup::repeat;
+use tcp::endpoint::Config;
+use tcp::timer::Settings;
+
+ghost { from native.List use length };
+ghost { use Rattle.ffi.specs.Settings as spec };
+ghost { use Rattle.multicast.specs.Querier as querier_spec };
+ghost { use Rattle.multicast.specs.Station as station_spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+
+/// It goes up when `RnSettings` or a call changes.
+pub const VERSION: u32 = 1;
+/// How many addresses of ours, and how many routes, there is room for in each IP version.
+const ADDRESSES: usize = 16;
+
+/// Times are in microseconds, sizes in bytes. For a flag, all but 0 is yes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RnSettings {
+    pub version: u32,
+    /// Frames, or else IP packets.
+    pub is_ethernet: u32,
+    /// The longest IP packet, from 1280 to 65535.
+    pub mtu: u32,
+    // TCP. Each connection has two buffers of `stream_bytes`.
+    pub connections: u32,
+    pub stream_bytes: u32,
+    pub listeners: u32,
+    // UDP. Each socket has two queues of so many datagrams and bytes.
+    pub sockets: u32,
+    pub datagrams: u32,
+    pub datagram_bytes: u32,
+    // Multicast. Each socket has one queue, and all share the one for what goes out.
+    pub groups: u32,
+    pub members: u32,
+    pub group_sockets: u32,
+    pub group_datagrams: u32,
+    pub group_bytes: u32,
+    // The link: how many neighbors we know, and how many packets wait for one.
+    pub neighbors: u32,
+    pub waiting: u32,
+    pub messages: u32,
+    pub message_bytes: u32,
+    // Fragments: how many datagrams can be joined at a time and how long, and what waits to be split.
+    pub parts: u32,
+    pub part_bytes: u32,
+    pub long_datagrams: u32,
+    pub long_bytes: u32,
+    // TCP's timers. 0 is for ever, or never, in the last three.
+    pub min_timeout: u32,
+    pub ack_delay: u32,
+    pub time_wait: u32,
+    pub tail_probe: u32,
+    pub user_timeout: u64,
+    pub keep_alive: u64,
+    pub timestamps: u32,
+    pub sack: u32,
+    pub congestion: u32,
+    pub cubic: u32,
+    pub nagle: u32,
+    /// Whether routers may ask for IGMPv1, IGMPv2 and MLDv1.
+    pub old_modes: u32,
+    /// `rn_new` refuses if all of this needs more, about.
+    pub memory_limit: u64,
+    pub mac: [u8; 6],
+    pub unused: [u8; 2],
+    /// From the system's generator.
+    pub keys: [u64; 4],
+}
+
+/// For a host with a few hundred connections. The keys are missing, and the address of the network card.
+pub fn defaults() -> RnSettings
+    ensures { spec.IsNearlyValid result }
+{
+    RnSettings {
+        version: VERSION, is_ethernet: 0, mtu: 1500, connections: 256, stream_bytes: 65536, listeners: 16, sockets: 16, datagrams: 64,
+        datagram_bytes: 131072, groups: 16, members: 16, group_sockets: 4, group_datagrams: 64, group_bytes: 131072, neighbors: 64, waiting: 64,
+        messages: 32, message_bytes: 32768, parts: 8, part_bytes: 65535, long_datagrams: 16, long_bytes: 262144, min_timeout: 200_000,
+        ack_delay: 40_000, time_wait: 60_000_000, tail_probe: 50_000, user_timeout: 100_000_000, keep_alive: 0, timestamps: 1, sack: 1,
+        congestion: 1, cubic: 1, nagle: 1, old_modes: 1, memory_limit: 1 << 30, mac: [0; 6], unused: [0; 2], keys: [0; 4],
+    }
+}
+
+fn fits(s: &RnSettings) -> bool
+    ensures { result ≡ true ↔ spec.Fits s.now }
+{
+    let tcp = s.connections <= 1048576 && 0 < s.stream_bytes && s.stream_bytes <= 1073741824 && s.listeners <= 1048576;
+    let udp = s.sockets <= 1048576 && 0 < s.datagrams && s.datagrams <= 1048576 && s.datagram_bytes <= 1073741824;
+    let groups = s.groups <= 1048576 && s.members <= 64 && s.group_sockets <= 1048576 && 0 < s.group_datagrams
+        && s.group_datagrams <= 1048576 && s.group_bytes <= 1073741824;
+    let link = s.neighbors <= 1048576 && s.waiting <= 1048576 && 0 < s.messages && s.messages <= 1048576 && s.message_bytes <= 1073741824;
+    let parts = 0 < s.parts && s.parts <= 1048576 && s.part_bytes < 65536 && 0 < s.long_datagrams && s.long_datagrams <= 1048576
+        && s.long_bytes <= 1073741824;
+    1280 <= s.mtu && s.mtu <= 65535 && tcp && udp && groups && link && parts
+}
+
+fn is_timely(s: &RnSettings) -> bool
+    ensures { result ≡ true ↔ spec.IsTimely s.now }
+{
+    0 < s.min_timeout && s.min_timeout <= 60_000_000 && s.ack_delay < 500_000 && 0 < s.time_wait && s.user_timeout <= 4611686018427387904
+        && s.keep_alive <= 4611686018427387904
+}
+
+fn has_keys(keys: &[u64; 4]) -> bool
+    ensures { result ≡ true ↔ spec.HasKeys keys.now }
+{
+    let [a, b, c, d] = *keys;
+    (a != 0 || b != 0) && (c != 0 || d != 0)
+}
+
+/// Why no stack can be made of it.
+pub fn refusal(s: &RnSettings) -> Option<Refusal>
+    ensures none { result ≡ None ↔ spec.IsValid s.now }
+    ensures some { (why : _) → result ≡ Some why → spec.IsWrong s.now why }
+{
+    if s.version != VERSION {
+        return Some(Refusal::Version);
+    }
+    if !fits(s) || !is_timely(s) {
+        return Some(Refusal::Setting);
+    }
+    if s.is_ethernet != 0 && !is_station(&s.mac) {
+        return Some(Refusal::Address);
+    }
+    if !has_keys(&s.keys) {
+        return Some(Refusal::Keys);
+    }
+    None
+}
+
+#[inline(always)]
+fn each(count: u32, bytes: u64) -> u64 {
+    (count as u64).saturating_mul(bytes)
+}
+
+/// About how much memory it takes. In every case that we measured it is more than Linux really gives.
+pub fn bytes(s: &RnSettings) -> u64 {
+    let tcp = each(s.connections, (s.stream_bytes as u64).saturating_mul(2).saturating_add(2048));
+    let queue = each(s.datagrams, 64).saturating_add(s.datagram_bytes as u64);
+    let udp = each(s.sockets, queue.saturating_mul(2).saturating_add(512));
+    let queue = each(s.group_datagrams, 72).saturating_add(s.group_bytes as u64);
+    let groups = each(s.groups, each(s.members, 64).saturating_add(512)).saturating_add(each(s.group_sockets, queue.saturating_mul(2).saturating_add(512)));
+    let link = each(s.waiting, s.mtu as u64 + 128).saturating_add(each(s.neighbors, 128)).saturating_add(each(s.messages, 128));
+    let parts = each(s.parts, (s.part_bytes as u64 + s.part_bytes as u64 / 2 + 4096) * 2).saturating_add(each(s.long_datagrams, 64)).saturating_add(s.long_bytes as u64);
+    tcp.saturating_add(udp).saturating_add(groups).saturating_add(link).saturating_add(parts)
+        .saturating_add((s.message_bytes as u64) * 2).saturating_add(each(s.listeners, 192)).saturating_add(4194304)
+}
+
+/// Whether the system gives so much memory now.
+pub fn has_memory(bytes: u64) -> bool {
+    let mut all: Vec<u8> = Vec::new();
+    all.try_reserve(bytes as usize).is_ok()
+}
+
+fn some_time(time: u64) -> Option<u64>
+    ensures { result ≡ spec.some_time time }
+{
+    if time == 0 { None } else { Some(time) }
+}
+
+fn config(s: &RnSettings, mss: u16, usual_mss: u16) -> Config
+    requires timely { spec.IsTimely s.now }
+    requires mss { (13 ≤ mss) × (mss ≤ 65495) }
+    ensures config { endpoint_spec.IsConfig result }
+    ensures value { result ≡ spec.config_of s.now mss usual_mss }
+{
+    let timers = Settings {
+        min_timeout: s.min_timeout, ack_delay: s.ack_delay, time_wait: s.time_wait, user_timeout: some_time(s.user_timeout),
+        keep_alive: some_time(s.keep_alive), tail_probe: if s.tail_probe == 0 { None } else { Some(s.tail_probe) },
+    };
+    Config {
+        timers, mss, usual_mss, timestamps: s.timestamps != 0, sack: s.sack != 0, is_congestion_on: s.congestion != 0, is_cubic: s.cubic != 0,
+        nagle: s.nagle != 0,
+    }
+}
+
+fn seed(random: &mut Random) -> Seed
+    ensures value { result ≡ spec.seed_from random.old }
+    ensures moves { random.new ≡ spec.after 8 random.old }
+{
+    let words = [random.next(), random.next(), random.next(), random.next(), random.next(), random.next()];
+    let last = random.next() as u128 * 18446744073709551616 + random.next() as u128;
+    Seed { words, last }
+}
+
+/// Whether it follows routers that know only IGMPv1, IGMPv2 or MLDv1.
+fn with_modes(station: Station, has_old_modes: bool) -> Station
+    requires sound { station_spec.Sound station }
+    requires new { querier_spec.IsNew station.groups.four × querier_spec.IsNew station.groups.six }
+    ensures sound { station_spec.Sound result }
+    ensures value { spec.HasModes station has_old_modes result }
+{
+    let mut station = station;
+    if has_old_modes {
+        return station;
+    }
+    station.groups.disable_old_modes();
+    station
+}
+
+/// Makes the stack. It has no address yet.
+pub fn build(s: &RnSettings) -> Stack
+    requires { spec.IsValid s.now }
+    ensures built { spec.Builds s.now result }
+    ensures seeds { spec.HasSeeds (spec.first_random s.now) result }
+{
+    // The first two keys are for the tables, and the others for all that comes later.
+    let [a, b, c, d] = s.keys;
+    let mut random = Random { keys: [a, b], count: 0 };
+    let mtu = s.mtu as usize;
+    let sizes = net::setup::Sizes {
+        sockets: s.sockets as usize, datagrams: s.datagrams as usize, datagram_bytes: s.datagram_bytes as usize,
+        connections: s.connections as usize, stream_bytes: s.stream_bytes as usize, listeners: s.listeners as usize,
+    };
+    // The IP header and TCP's take 40 bytes, or 60 with IPv6. RFC 9293, 3.7.1: 536 or 1220 if the peer doesn't say.
+    let config4 = config(s, (s.mtu - 40) as u16, 536);
+    let config6 = config(s, (s.mtu - 60) as u16, 1220);
+    let seeds = [seed(&mut random), seed(&mut random), seed(&mut random)];
+    let ip = net::setup::interface(mtu, Routes::new(ADDRESSES, ADDRESSES), config4, config6, seeds, &sizes);
+    let sizes = link::setup::Sizes {
+        neighbors: s.neighbors as usize, waiting: s.waiting as usize, messages: s.messages as usize, message_bytes: s.message_bytes as usize,
+        parts: s.parts as usize, part_bytes: s.part_bytes as usize, long: s.long_datagrams as usize, long_bytes: s.long_bytes as usize,
+    };
+    let keys = [random.next(), random.next(), random.next(), random.next()];
+    let link = link::setup::station(ip, s.mac, &sizes, keys);
+    let sizes = multicast::setup::Sizes {
+        groups: s.groups as usize, members: s.members as usize, sockets: s.group_sockets as usize, datagrams: s.group_datagrams as usize,
+        bytes: s.group_bytes as usize, outgoing: s.group_datagrams as usize, outgoing_bytes: s.group_bytes as usize, parts: s.parts as usize,
+        part_bytes: s.part_bytes as usize,
+    };
+    let station = multicast::setup::station(link, 0, [0; 16], seed(&mut random), &sizes);
+    let station = with_modes(station, s.old_modes != 0);
+    let places = repeat(Place { id: 0, is_taken: false }, s.connections as usize);
+    let accepts = Ready::new(repeat(false, s.connections as usize), repeat(0, s.connections as usize));
+    Stack { station, is_ethernet: s.is_ethernet != 0, now: 0, random: Random { keys: [c, d], count: 0 }, places, accepts }
+}
+
+/// Makes the stack, if that can be. `has_memory` says whether there is room for it.
+pub fn new(s: &RnSettings, has_memory: bool) -> Result<Stack, Refusal>
+    ensures { spec.Makes s.now has_memory result }
+{
+    if let Some(why) = refusal(s) {
+        return Err(why);
+    }
+    if !has_memory {
+        return Err(Refusal::Memory);
+    }
+    Ok(build(s))
+}

@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+
+//! A station, with all that keeps a careless caller from breaking a `requires` of it.
+
+use crate::random::Random;
+use multicast::station::Station;
+use net::connection::Connection;
+use net::ready::Ready;
+
+ghost { from native.List use get_elem?, length };
+ghost { use Rattle.ffi.specs.Stack as spec };
+ghost { use Rattle.multicast.specs.Station as station_spec };
+ghost { use Rattle.net.specs.Ready as ready_spec };
+
+/// All times are below it, as `tcp::timer` asks for.
+pub const LATEST: u64 = 9223372036854775808;
+/// The part of an id that is the connection's place. The rest is its generation.
+pub const PLACES: u64 = 1048576;
+/// The generations are below it.
+const GENERATIONS: u64 = 17592186044416;
+
+/// What C may do with the connection in the same place.
+#[derive(Clone, Copy)]
+pub struct Place {
+    /// The last id that was given for this place, or 0. The next one has the next generation.
+    pub id: u64,
+    /// Whether that id is still good.
+    pub is_taken: bool,
+}
+
+#[derive(Drop)]
+pub struct Stack {
+    pub station: Station,
+    pub is_ethernet: bool,
+    /// The latest time that we were told.
+    pub now: u64,
+    pub random: Random,
+    pub places: Vec<Place>,
+    /// Connections of listeners that nobody has accepted yet.
+    pub accepts: Ready,
+    ghost sound: { station_spec.Sound station },
+    ghost early: { now < 2 ^ 63 },
+    ghost line: { ready_spec.Sound (length places) accepts },
+    ghost few: { length places ≤ 1048576 },
+}
+
+/// The place of the connection with this id, if the id is still good.
+#[inline(always)]
+pub fn live(places: &[Place], connections: &[Connection], id: u64) -> Option<usize>
+    ensures none { result ≡ None → spec.is_live_in places.now connections.now id ≡ false }
+    ensures some {
+        (i : ℕ) → result ≡ Some i → (i ≡ id % 1048576) × (spec.is_live_in places.now connections.now id ≡ true)
+            × ((c : _) × (get_elem? connections.now i ≡ Some c) × (c.is_used ≡ true))
+            × (i < length places.now) × (i < length connections.now)
+    }
+{
+    let i = (id % PLACES) as usize;
+    let Some(place) = places.get(i) else { return None };
+    let Some(connection) = connections.get(i) else { return None };
+    if place.is_taken && place.id == id && connection.is_used { Some(i) } else { None }
+}
+
+#[inline(always)]
+fn next(generation: u64) -> u64
+    ensures value { result ≡ spec.next generation }
+    ensures small { result < 17592186044416 }
+{
+    if generation < GENERATIONS - 1 { generation + 1 } else { 1 }
+}
+
+/// Gives an id for the connection in this place. No earlier one is good after that.
+#[inline(always)]
+pub fn give(places: &mut Vec<Place>, i: usize) -> u64
+    requires inside { i < length places.old }
+    requires few { length places.old ≤ 1048576 }
+    ensures { spec.Gives places.old places.new i result }
+{
+    let id = next(places[i].id / PLACES) * PLACES + i as u64;
+    places[i] = Place { id, is_taken: true };
+    id
+}
+
+impl Stack {
+    /// Takes the time. An earlier one than the last counts as the last. It says whether the time is one.
+    #[inline(always)]
+    pub fn tick(&mut self, now: u64) -> bool
+        ensures same { spec.SameButClock self.old self.new }
+        ensures right { result ≡ true → (now < 2 ^ 63) × (self.new.now ≡ spec.clock self.old now) }
+        ensures wrong { result ≡ false → (2 ^ 63 ≤ now) × (self.new ≡ self.old) }
+    {
+        if now >= LATEST {
+            return false;
+        }
+        if self.now < now {
+            self.now = now;
+        }
+        true
+    }
+}

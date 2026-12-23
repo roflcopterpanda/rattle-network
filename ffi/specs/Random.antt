@@ -1,0 +1,47 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use bit_xor as xor, ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from Rattle.ffi.types use random-Random as Random, random-Words as Words
+from native.List use get_or
+from std.List use List
+
+unfoldable pub add : ℕ → ℕ → ℕ
+add x y = (x + y) % 2 ^ 64
+
+unfoldable pub turn : (by x : ℕ) → ℕ
+turn by x = rotate_left 64 x by
+
+-- What becomes of the second number of a sum.
+unfoldable pub other : (by x y : ℕ) → ℕ
+other by x y = xor (turn by y) (add x y)
+
+-- SipRound, with each sum written where it is used.
+abbrev pub mix_of : (a b c d : ℕ) → Words
+mix_of a b c d = record { a = add a d; b = other 17 c b; c = turn 32 (add c b); d = other 21 a d }
+
+unfoldable pub mix : Words → Words
+mix w = mix_of (turn 32 (add w.a w.b)) (other 13 w.a w.b) (add w.c w.d) (other 16 w.c w.d)
+
+abbrev pub first : (k0 k1 text : ℕ) → Words
+first k0 k1 text = record
+    { a = xor k0 8317987319222330741; b = xor k1 7237128888997146477; c = xor k0 7816392313619706465
+    ; d = xor (xor k1 8387220255154660723) text }
+
+abbrev pub second : (text : ℕ) → Words → Words
+second text w = record { a = xor w.a text; b = w.b; c = w.c; d = xor w.d 576460752303423488 }
+
+abbrev pub third : Words → Words
+third w = record { a = xor w.a 576460752303423488; b = w.b; c = xor w.c 255; d = w.d }
+
+abbrev pub folded : Words → ℕ
+folded w = xor (xor (xor w.a w.b) w.c) w.d
+
+abbrev pub hash_of : (k0 k1 text : ℕ) → ℕ
+hash_of k0 k1 text = folded (mix (mix (mix (mix (third (mix (mix (second text (mix (mix (first k0 k1 text)))))))))))
+
+abbrev pub hash : (keys : List ℕ) → (text : ℕ) → ℕ
+hash keys text = hash_of (get_or keys 0 0) (get_or keys 1 0) text
+
+abbrev pub moved : Random → Random
+moved r = record { keys = r.keys; count = (r.count + 1) % 2 ^ 64 }

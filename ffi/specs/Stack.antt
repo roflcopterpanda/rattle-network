@@ -1,0 +1,285 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the calls do to a stack.
+--
+-- In short:
+-- * C has a number for each connection, `id_of place generation`. It is good (`is_live`) only until `release`, and giving
+--   a place to another connection takes the next generation. With any other number a call gives `Stale` and changes nothing.
+-- * Each call either gives a reason and changes nothing but the clock, or does what the function of `net`, `link` or
+--   `multicast` promises. The relations here are named after the calls.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.ffi.types use stack-Place as Place, stack-Stack as Stack, status-Refusal as Refusal, tcp-Info as Info
+from Rattle.ffi.types.status-Refusal use Closed, End, Full, Index, InUse, NotBound, Nothing, Port, Stale, Time, Unreachable
+from Rattle.multicast.types use station-Station as Station
+from Rattle.net.specs.Interface use IsOtherHost, SameSetup
+from Rattle.net.specs.Key use IsUnicast, destination
+from Rattle.net.specs.Ready use Waits
+from Rattle.net.specs.Routes use addresses_to
+from Rattle.net.specs.Streams use
+    AbortIt, Bound, CantBind, CloseIt, Connected, Does, Ended, IsFreePort, NoPlace, Nobody, ReadsFrom, Releases, Unbinds, WritesTo, conn
+from Rattle.net.types.datagrams-BindError use IsBound, Full as Is_full, InUse as Is_in_use
+from Rattle.net.types.streams-ConnectError use InUse as In_use, NoAddress, NoPort, NoRoom
+from Rattle.net.types use interface-Interface as Interface, streams-ConnectError as ConnectError
+from Rattle.net.types use
+    connection-Connection as Connection, connection-End as Why, routes-Routes as Routes, streams-Ending as Ending, streams-Streams as Streams
+from Rattle.net.specs.Connection use swapped
+from Rattle.tcp.specs.Endpoint use has_ended
+from Rattle.tcp.types use state-State as State
+from Rattle.tcp.types.state-State use Closed as Is_closed
+from Rattle.tcp.types.state-State use CloseWait, Established, SynReceived, SynSent
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
+use Rattle.ffi.specs.Random as random
+
+abbrev pub streams : Stack → Streams
+streams s = s.station.link.host.ip.streams
+
+abbrev pub ip : Stack → Interface
+ip s = s.station.link.host.ip
+
+abbrev pub routes : Stack → Routes
+routes s = s.station.link.host.ip.routes
+
+-- ---- Ids
+
+abbrev pub is_used : Option Connection → Bool
+is_used none = false
+is_used (some c) = c.is_used
+
+abbrev pub is_given : Option Place → (id : ℕ) → Bool
+is_given none id = false
+is_given (some p) id = p.is_taken && eqb p.id id
+
+abbrev pub id_of : (i generation : ℕ) → ℕ
+id_of i generation = generation * 1048576 + i
+
+abbrev pub place_of : (id : ℕ) → ℕ
+place_of id = id % 1048576
+
+abbrev pub is_live_in : List Place → List Connection → (id : ℕ) → Bool
+is_live_in places connections id = is_given (get_elem? places (place_of id)) id && is_used (get_elem? connections (place_of id))
+
+abbrev pub is_live : Stack → (id : ℕ) → Bool
+is_live s id = is_live_in s.places (streams s).connections id
+
+-- The generation after this one. None is 0, so 0 is never an id. They start again after 2^44 connections in one place.
+abbrev pub next : ℕ → ℕ
+next g = cond (ltb g 17592186044415) (g + 1) 1
+
+-- The place's connection is C's now, and has this id.
+pub record Gives (old new : List Place) (i id : ℕ) : Type 0 where
+  pub was : Place
+  pub here : get_elem? old i ≡ some was
+  pub id_is : id ≡ id_of i (next (was.id / 1048576))
+  pub places : new ≡ set old i record { id = id; is_taken = true }
+
+-- ---- What stays
+
+abbrev pub with_ip : Station → Interface → Station
+with_ip s n = record s { link = record s.link { host = record s.link.host { ip = n } } }
+
+abbrev pub with_streams : Station → Streams → Station
+with_streams s x = record s { link = record s.link { host = record s.link.host { ip = record s.link.host.ip { streams = x } } } }
+
+-- Nothing but TCP differs, and the clock.
+pub record SameButTcp (s s' : Stack) : Type 0 where
+  pub station : s'.station ≡ with_streams s.station (streams s')
+  pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.random ≡ s.random) × (s'.accepts ≡ s.accepts)
+
+pub record SameButClock (s s' : Stack) : Type 0 where
+  pub station : s'.station ≡ s.station
+  pub places : s'.places ≡ s.places
+  pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.random ≡ s.random) × (s'.accepts ≡ s.accepts)
+
+-- Time never goes back: an earlier one counts as the latest.
+abbrev pub clock : Stack → (now : ℕ) → ℕ
+clock s now = max s.now now
+
+-- ---- TCP
+
+abbrev pub takes_text : State → Bool
+takes_text Established = true
+takes_text CloseWait = true
+takes_text SynSent = true
+takes_text SynReceived = true
+takes_text _ = false
+
+-- A connection with this id is there, and `Step` is what becomes of it.
+pub record On (s s' : Stack) (id : ℕ) (Step : (c c' : Connection) → Type 0) : Type 0 where
+  pub live : is_live s id ≡ true
+  pub does : Does (streams s) (streams s') (place_of id) Step
+  pub same : SameButTcp s s'
+
+-- There is one, but it is over for this call.
+pub record IsPast (s s' : Stack) (id : ℕ) (Over : Connection → Type 0) : Type 0 where
+  pub live : is_live s id ≡ true
+  pub it : Connection
+  pub here : conn (streams s) (place_of id) ≡ some it
+  pub over : Over it
+  pub same : s' ≡ s
+
+abbrev pub Is_stale : (s s' : Stack) (id : ℕ) → Type 0
+Is_stale s s' id = (is_live s id ≡ false) × (s' ≡ s)
+
+abbrev pub Writes : (s s' : Stack) (id : ℕ) (text : List ℕ) → Result ℕ Refusal → Type 0
+Writes s s' id text (Ok count) = On s s' id (λ c c'. (takes_text c.end.connection.state ≡ true) × WritesTo text count c c')
+    × (s'.places ≡ s.places) × (s'.now ≡ s.now)
+Writes s s' id text (Err Stale) = Is_stale s s' id
+Writes s s' id text (Err Closed) = IsPast s s' id (λ c. takes_text c.end.connection.state ≡ false)
+Writes s s' id text (Err _) = ⊥
+
+abbrev pub Reads : (s s' : Stack) (id : ℕ) (out out' : List ℕ) → Result ℕ Refusal → Type 0
+Reads s s' id out out' (Ok count) = On s s' id (λ c c'. ReadsFrom out out' count c c' × ((c.end.receive.len ≢ 0) ⊎ ((has_ended c.end.connection.state ≡ false) × (c.end.connection.state ≢ Is_closed))))
+    × (s'.places ≡ s.places) × (s'.now ≡ s.now)
+Reads s s' id out out' (Err Stale) = Is_stale s s' id × (out' ≡ out)
+Reads s s' id out out' (Err End) = IsPast s s' id (λ c. (c.end.receive.len ≡ 0) × (has_ended c.end.connection.state ≡ true)) × (out' ≡ out)
+Reads s s' id out out' (Err Closed) = IsPast s s' id (λ c. (c.end.receive.len ≡ 0) × (c.end.connection.state ≡ Is_closed)) × (out' ≡ out)
+Reads s s' id out out' (Err _) = ⊥
+
+abbrev pub Steps : (s s' : Stack) (id : ℕ) (Step : (c c' : Connection) → Type 0) → Result ⊤ Refusal → Type 0
+Steps s s' id Step (Ok _) = On s s' id Step × (s'.places ≡ s.places) × (s'.now ≡ s.now)
+Steps s s' id Step (Err Stale) = Is_stale s s' id
+Steps s s' id Step (Err _) = ⊥
+
+-- The id is no good from here on.
+pub record Forgets (s s' : Stack) (id : ℕ) : Type 0 where
+  pub was : Place
+  pub here : get_elem? s.places (place_of id) ≡ some was
+  pub places : s'.places ≡ set s.places (place_of id) record { id = was.id; is_taken = false }
+
+abbrev pub Lets_go : (s s' : Stack) (now id patience : ℕ) → Result ⊤ Refusal → Type 0
+Lets_go s s' now id patience (Ok _) = (now < 2 ^ 63) × On s s' id (Releases (clock s now) patience) × Forgets s s' id × (s'.now ≡ clock s now)
+Lets_go s s' now id patience (Err Time) = (2 ^ 63 ≤ now) × (s' ≡ s)
+Lets_go s s' now id patience (Err Stale) = (is_live s id ≡ false) × SameButClock s s' × (s'.now ≡ clock s now)
+Lets_go s s' now id patience (Err _) = ⊥
+
+abbrev pub Shows : Stack → (id : ℕ) → Result Info Refusal → Type 0
+Shows s id (Ok i) = (is_live s id ≡ true) × (c : Connection) × (conn (streams s) (place_of id) ≡ some c)
+    × (i ≡ record { state = c.end.connection.state; reason = c.reason; readable = c.end.receive.len
+                  ; room = length c.outgoing - c.end.send.len; addresses = c.addresses; port = c.port; remote_port = c.remote_port })
+Shows s id (Err Stale) = is_live s id ≡ false
+Shows s id (Err _) = ⊥
+
+-- ---- New connections
+
+-- The random number of a call, and the ones that come after it.
+abbrev pub drawn : Stack → ℕ
+drawn s = random.hash s.random.keys s.random.count
+
+pub record SameButRandom (s s' : Stack) : Type 0 where
+  pub station : s'.station ≡ s.station
+  pub places : s'.places ≡ s.places
+  pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now) × (s'.accepts ≡ s.accepts)
+
+-- Port 0 asks for one that is free, from 49152 on.
+abbrev pub PicksFrom : (x : Streams) (random : ℕ) → Option Addresses → (asked remote_port : ℕ) → Result ℕ Refusal → Type 0
+PicksFrom x random a asked remote_port (Ok port) = ((asked ≢ 0) × (port ≡ asked))
+    ⊎ ((asked ≡ 0) × (from : Addresses) × (a ≡ some from) × IsFreePort x from remote_port random (some port))
+PicksFrom x random a asked remote_port (Err Unreachable) = (asked ≡ 0) × (a ≡ none)
+PicksFrom x random a asked remote_port (Err InUse) = (asked ≡ 0) × (from : Addresses) × (a ≡ some from) × IsFreePort x from remote_port random none
+PicksFrom x random a asked remote_port (Err _) = ⊥
+
+abbrev pub Picks : (s : Stack) → Option Addresses → (asked remote_port : ℕ) → Result ℕ Refusal → Type 0
+Picks s = PicksFrom (streams s) (drawn s)
+
+pub record Connects (s s' : Stack) (a : Addresses) (port remote_port id : ℕ) : Type 0 where
+  pub i : ℕ
+  pub opens : Connected (streams s) (streams s') s.now a port remote_port (drawn s) (Ok i)
+  pub gives : Gives s.places s'.places i id
+  pub setup : SameSetup (ip s) (ip s') × ((ip s').datagrams ≡ (ip s).datagrams)
+  pub station : s'.station ≡ with_ip s.station (ip s')
+  pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now) × (s'.accepts ≡ s.accepts)
+
+-- `net` did nothing. It doesn't say which of UDP and TCP sends next.
+pub record SameButTurn (s s' : Stack) : Type 0 where
+  pub setup : SameSetup (ip s) (ip s') × ((ip s').datagrams ≡ (ip s).datagrams) × (streams s' ≡ streams s)
+  pub station : s'.station ≡ with_ip s.station (ip s')
+  pub places : s'.places ≡ s.places
+  pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now) × (s'.accepts ≡ s.accepts)
+
+-- We have no address for this peer, or it isn't one other host's.
+abbrev pub IsBeyond : Stack → (to : Address) → Option Addresses → Type 0
+IsBeyond s to a = (a ≡ none) ⊎ (¬ IsOtherHost s.station.link.host.ip to) ⊎ ((from : Addresses) × (a ≡ some from) × ¬ IsUnicast (destination from))
+
+abbrev pub unopened : ConnectError → Refusal
+unopened NoAddress = Unreachable
+unopened NoPort = Port
+unopened In_use = InUse
+unopened NoRoom = Full
+
+abbrev pub OpensFrom : (s s' : Stack) (to : Address) → Option Addresses → (port remote_port : ℕ) → Result ℕ Refusal → Type 0
+OpensFrom s s' to a port remote_port (Ok id) = (from : Addresses) × (a ≡ some from) × Connects s s' from port remote_port id
+OpensFrom s s' to a port remote_port (Err Unreachable) = SameButTurn s s' × IsBeyond s to a
+OpensFrom s s' to a port remote_port (Err InUse) = SameButTurn s s' × (from : Addresses) × (a ≡ some from) × ¬ Nobody (streams s) (swapped from) remote_port port
+-- The second can't be, but isn't proved: we have as many places as `net` has connections.
+OpensFrom s s' to a port remote_port (Err Full) = (SameButTurn s s' × NoPlace (streams s))
+    ⊎ ((from : Addresses) × (i : ℕ) × (length s.places ≤ i) × Connected (streams s) (streams s') s.now from port remote_port (drawn s) (Ok i))
+OpensFrom s s' to a port remote_port (Err _) = ⊥
+
+-- The clock is right, and a port was picked, if one was asked for.
+pub record Ready_to_dial (s mid : Stack) (now : ℕ) (a : Option Addresses) (asked remote_port port : ℕ) : Type 0 where
+  pub early : now < 2 ^ 63
+  pub station : mid.station ≡ s.station
+  pub places : mid.places ≡ s.places
+  pub rest : (mid.is_ethernet ≡ s.is_ethernet) × (mid.now ≡ clock s now) × (mid.accepts ≡ s.accepts)
+  pub picks : Picks s a asked remote_port (Ok port)
+
+-- For a right time and a right port of the peer's.
+abbrev pub Dials : (s s' : Stack) (now : ℕ) (to : Address) (asked remote_port : ℕ) → Result ℕ Refusal → Type 0
+Dials s s' now to asked remote_port result =
+    ((why : Refusal) × (result ≡ Err why) × (s'.station ≡ s.station) × (s'.places ≡ s.places) × Picks s (addresses_to (routes s) to) asked remote_port (Err why))
+    ⊎ ((mid : Stack) × (port : ℕ) × Ready_to_dial s mid now (addresses_to (routes s) to) asked remote_port port
+        × OpensFrom mid s' to (addresses_to (routes s) to) port remote_port result)
+
+abbrev pub Listens : (s s' : Stack) (listener : ℕ) (local : Option Address) (port : ℕ) → Result ⊤ Refusal → Type 0
+Listens s s' l local port (Ok _) = (l < length (streams s).listeners) × Bound (streams s) (streams s') l record { local = local; port = port } (Ok tt)
+    × SameButTcp s s' × (s'.places ≡ s.places) × (s'.now ≡ s.now)
+Listens s s' l local port (Err Index) = (length (streams s).listeners ≤ l) × (s' ≡ s)
+Listens s s' l local port (Err Port) = (port ≡ 0) × (s' ≡ s)
+Listens s s' l local port (Err InUse) = (s' ≡ s) × (l < length (streams s).listeners)
+    × (CantBind (streams s) l record { local = local; port = port } IsBound ⊎ CantBind (streams s) l record { local = local; port = port } Is_in_use)
+Listens s s' l local port (Err Full) = (s' ≡ s) × CantBind (streams s) l record { local = local; port = port } Is_full
+Listens s s' l local port (Err _) = ⊥
+
+abbrev pub Unlistens : (s s' : Stack) (listener : ℕ) → Result ⊤ Refusal → Type 0
+Unlistens s s' l (Ok _) = (l < length (streams s).listeners) × Unbinds (streams s) (streams s') l
+    × SameButTcp s s' × (s'.places ≡ s.places) × (s'.now ≡ s.now)
+Unlistens s s' l (Err Index) = (length (streams s).listeners ≤ l) × (s' ≡ s)
+Unlistens s s' l (Err _) = ⊥
+
+-- A listener's connection that is open, and that nobody has.
+abbrev pub is_open : Option Connection → Bool
+is_open none = false
+is_open (some c) = c.is_used && not c.is_new && not c.is_left
+
+abbrev pub is_untaken : Option Place → Bool
+is_untaken none = false
+is_untaken (some p) = not p.is_taken
+
+abbrev pub may_accept : Stack → ℕ → Bool
+may_accept s i = is_open (conn (streams s) i) && is_untaken (get_elem? s.places i)
+
+-- The first in line that can be had.
+abbrev pub Accepts : (s s' : Stack) → Result ℕ Refusal → Type 0
+Accepts s s' (Ok id) = (s'.station ≡ s.station) × (s'.now ≡ s.now) × (i : ℕ) × (k : ℕ) × Waits s.accepts i k × (may_accept s i ≡ true)
+    × ((j n : ℕ) → n < k → Waits s.accepts j n → may_accept s j ≡ false) × Gives s.places s'.places i id
+Accepts s s' (Err Nothing) = (s'.station ≡ s.station) × (s'.places ≡ s.places) × ((j n : ℕ) → Waits s.accepts j n → may_accept s j ≡ false)
+Accepts s s' (Err _) = ⊥
+
+abbrev pub id_at : Option Place → ℕ
+id_at none = 0
+id_at (some p) = cond p.is_taken p.id 0
+
+-- An id of 0 says that it is nobody's: it wasn't accepted, or it was released.
+abbrev pub Tells : (s s' : Stack) → Result (ℕ × Why) Refusal → Type 0
+Tells s s' (Ok (id, why)) = SameButTcp s s' × (s'.places ≡ s.places) × (i : ℕ) × Ended (streams s) (streams s') (some record { connection = i; reason = why })
+    × (id ≡ id_at (get_elem? s.places i))
+Tells s s' (Err Nothing) = SameButTcp s s' × (s'.places ≡ s.places) × Ended (streams s) (streams s') none
+Tells s s' (Err _) = ⊥

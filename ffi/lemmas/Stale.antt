@@ -1,0 +1,154 @@
+-- SPDX-License-Identifier: MIT
+
+-- An old id never reaches a connection. In one place at most one id is good, each new one differs from the last, none is good after
+-- `release`, and with one that isn't good every call says `Stale` and changes nothing.
+
+mod Stale where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.ffi.specs.Stack use
+    Forgets, Gives, Reads, Shows, Steps, Writes, is_given, is_live, is_live_in, next, place_of, streams
+from Rattle.ffi.types use stack-Place as Place, stack-Stack as Stack, status-Refusal as Refusal, tcp-Info as Info
+from Rattle.ffi.types.status-Refusal use
+    Address, Buffer, Closed, End, Freed, Full, InUse, Index, Keys, Memory, NeedsSource, NotBound, NotMember, Nothing, Null, Port, Prefix, Setting,
+    Stale, Time, TooLong, Unreachable, Version
+from Rattle.net.specs.Lemmas.Streams use set-here
+from Rattle.net.types use connection-Connection as Connection
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌
+from native.List use get_elem?, length, set
+from std.Bool use false, true
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+given_is : (l : List Place) (id x : ℕ) (p : Place) → get_elem? l (place_of x) ≡ some p → p.id ≡ id → is_given (get_elem? l (place_of x)) x ≡ true → x ≡ id
+given_is l id x p here is good = grind only (here, is, good)
+
+-- Only the last id is good in a place.
+pub only : (old new : List Place) (i id x : ℕ) → Gives old new i id → place_of x ≡ i → is_given (get_elem? new (place_of x)) x ≡ true → x ≡ id
+only old new i id x gives at good =
+  let here : get_elem? new (place_of x) ≡ some record { id = id; is_taken = true } =
+      rw (at, gives.places) (set-here old i record { id = id; is_taken = true } gives.was gives.here) in
+  given_is new id x record { id = id; is_taken = true } here refl good
+
+pub works : (old new : List Place) (i id : ℕ) → i < 1048576 → Gives old new i id → is_given (get_elem? new (place_of id)) id ≡ true
+works old new i id small gives =
+  let at : place_of id ≡ i = rw gives.id_is omega in
+  let here : get_elem? new (place_of id) ≡ some record { id = id; is_taken = true } =
+      rw (at, gives.places) (set-here old i record { id = id; is_taken = true } gives.was gives.here) in
+  grind only (here)
+
+pub another : (old new : List Place) (i id : ℕ) (gives : Gives old new i id) → i < 1048576 → gives.was.id < 2 ^ 64 → (id ≢ gives.was.id) × (id ≢ 0)
+another old new i id gives small word = grind only (gives.id_is, small, word)
+
+pub forgotten : (s s' : Stack) (id x : ℕ) → Forgets s s' id → place_of x ≡ place_of id → is_live s' x ≡ false
+forgotten s s' id x forgets at =
+  let empty : Place = record { id = forgets.was.id; is_taken = false } in
+  let here : get_elem? s'.places (place_of x) ≡ some empty = rw (at, forgets.places) (set-here s.places (place_of id) empty forgets.was forgets.here) in
+  grind only (here)
+
+pub no_write : (s s' : Stack) (id : ℕ) (text : List ℕ) (r : Result ℕ Refusal) → is_live s id ≡ false → Writes s s' id text r → (r ≡ Err Stale) × (s' ≡ s)
+no_write s s' id text (Ok n) stale does = absurd (grind only (stale, does.0.live))
+no_write s s' id text (Err Null) stale does = absurd does
+no_write s s' id text (Err Freed) stale does = absurd does
+no_write s s' id text (Err Version) stale does = absurd does
+no_write s s' id text (Err Setting) stale does = absurd does
+no_write s s' id text (Err Keys) stale does = absurd does
+no_write s s' id text (Err Memory) stale does = absurd does
+no_write s s' id text (Err Time) stale does = absurd does
+no_write s s' id text (Err Index) stale does = absurd does
+no_write s s' id text (Err Stale) stale does = (refl, does.1)
+no_write s s' id text (Err Buffer) stale does = absurd does
+no_write s s' id text (Err Address) stale does = absurd does
+no_write s s' id text (Err Prefix) stale does = absurd does
+no_write s s' id text (Err Port) stale does = absurd does
+no_write s s' id text (Err InUse) stale does = absurd does
+no_write s s' id text (Err NotBound) stale does = absurd does
+no_write s s' id text (Err Unreachable) stale does = absurd does
+no_write s s' id text (Err TooLong) stale does = absurd does
+no_write s s' id text (Err Full) stale does = absurd does
+no_write s s' id text (Err Nothing) stale does = absurd does
+no_write s s' id text (Err Closed) stale does = absurd (grind only (stale, does.live))
+no_write s s' id text (Err End) stale does = absurd does
+no_write s s' id text (Err NotMember) stale does = absurd does
+no_write s s' id text (Err NeedsSource) stale does = absurd does
+
+pub no_read : (s s' : Stack) (id : ℕ) (out out' : List ℕ) (r : Result ℕ Refusal) → is_live s id ≡ false → Reads s s' id out out' r
+    → (r ≡ Err Stale) × (s' ≡ s) × (out' ≡ out)
+no_read s s' id out out' (Ok n) stale does = absurd (grind only (stale, does.0.live))
+no_read s s' id out out' (Err Null) stale does = absurd does
+no_read s s' id out out' (Err Freed) stale does = absurd does
+no_read s s' id out out' (Err Version) stale does = absurd does
+no_read s s' id out out' (Err Setting) stale does = absurd does
+no_read s s' id out out' (Err Keys) stale does = absurd does
+no_read s s' id out out' (Err Memory) stale does = absurd does
+no_read s s' id out out' (Err Time) stale does = absurd does
+no_read s s' id out out' (Err Index) stale does = absurd does
+no_read s s' id out out' (Err Stale) stale does = (refl, does.0.1, does.1)
+no_read s s' id out out' (Err Buffer) stale does = absurd does
+no_read s s' id out out' (Err Address) stale does = absurd does
+no_read s s' id out out' (Err Prefix) stale does = absurd does
+no_read s s' id out out' (Err Port) stale does = absurd does
+no_read s s' id out out' (Err InUse) stale does = absurd does
+no_read s s' id out out' (Err NotBound) stale does = absurd does
+no_read s s' id out out' (Err Unreachable) stale does = absurd does
+no_read s s' id out out' (Err TooLong) stale does = absurd does
+no_read s s' id out out' (Err Full) stale does = absurd does
+no_read s s' id out out' (Err Nothing) stale does = absurd does
+no_read s s' id out out' (Err Closed) stale does = absurd (grind only (stale, does.0.live))
+no_read s s' id out out' (Err End) stale does = absurd (grind only (stale, does.0.live))
+no_read s s' id out out' (Err NotMember) stale does = absurd does
+no_read s s' id out out' (Err NeedsSource) stale does = absurd does
+
+pub no_step : (s s' : Stack) (id : ℕ) (Step : (c c' : Connection) → Type 0) (r : Result ⊤ Refusal) → is_live s id ≡ false → Steps s s' id Step r
+    → (r ≡ Err Stale) × (s' ≡ s)
+no_step s s' id Step (Ok _) stale does = absurd (grind only (stale, does.0.live))
+no_step s s' id Step (Err Null) stale does = absurd does
+no_step s s' id Step (Err Freed) stale does = absurd does
+no_step s s' id Step (Err Version) stale does = absurd does
+no_step s s' id Step (Err Setting) stale does = absurd does
+no_step s s' id Step (Err Keys) stale does = absurd does
+no_step s s' id Step (Err Memory) stale does = absurd does
+no_step s s' id Step (Err Time) stale does = absurd does
+no_step s s' id Step (Err Index) stale does = absurd does
+no_step s s' id Step (Err Stale) stale does = (refl, does.1)
+no_step s s' id Step (Err Buffer) stale does = absurd does
+no_step s s' id Step (Err Address) stale does = absurd does
+no_step s s' id Step (Err Prefix) stale does = absurd does
+no_step s s' id Step (Err Port) stale does = absurd does
+no_step s s' id Step (Err InUse) stale does = absurd does
+no_step s s' id Step (Err NotBound) stale does = absurd does
+no_step s s' id Step (Err Unreachable) stale does = absurd does
+no_step s s' id Step (Err TooLong) stale does = absurd does
+no_step s s' id Step (Err Full) stale does = absurd does
+no_step s s' id Step (Err Nothing) stale does = absurd does
+no_step s s' id Step (Err Closed) stale does = absurd does
+no_step s s' id Step (Err End) stale does = absurd does
+no_step s s' id Step (Err NotMember) stale does = absurd does
+no_step s s' id Step (Err NeedsSource) stale does = absurd does
+
+pub no_info : (s : Stack) (id : ℕ) (r : Result Info Refusal) → is_live s id ≡ false → Shows s id r → r ≡ Err Stale
+no_info s id (Ok i) stale does = absurd (grind only (stale, does.0))
+no_info s id (Err Null) stale does = absurd does
+no_info s id (Err Freed) stale does = absurd does
+no_info s id (Err Version) stale does = absurd does
+no_info s id (Err Setting) stale does = absurd does
+no_info s id (Err Keys) stale does = absurd does
+no_info s id (Err Memory) stale does = absurd does
+no_info s id (Err Time) stale does = absurd does
+no_info s id (Err Index) stale does = absurd does
+no_info s id (Err Stale) stale does = refl
+no_info s id (Err Buffer) stale does = absurd does
+no_info s id (Err Address) stale does = absurd does
+no_info s id (Err Prefix) stale does = absurd does
+no_info s id (Err Port) stale does = absurd does
+no_info s id (Err InUse) stale does = absurd does
+no_info s id (Err NotBound) stale does = absurd does
+no_info s id (Err Unreachable) stale does = absurd does
+no_info s id (Err TooLong) stale does = absurd does
+no_info s id (Err Full) stale does = absurd does
+no_info s id (Err Nothing) stale does = absurd does
+no_info s id (Err Closed) stale does = absurd does
+no_info s id (Err End) stale does = absurd does
+no_info s id (Err NotMember) stale does = absurd does
+no_info s id (Err NeedsSource) stale does = absurd does

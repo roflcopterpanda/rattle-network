@@ -1,0 +1,62 @@
+-- SPDX-License-Identifier: MIT
+
+-- Our addresses and routes.
+
+from Prim.Native.Nat use ℕ, ◌/◌, ◌<◌
+from Rattle.ffi.specs.Stack use routes
+from Rattle.ffi.types use stack-Stack as Stack, status-Refusal as Refusal
+from Rattle.ffi.types.status-Refusal use Address as Bad_address, Full, InUse, Prefix
+from Rattle.multicast.types use groups-Groups as Groups, station-Station as Station
+from Rattle.net.specs.Key use IsUnicast
+from Rattle.net.specs.Routes use AddsOwn, AddsRoute, bits_of, is_ours
+from Rattle.net.types use routes-Routes as Routes
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4, V6
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌⊎◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub is_same_version : Address → Address → Bool
+is_same_version (V4 _) (V4 _) = true
+is_same_version (V6 _) (V6 _) = true
+is_same_version _ _ = false
+
+abbrev pub speaker4 : (old : ℕ) → Address → ℕ
+speaker4 old (V4 a) = cond (eqb old 0) a old
+speaker4 old (V6 _) = old
+
+abbrev pub is_local : List ℕ → Bool
+is_local a = eqb (u8_at a 0) 254 && eqb (u8_at a 1 / 64) 2
+
+abbrev pub speaker6 : (old : List ℕ) → Address → List ℕ
+speaker6 old (V4 _) = old
+speaker6 old (V6 a) = cond (is_local a && not (eqb (u8_at old 0) 254)) a old
+
+abbrev pub speaking : Station → Address → Station
+speaking s a = record s { groups = record s.groups { own4 = speaker4 s.groups.own4 a; own6 = speaker6 s.groups.own6 a } }
+
+abbrev pub Speaks : (s s' : Stack) → Address → Type 0
+Speaks s s' a = s' ≡ record s { station = speaking s.station a }
+
+abbrev pub with_routes : Station → Routes → Station
+with_routes s r = record s { link = record s.link { host = record s.link.host { ip = record s.link.host.ip { routes = r } } } }
+
+abbrev pub Owns : (s s' : Stack) → Address → (len : ℕ) → Result ⊤ Refusal → Type 0
+Owns s s' a len (Ok _) = IsUnicast a × AddsOwn (routes s) (routes s') a len true
+    × (s' ≡ record s { station = speaking (with_routes s.station (routes s')) a })
+Owns s s' a len (Err Bad_address) = ¬ IsUnicast a × (s' ≡ s)
+Owns s s' a len (Err Prefix) = (bits_of a < len) × (s' ≡ s)
+Owns s s' a len (Err InUse) = (is_ours (routes s) a ≡ true) × (s' ≡ s)
+Owns s s' a len (Err Full) = AddsOwn (routes s) (routes s') a len false
+Owns s s' a len (Err _) = ⊥
+
+abbrev pub Leads : (s s' : Stack) → (net : Address) → (len : ℕ) → (gateway : Address) → Result ⊤ Refusal → Type 0
+Leads s s' net len gateway (Ok _) = IsUnicast gateway × AddsRoute (routes s) (routes s') net len gateway true
+    × (s' ≡ record s { station = with_routes s.station (routes s') })
+Leads s s' net len gateway (Err Bad_address) = ((is_same_version net gateway ≡ false) ⊎ ¬ IsUnicast gateway) × (s' ≡ s)
+Leads s s' net len gateway (Err Prefix) = (bits_of net < len) × (s' ≡ s)
+Leads s s' net len gateway (Err Full) = AddsRoute (routes s) (routes s') net len gateway false
+Leads s s' net len gateway (Err _) = ⊥
