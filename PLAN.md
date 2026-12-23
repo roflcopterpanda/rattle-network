@@ -1207,7 +1207,7 @@ neighbors. Rattle's `os::linux` can read and write it, so the parser is Rattle a
   (`NUD_PROBE`). So a neighbor that says nothing of its new address is noticed after 15 to 45 s and three more for the questions, and one that says so at once. We
   look after 64 addresses. If there are more, those that aren't known go first.
 - **A stranger's slot is free at once.** SYNs from addresses that nobody has would else fill the 16 slots of `link::neighbors`. Once Linux says that it doesn't know the address, others may have the slot.
-  With 2000 such SYNs a second, ten newcomers were served within a millisecond, or in one run of six after their second SYN.
+  With 2000 such SYNs a second, nearly all of ten newcomers were served within a millisecond in each of ten runs, and in two of them one took its second SYN, a second later.
 - **What is believed.** Only datagrams from number 0, which is Linux. Every length is checked, and what isn't well-formed counts as a loss.
 - **After a loss** (ENOBUFS) Linux drops all further messages until the socket was read empty. So we first read it empty, and then ask for everything
   again. Meanwhile the station has the old routes and addresses. `is_current` says whether all that we were told is in use.
@@ -1260,6 +1260,7 @@ peer, and the two programs each have a processor. The medians of 9 rounds, in tu
 This is veth in copy mode, which says little about a real card. A round trip is mostly the time to wake two sleeping programs, the same for all. The
 rounds differ by up to a factor of two, so only the rates of TCP and of the echoes show a difference. Over TAP the peer needs no second device. What AF_XDP
 is for, no interrupt and no copy, isn't there to be seen.
+The table is from before the driver followed Linux's routes and neighbors. Later runs shared the machine with other builds and can't be compared with it.
 
 **To do:** a real card; IPv6 with Linux; zero-copy, which needs its own look at K3 to K7;
 `XDP_USE_NEED_WAKEUP`; frames in several chunks; more than one queue.

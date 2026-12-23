@@ -109,6 +109,14 @@ def refused(ours, to, why):
     need(said == f"no: {why}", f"{to}: {said}")
 
 
+def flush(what):
+    """`ip neigh flush` fails if an entry goes away by itself between being listed and being taken out."""
+    for _ in range(5):
+        if not subprocess.run(["ip", "neigh", "flush", *what.split()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            return
+    run(f"ip neigh flush {what}")
+
+
 def settle(seconds=0.15):
     time.sleep(seconds)
 
@@ -295,7 +303,7 @@ def silent_mac(place, ours):
     if not is_long:  # Linux's 30 s are for whoever has time.
         with open(path, "w") as file:
             file.write("4000")
-        run("ip neigh flush dev x0")  # It holds from the next entry on.
+        flush("dev x0")  # It holds from the next entry on.
     with running(place, ours, PEER) as it:
         time.sleep(0.3)
         # He mustn't ask for us with his new address, as that would tell Linux. So he has nothing to send while he forgets us.
@@ -308,12 +316,12 @@ def silent_mac(place, ours):
         os.kill(child(ours), signal.SIGCONT)
         took = it.moves(start + 0.2, 90) - start
     with place.peer():
-        run(f"ip neigh flush to {US} nud all")
+        flush(f"to {US} nud all")
     set_mac(place, old)
     if not is_long:
         with open(path, "w") as file:
             file.write("30000")
-    run("ip neigh flush dev x0")
+    flush("dev x0")
     settle()
     return f"it went on after {took:.1f} s, and Linux asks every {15 if is_long else 2} to {45 if is_long else 6} s"
 
@@ -392,7 +400,7 @@ def own_mac(place, ours):
         it.moves(start + 0.5)
     run(f"ip link set x0 address {place.mac}")
     with place.peer():
-        run(f"ip neigh flush to {US} nud all")
+        flush(f"to {US} nud all")
 
 
 def netlink_port():
@@ -430,7 +438,7 @@ def losses(place, ours):
         for text in (lines, lines.replace("add", "del")):
             subprocess.run(["ip", "-batch", "-"], input=text, text=True, check=True)
         run("ip route del 10.9.0.0/16")
-        run("ip neigh flush dev x0")
+        flush("dev x0")
     finally:
         os.kill(child(ours), signal.SIGCONT)
     settle(0.5)
