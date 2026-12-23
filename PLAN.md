@@ -344,6 +344,9 @@ or else that of the oldest half-open connection.
   after a flood. A place in TIME-WAIT prevents it while it lasts.
 - *No place.* If all are established, a right cookie gets no answer and changes nothing. The client sends again, and may find a place then.
   A wrong or old cookie gets the RST that every ACK for a listener gets.
+- *Tested* (`compare/stack/src/cookies.rs`) with 64 places, 100,000 forged SYNs a second, and 40 clients that are 1 and 200 ms away. With as
+  many places for replies as packets come between two rounds of `transmit`, all get in with their first SYN. With 32 places and bursts of 64
+  only 26 do, and with 64 places and bursts of 256 only 9. Without cookies none of the far ones gets in, even at 20,000 a second.
 - *Time tells* whether there were cookies in the last 134 seconds, since only then an ACK for a listener is hashed.
   An attacker knows that already from a SYN of his own. The hash is compared as one number, so it doesn't tell which bits are wrong.
 
