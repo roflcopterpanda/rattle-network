@@ -1,0 +1,66 @@
+-- SPDX-License-Identifier: MIT
+
+-- A ring with its counters: what each says of the numbers that never wrap.
+mod Queue where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rings.specs.Data use Chunk, Looked, Packet, Setup, State, chunk_bytes, index_in, is_wide, lead, next_of, reach
+from Rattle.rings.types use queue-Entry as EntryOf, queue-Queue as QueueOf
+from native.List use length
+from std.Bool use true
+from std.List use []
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub Queue : Type 0
+Queue = QueueOf State
+
+abbrev pub Entry : Type 0
+Entry = EntryOf Chunk
+
+-- A ring that nothing went through.
+pub record IsNew (s : State) : Type 0 where
+  pub done : s.done ≡ 0
+  pub prepared : s.prepared ≡ []
+  -- To write, all slots are empty; to read, there is nothing.
+  pub waiting : length s.waiting ≡ lead s.setup
+
+pub record Sound (q : Queue) : Type 0 where
+  pub slots : q.slots ≡ q.ring.setup.slots
+  pub chunks : q.chunks ≡ q.ring.setup.chunks
+  pub produces : q.produces ≡ q.ring.setup.produces
+  pub is_wide : q.is_wide ≡ is_wide q.ring.setup.kind
+  pub some_slots : 0 < q.slots
+  pub few_slots : q.slots ≤ 2147483648
+  -- So slots are used in turn when the counter wraps, too.
+  pub in_turn : 4294967296 % q.slots ≡ 0
+  pub at : q.at ≡ (q.ring.done + length q.ring.prepared) % 4294967296
+  pub left : q.left ≡ length q.ring.waiting
+  -- The ring is never overrun.
+  pub within : length q.ring.prepared + length q.ring.waiting ≤ q.slots
+  pub leads : lead q.ring.setup ≤ reach q.ring
+
+abbrev pub flushed : State → State
+flushed s = record s { done = s.done + length s.prepared; prepared = [] }
+
+-- If nothing was left, all is passed on, and the other side's index was read once.
+pub record Renews (old new : State) : Type 0 where
+  pub unless_empty : 0 < length old.waiting → new ≡ old
+  pub if_empty : length old.waiting ≡ 0 → (seen : ℕ) × Looked (flushed old) new seen
+
+-- What an entry says of a chunk.
+abbrev pub whole : Chunk → Packet
+whole c = record { address = c.index * chunk_bytes; rest = 0; bytes = c.bytes }
+
+abbrev pub part : Chunk → (start len : ℕ) → Packet
+part c start len = record { address = c.index * chunk_bytes + start; rest = len; bytes = c.bytes }
+
+-- The chunk that an entry names, with the bytes that came with it.
+abbrev pub named : Setup → Packet → Chunk
+named r x = record { home = r.home; index = index_in x; bytes = x.bytes }
+
+pub record Says (s : State) (e : Entry) : Type 0 where
+  pub address : e.address ≡ (next_of s.waiting).address
+  pub rest : is_wide s.setup.kind ≡ true → e.rest ≡ (next_of s.waiting).rest
+  -- A chunk is there exactly if the entry names one of the buffer's.
+  pub names : index_in (next_of s.waiting) < s.setup.chunks → e.chunk ≡ some (named s.setup (next_of s.waiting))
+  pub names_none : s.setup.chunks ≤ index_in (next_of s.waiting) → e.chunk ≡ none
