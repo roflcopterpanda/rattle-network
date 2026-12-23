@@ -1185,6 +1185,9 @@ What a program should know:
 - Linux and we share the device's queue. If our traffic fills it, the device drops frames of Linux's too. In one test our bulk TCP over veth cost Linux
   an ARP answer. When the device dropped nothing, Linux lost nothing.
 - We have one queue. The card has to lead our traffic there, by `ethtool -L DEVICE combined 1` or its flow rules.
+- virtio_net in native mode, seen in QEMU with Ubuntu's 6.8.0-163 and 7.0.0-56: with spare queues, Linux turns some on when the XDP program is attached,
+  for receiving too, so we get only a part although `ethtool -L` said 1. With `mrg_rxbuf=off` and guest TSO on, the program is attached and no frame comes. `start.c`
+  detects neither yet. TCP and UDP with a real Linux passed there, by IPv4 and IPv6, and groups with MLDv1 and MLDv2.
 
 **Changing ports and groups** is an update of a map, not a new program. The program asks for it before it sends the report. From the
 line that tells `examples/shared` to join or leave, over veth on a machine with other work, the median of 100 rounds and the 99th percentile:

@@ -135,6 +135,9 @@ their changes.
   Its packets come with checksums that nobody has computed, and we drop them. `counts` in `examples/shared`, `Counts::broken` in the driver, says how many. Turn it off there:
   `ethtool -K DEVICE tx off`. In a virtual machine with virtio_net this is so in generic mode, for TCP and UDP from other machines on the same host, whose default it is. In native mode
   they can reach us.
+- **On virtio_net in native mode, look at two settings first. If they are wrong, traffic is missing and nothing says so.** If the card has more queues than are in
+  use, Linux turns some of them on when we start, and we get only what comes to ours, even after `ethtool -L DEVICE combined 1`: in one test 4 to 9 of 16 connections.
+  Give the virtual machine a card with one queue. And with the card's option `mrg_rxbuf=off` while `guest_tso4` or `guest_tso6` is on, we get no frame at all.
 - **Policy routing, multipath routes, VRFs and more than one interface don't work.** What we can't follow is refused with a reason, but for what PLAN.md lists.
 
 `sudo tools/xdp/check.sh` checks on a veth pair that the kernel does what `drivers/xdp` assumes, and `sudo tools/xdp/shared.py` tests
