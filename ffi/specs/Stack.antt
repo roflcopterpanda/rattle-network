@@ -9,7 +9,7 @@
 --   `multicast` promises. The relations here are named after the calls.
 
 from Prim.Native.Nat use max, ℕ, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
-from Rattle.ffi.types use stack-Place as Place, stack-Stack as Stack, status-Refusal as Refusal, tcp-Info as Info
+from Rattle.ffi.types use random-Random as Random, stack-Place as Place, stack-Stack as Stack, status-Refusal as Refusal, tcp-Info as Info
 from Rattle.ffi.types.status-Refusal use Closed, End, Full, Index, InUse, NotBound, Nothing, Port, Stale, Time, Unreachable
 from Rattle.multicast.types use station-Station as Station
 from Rattle.net.specs.Interface use IsOtherHost, SameSetup
@@ -173,7 +173,17 @@ Shows s id (Err _) = ⊥
 abbrev pub drawn : Stack → ℕ
 drawn s = random.hash s.random.keys s.random.count
 
-pub record SameButRandom (s s' : Stack) : Type 0 where
+-- What is left after a port was asked for. Only a search for a free one takes a number.
+abbrev pub left_by : (asked : ℕ) → Random → Random
+left_by asked r = cond (eqb asked 0) (random.moved r) r
+
+-- With no address to search from, there is no search.
+abbrev pub left_from : Option Addresses → (asked : ℕ) → Random → Random
+left_from none asked r = r
+left_from (some _) asked r = left_by asked r
+
+pub record SameButRandom (s s' : Stack) (r : Random) : Type 0 where
+  pub random : s'.random ≡ r
   pub station : s'.station ≡ s.station
   pub places : s'.places ≡ s.places
   pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now) × (s'.accepts ≡ s.accepts)
@@ -194,12 +204,14 @@ pub record Connects (s s' : Stack) (a : Addresses) (port remote_port id : ℕ) :
   pub opens : Connected (streams s) (streams s') s.now a port remote_port (drawn s) (Ok i)
   pub gives : Gives s.places s'.places i id
   pub setup : SameSetup (ip s) (ip s') × ((ip s').datagrams ≡ (ip s).datagrams)
+  pub random : s'.random ≡ random.moved s.random
   pub station : s'.station ≡ with_ip s.station (ip s')
   pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now) × (s'.accepts ≡ s.accepts)
 
 -- `net` did nothing. It doesn't say which of UDP and TCP sends next.
 pub record SameButTurn (s s' : Stack) : Type 0 where
   pub setup : SameSetup (ip s) (ip s') × ((ip s').datagrams ≡ (ip s).datagrams) × (streams s' ≡ streams s)
+  pub random : s'.random ≡ random.moved s.random
   pub station : s'.station ≡ with_ip s.station (ip s')
   pub places : s'.places ≡ s.places
   pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now) × (s'.accepts ≡ s.accepts)
@@ -223,19 +235,21 @@ OpensFrom s s' to a port remote_port (Err Full) = (SameButTurn s s' × NoPlace (
     ⊎ ((from : Addresses) × (i : ℕ) × (length s.places ≤ i) × Connected (streams s) (streams s') s.now from port remote_port (drawn s) (Ok i))
 OpensFrom s s' to a port remote_port (Err _) = ⊥
 
--- The clock is right, and a port was picked, if one was asked for.
-pub record Ready_to_dial (s mid : Stack) (now : ℕ) (a : Option Addresses) (asked remote_port port : ℕ) : Type 0 where
+-- The clock is right, and a port was picked, if one was asked for, or there is none.
+pub record Ready_to_dial (s mid : Stack) (now : ℕ) (a : Option Addresses) (asked remote_port : ℕ) (port : Result ℕ Refusal) : Type 0 where
   pub early : now < 2 ^ 63
   pub station : mid.station ≡ s.station
   pub places : mid.places ≡ s.places
+  -- The connection's number is the next one, not the port's.
+  pub random : mid.random ≡ left_from a asked s.random
   pub rest : (mid.is_ethernet ≡ s.is_ethernet) × (mid.now ≡ clock s now) × (mid.accepts ≡ s.accepts)
-  pub picks : Picks s a asked remote_port (Ok port)
+  pub picks : Picks s a asked remote_port port
 
 -- For a right time and a right port of the peer's.
 abbrev pub Dials : (s s' : Stack) (now : ℕ) (to : Address) (asked remote_port : ℕ) → Result ℕ Refusal → Type 0
 Dials s s' now to asked remote_port result =
-    ((why : Refusal) × (result ≡ Err why) × (s'.station ≡ s.station) × (s'.places ≡ s.places) × Picks s (addresses_to (routes s) to) asked remote_port (Err why))
-    ⊎ ((mid : Stack) × (port : ℕ) × Ready_to_dial s mid now (addresses_to (routes s) to) asked remote_port port
+    ((why : Refusal) × (result ≡ Err why) × Ready_to_dial s s' now (addresses_to (routes s) to) asked remote_port (Err why))
+    ⊎ ((mid : Stack) × (port : ℕ) × Ready_to_dial s mid now (addresses_to (routes s) to) asked remote_port (Ok port)
         × OpensFrom mid s' to (addresses_to (routes s) to) port remote_port result)
 
 abbrev pub Listens : (s s' : Stack) (listener : ℕ) (local : Option Address) (port : ℕ) → Result ⊤ Refusal → Type 0
@@ -268,9 +282,10 @@ may_accept s i = is_open (conn (streams s) i) && is_untaken (get_elem? s.places 
 
 -- The first in line that can be had.
 abbrev pub Accepts : (s s' : Stack) → Result ℕ Refusal → Type 0
-Accepts s s' (Ok id) = (s'.station ≡ s.station) × (s'.now ≡ s.now) × (i : ℕ) × (k : ℕ) × Waits s.accepts i k × (may_accept s i ≡ true)
+Accepts s s' (Ok id) = (s'.station ≡ s.station) × (s'.random ≡ s.random) × (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now)
+    × (i : ℕ) × (k : ℕ) × Waits s.accepts i k × (may_accept s i ≡ true)
     × ((j n : ℕ) → n < k → Waits s.accepts j n → may_accept s j ≡ false) × Gives s.places s'.places i id
-Accepts s s' (Err Nothing) = (s'.station ≡ s.station) × (s'.places ≡ s.places) × ((j n : ℕ) → Waits s.accepts j n → may_accept s j ≡ false)
+Accepts s s' (Err Nothing) = (s'.station ≡ s.station) × (s'.random ≡ s.random) × (s'.is_ethernet ≡ s.is_ethernet) × (s'.places ≡ s.places) × ((j n : ℕ) → Waits s.accepts j n → may_accept s j ≡ false)
 Accepts s s' (Err _) = ⊥
 
 abbrev pub id_at : Option Place → ℕ
@@ -279,7 +294,7 @@ id_at (some p) = cond p.is_taken p.id 0
 
 -- An id of 0 says that it is nobody's: it wasn't accepted, or it was released.
 abbrev pub Tells : (s s' : Stack) → Result (ℕ × Why) Refusal → Type 0
-Tells s s' (Ok (id, why)) = SameButTcp s s' × (s'.places ≡ s.places) × (i : ℕ) × Ended (streams s) (streams s') (some record { connection = i; reason = why })
+Tells s s' (Ok (id, why)) = SameButTcp s s' × (s'.places ≡ s.places) × (s'.now ≡ s.now) × (i : ℕ) × Ended (streams s) (streams s') (some record { connection = i; reason = why })
     × (id ≡ id_at (get_elem? s.places i))
-Tells s s' (Err Nothing) = SameButTcp s s' × (s'.places ≡ s.places) × Ended (streams s) (streams s') none
+Tells s s' (Err Nothing) = SameButTcp s s' × (s'.places ≡ s.places) × (s'.now ≡ s.now) × Ended (streams s) (streams s') none
 Tells s s' (Err _) = ⊥

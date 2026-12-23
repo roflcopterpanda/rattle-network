@@ -5,9 +5,9 @@
 mod Dial where
 
 from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
-from Rattle.ffi.specs.Random use hash
+from Rattle.ffi.specs.Random use hash, moved
 from Rattle.ffi.specs.Stack use
-    IsBeyond, OpensFrom, Picks, PicksFrom, Ready_to_dial, SameButClock, SameButRandom, SameButTurn, clock, drawn, ip, routes, streams, unopened, with_ip
+    IsBeyond, OpensFrom, Picks, PicksFrom, Ready_to_dial, SameButClock, SameButRandom, SameButTurn, clock, drawn, ip, left_from, routes, streams, unopened, with_ip
 from Rattle.ffi.types use stack-Stack as Stack
 from Rattle.ffi.types use status-Refusal as Refusal
 from Rattle.net.specs.Interface use Opens, SameSetup
@@ -37,11 +37,12 @@ opened n n' now to (some a) port remote_port random i (inr (other, setup, datagr
 pub record SameButIp (s s' : Stack) : Type 0 where
   pub station : s'.station ≡ with_ip s.station (ip s')
   pub places : s'.places ≡ s.places
+  pub random : s'.random ≡ moved s.random
   pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now) × (s'.accepts ≡ s.accepts)
 
 stays : (s s' : Stack) → SameButIp s s' → SameSetup (ip s) (ip s') × ((ip s').datagrams ≡ (ip s).datagrams) → streams s' ≡ streams s → SameButTurn s s'
 stays s s' same (setup, datagrams) streams_is =
-    record { setup = (setup, datagrams, streams_is); station = same.station; places = same.places; rest = same.rest }
+    record { setup = (setup, datagrams, streams_is); station = same.station; places = same.places; random = same.random; rest = same.rest }
 
 none-is : (s s' : Stack) → SameButIp s s' → ip s' ≡ ip s → SameButTurn s s'
 none-is s s' same is = stays s s' same (record { mtu = ap (λ n. n.mtu) is; routes = ap (λ n. n.routes) is }, ap (λ n. n.datagrams) is) (ap (λ n. n.streams) is)
@@ -67,10 +68,13 @@ picks-same s t a asked remote_port result streams_is drawn_is picks =
     subst (λ x. PicksFrom x (drawn s) a asked remote_port result) streams_is
       (subst (λ r. PicksFrom (streams t) r a asked remote_port result) drawn_is picks)
 
-pub ready : (s t mid : Stack) (now : ℕ) (to : Address) (asked remote_port port : ℕ) → now < 2 ^ 63 → SameButClock s t → t.now ≡ clock s now → SameButRandom t mid
-    → Picks t (addresses_to (routes t) to) asked remote_port (Ok port) → Ready_to_dial s mid now (addresses_to (routes s) to) asked remote_port port
+pub ready : (s t mid : Stack) (now : ℕ) (to : Address) (asked remote_port : ℕ) (port : Result ℕ Refusal) → now < 2 ^ 63 → SameButClock s t → t.now ≡ clock s now
+    → SameButRandom t mid (left_from (addresses_to (routes t) to) asked t.random) → Picks t (addresses_to (routes t) to) asked remote_port port
+    → Ready_to_dial s mid now (addresses_to (routes s) to) asked remote_port port
 ready s t mid now to asked remote_port port early ticks at_is same picks = record
   { early = early; station = same.station ∙ ticks.station; places = same.places ∙ ticks.places
+  ; random = same.random ∙ ap (λ r. left_from (addresses_to (routes t) to) asked r) ticks.rest.1
+      ∙ ap (λ x. left_from (addresses_to x.link.host.ip.routes to) asked s.random) ticks.station
   ; rest = (same.rest.0 ∙ ticks.rest.0, same.rest.1 ∙ at_is, same.rest.2 ∙ ticks.rest.2)
-  ; picks = picks-same s t (addresses_to (routes s) to) asked remote_port (Ok port) (ap (λ x. x.link.host.ip.streams) ticks.station) (ap (λ r. hash r.keys r.count) ticks.rest.1)
-      (subst (λ x. Picks t (addresses_to x to) asked remote_port (Ok port)) (ap (λ x. x.link.host.ip.routes) ticks.station) picks) }
+  ; picks = picks-same s t (addresses_to (routes s) to) asked remote_port port (ap (λ x. x.link.host.ip.streams) ticks.station) (ap (λ r. hash r.keys r.count) ticks.rest.1)
+      (subst (λ x. Picks t (addresses_to x to) asked remote_port port) (ap (λ x. x.link.host.ip.routes) ticks.station) picks) }

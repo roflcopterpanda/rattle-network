@@ -4,7 +4,7 @@
 -- clock and the random numbers, or does what the function of `net`, `link` or `multicast` promises.
 
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌^◌
-from Rattle.ffi.specs.Stack use SameButClock, SameButRandom, clock, drawn, ip, routes
+from Rattle.ffi.specs.Stack use SameButClock, SameButRandom, clock, drawn, ip, left_by, routes
 from Rattle.ffi.types use stack-Stack as Stack, status-Refusal as Refusal
 from Rattle.ffi.types.status-Refusal use
     Address as Bad_address, Full, InUse, Index, NeedsSource, NotBound, NotMember, Nothing, Port, Setting, Time, TooLong, Unreachable
@@ -54,7 +54,7 @@ with_groups s g = record s { groups = g }
 -- What isn't in the station.
 pub record SameTables (s s' : Stack) : Type 0 where
   pub places : s'.places ≡ s.places
-  pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.accepts ≡ s.accepts)
+  pub rest : (s'.is_ethernet ≡ s.is_ethernet) × (s'.accepts ≡ s.accepts) × (s'.random ≡ s.random)
 
 pub record SameButUdp (s s' : Stack) : Type 0 where
   pub station : s'.station ≡ with_datagrams s.station (datagrams s')
@@ -85,9 +85,10 @@ Asks s local asked none = (asked ≡ 0) × IsFreePort (datagrams s) local (drawn
 
 abbrev pub Opens : (s s' : Stack) (i : ℕ) (local : Option Address) (asked : ℕ) → Result ℕ Refusal → Type 0
 Opens s s' i local asked (Ok port) = HasSocket s i × Asks s local asked (some port)
-    × Bound (datagrams s) (datagrams s') i record { local = local; port = port } (Ok tt) × SameButUdp s s' × (s'.now ≡ s.now)
+    × Bound (datagrams s) (datagrams s') i record { local = local; port = port } (Ok tt)
+    × SameButRandom (record s { station = with_datagrams s.station (datagrams s') }) s' (left_by asked s.random)
 Opens s s' i local asked (Err Index) = (length (datagrams s).sockets ≤ i) × (s' ≡ s)
-Opens s s' i local asked (Err why) = HasSocket s i × SameButRandom s s'
+Opens s s' i local asked (Err why) = HasSocket s i × SameButRandom s s' (left_by asked s.random)
     × ((Asks s local asked none × (why ≡ InUse)) ⊎ ((port : ℕ) × (e : BindError) × Asks s local asked (some port) × CantBind (datagrams s) i record { local = local; port = port } e × (why ≡ unbound e)))
 
 abbrev pub Shuts : (s s' : Stack) (i : ℕ) → Result ⊤ Refusal → Type 0
@@ -128,13 +129,13 @@ abbrev pub Opens_group : (s s' : Stack) (i port : ℕ) → Result ⊤ Refusal �
 Opens_group s s' i port (Ok _) = HasMember s i × Binds (groups s) (groups s') i port true × SameButGroups s s' × (s'.now ≡ s.now)
 Opens_group s s' i port (Err Index) = (length (groups s).sockets ≤ i) × (s' ≡ s)
 Opens_group s s' i port (Err Port) = HasMember s i × (port ≡ 0) × (s' ≡ s)
-Opens_group s s' i port (Err InUse) = HasMember s i × (port ≢ 0) × Binds (groups s) (groups s') i port false × (s'.station ≡ s.station) × SameTables s s'
+Opens_group s s' i port (Err InUse) = HasMember s i × (port ≢ 0) × Binds (groups s) (groups s') i port false × (s'.station ≡ s.station) × SameTables s s' × (s'.now ≡ s.now)
 Opens_group s s' i port (Err _) = ⊥
 
 abbrev pub Tunes_group : (s s' : Stack) (i hops : ℕ) (loops : Bool) → Result ⊤ Refusal → Type 0
 Tunes_group s s' i hops loops (Ok _) = HasMember s i × Tunes (groups s) (groups s') i hops loops true × SameButGroups s s' × (s'.now ≡ s.now)
 Tunes_group s s' i hops loops (Err Index) = (length (groups s).sockets ≤ i) × (s' ≡ s)
-Tunes_group s s' i hops loops (Err Setting) = HasMember s i × (hops ≡ 0) × (s'.station ≡ s.station) × SameTables s s'
+Tunes_group s s' i hops loops (Err Setting) = HasMember s i × (hops ≡ 0) × (s'.station ≡ s.station) × SameTables s s' × (s'.now ≡ s.now)
 Tunes_group s s' i hops loops (Err _) = ⊥
 
 abbrev pub unjoined : JoinError → Refusal
