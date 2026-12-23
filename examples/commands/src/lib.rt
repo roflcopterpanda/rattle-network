@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT
+
+//! What the examples with groups share: they are told what to do line by line, on any driver.
+//!
+//!   bind SOCKET PORT | join SOCKET GROUP [SOURCE] | leave SOCKET GROUP [SOURCE] | close SOCKET |
+//!   tune SOCKET HOPS LOOP | send SOCKET FROM GROUP PORT TEXT | dropped SOCKET | filter
+//!
+//! Each is answered by a line that begins with `=`. A datagram gives a line with its socket, source, group, length and
+//! the first bytes of its text.
+
+#![targets("x86_64-linux")]
+
+use link::setup::{Sizes as LinkSizes, station as link_station};
+use multicast::group::JoinError;
+use multicast::groups::SendError;
+use multicast::setup::{Sizes as GroupSizes, station};
+use multicast::station::Station;
+use net::key::Seed;
+use net::routes::Routes;
+use net::setup::{Sizes, interface};
+use random::random;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use tcp::endpoint::Config;
+use tcp::timer::Settings;
+use wire::pseudo::{Address, Addresses};
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Groups as groups_spec };
+ghost { use Rattle.multicast.specs.Station as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+
+pub const MTU: usize = 1500;
+pub const SOCKETS: usize = 8;
+
+#[unconfined]
+pub fn address(text: &str) -> Option<Address> {
+    if let Ok(it) = text.parse::<Ipv4Addr>() {
+        return Some(Address::V4(u32::from_be_bytes(it.octets())));
+    }
+    match text.parse::<Ipv6Addr>() {
+        Ok(it) => Some(Address::V6(it.octets())),
+        Err(_) => None,
+    }
+}
+
+#[unconfined]
+pub fn shown(address: &Address) -> String {
+    match address {
+        Address::V4(it) => Ipv4Addr::from(it.to_be_bytes()).to_string(),
+        Address::V6(it) => Ipv6Addr::from(*it).to_string(),
+    }
+}
+
+#[unconfined]
+fn seed() -> Seed {
+    Seed { words: [random(), random(), random(), random(), random(), random()], last: ((random() as u128) << 64) | random() as u128 }
+}
+
+/// Our addresses, each with the length of its prefix, and a gateway for each version, or `-`.
+#[unconfined]
+pub fn routes(own: &str, gateways: [&str; 2]) -> Option<Routes>
+    ensures { (r : _) → result ≡ Some r → routes_spec.Sound r }
+{
+    let mut routes = Routes::new(4, 4);
+    for text in own.split(',') {
+        let (ip, len) = text.split_once('/')?;
+        let ip = address(ip)?;
+        let len = len.parse::<u8>().ok()?;
+        let most = match ip { Address::V4(_) => 32, Address::V6(_) => 128 };
+        if len > most || !routes.add_own(&ip, len) {
+            return None;
+        }
+    }
+    for text in gateways {
+        if text != "-" {
+            let gateway = address(text)?;
+            let all = match gateway { Address::V4(_) => Address::V4(0), Address::V6(_) => Address::V6([0; 16]) };
+            if !routes.add_route(&all, 0, &gateway) {
+                return None;
+            }
+        }
+    }
+    Some(routes)
+}
+
+fn config(mss: u16) -> Config
+    requires { (13 ≤ mss) × (mss ≤ 65495) }
+    ensures { endpoint_spec.IsConfig result × (result.mss ≡ mss) }
+{
+    let timers = Settings { min_timeout: 200_000, ack_delay: 40_000, time_wait: 1_000_000, user_timeout: Some(60_000_000), keep_alive: None };
+    Config { timers, mss, usual_mss: 536, timestamps: true, sack: true, is_congestion_on: true, is_cubic: true, nagle: true }
+}
+
+/// What a report may come from: a link-local address, or the unspecified one.
+fn speaker(own6: [u8; 16]) -> [u8; 16]
+    ensures { groups_spec.MaySpeak result }
+{
+    if own6[0] == 254 && own6[1] / 64 == 2 {
+        return own6;
+    }
+    [0; 16]
+}
+
+/// `is_big` gives room for 64 connections with buffers of 1 MiB.
+#[unconfined]
+pub fn start(routes: Routes, mac: [u8; 6], own4: u32, own6: [u8; 16], has_old_modes: bool, is_big: bool) -> Station
+    requires { routes_spec.Sound routes }
+    ensures { spec.Sound result }
+{
+    let sizes = if is_big {
+        Sizes { sockets: 2, datagrams: 256, datagram_bytes: 1 << 20, connections: 64, stream_bytes: 1 << 20, listeners: 4 }
+    } else {
+        Sizes { sockets: 2, datagrams: 16, datagram_bytes: 1 << 16, connections: 2, stream_bytes: 65536, listeners: 2 }
+    };
+    let ip = interface(MTU, routes, config(1460), config(1440), [seed(), seed(), seed()], &sizes);
+    let sizes = LinkSizes {
+        neighbors: 16, waiting: 4, messages: 16, message_bytes: 1 << 16, parts: 4, part_bytes: 65535, long: 4, long_bytes: 1 << 17,
+    };
+    let link = link_station(ip, mac, &sizes, [random(), random(), random(), random()]);
+    let sizes = GroupSizes {
+        groups: 1024, members: 64, sockets: SOCKETS, datagrams: 1024, bytes: 1 << 20, outgoing: 64, outgoing_bytes: 1 << 17,
+        parts: 4, part_bytes: 65535,
+    };
+    let mut it = station(link, own4, speaker(own6), seed(), &sizes);
+    if !has_old_modes {
+        it.groups.disable_old_modes();
+    }
+    it
+}
+
+fn why(it: &JoinError) -> &'static str {
+    match it {
+        JoinError::NoGroup => "no group",
+        JoinError::NeedsSource => "needs a source",
+        JoinError::BadSource => "bad source",
+        JoinError::IsMember => "is a member",
+        JoinError::ManyMembers => "many members",
+        JoinError::ManyGroups => "many groups",
+    }
+}
+
+fn why_unsent(it: &SendError) -> &'static str {
+    match it {
+        SendError::NoPort => "no port",
+        SendError::NoGroup => "no group",
+        SendError::TooLong => "too long",
+        SendError::Full => "full",
+    }
+}
+
+/// Does what a line says, and gives the answer.
+#[unconfined]
+pub fn command(it: &mut Station, now: u64, line: &str) -> String
+    requires { spec.Sound it.old }
+    requires { now < 2 ^ 63 }
+    ensures { spec.Sound it.new }
+{
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let word = |i: usize| words.get(i).map_or("", |it| *it);
+    let number = |i: usize| word(i).parse::<u64>().unwrap_or(0);
+    if word(0) == "filter" {
+        let mut text = format!("{}", it.groups.changes);
+        for slot in 0..it.groups.interface.groups.len() {
+            if slot < it.groups.interface.groups.len() && let Some(wanted) = it.groups.wanted(slot) {
+                text.push(' ');
+                text.push_str(&shown(&wanted.group));
+            }
+        }
+        return text;
+    }
+    let i = number(1) as usize;
+    if i >= it.groups.sockets.len() {
+        return String::from("no socket");
+    }
+    match word(0) {
+        "bind" => String::from(if it.groups.bind(i, (number(2) % 65536) as u16) { "ok" } else { "no" }),
+        "tune" => String::from(if it.groups.tune(i, (number(2) % 256) as u8, number(3) != 0) { "ok" } else { "no" }),
+        "close" => {
+            it.groups.close(now, i);
+            String::from("ok")
+        }
+        "dropped" => match it.groups.sockets.get(i) {
+            Some(socket) => format!("{}", socket.dropped),
+            None => String::new(),
+        },
+        "join" | "leave" => {
+            let Some(group) = address(word(2)) else {
+                return String::from("no address");
+            };
+            let source = address(word(3));
+            if word(0) == "leave" {
+                return String::from(if it.groups.leave(now, i, &group, &source) { "ok" } else { "no" });
+            }
+            match it.groups.join(now, i, &group, &source) {
+                Ok(()) => String::from("ok"),
+                Err(error) => String::from(why(&error)),
+            }
+        }
+        "send" => {
+            let addresses = match (address(word(2)), address(word(3))) {
+                (Some(Address::V4(from)), Some(Address::V4(to))) => Addresses::V4(from, to),
+                (Some(Address::V6(from)), Some(Address::V6(to))) => Addresses::V6(from, to),
+                _ => return String::from("no address"),
+            };
+            match it.groups.send(now, i, &addresses, (number(4) % 65536) as u16, word(5).as_bytes()) {
+                Ok(()) => String::from("ok"),
+                Err(error) => String::from(why_unsent(&error)),
+            }
+        }
+        _ => String::from("what?"),
+    }
+}
+
+/// Prints what has come.
+#[unconfined]
+pub fn show(it: &mut Station, out: &mut String)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    for i in 0..SOCKETS {
+        while i < it.groups.sockets.len() && let Some((path, _, bytes)) = it.groups.take(i) {
+            let (source, group) = (multicast::look::source(&path.addresses), net::owners::destination(&path.addresses));
+            let text = String::from_utf8_lossy(bytes.get(..bytes.len().min(24)).unwrap_or(bytes)).into_owned();
+            out.push_str(&format!("{i} {} {} {} {text}\n", shown(&source), shown(&group), bytes.len()));
+        }
+    }
+}
