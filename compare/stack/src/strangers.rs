@@ -93,6 +93,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("thousands of timers that are due at once each get a turn", test_timers_at_once),
     ("a packet costs no more with thousands of connections", test_costs_stay),
     ("a released connection has all of its time", test_release_has_time),
+    ("a host is woken once at most for each timer that was set", test_wakes_are_few),
 ];
 
 /// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
@@ -509,6 +510,39 @@ fn test_release_has_time(calls: Calls) {
     assert!(texts >= 4, "{texts}");
     let resets = drain(&mut host, end).iter().filter(|p| p[16..20] == [10, 0, 0, 2] && inside(p)[13] & RST != 0).count();
     assert_eq!((resets, host.state(i)), (1, 99));
+}
+
+/// A deadline may be early, since a timer that is set anew most often moves on. But each time that one is set can wake the host
+/// only once, and with nothing to send the next deadline is later than now.
+fn test_wakes_are_few(calls: Calls) {
+    let count = 1000;
+    let mut host = half_open(calls, count, 1);
+    let (mut set, mut now) = (count, 1000);
+    for round in 0..20u32 {
+        for k in 0..count {
+            now += 7;
+            let bytes = segment(&client(k), 1000, &HOST, 80, [6 + round, 78], ACK, b"x");
+            let i = host.receive(now, 77, &bytes) & 0xffff;
+            unsafe { (calls.write)(host.it, i, b"y".as_ptr(), 1) };
+            set += 2 + drain(&mut host, now).len();
+        }
+    }
+    let (end, mut wakes, mut empty) = (now + 30_000_000, 0, 0);
+    loop {
+        let next = unsafe { (calls.deadline)(host.it) };
+        assert!(next > now, "{next} at {now}");
+        if next > end {
+            break;
+        }
+        now = next;
+        let sent = drain(&mut host, now).len();
+        set += sent;
+        wakes += 1;
+        empty += usize::from(sent == 0);
+    }
+    assert!(wakes >= count, "each of them sends its text again");
+    assert!(empty <= set, "{empty} of {wakes} times the host was woken for nothing, after {set} segments and calls");
+    println!("deadlines: {wakes} in 30 s with {count} connections, and {empty} of them for nothing");
 }
 
 /// What one SYN costs, in ns, when each takes the oldest half-open place, and one segment of an established connection.
