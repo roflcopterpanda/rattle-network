@@ -39,9 +39,14 @@ pub record IsTree (n : ℕ) (h : Heap) : Type 0 where
 abbrev pub IsOrdered : (n : ℕ) → Heap → Type 0
 IsOrdered n h = (p : ℕ) → 0 < p → p < n → weight (node h.tree (above p)) ≤ weight (node h.tree p)
 
+-- The time of the first, if its rank is 0.
+unfoldable pub top : List Entry → ℕ
+top tree = cond (eqb (node tree 0).rank 0) (node tree 0).time never
+
 pub record Sound (n : ℕ) (h : Heap) : Type 0 where
   pub tree : IsTree n h
   pub order : IsOrdered n h
+  pub next : h.next ≡ top h.tree
 
 -- ---- The calls
 
@@ -53,9 +58,9 @@ abbrev pub IsFirst : (n : ℕ) → Heap → Option Entry → Type 0
 IsFirst n h none = n ≡ 0
 IsFirst n h (some e) = (e.who < n) × (e.time < 2 ^ 64) × (key h e.who ≡ weight e) × ((i : ℕ) → i < n → weight e ≤ key h i)
 
--- The time of the first, if its rank is 0. So no key is less.
-unfoldable pub earliest : Heap → ℕ
-earliest h = cond (eqb (node h.tree 0).rank 0) (node h.tree 0).time never
+-- No key is less.
+abbrev pub earliest : Heap → ℕ
+earliest h = h.next
 
 pub record Sets (n : ℕ) (old new : Heap) (who weighs : ℕ) : Type 0 where
   pub sound : Sound n new
@@ -67,9 +72,8 @@ pub record Lowers (n : ℕ) (old new : Heap) (who time : ℕ) : Type 0 where
   pub here : (key new who ≤ time) × ((key new who ≡ time) ⊎ (key new who ≡ key old who))
   pub others : (i : ℕ) → i < n → i ≢ who → key new i ≡ key old i
 
--- It was the earliest, and its time has come.
-pub record TakesDue (n : ℕ) (old new : Heap) (now who : ℕ) : Type 0 where
+-- It is the earliest, and its time has come.
+pub record IsDue (n : ℕ) (h : Heap) (now who : ℕ) : Type 0 where
   pub inside : who < n
-  pub due : key old who ≤ now
-  pub first : (i : ℕ) → i < n → key old who ≤ key old i
-  pub sets : Sets n old new who never
+  pub due : key h who ≤ now
+  pub first : (i : ℕ) → i < n → key h who ≤ key h i

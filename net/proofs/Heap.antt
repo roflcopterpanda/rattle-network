@@ -6,17 +6,16 @@ mod Heap ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.net.crate.needs use
-    heap-impl-Heap-earliest-returns-goal, heap-impl-Heap-earliest-returns-then-len-eq0-goal,
     heap-impl-Heap-due-returns-in_err-first-clause-none-goal, heap-impl-Heap-due-returns-then-time-now-clause-none-goal,
-    heap-impl-Heap-first-returns-goal, heap-impl-Heap-is_later-in_bounds-value-2-goal, heap-impl-Heap-is_later-returns-goal,
+    heap-top-returns-goal, heap-top-returns-then-len-eq0-goal, heap-impl-Heap-first-returns-goal, heap-impl-Heap-is_later-in_bounds-value-2-goal, heap-impl-Heap-is_later-returns-goal,
     heap-impl-Heap-rise-loop-p-preserved-goal, heap-impl-Heap-rise-returns-clause-loose-goal,
     heap-impl-Heap-set-in_bounds-value-2-goal, heap-impl-Heap-set-returns-goal, heap-impl-Heap-set-rise-p-requires-clause-inside-goal,
     heap-impl-Heap-set-rise-p-requires-clause-loose-goal, heap-impl-Heap-set-rise-p-requires-clause-sound-goal,
     heap-impl-Heap-sink-loop-left-preserved-goal, heap-impl-Heap-sink-returns-clause-order-goal,
     heap-impl-Heap-swap-in_bounds-value-5-goal, heap-impl-Heap-swap-in_bounds-value-6-goal, heap-impl-Heap-swap-returns-goal
-from Rattle.net.specs.Heap use IsFirst, IsOrdered, IsTree, nothing, node, weight
+from Rattle.net.specs.Heap use IsFirst, IsOrdered, IsTree, nothing, node, top, weight
 from Rattle.net.specs.Lemmas.Heap use
-    Chosen, Loose, SameKeys, Swaps, changed-here, changed-loose, changed-others, changed-tree, chosen-least, earliest-is, earliest-none, first-is, later-first-is, later-none, loose-fits,
+    Chosen, Loose, SameKeys, Swaps, changed-here, changed-loose, changed-others, changed-tree, chosen-least, first-is, later-first-is, later-none, top-is, top-none, loose-fits,
     loose-top, risen, same-both, sunk-end, sunk-fits, sunken, swaps
 from Rattle.net.specs.Lemmas.Lists use item-is
 from Rattle.net.types use heap-Entry as Entry, heap-Heap as Heap
@@ -66,9 +65,9 @@ heap-impl-Heap-set-rise-p-requires-clause-sound known =
   let e : Entry = record { time = known.args.time; rank = known.args.rank; who = known.args.who } in
   let at : known.p.result ≡ get_or h.at known.args.who 0 = known.p.is ∙ sym (item-is h.at known.args.who 0 known.element-value.value (grind_qf only (known.deref.ensures, known.element-value.is))) in
   let tree : known.borrow-deref_mut.new ≡ set h.tree known.p.result e = grind_qf only (known.deref_mut.ensures, known.end-value) in
-  let now : IsTree (length h.tree) record { tree = known.borrow-deref_mut.new; at = h.at } =
+  let now : IsTree (length h.tree) record { tree = known.borrow-deref_mut.new; at = h.at; next = h.next } =
       changed-tree (length h.tree) h _ known.p.result e known.requires.0 known.requires.1 at tree refl in
-  subst (λ n. IsTree n record { tree = known.borrow-deref_mut.new; at = h.at }) (sym (ap length tree ∙ length-set h.tree known.p.result e)) now
+  subst (λ n. IsTree n record { tree = known.borrow-deref_mut.new; at = h.at; next = h.next }) (sym (ap length tree ∙ length-set h.tree known.p.result e)) now
 
 pub heap-impl-Heap-set-rise-p-requires-clause-inside {𝓁} : heap-impl-Heap-set-rise-p-requires-clause-inside-goal {𝓁}
 heap-impl-Heap-set-rise-p-requires-clause-inside known =
@@ -84,9 +83,9 @@ heap-impl-Heap-set-rise-p-requires-clause-loose known =
   let e : Entry = record { time = known.args.time; rank = known.args.rank; who = known.args.who } in
   let at : known.p.result ≡ get_or h.at known.args.who 0 = known.p.is ∙ sym (item-is h.at known.args.who 0 known.element-value.value (grind_qf only (known.deref.ensures, known.element-value.is))) in
   let tree : known.borrow-deref_mut.new ≡ set h.tree known.p.result e = grind_qf only (known.deref_mut.ensures, known.end-value) in
-  let now : Loose (length h.tree) record { tree = known.borrow-deref_mut.new; at = h.at } known.p.result =
+  let now : Loose (length h.tree) record { tree = known.borrow-deref_mut.new; at = h.at; next = h.next } known.p.result =
       changed-loose (length h.tree) h _ known.p.result e known.requires.0 known.requires.1 at tree refl in
-  subst (λ n. Loose n record { tree = known.borrow-deref_mut.new; at = h.at } known.p.result) (sym (ap length tree ∙ length-set h.tree known.p.result e)) now
+  subst (λ n. Loose n record { tree = known.borrow-deref_mut.new; at = h.at; next = h.next } known.p.result) (sym (ap length tree ∙ length-set h.tree known.p.result e)) now
 
 pub heap-impl-Heap-set-returns {𝓁} : heap-impl-Heap-set-returns-goal {𝓁}
 heap-impl-Heap-set-returns known =
@@ -97,12 +96,16 @@ heap-impl-Heap-set-returns known =
   let tree : known.borrow-deref_mut.new ≡ set h.tree known.p.result e = grind_qf only (known.deref_mut.ensures, known.end-value) in
   let long : length known.borrow-deref_mut.new ≡ n = ap length tree ∙ length-set h.tree known.p.result e in
   let long' : length known.borrow-rise.new.tree ≡ n = known.rise-p.ensures.same.tree.sizes.0 ∙ long in
-  let mid : Heap = record { tree = known.borrow-deref_mut.new; at = h.at } in
-  let same = same-both n mid known.borrow-rise.new known.args.self.new
+  let mid : Heap = record { tree = known.borrow-deref_mut.new; at = h.at; next = h.next } in
+  let last = known.borrow-sink.new in
+  let same = same-both n mid known.borrow-rise.new last
       (subst (λ n. SameKeys n mid known.borrow-rise.new) long known.rise-p.ensures.same)
-      (subst (λ n. SameKeys n known.borrow-rise.new known.args.self.new) long' known.sink.ensures.same) in
-  record
-    { sound = record { tree = same.tree; order = subst (λ n. IsOrdered n known.args.self.new) long' known.sink.ensures.order }
+      (subst (λ n. SameKeys n known.borrow-rise.new last) long' known.sink.ensures.same) in
+  let is : known.args.self.new ≡ record last { next = known.args.self.new.next } = grind_qf only (known.end-self) in
+  let next : known.args.self.new.next ≡ top last.tree = grind_qf only (known.end-self, known.top-next.ensures.value, known.deref-2.ensures) in
+  rw is record
+    { sound = record { tree = record { small = same.tree.small; sizes = same.tree.sizes; there = same.tree.there; back = same.tree.back }
+        ; order = subst (λ n. IsOrdered n last) long' known.sink.ensures.order; next = next }
     ; here = same.keys known.args.who known.requires.1 ∙ changed-here n h mid known.p.result e known.requires.0 known.requires.1 at tree refl
     ; others = λ i lt ne. same.keys i lt ∙ changed-others n h mid known.p.result e known.requires.0 known.requires.1 at tree refl i lt ne
     }
@@ -228,28 +231,26 @@ heap-impl-Heap-sink-returns-clause-order known =
         sunk-fits n h p next sunk least (rw (here, there) (grind_qf only (way.is_before-2.ensures.value.1, way.if-not-is_before.is)))
   ])
 
-pub heap-impl-Heap-earliest-returns-then-len-eq0 {𝓁} : heap-impl-Heap-earliest-returns-then-len-eq0-goal {𝓁}
-heap-impl-Heap-earliest-returns-then-len-eq0 known =
-  sym (earliest-none known.args.self.now (sym known.len.ensures.value ∙ known.if-len-eq0.is))
-
-pub heap-impl-Heap-earliest-returns {𝓁} : heap-impl-Heap-earliest-returns-goal {𝓁}
-heap-impl-Heap-earliest-returns known =
-  let h = known.args.self.now in
-  let is : node h.tree 0 ≡ known.element-value.value = item-is h.tree 0 nothing known.element-value.value (grind_qf only (known.deref-first.ensures, known.element-value.is)) in
-  rw (earliest-is h, is) (elim known.if-rank-eq0.branch [
-      | inl way ↦ rw (way.value-is, way.if-rank-eq0.is) refl
-      | inr way ↦ grind only (way.value-is, way.if-rank-eq0.is)
-    ])
-
 pub heap-impl-Heap-due-returns-in_err-first-clause-none {𝓁} : heap-impl-Heap-due-returns-in_err-first-clause-none-goal {𝓁}
 heap-impl-Heap-due-returns-in_err-first-clause-none known = λ _.
-  let h = known.args.self.old in
-  rw known.end-self (refl, later-none known.args.now h known.requires.soon
-    (subst (λ e. IsFirst (length h.tree) h e) known.in_err-first.is known.first-first.ensures.value))
+  let h = known.args.self.now in
+  later-none known.args.now h known.requires.sound.next known.requires.soon (subst (λ e. IsFirst (length h.tree) h e) known.in_err-first.is known.first-first.ensures.value)
 
 pub heap-impl-Heap-due-returns-then-time-now-clause-none {𝓁} : heap-impl-Heap-due-returns-then-time-now-clause-none-goal {𝓁}
 heap-impl-Heap-due-returns-then-time-now-clause-none known = λ _.
-  let h = known.args.self.old in
-  rw known.end-self (refl, later-first-is (length h.tree) known.args.now h known.in_ok-first.field-0 known.requires.sound known.requires.soon
+  let h = known.args.self.now in
+  later-first-is (length h.tree) known.args.now h known.in_ok-first.field-0 known.requires.sound known.requires.soon
     (subst (λ e. IsFirst (length h.tree) h e) known.in_ok-first.is known.first-first.ensures.value)
-    (elim known.after-if-rank-ne0-2.branch [ | inl way ↦ inl (omega way.if-rank-ne0.is) | inr way ↦ inr way.if-time-now.is ]))
+    (elim known.after-if-rank-ne0-2.branch [ | inl way ↦ inl (omega way.if-rank-ne0.is) | inr way ↦ inr way.if-time-now.is ])
+
+pub heap-top-returns-then-len-eq0 {𝓁} : heap-top-returns-then-len-eq0-goal {𝓁}
+heap-top-returns-then-len-eq0 known = sym (top-none known.args.tree.now (sym known.len.ensures.value ∙ known.if-len-eq0.is))
+
+pub heap-top-returns {𝓁} : heap-top-returns-goal {𝓁}
+heap-top-returns known =
+  let tree = known.args.tree.now in
+  let is : node tree 0 ≡ known.element-tree.value = item-is tree 0 nothing known.element-tree.value known.element-tree.is in
+  rw (top-is tree, is) (elim known.if-rank-eq0.branch [
+      | inl way ↦ rw (way.value-is, way.if-rank-eq0.is) refl
+      | inr way ↦ grind only (way.value-is, way.if-rank-eq0.is)
+    ])

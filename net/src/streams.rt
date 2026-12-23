@@ -470,7 +470,15 @@ impl Streams {
         ensures wakes { spec.Wakes now self.old self.new }
     {
         while let Some(i) = self.deadlines.due(now) {
-            self.ready.push(i);
+            let it = &self.connections[i as usize];
+            let time = if it.is_used { it.deadline() } else { NEVER };
+            // Most often the timer has moved on, or is off.
+            if time > now {
+                self.deadlines.set(i, 0, time);
+            } else {
+                self.deadlines.set(i, 0, NEVER);
+                self.ready.push(i);
+            }
         }
     }
 
@@ -491,7 +499,6 @@ impl Streams {
             return None;
         }
         let config = family(&self.config4, &self.config6, &it.addresses);
-        let was_held = it.is_held();
         let Some(segment) = it.next(config, now) else {
             let time = it.deadline();
             self.deadlines.lower(i, time);
@@ -506,10 +513,10 @@ impl Streams {
                 self.known.remove(&key);
                 self.last_owner = None;
             }
-            settle(&mut self.places, was_held, i, it);
+            settle(&mut self.places, it.is_held(), i, it);
             return None;
         };
-        settle(&mut self.places, was_held, i, it);
+        settle(&mut self.places, it.is_held(), i, it);
         self.ready.push(i);
         Some(it.put(&segment, out))
     }
@@ -609,8 +616,8 @@ impl Streams {
         ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
-        let was_held = it.is_held();
         let count = it.end.write(&mut it.outgoing, text);
+        let was_held = it.is_held();
         settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
         count
@@ -626,8 +633,8 @@ impl Streams {
         ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
-        let was_held = it.is_held();
         let count = it.end.read(&it.incoming, out);
+        let was_held = it.is_held();
         settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
         count

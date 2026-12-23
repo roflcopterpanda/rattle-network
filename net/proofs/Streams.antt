@@ -3,10 +3,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Streams ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌, ◌/◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌<◌, ◌≤◌, ◌/◌
 from Rattle.net.crate.needs use
-    streams-impl-Streams-wake_up-loop-self-init-goal, streams-impl-Streams-wake_up-returns-clause-sound-goal, streams-impl-Streams-deadline-returns-goal,
-    streams-impl-Streams-wake_up-loop-self-preserved-goal, streams-impl-Streams-wake_up-loop-self-smaller-goal, streams-impl-Streams-ask-returns-else-next-clause-later-goal,
+    streams-impl-Streams-wake_up-loop-self-init-goal, streams-impl-Streams-wake_up-loop-self-preserved-goal, streams-impl-Streams-wake_up-loop-self-smaller-goal, streams-impl-Streams-wake_up-returns-clause-sound-goal, streams-impl-Streams-deadline-returns-goal,
+    streams-impl-Streams-ask-returns-else-next-clause-later-goal,
     streams-impl-Streams-new-returns-clause-sound-goal,
     streams-impl-Streams-write-cast-i-2-goal,
     streams-impl-Streams-read-cast-i-2-goal,
@@ -126,7 +126,8 @@ from Rattle.net.crate.needs use
 from Rattle.net.specs.Connection use ArePair, Goes, Hears, SameButFree, StartsWell, is_held, first_reason, SameOwner, family, forgotten, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Heap use IsFirst as Is_first
-from Rattle.net.specs.Heap use Lowers, TakesDue
+from Rattle.net.specs.Heap use IsDue, Lowers, Sets
+from Rattle.net.types use heap-Heap as Heap
 from Rattle.net.specs.Heap use key as key_at
 from Rattle.net.specs.Lemmas.Heap use dues-less, later-all, lowers-later
 from Rattle.net.specs.Key use exact_key
@@ -155,7 +156,7 @@ from native.List use drop, get_elem?, get_or, length, length-drop, length-set, s
 from native.Bool use eqb
 from Rattle.net.types.streams-Event use Broken
 from Rattle.wire.specs.Checksum use ones_add, ones_sum
-from std.Bool use cond, false, true
+from std.Bool use cond, false, not, true, ◌||◌
 from std.Option use none, some
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -1437,7 +1438,7 @@ streams-impl-Streams-ask-returns-else-next-clause-sound known =
     lowers.sound
     (λ is. inr (rw (same.3, same.4) (sleeps-until after known.deadline-time.result (key_at new.deadlines i) known.deadline-time.ensures.open lowers.here.0)))
     (λ j ne lt d was. rw (ap (λ s. s.ready) known.end-self) (popped-rests (length old.ready.is_in) old.ready known.borrow-pop.new i old.deadlines new.deadlines popped j (omega (lowers.others j lt ne)) ne d was))
-    (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle.new known.is_held-was_held.result sound here known.is_held-was_held.ensures.value
+    (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle.new known.is_held.result sound here (known.is_held.ensures.value ∙ ap₂ (λ a b. not (a || b)) next.holder.0 next.holder.1)
       (λ kept_it. goes-held c after c' kept_it next.owner.used next.holder (elim quiet [ | inl is ↦ inl is | inr (is, _) ↦ inr is ])) known.settle.ensures.held (λ open_. rw known.end-it (known.settle.ensures.other open_))))
     (rw (ap (λ s. s.refusals) known.end-self) sound.refusals)
     over_sound
@@ -1605,7 +1606,7 @@ streams-impl-Streams-ask-returns-clause-sound known =
     (λ _. inl (rw (ap (λ s. s.ready) known.end-self) pushed.waits))
     (λ j ne lt d was. rw (ap (λ s. s.ready) known.end-self) (rw (ap (λ s. s.deadlines) known.end-self) (again-rests known.borrow-pop.new known.borrow-push-2.new old.deadlines j d
       pushed.stay (popped-rests (length old.ready.is_in) old.ready known.borrow-pop.new i old.deadlines old.deadlines popped j omega ne d was))))
-    (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle-2.new known.is_held-was_held.result sound here known.is_held-was_held.ensures.value
+    (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle-2.new known.is_held-2.result sound here (known.is_held-2.ensures.value ∙ ap₂ (λ a b. not (a || b)) next.holder.0 next.holder.1)
       (λ kept_it. goes-held c after c' kept_it next.owner.used next.holder (inl same)) known.settle-2.ensures.held (λ open_. rw known.end-it (known.settle-2.ensures.other open_))))
     (rw (ap (λ s. s.refusals) known.end-self) sound.refusals)
     (rw (ap (λ s. s.over) known.end-self) sound.over)
@@ -1834,25 +1835,6 @@ streams-impl-Streams-wake_up-loop-self-init known = waking-none known.args.self.
 pub streams-impl-Streams-wake_up-returns-clause-sound {𝓁} : streams-impl-Streams-wake_up-returns-clause-sound-goal {𝓁}
 streams-impl-Streams-wake_up-returns-clause-sound known = grind_qf
 
-pub streams-impl-Streams-wake_up-loop-self-preserved {𝓁} : streams-impl-Streams-wake_up-loop-self-preserved-goal {𝓁}
-streams-impl-Streams-wake_up-loop-self-preserved known =
-  let now = known.loop-self in
-  let i = known.in-Some.field-0 in
-  let w = now.invariant in
-  waking-more known.args.now i known.args.self.old now.self-ready known.borrow-push.new now.self-deadlines known.borrow-due.new w
-    (subst (λ n. TakesDue n now.self-deadlines known.borrow-due.new known.args.now i) w.heap.tree.sizes.0 (known.due.ensures.some i known.in-Some.is))
-    (subst (λ n. Pushes n now.self-ready known.borrow-push.new i) w.sound.flags known.push.ensures.value)
-
-pub streams-impl-Streams-wake_up-loop-self-smaller {𝓁} : streams-impl-Streams-wake_up-loop-self-smaller-goal {𝓁}
-streams-impl-Streams-wake_up-loop-self-smaller known =
-  let old = known.loop-self.self-deadlines in
-  let new = known.borrow-due.new in
-  let i = known.in-Some.field-0 in
-  let n = length known.args.self.old.connections in
-  let takes : TakesDue n old new known.args.now i =
-      subst (λ n. TakesDue n old new known.args.now i) known.loop-self.invariant.heap.tree.sizes.0 (known.due.ensures.some i known.in-Some.is) in
-  dues-less old new known.args.now i n takes.inside takes.due (omega (takes.sets.here, known.requires.soon)) takes.sets.others
-
 pub streams-impl-Streams-ask-returns-else-next-clause-later {𝓁} : streams-impl-Streams-ask-returns-else-next-clause-later-goal {𝓁}
 streams-impl-Streams-ask-returns-else-next-clause-later known = λ _ was.
   let old = known.args.self.old in
@@ -1876,4 +1858,48 @@ streams-impl-Streams-deadline-returns known =
     | inl way ↦ inl (way.value-is, elim way.after-if-count-ne0-2.branch [ | inl waits ↦ inr (omega waits.if-count-ne0.is) | inr refuses ↦ inl (omega refuses.if-count-ne0-else-count-ne0.is) ])
     | inr way ↦ let at = way.value-is ∙ way.earliest.ensures.value in
         inr (at, way.if-count-ne0-else-count-ne0.is, way.if-count-ne0.is, rw at (all-sleep s known.requires way.if-count-ne0.is))
+  ]
+
+sets-time : (n i time : ℕ) (old new : Heap) → Sets n old new i (0 * 2 ^ 64 + time) → Sets n old new i time
+sets-time n i time old new sets = record { sound = sets.sound; here = omega sets.here; others = sets.others }
+
+pub streams-impl-Streams-wake_up-loop-self-preserved {𝓁} : streams-impl-Streams-wake_up-loop-self-preserved-goal {𝓁}
+streams-impl-Streams-wake_up-loop-self-preserved known =
+  let s = known.args.self.old in
+  let was = known.loop-self in
+  let i = known.in-Some.field-0 in
+  let w = was.invariant in
+  let it = known.element-value.value in
+  let at = known.if-is_used.time in
+  let n = length s.connections in
+  let sizes = w.heap.tree.sizes.0 in
+  elim known.if-time-now.branch [
+    | inl way ↦ rw (way.self-ready-is, way.self-deadlines-is) (waking-more i at s was.self-ready was.self-ready was.self-deadlines way.borrow-set.new w
+        (sets-time n i at was.self-deadlines way.borrow-set.new (subst (λ n. Sets n was.self-deadlines way.borrow-set.new i (0 * 2 ^ 64 + at)) sizes way.set.ensures.value)) w.sound (λ j k waits. waits)
+        (λ c here used. let is : it ≡ c = grind_qf in inr (elim known.if-is_used.branch [
+          | inl used_one ↦ rw (sym is, used_one.time-is) (sleeps-until it used_one.deadline-time.result used_one.deadline-time.result used_one.deadline-time.ensures.open omega)
+          | inr free ↦ absurd (no-both c.is_used used (sym (ap (λ c. c.is_used) is) ∙ free.if-is_used.is))
+        ])))
+    | inr way ↦
+        let pushed : Pushes n was.self-ready way.borrow-push.new i = subst (λ n. Pushes n was.self-ready way.borrow-push.new i) w.sound.flags way.push.ensures.value in
+        rw (way.self-ready-is, way.self-deadlines-is) (waking-more i never s was.self-ready way.borrow-push.new was.self-deadlines way.borrow-set-else-time-now.new w
+          (subst (λ n. Sets n was.self-deadlines way.borrow-set-else-time-now.new i never) sizes way.set-else-time-now.ensures.value) pushed.sound pushed.stay (λ c here used. inl pushed.waits))
+  ]
+
+pub streams-impl-Streams-wake_up-loop-self-smaller {𝓁} : streams-impl-Streams-wake_up-loop-self-smaller-goal {𝓁}
+streams-impl-Streams-wake_up-loop-self-smaller known =
+  let now = known.args.now in
+  let was = known.loop-self in
+  let i = known.in-Some.field-0 in
+  let n = length known.args.self.old.connections in
+  let sizes = was.invariant.heap.tree.sizes.0 in
+  let due : IsDue n was.self-deadlines now i = subst (λ n. IsDue n was.self-deadlines now i) sizes (known.due.ensures.some i known.in-Some.is) in
+  elim known.if-time-now.branch [
+    | inl way ↦
+        let sets : Sets n was.self-deadlines way.borrow-set.new i known.if-is_used.time =
+            sets-time n i known.if-is_used.time was.self-deadlines way.borrow-set.new (subst (λ n. Sets n was.self-deadlines way.borrow-set.new i (0 * 2 ^ 64 + known.if-is_used.time)) sizes way.set.ensures.value) in
+        rw way.self-deadlines-is (dues-less was.self-deadlines way.borrow-set.new now i n due.inside due.due (omega (sets.here, way.if-time-now.is)) sets.others)
+    | inr way ↦
+        let sets : Sets n was.self-deadlines way.borrow-set-else-time-now.new i never = subst (λ n. Sets n was.self-deadlines way.borrow-set-else-time-now.new i never) sizes way.set-else-time-now.ensures.value in
+        rw way.self-deadlines-is (dues-less was.self-deadlines way.borrow-set-else-time-now.new now i n due.inside due.due (omega (sets.here, known.requires.soon)) sets.others)
   ]

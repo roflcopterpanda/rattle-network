@@ -24,6 +24,19 @@ pub struct Heap {
     pub tree: Vec<Entry>,
     /// Where in the tree each number is.
     pub at: Vec<u32>,
+    /// The first one's time if its rank is 0, or else `NEVER`. It is asked for with each packet.
+    pub next: u64,
+}
+
+#[inline(always)]
+fn top(tree: &[Entry]) -> u64
+    ensures { result ≡ spec.top tree.now }
+{
+    if tree.len() == 0 {
+        return NEVER;
+    }
+    let first = &tree[0];
+    if first.rank == 0 { first.time } else { NEVER }
 }
 
 #[inline(always)]
@@ -40,7 +53,8 @@ impl Heap {
         ensures sound { spec.Sound (length tree) result }
         ensures value { (result.tree ≡ tree) × (result.at ≡ at) }
     {
-        Heap { tree, at }
+        let next = top(&tree);
+        Heap { tree, at, next }
     }
 
     /// The first of all, if there is any.
@@ -57,11 +71,7 @@ impl Heap {
     pub fn earliest(&self) -> u64
         ensures { result ≡ spec.earliest self.now }
     {
-        if self.tree.len() == 0 {
-            return NEVER;
-        }
-        let first = &self.tree[0];
-        if first.rank == 0 { first.time } else { NEVER }
+        self.next
     }
 
     /// Whether a number's own is later than this time in rank 0.
@@ -85,19 +95,18 @@ impl Heap {
         }
     }
 
-    /// The first number, if its time has come. It has none after that.
+    /// The first number, if its time has come.
     #[inline(always)]
-    pub fn due(&mut self, now: u64) -> Option<u32>
-        requires sound { spec.Sound (length self.old.tree) self.old }
+    pub fn due(&self, now: u64) -> Option<u32>
+        requires sound { spec.Sound (length self.now.tree) self.now }
         requires soon { now < timer_spec.never }
-        ensures none { result ≡ None → (self.new ≡ self.old) × (now < spec.earliest self.new) }
-        ensures some { (who : ℕ) → result ≡ Some who → spec.TakesDue (length self.old.tree) self.old self.new now who }
+        ensures none { result ≡ None → now < spec.earliest self.now }
+        ensures some { (who : ℕ) → result ≡ Some who → spec.IsDue (length self.now.tree) self.now now who }
     {
         let first = self.first()?;
         if first.rank != 0 || first.time > now {
             return None;
         }
-        self.set(first.who, 0, NEVER);
         Some(first.who)
     }
 
@@ -111,6 +120,7 @@ impl Heap {
         self.tree[p] = Entry { time, rank, who };
         let p = self.rise(p);
         self.sink(p);
+        self.next = top(&self.tree);
     }
 
     /// Two change places in the tree.

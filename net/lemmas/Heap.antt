@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: MIT
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
-from Rattle.net.specs.Heap use IsFirst, IsOrdered, IsTree, Lowers, Sound, above, earliest, key, node, nothing, weight
+from Rattle.net.specs.Heap use IsFirst, IsOrdered, IsTree, Lowers, Sound, above, earliest, key, node, nothing, top, weight
 from Rattle.net.types use heap-Entry as Entry, heap-Heap as Heap
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Timer use never
@@ -304,8 +304,8 @@ pub record IsFlat (tree : List Entry) (at : List ℕ) : Type 0 where
   pub size : length at ≡ length tree
   pub each : (i : ℕ) → i < length tree → ((node tree i).who ≡ i) × (get_or at i 0 ≡ i) × (weight (node tree i) ≡ weight (node tree 0))
 
-pub flat : (tree : List Entry) (at : List ℕ) → IsFlat tree at → Sound (length tree) record { tree = tree; at = at }
-flat tree at is = record
+pub flat : (tree : List Entry) (at : List ℕ) (next : ℕ) → next ≡ top tree → IsFlat tree at → Sound (length tree) record { tree = tree; at = at; next = next }
+flat tree at next next_is is = record
   { tree = record
       { small = is.small
       ; sizes = (refl, is.size)
@@ -313,6 +313,7 @@ flat tree at is = record
       ; back = λ p lt. let (who, there, _) = is.each p lt in (rw who lt, ap (λ i. get_or at i 0) who ∙ there)
       }
   ; order = λ p pos lt. omega ((is.each p lt).2, (is.each (above p) (omega lt)).2)
+  ; next = next_is
   }
 
 -- The numbers below `n`, each at its own place, and all with the same key.
@@ -373,33 +374,30 @@ early-most zero time = omega
 early-most (suc rank) time = grind
 
 pub earliest-least : (n : ℕ) (h : Heap) → Sound n h → (i : ℕ) → i < n → earliest h ≤ key h i
-unfolding earliest
-earliest-least n h sound i lt = omega (early-most (node h.tree 0).rank (node h.tree 0).time, least n h sound i lt)
+unfolding top
+earliest-least n h sound i lt = rw sound.next (omega (early-most (node h.tree 0).rank (node h.tree 0).time, least n h sound i lt))
 
 later-first : (now rank time : ℕ) → now < never → now < rank * 2 ^ 64 + time → now < cond (eqb rank 0) time never
 later-first now zero time soon lt = omega lt
 later-first now (suc rank) time soon lt = grind
 
-pub nothing-first : (h : Heap) → length h.tree ≡ 0 → node h.tree 0 ≡ nothing
-nothing-first h none_is = empty h.tree none_is
-  where
-    empty : (tree : List Entry) → length tree ≡ 0 → node tree 0 ≡ nothing
-    empty [] is = refl
-    empty (e ∷ tree) is = absurd (omega is)
+nothing-first : (tree : List Entry) → length tree ≡ 0 → node tree 0 ≡ nothing
+nothing-first [] is = refl
+nothing-first (e ∷ tree) is = absurd (omega is)
 
-pub earliest-none : (h : Heap) → length h.tree ≡ 0 → earliest h ≡ never
-unfolding earliest
-earliest-none h none_is = rw (nothing-first h none_is) refl
+pub top-none : (tree : List Entry) → length tree ≡ 0 → top tree ≡ never
+unfolding top
+top-none tree none_is = rw (nothing-first tree none_is) refl
 
-pub later-none : (now : ℕ) (h : Heap) → now < never → length h.tree ≡ 0 → now < earliest h
-later-none now h soon none_is = rw (earliest-none h none_is) soon
+pub later-none : (now : ℕ) (h : Heap) → h.next ≡ top h.tree → now < never → length h.tree ≡ 0 → now < earliest h
+later-none now h next soon none_is = rw next (rw (top-none h.tree none_is) soon)
 
 pub later-all : (n now : ℕ) (h : Heap) → Sound n h → now < never → ((i : ℕ) → i < n → now < key h i) → now < earliest h
-unfolding earliest
-later-all zero now h sound soon all = later-none now h soon sound.tree.sizes.0
+unfolding top
+later-all zero now h sound soon all = later-none now h sound.next soon sound.tree.sizes.0
 later-all (suc n) now h sound soon all =
   let (inside, at) = sound.tree.back 0 omega in
-  later-first now (node h.tree 0).rank (node h.tree 0).time soon (subst (λ p. now < at_node h p) at (all (node h.tree 0).who inside))
+  rw sound.next (later-first now (node h.tree 0).rank (node h.tree 0).time soon (subst (λ p. now < at_node h p) at (all (node h.tree 0).who inside)))
 
 pub later-first-is : (n now : ℕ) (h : Heap) (e : Entry) → Sound n h → now < never → IsFirst n h (some e) → (0 < e.rank) ⊎ (now < e.time) → now < earliest h
 later-first-is n now h e sound soon first late = later-all n now h sound soon λ i lt. elim late [
@@ -441,6 +439,6 @@ dues-less old new now who (suc n) lt was is others = elim (same_or_not n who) [
     | inr ne ↦ omega (dues-less old new now who n (omega (lt, ne)) was is (λ i low. others i (omega low)), ap (λ k. one_due k now) (others n omega ne))
   ]
 
-pub earliest-is : (h : Heap) → earliest h ≡ cond (eqb (node h.tree 0).rank 0) (node h.tree 0).time never
-unfolding earliest
-earliest-is h = refl
+pub top-is : (tree : List Entry) → top tree ≡ cond (eqb (node tree 0).rank 0) (node tree 0).time never
+unfolding top
+top-is tree = refl

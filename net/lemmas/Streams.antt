@@ -10,7 +10,7 @@ from Rattle.net.specs.Heap use Has as Has_place
 from Rattle.net.specs.Heap use IsFirst as Is_first
 from Rattle.net.specs.Heap use Sound as Heap-is-sound
 from Rattle.net.specs.Heap use key as key_at
-from Rattle.net.specs.Heap use TakesDue, weight
+from Rattle.net.specs.Heap use Sets, weight
 from Rattle.net.specs.Lemmas.Heap use earliest-least
 from Rattle.net.specs.Key use destination, exact_key, source
 from Rattle.net.specs.Lemmas.Ready use trues-le
@@ -754,17 +754,19 @@ pub record Waking (s : Streams) (ready : Ready) (deadlines : Heap) : Type 0 wher
 pub waking-none : (s : Streams) → Sound s → Waking s s.ready s.deadlines
 waking-none s sound = record { sound = sound.ready; heap = sound.deadlines; stay = λ j k w. w; rests = sound.rests }
 
-pub waking-more : (now i : ℕ) (s : Streams) (r r' : Ready) (at at' : Heap) → Waking s r at → TakesDue (length s.connections) at at' now i
-    → Pushes (length s.connections) r r' i → Waking s r' at'
-waking-more now i s r r' at at' w takes pushed = record
-  { sound = pushed.sound
-  ; heap = takes.sets.sound
-  ; stay = λ j k was. pushed.stay j k (w.stay j k was)
+-- One that was due has its next deadline in the heap now, or it is in line.
+pub waking-more : (i time : ℕ) (s : Streams) (r r' : Ready) (at at' : Heap) → Waking s r at → Sets (length s.connections) at at' i time
+    → Ready-is-sound (length s.connections) r' → ((j k : ℕ) → Waits r j k → Waits r' j k)
+    → ((c : Connection) → conn s i ≡ some c → c.is_used ≡ true → ((k : ℕ) × Waits r' i k) ⊎ Sleeps time c) → Waking s r' at'
+waking-more i time s r r' at at' w sets sound stay rests = record
+  { sound = sound
+  ; heap = sets.sound
+  ; stay = λ j k was. stay j k (w.stay j k was)
   ; rests = λ j c here used. elim (same_or_not j i) [
-      | inl is ↦ rw is (inl pushed.waits)
+      | inl is ↦ rw is (rw sets.here (rests c (ap (conn s) (sym is) ∙ here) used))
       | inr ne ↦ elim (w.rests j c here used) [
-          | inl (k, waits) ↦ inl (k, pushed.stay j k waits)
-          | inr sleeps ↦ inr (rw (takes.sets.others j (inside s.connections j c here) ne) sleeps)
+          | inl (k, waits) ↦ inl (k, stay j k waits)
+          | inr sleeps ↦ inr (rw (sets.others j (inside s.connections j c here) ne) sleeps)
         ]
     ]
   }
