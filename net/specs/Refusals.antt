@@ -1,22 +1,25 @@
 -- SPDX-License-Identifier: MIT
 
--- The RSTs that wait. RFC 9293, 3.10.7.1 has one for each segment that isn't a RST and that nobody waits for, and we may
--- lose some, as a network does. But which are lost mustn't tell anything: whoever forges a segment right after one of his own
--- must not learn from his own RST what became of the forged one, or he finds others' connections.
+-- The replies that wait. RFC 9293, 3.10.7.1 has a RST for each segment that isn't a RST and that nobody waits for. A SYN that
+-- there is no place for has a SYN-ACK with a cookie. We may lose some, as a network does. But which are lost mustn't tell
+-- anything: whoever forges a segment right after one of his own must not learn from his own reply what became of the forged
+-- one, or he finds others' connections.
 --
--- So all segments count alike. One that comes takes the next place, with a RST or without (`taking`), and a RST that
--- hasn't gone out is lost after 32 others have come, whatever became of those (`Lemmas.Refusals.others-leave-it`).
+-- So all segments count alike. One that comes takes the next place, with a reply or without (`taking`), and a reply that
+-- hasn't gone out is lost after as many others have come as there are places, whatever became of those
+-- (`Lemmas.Refusals.others-leave-it`).
 
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌%◌, ◌-◌, ◌<◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.net.types use refusals-Refusal as Refusal, refusals-Refusals as Refusals
-from Rattle.tcp.specs.Endpoint use IsReset
-from native.Bool use eqb
+from Rattle.tcp.specs.Endpoint use IsReset, header_len
+from Rattle.tcp.types use endpoint-Segment as Segment
+from native.Bool use eqb, leb
 from native.List use get_or, length, set
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
-from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use ◌⊎◌
 
 abbrev pub at : Refusals → ℕ → Option Refusal
 at r p = get_or r.places p none
@@ -29,30 +32,55 @@ abbrev pub filled : List (Option Refusal) → ℕ
 filled [] = 0
 filled (r ∷ l) = one r + filled l
 
-abbrev pub AreResets : Option Refusal → Type 0
-AreResets r = (x : Refusal) → r ≡ some x → IsReset x.segment
+-- All that strangers get: a RST, or a SYN-ACK with a cookie. Neither has text.
+pub record IsSynAck (s : Segment) : Type 0 where
+  pub control : (s.control.syn ≡ true) × (s.control.ack ≡ true) × (s.control.rst ≡ false)
+  pub empty : (s.count ≡ 0) × (s.fin ≡ false)
+  pub short : (header_len s ≤ 44) × (s.blocks ≡ 0)
+
+abbrev pub IsReply : Segment → Type 0
+IsReply s = IsReset s ⊎ IsSynAck s
+
+abbrev pub AreReplies : Option Refusal → Type 0
+AreReplies r = (x : Refusal) → r ≡ some x → IsReply x.segment
+
+-- The place of the segment that came `j` after the oldest.
+abbrev pub place : Refusals → ℕ → ℕ
+place r j = cond (leb (length r.places) (r.next + j)) (r.next + j - length r.places) (r.next + j)
 
 pub record Sound (r : Refusals) : Type 0 where
-  pub size : length r.places ≡ 32
-  pub next : r.next < 32
+  pub next : r.next < length r.places
+  pub few : length r.places ≤ 1073741824
   pub count : r.count ≡ filled r.places
-  pub resets : (p : ℕ) → AreResets (at r p)
+  pub replies : (p : ℕ) → AreReplies (at r p)
+  pub span : (r.span ≤ length r.places) × (r.count ≡ 0 → r.span ≡ 0)
+  pub none_before : (j : ℕ) → j + r.span < length r.places → at r (place r j) ≡ none
+
+abbrev pub empty_at : List (Option Refusal) → ℕ → Type 0
+empty_at places p = get_or places p none ≡ none
 
 abbrev pub taking : Refusals → Option Refusal → Refusals
 taking r x = record {
-  places = set r.places r.next x; next = cond (eqb (r.next + 1) 32) 0 (r.next + 1); count = r.count - one (at r r.next) + one x }
+  places = set r.places r.next x; next = cond (eqb (r.next + 1) (length r.places)) 0 (r.next + 1); count = r.count - one (at r r.next) + one x;
+  span = cond (eqb (r.count - one (at r r.next)) 0) (one x) (cond (eqb r.span (length r.places)) r.span (r.span + 1));
+}
 
 -- It is known only later what the last one that came gets.
 abbrev pub latest : Refusals → ℕ
-latest r = cond (eqb r.next 0) 31 (r.next - 1)
+latest r = cond (eqb r.next 0) (length r.places - 1) (r.next - 1)
 
 abbrev pub putting : Refusals → Option Refusal → Refusals
 putting r none = r
-putting r (some x) = record { places = set r.places (latest r) (some x); next = r.next; count = r.count - one (at r (latest r)) + 1 }
+putting r (some x) = record {
+  places = set r.places (latest r) (some x); next = r.next; count = r.count - one (at r (latest r)) + 1; span = cond (eqb r.span 0) 1 r.span;
+}
 
--- The oldest goes first, which is the first from `next` on.
+-- The oldest goes first, which is the first from `next` on. As long as any waits one goes (`Sound.count`).
 abbrev pub Gives : (old new : Refusals) → Option Refusal → Type 0
 Gives old new none = (new ≡ old) × (old.count ≡ 0)
-Gives old new (some x) = (i : ℕ) × (i < 32) × (at old ((old.next + i) % 32) ≡ some x)
-    × ((j : ℕ) → j < i → at old ((old.next + j) % 32) ≡ none)
-    × (new ≡ record { places = set old.places ((old.next + i) % 32) none; next = old.next; count = old.count - 1 })
+Gives old new (some x) = (i : ℕ) × (i < length old.places) × (at old (place old i) ≡ some x)
+    × ((j : ℕ) → j < i → at old (place old j) ≡ none)
+    × (new ≡ record {
+        places = set old.places (place old i) none; next = old.next; count = old.count - 1;
+        span = cond (eqb (old.count - 1) 0) 0 (length old.places - 1 - i);
+      })

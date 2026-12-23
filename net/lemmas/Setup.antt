@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: MIT
 
+from RattleGenerated.Prelude use Option
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.net.specs.Connection use IsFree
 from Rattle.net.specs.Datagrams use IsFresh, at_list, no_socket
@@ -20,6 +21,7 @@ pub record Fit (s : Sizes) : Type 0 where
   pub connections : s.connections ≤ 268435456
   pub streams : IsSize s.stream_bytes
   pub listeners : s.listeners ≤ 268435456
+  pub replies : (0 < s.replies) × (s.replies ≤ 1073741824)
 
 pub record IsNewQueue (q : Queue) : Type 0 where
   pub sound : Sound q
@@ -57,6 +59,7 @@ pub record HasRoom (s : Sizes) (n : Interface) : Type 0 where
   pub sockets : (length n.datagrams.sockets ≡ s.sockets) × AreFresh s n.datagrams.sockets
   pub connections : (length n.streams.connections ≡ s.connections) × AreFree s n.streams.connections
   pub listeners : (length n.streams.listeners ≡ s.listeners) × AreAll unbound_listener n.streams.listeners
+  pub replies : length n.streams.refusals.places ≡ s.replies
 
 -- Nobody has a port, and nothing waits to be sent.
 pub record IsQuiet (n : Interface) : Type 0 where
@@ -110,3 +113,10 @@ free-more s all all' value n (each, size) more free = rw more
       | inr same ↦ rw same free
     ])
   , snoc-length all value ∙ ap (λ k. k + 1) size )
+
+-- ---- No reply waits
+
+pub nowhere : {A : Type 0} (all : List (Option A)) → AreAll none all → (p : ℕ) → get_or all p none ≡ none
+nowhere [] every p = refl
+nowhere (x ∷ all) every zero = every zero none omega
+nowhere (x ∷ all) every (suc p) = nowhere all (λ i other lt. every (suc i) other (omega lt)) p
