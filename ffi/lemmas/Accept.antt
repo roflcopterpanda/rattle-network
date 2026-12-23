@@ -5,9 +5,10 @@
 mod Accept where
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.ffi.specs.Stack use is_open, is_untaken, may_accept
+from Rattle.ffi.specs.Stack use Leaves, is_open, is_untaken, may_accept
 from Rattle.ffi.types use stack-Stack as Stack
 from Rattle.net.specs.Ready use Pops, Waits
+from Rattle.net.types use ready-Ready as Ready
 from Rattle.net.specs.Streams use conn
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from native.List use get_elem?
@@ -54,7 +55,16 @@ nobody first s sk empty j n w = elim (before-or-not n sk.passed) [
 pub may-same : (first s : Stack) → Skipping first s → (i : ℕ) → may_accept s i ≡ may_accept first i
 may-same first s sk i = ap₂ (λ t p. is_open (conn t.link.host.ip.streams i) && is_untaken (get_elem? p i)) sk.station sk.places
 
+-- What is left once the next was taken too.
+leaves : (first s : Stack) (accepts : Ready) (sockets i : ℕ) (sk : Skipping first s) → Pops sockets s.accepts accepts i → Leaves first.accepts accepts sk.passed
+leaves first s accepts sockets i sk pops = record
+  { stay = λ j n w. pops.further j n (sk.left j (n + 1) (subst (Waits first.accepts j) (omega) w))
+  ; only = λ j n w. subst (Waits first.accepts j) (omega) (sk.back j (n + 1) (pops.only j n w)) }
+
 -- The first in line can be had, and all before it couldn't.
-pub finds : (first s : Stack) (i : ℕ) → Skipping first s → Waits s.accepts i 0 → may_accept s i ≡ true
+pub finds : (first s : Stack) (accepts : Ready) (sockets i : ℕ) → Skipping first s → Pops sockets s.accepts accepts i → may_accept s i ≡ true
     → (k : ℕ) × Waits first.accepts i k × (may_accept first i ≡ true) × ((j n : ℕ) → n < k → Waits first.accepts j n → may_accept first j ≡ false)
-finds first s i sk front may = (sk.passed, subst (Waits first.accepts i) (omega) (sk.back i 0 front), sym (may-same first s sk i) ∙ may, sk.none)
+      × Leaves first.accepts accepts k
+finds first s accepts sockets i sk pops may =
+  ( sk.passed, subst (Waits first.accepts i) (omega) (sk.back i 0 pops.first), sym (may-same first s sk i) ∙ may, sk.none
+  , leaves first s accepts sockets i sk pops )

@@ -1,0 +1,907 @@
+-- SPDX-License-Identifier: MIT
+
+-- Whoever can be accepted is in line, whatever C does and whatever comes (`in-line`).
+--
+-- A connection can be had once it is open, and then `net` tells of it: of all that comes, only that connection can have opened (`Moves`), and
+-- what goes out opens none (`Calm`). Whoever we are told of is put in line. Every other call changes one connection that C has, or none.
+
+mod Line where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ffi.specs.Packets use
+    Announces, GroupsSend, HearsPacket, HostSends, Lists, Notes, Notices, Receives, Renews, SameLists, SendsPacket, Transmits, first_groups, first_host,
+    kind_of, lists, then_groups, then_host
+from Rattle.ffi.specs.Stack use
+    Accepts, InLine, Lets_go, Listens, On, OpensFrom, Reads, Ready_to_dial, SameButClock, SameButRandom, SameButTurn, Steps as Steps-of, Tells, Unlistens,
+    Writes as Stack-writes, clock, drawn, is_given, is_live, is_open, is_untaken, is_used, may_accept, place_of, routes, streams
+from Rattle.ffi.specs.Exports use Connects
+from Rattle.ffi.specs.Own use Leads, Owns
+from Rattle.ffi.specs.Settings use Builds
+from Rattle.ffi.specs.Sockets use
+    Hands_out, Hands_out_group, IsWrong, Joins as Joins-group, Limits_hops, Mails, Mails_group, Opens_group, Quits, SameButGroups, SameButUdp, SameTables,
+    Shuts, Shuts_group, Tunes_group, host
+use Rattle.ffi.specs.Sockets as Sockets
+from Rattle.ffi.types use random-Random as Random, settings-RnSettings as RnSettings
+from Rattle.ffi.types use stack-Stack as Stack, status-Refusal as Refusal
+from Rattle.ffi.types.status-Refusal use
+    Address as Bad_address, Buffer, Closed, End, Full as Full_table, InUse, Index, NotMember, Nothing as Has_nothing, Port, Prefix, Setting, Stale, Time, Unreachable
+from Rattle.ffi.types use packets-Event as Event_of, packets-Kind as Kind, stack-Place as Place
+from Rattle.ffi.types.packets-Kind use Changed, Fresh, Full_socket, Grouped, Opened as Fresh_open, Other as Else, Taken as Texted
+from Rattle.fragments.types.reassembly-Heard use Again, Ended, Kept, Refused, Whole
+from Rattle.fragments.types use reassembly-Heard as Part_heard
+from Rattle.link.specs.Host use
+    Continues, Direct, GivesUp, Hears as Host-hears, Receives as Host-receives, Sent as Host-sent, SentLong, Transmits as Host-transmits,
+    TransmitsWhole, Writes, hollow, moved, with_parts
+from Rattle.link.specs.Station use
+    Quiet, Receives as Link-receives, ReleasesOne, Sends as Link-sends, Steps, Transmits as Link-transmits, more, stay
+from Rattle.link.types use station-Sent as Sent
+from Rattle.link.types.station-Sent use Again as Asks_again, Frame, Nothing
+from Rattle.link.types use host-Heard as Heard, host-Host as Host, station-Got as LinkGot, station-Station as LinkStation
+from Rattle.link.types.host-Heard use Echo, Ignored, Ip, Part, Pong, Report
+from Rattle.link.types.station-Got use Foreign as No_station, Host as Is_host, Link as Is_link
+from Rattle.multicast.specs.Station use FromOthers, Joins as Fragments, Leaves as Leaves-link, Receives as Station-receives, with_link
+from Rattle.multicast.specs.Station use FromGroups, FromLink, Transmits as Station-transmits, is_left, is_ours
+use Rattle.multicast.specs.Station as Station
+from Rattle.multicast.types use look-Seen as Seen, station-Got as Got, station-Station as Station
+from Rattle.multicast.types.look-Seen use Asked, Broken as Seen_broken, Data, Other, Unjoined
+from Rattle.multicast.types.station-Got use Group, Joined, Link, Part as Is_part
+from Rattle.net.specs.Connection use Goes, Quiets
+from Rattle.net.specs.Interface use Receives as Interface-receives, Sent as Interface-sent, Transmits as Interface-transmits
+from Rattle.net.specs.Streams use
+    AbortIt, Arrived, Begun, CloseIt, IsQuiet, Joins, Others, Releases, SameSetup, SendsRefusal, StaysOrQuiets, Transmits as Streams-transmit, conn
+from Rattle.net.specs.Lemmas.Streams use set-here, set-other
+from Rattle.net.specs.Ready use Waits
+from Rattle.net.specs.Routes use addresses_to
+from Rattle.net.types use ready-Ready as Ready
+from Rattle.net.types use connection-Connection as Connection, connection-End as Why, interface-Interface as Interface, interface-Received as Received
+from Rattle.net.types use datagrams-SendError as SendError
+from Rattle.udp.types use queue-Path as Path
+from Rattle.net.types use streams-Event as Event, streams-Streams as Streams
+from Rattle.net.types.interface-Received use Broken as Is_broken, Foreign, Other as Unknown, Tcp, Udp
+from Rattle.net.types.datagrams-Arrival use Broken as Bad, Dropped, Taken, Unowned as Nobodys
+from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Invited, Opened as Was_opened, Unowned
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Segment as Segment
+from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, inl, inr, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-none, length, set
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Which connections open
+
+-- No connection has opened.
+abbrev pub Calm : (x x' : Streams) → Type 0
+Calm x x' = (j : ℕ) → is_open (conn x' j) ≡ true → is_open (conn x j) ≡ true
+
+abbrev pub CalmBut : (i : ℕ) (x x' : Streams) → Type 0
+CalmBut i x x' = (j : ℕ) → j ≢ i → is_open (conn x' j) ≡ true → is_open (conn x j) ≡ true
+
+-- If one has, then we are told of that one.
+abbrev pub Moves : (x x' : Streams) → Kind → Type 0
+Moves x x' (Changed i) = CalmBut i x x'
+Moves x x' (Fresh i) = CalmBut i x x' × (is_open (conn x' i) ≡ false)
+Moves x x' (Fresh_open i) = CalmBut i x x'
+Moves x x' (Texted i) = Calm x x'
+Moves x x' (Full_socket i) = Calm x x'
+Moves x x' Grouped = Calm x x'
+Moves x x' Else = Calm x x'
+
+pub same-calm : (x x' : Streams) → x'.connections ≡ x.connections → Calm x x'
+same-calm x x' is j on = subst (λ l. is_open (get_elem? l j) ≡ true) is on
+
+pub calm-both : (x y z : Streams) → Calm x y → Calm y z → Calm x z
+calm-both x y z first second j on = first j (second j on)
+
+others-calm : (i : ℕ) (x x' : Streams) → Others i x x' → CalmBut i x x'
+others-calm i x x' others j ne on = subst (λ c. is_open c ≡ true) (others.same j ne) on
+
+pub joins-calm : (x x' : Streams) (at i : ℕ) (a : Addresses) (port remote_port : ℕ) (is_new : Bool) (Starts : _)
+    → Joins x x' at i a port remote_port is_new Starts → CalmBut i x x'
+joins-calm x x' at i a port remote_port is_new Starts (c, place, inl begun) = others-calm i x x' begun.others
+joins-calm x x' at i a port remote_port is_new Starts (c, place, inr (mid, evicts, begun)) =
+  λ j ne on. others-calm i x mid evicts.others j ne (others-calm i mid x' begun.others j ne on)
+
+begun-new : (x x' : Streams) (i : ℕ) (a : Addresses) (port remote_port at : ℕ) (Starts : _) → Begun x x' i a port remote_port true at Starts
+    → is_open (conn x' i) ≡ false
+begun-new x x' i a port remote_port at Starts begun = grind only (begun.here, begun.fresh)
+
+joins-new : (x x' : Streams) (at i : ℕ) (a : Addresses) (port remote_port : ℕ) (Starts : _) → Joins x x' at i a port remote_port true Starts
+    → is_open (conn x' i) ≡ false
+joins-new x x' at i a port remote_port Starts (c, place, inl begun) = begun-new x x' i a port remote_port at Starts begun
+joins-new x x' at i a port remote_port Starts (c, place, inr (mid, evicts, begun)) = begun-new mid x' i a port remote_port at Starts begun
+
+arrived : (x x' : Streams) (now random : ℕ) (a : Addresses) (bytes : List ℕ) (e : Event) → Arrived x x' now random a bytes e
+    → Moves x x' (kind_of (Link (Is_host (Ip (Tcp e)))))
+arrived x x' now random a bytes Broken (none_is, inl same) = same-calm x x' (ap (λ x. x.connections) same)
+arrived x x' now random a bytes Broken (none_is, inr d) = λ j on. discards j on
+  where
+    now_is : conn x' d.i ≡ some d.now
+    now_is = ap (λ x. conn x d.i) d.rest ∙ set-here x.connections d.i d.now d.was d.here
+    at_i : is_open (some d.now) ≡ is_open (some d.was)
+    at_i = ap (λ c. is_open (some c)) d.same.rest
+    elsewhere : (j : ℕ) → j ≢ d.i → conn x' j ≡ conn x j
+    elsewhere j ne = ap (λ x. conn x j) d.rest ∙ set-other x.connections d.i j d.now ne
+    discards : Calm x x'
+    discards j on = grind only (now_is, at_i, elsewhere j, d.here, on)
+arrived x x' now random a bytes (Was_changed i) (h, decoded, c, c', was, now_is, for_it, hears, others) = others-calm i x x' others
+arrived x x' now random a bytes (Began i) (h, decoded, free, l, listens, joins, may) =
+  (joins-calm x x' now i _ _ _ true _ joins, joins-new x x' now i _ _ _ _ joins)
+arrived x x' now random a bytes (Was_opened i) (h, decoded, free, l, listens, opens) = λ j ne on.
+  let (c, c', was, now_is, for_it, hears, others) = opens.hears in
+  joins-calm x opens.mid now i _ _ _ true _ opens.joins j ne (others-calm i opens.mid x' others j ne on)
+arrived x x' now random a bytes Invited (h, decoded, free, by) = same-calm x x' by.same.3
+arrived x x' now random a bytes Unowned (h, decoded, free, refuses) = same-calm x x' refuses.connections
+arrived x x' now random a bytes Full (h, decoded, free, room, setup, same) = same-calm x x' same
+
+received : (n n' : Interface) (now random : ℕ) (bytes : List ℕ) (what : Received) → Interface-receives n n' now random bytes what
+    → Moves n.streams n'.streams (kind_of (Link (Is_host (Ip what))))
+received n n' now random bytes Is_broken (same, why) = same-calm n.streams n'.streams (ap (λ n. n.streams.connections) same)
+received n n' now random bytes Foreign (o, opens, other, same) = same-calm n.streams n'.streams (ap (λ n. n.streams.connections) same)
+received n n' now random bytes Unknown (o, for_us, tcp, udp, same) = same-calm n.streams n'.streams (ap (λ n. n.streams.connections) same)
+received n n' now random bytes (Udp (Taken i)) (o, for_us, udp, other, setup, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+received n n' now random bytes (Udp (Dropped i)) (o, for_us, udp, other, setup, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+received n n' now random bytes (Udp Nobodys) (o, for_us, udp, other, setup, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+received n n' now random bytes (Udp Bad) (o, for_us, udp, other, setup, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+received n n' now random bytes (Tcp what) (o, for_us, tcp, other, setup, same, does) = arrived n.streams n'.streams now random _ _ what does
+
+-- ---- A packet for the host
+
+abbrev pub Tells-of : (h h' : Host) → Heard → Type 0
+Tells-of h h' heard = Moves h.ip.streams h'.ip.streams (kind_of (Link (Is_host heard)))
+
+ip-calm : (h h' : Host) → h'.ip ≡ h.ip → Calm h.ip.streams h'.ip.streams
+ip-calm h h' same = same-calm h.ip.streams h'.ip.streams (ap (λ n. n.streams.connections) same)
+
+heard-message : (h h' : Host) (bytes : List ℕ) (heard : Heard) → Host-hears h h' bytes heard → Tells-of h h' heard
+heard-message h h' bytes (Ip _) does = absurd does
+heard-message h h' bytes (Part _) does = absurd does
+heard-message h h' bytes Ignored (same, why) = ip-calm h h' (ap (λ h. h.ip) same)
+heard-message h h' bytes (Echo is_room) (o, m, has, kind_is, (base, says)) = ip-calm h h' base.ip
+heard-message h h' bytes (Pong p) (o, m, has, kind_is, same, p_is) = ip-calm h h' (ap (λ h. h.ip) same)
+heard-message h h' bytes (Report r) (o, has, kind_is, same, quote, ours) = ip-calm h h' (ap (λ h. h.ip) same)
+
+direct : (h h' : Host) (now random : ℕ) (bytes : List ℕ) (heard : Heard) → Direct h h' now random bytes heard → Tells-of h h' heard
+direct h h' now random bytes (Ip what) (between, is, receives, inl (same, isnt)) =
+  subst (λ n. Moves h.ip.streams n.streams (kind_of (Link (Is_host (Ip what))))) (sym (ap (λ h. h.ip) same)) (received h.ip between.ip now random bytes what receives)
+direct h h' now random bytes (Ip what) (between, is, receives, inr (nobodys, refuses)) =
+  subst (λ n. Moves h.ip.streams n.streams (kind_of (Link (Is_host (Ip what))))) (sym refuses.0) (received h.ip between.ip now random bytes what receives)
+direct h h' now random bytes (Echo is_room) (none_is, hears) = heard-message h h' bytes (Echo is_room) hears
+direct h h' now random bytes (Pong p) (none_is, hears) = heard-message h h' bytes (Pong p) hears
+direct h h' now random bytes (Report r) (none_is, hears) = heard-message h h' bytes (Report r) hears
+direct h h' now random bytes Ignored (none_is, hears) = heard-message h h' bytes Ignored hears
+direct h h' now random bytes (Part p) (none_is, hears) = heard-message h h' bytes (Part p) hears
+
+moved-kind : (from : ℕ) (heard : Heard) → kind_of (Link (Is_host (moved from heard))) ≡ kind_of (Link (Is_host heard))
+moved-kind from (Pong p) = refl
+moved-kind from (Ip what) = refl
+moved-kind from (Echo is_room) = refl
+moved-kind from (Report r) = refl
+moved-kind from Ignored = refl
+moved-kind from (Part p) = refl
+
+continues : (h h' : Host) (now random : ℕ) (part : Part_heard) (heard : Heard) → Continues h h' now random part heard → Tells-of h h' heard
+continues h h' now random (Whole from to) heard (after, first, does, same, is) =
+  let kind_is : kind_of (Link (Is_host first)) ≡ kind_of (Link (Is_host heard)) = sym (ap (λ x. kind_of (Link (Is_host x))) is ∙ moved-kind from first) in
+  subst (λ n. Moves h.ip.streams n.streams (kind_of (Link (Is_host heard)))) (sym (ap (λ h. h.ip) same))
+    (subst (Moves h.ip.streams after.ip.streams) kind_is (direct (hollow h) after now random _ first does))
+continues h h' now random Kept heard (same, is) = rw is (ip-calm h h' (ap (λ h. h.ip) same))
+continues h h' now random Again heard (same, is) = rw is (ip-calm h h' (ap (λ h. h.ip) same))
+continues h h' now random Ended heard (same, is) = rw is (ip-calm h h' (ap (λ h. h.ip) same))
+continues h h' now random Refused heard (same, is) = rw is (ip-calm h h' (ap (λ h. h.ip) same))
+
+pub host-hears : (h h' : Host) (now random : ℕ) (bytes : List ℕ) (heard : Heard) → Host-receives h h' now random bytes heard → Tells-of h h' heard
+host-hears h h' now random bytes heard (inl (p, r, part, it, gather, does)) = continues (with_parts h r) h' now random part heard does
+host-hears h h' now random bytes heard (inr (why, does)) = direct h h' now random bytes heard does
+
+-- ---- A frame
+
+abbrev x-of : Station → Streams
+x-of s = s.link.host.ip.streams
+
+linked : (l l' : LinkStation) (now random : ℕ) (frame : List ℕ) (got : LinkGot) → Link-receives l l' now random frame got
+    → Moves l.host.ip.streams l'.host.ip.streams (kind_of (Link got))
+linked l l' now random frame No_station (same, why) = ip-calm l.host l'.host (ap (λ l. l.host.ip) same)
+linked l l' now random frame (Is_host heard) (h, decoded, for_host, same, does) = host-hears l.host l'.host now random _ heard does
+linked l l' now random frame Is_link (h, decoded, inl (part, inl (isnt, same))) = ip-calm l.host l'.host (ap (λ l. l.host.ip) same)
+linked l l' now random frame Is_link (h, decoded, inl (part, inr (p, is, ours, same, does))) = ip-calm l.host l'.host (ap (λ h. h.ip) same.host)
+linked l l' now random frame Is_link (h, decoded, inr (part, inl (isnt, same))) = ip-calm l.host l'.host (ap (λ l. l.host.ip) same)
+linked l l' now random frame Is_link (h, decoded, inr (part, inr (d, is, inl (kind_is, solicited, same, answers, mac, mac_is, is_new, learns, told)))) = ip-calm l.host l'.host (ap (λ h. h.ip) same.host)
+linked l l' now random frame Is_link (h, decoded, inr (part, inr (d, is, inr (asks, isnt, inl (nobody, answers))))) = ip-calm l.host l'.host (ap (λ h. h.ip) answers.same.host)
+linked l l' now random frame Is_link (h, decoded, inr (part, inr (d, is, inr (asks, isnt, inr (to, same, meets, queues))))) = ip-calm l.host l'.host (ap (λ h. h.ip) same.host)
+
+grouped-calm : (x x' : Streams) (seen : Seen) → Calm x x' → Moves x x' (kind_of (Group seen))
+grouped-calm x x' (Data d) calm = calm
+grouped-calm x x' (Asked a) calm = calm
+grouped-calm x x' Unjoined calm = calm
+grouped-calm x x' Seen_broken calm = calm
+grouped-calm x x' Other calm = calm
+
+joined-calm : (x x' : Streams) (start end : ℕ) (seen : Seen) → Calm x x' → Moves x x' (kind_of (Joined start end seen))
+joined-calm x x' start end (Data d) calm = calm
+joined-calm x x' start end (Asked a) calm = calm
+joined-calm x x' start end Unjoined calm = calm
+joined-calm x x' start end Seen_broken calm = calm
+joined-calm x x' start end Other calm = calm
+
+link-calm : (s s' : Station) → s'.link ≡ s.link → Calm (x-of s) (x-of s')
+link-calm s s' same = same-calm (x-of s) (x-of s') (ap (λ l. l.host.ip.streams.connections) same)
+
+-- What the host has no use for opens nothing.
+left-calm : (x x' : Streams) (got : LinkGot) → is_left got ≡ true → Moves x x' (kind_of (Link got)) → Calm x x'
+left-calm x x' (Is_host Ignored) left moves = moves
+left-calm x x' (Is_host (Ip Foreign)) left moves = moves
+left-calm x x' (Is_host (Ip Unknown)) left moves = moves
+left-calm x x' (Is_host (Ip Is_broken)) left moves = absurd (grind only (left))
+left-calm x x' (Is_host (Ip (Udp what))) left moves = absurd (grind only (left))
+left-calm x x' (Is_host (Ip (Tcp what))) left moves = absurd (grind only (left))
+left-calm x x' (Is_host (Echo is_room)) left moves = absurd (grind only (left))
+left-calm x x' (Is_host (Pong p)) left moves = absurd (grind only (left))
+left-calm x x' (Is_host (Report r)) left moves = absurd (grind only (left))
+left-calm x x' (Is_host (Part p)) left moves = absurd (grind only (left))
+left-calm x x' Is_link left moves = absurd (grind only (left))
+left-calm x x' No_station left moves = absurd (grind only (left))
+
+abbrev Heard-as : (s s' : Station) → Got → Type 0
+Heard-as s s' got = Moves (x-of s) (x-of s') (kind_of got)
+
+to-link : (s s' : Station) (l : LinkStation) (got : LinkGot) (result : Got) → Moves (x-of s) l.host.ip.streams (kind_of (Link got)) → s' ≡ with_link s l
+    → result ≡ Link got
+    → Heard-as s s' result
+to-link s s' l got result moves same is = rw (same, is) moves
+
+leaves-link : (s s' : Station) (l : LinkStation) (now time : ℕ) (packet : List ℕ) (left : LinkGot) (result : Got)
+    → Moves (x-of s) l.host.ip.streams (kind_of (Link left))
+    → is_left left ≡ true → Leaves-link (with_link s l) s' now time packet left result → Heard-as s s' result
+leaves-link s s' l now time packet left (Link got) moves is_so (same, is, hears) = to-link s s' l left (Link got) moves same (ap Link is)
+leaves-link s s' l now time packet left (Group seen) moves is_so (some_use, hears, same) =
+  grouped-calm (x-of s) (x-of s') seen (calm-both (x-of s) l.host.ip.streams (x-of s') (left-calm (x-of s) l.host.ip.streams left is_so moves) (link-calm (with_link s l) s' same.link))
+leaves-link s s' l now time packet left (Joined start end seen) moves is_so does = absurd does
+leaves-link s s' l now time packet left Is_part moves is_so does = absurd does
+
+short-or-long : (n : ℕ) → (n < 14) ⊎ (14 ≤ n)
+short-or-long n = grind
+
+from-others : (s s' : Station) (now time random : ℕ) (frame : List ℕ) (result : Got) (left : Bool) → (f : FromOthers s s' now time random frame result)
+    → is_left f.got ≡ left
+    → Heard-as s s' result
+from-others s s' now time random frame result false f is =
+  let (same, result_is) = f.used is in to-link s s' f.link f.got result (linked s.link f.link now random frame f.got f.hears) same result_is
+from-others s s' now time random frame result true f is = elim (short-or-long (length frame)) [
+    | inl short ↦ (let (same, result_is) = f.short short in to-link s s' f.link f.got result (linked s.link f.link now random frame f.got f.hears) same result_is)
+    | inr long ↦ leaves-link s s' f.link now time _ f.got result (linked s.link f.link now random frame f.got f.hears) is (f.left is long) ]
+
+fragments : (s s' : Station) (now time : ℕ) (packet : List ℕ) (result : Got) → Fragments s s' now time packet result → Heard-as s s' result
+fragments s s' now time packet (Link got) does = absurd does
+fragments s s' now time packet (Group seen) (same, other, none_is) = grouped-calm (x-of s) (x-of s') seen (link-calm s s' (ap (λ s. s.link) same))
+fragments s s' now time packet (Joined start end seen) (p, kept, hears, hear, same) = joined-calm (x-of s) (x-of s') start end seen (link-calm s s' same.link)
+fragments s s' now time packet Is_part (p, heard, kept, hears, unfinished, groups, same) = link-calm s s' same.link
+
+is-other : (seen : Seen) → (seen ≡ Other) ⊎ (seen ≢ Other)
+is-other Other = inl refl
+is-other (Data d) = inr (λ is. grind only (is))
+is-other (Asked a) = inr (λ is. grind only (is))
+is-other Unjoined = inr (λ is. grind only (is))
+is-other Seen_broken = inr (λ is. grind only (is))
+
+pub framed : (s s' : Station) (now time random : ℕ) (frame : List ℕ) (result : Got) → Station-receives s s' now time random frame result → Heard-as s s' result
+framed s s' now time random frame result does = by (is_ours frame) refl
+  where
+    by : (b : Bool) → is_ours frame ≡ b → Heard-as s s' result
+    by false is = let f = does.others is in from-others s s' now time random frame result (is_left f.got) f refl
+    by true is = let g = does.group is in elim (is-other g.seen) [
+        | inl other ↦ fragments s s' now time _ result (g.other other)
+        | inr useful ↦ (let (groups, same, result_is) = g.used useful in rw result_is (grouped-calm (x-of s) (x-of s') g.seen (link-calm s s' same.link))) ]
+
+pub packet : (s s' : Station) (now random : ℕ) (bytes : List ℕ) (got : Got) → HearsPacket s s' now random bytes got → Heard-as s s' got
+packet s s' now random bytes got h = by (is_left (Is_host h.heard)) refl
+  where
+    moves : Tells-of s.link.host h.host h.heard
+    moves = host-hears s.link.host h.host now random bytes h.heard h.hears
+    by : (b : Bool) → is_left (Is_host h.heard) ≡ b → Heard-as s s' got
+    by false is = let (same, got_is) = h.used is in rw (same, got_is) moves
+    by true is = let (seen, groups, receives, same, which) = h.left is in elim which [
+        | inl (other, got_is) ↦ rw (same, got_is) moves
+        | inr (useful, got_is) ↦ rw (same, got_is) (grouped-calm (x-of s) h.host.ip.streams seen (left-calm (x-of s) h.host.ip.streams (Is_host h.heard) is moves)) ]
+
+-- ---- What goes out opens nothing
+
+where-is : (n k : ℕ) → (n < k) ⊎ (n ≡ k) ⊎ ((m : ℕ) × (n ≡ m + (k + 1)))
+where-is n k = elim (cut n k) [ | inl low ↦ inl low | inr (inl is) ↦ inr (inl is) | inr (inr high) ↦ inr (inr (n - (k + 1), omega high)) ]
+  where
+    cut : (n k : ℕ) → (n < k) ⊎ (n ≡ k) ⊎ (k < n)
+    cut n k = grind
+
+either : (i j : ℕ) → (j ≡ i) ⊎ (j ≢ i)
+either i j = grind
+
+absent : (l l' : List Connection) (j : ℕ) → length l' ≡ length l → get_elem? l j ≡ none → get_elem? l' j ≡ none
+absent l [] j same none_is = refl
+absent [] (y ∷ l') j same none_is = absurd (omega same)
+absent (x ∷ l) (y ∷ l') zero same none_is = absurd (grind only (none_is))
+absent (x ∷ l) (y ∷ l') (suc j) same none_is = absent l l' j (omega same) none_is
+
+goes-same : (config : Config) (now : ℕ) (c c' : Connection) (result : Option Segment) → Goes config now c c' result → is_open (some c') ≡ is_open (some c)
+goes-same config now c c' result goes = grind only (goes.owner.used, goes.holder)
+
+quiets-calm : (config : Config) (now : ℕ) (c c' : Connection) → Quiets config now c c' → is_open (some c') ≡ true → is_open (some c) ≡ true
+quiets-calm config now c c' q on = sym (goes-same config now c q.after none q.goes) ∙ elim q.is_now [
+    | inl is ↦ ap (λ c. is_open (some c)) (sym is) ∙ on
+    | inr (is, closed) ↦ grind only (is, on) ]
+
+stays-calm : (now : ℕ) (x x' : Streams) (j : ℕ) → SameSetup x x' → StaysOrQuiets now x x' j → is_open (conn x' j) ≡ true → is_open (conn x j) ≡ true
+stays-calm now x x' j setup stays on = by (conn x j) refl
+  where
+    by : (c : Option Connection) → conn x j ≡ c → is_open (conn x j) ≡ true
+    by none is = absurd (grind only (absent x.connections x'.connections j setup.count is, on))
+    by (some c) is = let (c', here, how) = stays c is in ap is_open is ∙ elim how [
+        | inl same ↦ ap (λ c. is_open (some c)) (sym same) ∙ sym (ap is_open here) ∙ on
+        | inr (quiets, tells) ↦ quiets-calm _ now c c' quiets (sym (ap is_open here) ∙ on) ]
+
+quiet-calm : (now : ℕ) (x x' : Streams) → IsQuiet now x x' → Calm x x'
+quiet-calm now x x' q j on = stays-calm now x x' j q.setup (q.each j) on
+
+refusal-calm : (x x' : Streams) (out : List ℕ) (len : ℕ) → SendsRefusal x x' out len → Calm x x'
+refusal-calm x x' out len r = same-calm x x' (ap (λ x. x.connections) r.rest)
+
+pub streams-calm : (now : ℕ) (x x' : Streams) (out : List ℕ) (result : Option ℕ) → Streams-transmit now x x' out result → Calm x x'
+streams-calm now x x' out none (quiet, empty) = quiet-calm now x x' quiet
+streams-calm now x x' out (some len) (small, setup, inl (turn, refusal)) = refusal-calm x x' out len refusal
+streams-calm now x x' out (some len) (small, setup, inr (inr (mid, quiet, refusal))) = calm-both x mid x' (quiet-calm now x mid quiet) (refusal-calm mid x' out len refusal)
+streams-calm now x x' out (some len) (small, setup, inr (inl (turn, was, refusals, sends, timers))) = λ j on. elim (either sends.i j) [
+    | inl is ↦ (let (here, after) = sends.here in
+        ap is_open (ap (conn x) is ∙ here) ∙ sym (goes-same _ now sends.was sends.after _ sends.goes) ∙ sym (ap is_open (ap (conn x') is ∙ after)) ∙ on)
+    | inr ne ↦ stays-calm now x x' j setup (sends.others j ne) on ]
+
+ip-sends : (now : ℕ) (n n' : Interface) (out : List ℕ) (result : Option ℕ) → Interface-transmits now n n' out result → Calm n.streams n'.streams
+ip-sends now n n' out none (setup, same, unsent, quiet) = streams-calm now n.streams n'.streams out none quiet
+ip-sends now n n' out (some len) (small, setup, inl udp) = elim udp.turn [
+    | inl (turn, same) ↦ same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+    | inr quiet ↦ streams-calm now n.streams n'.streams out none quiet ]
+ip-sends now n n' out (some len) (small, setup, inr tcp) = streams-calm now n.streams n'.streams out (some len) tcp.sends
+
+abbrev Host-calm : (h h' : Host) → Type 0
+Host-calm h h' = Calm h.ip.streams h'.ip.streams
+
+whole-calm : (now : ℕ) (h h' : Host) (out : List ℕ) (result : Option ℕ) → TransmitsWhole now h h' out result → Host-calm h h'
+whole-calm now h h' out none ((out', quiet), control, next, empty) = ip-sends now h.ip h'.ip out' none quiet
+whole-calm now h h' out (some len) (inl control) = elim control.turn [
+    | inl (turn, same, next) ↦ ip-calm h h' same
+    | inr (next, out', quiet) ↦ ip-sends now h.ip h'.ip out' none quiet ]
+whole-calm now h h' out (some len) (inr ip) = ip-sends now h.ip h'.ip out (some len) ip.sends
+
+writes-calm : (now : ℕ) (h h' : Host) (out : List ℕ) (result : Option ℕ) → Writes now h h' out result → Host-calm h h'
+writes-calm now h h' out none (whole, same, empty) = whole-calm now h h' out none whole
+writes-calm now h h' out (some len) (inr whole) = whole-calm now h h' out (some len) whole.sends
+writes-calm now h h' out (some len) (inl part) = elim part.turn [
+    | inl (turn, next, same, control, control_next) ↦ ip-calm h h' same
+    | inr (next, between, out', whole, is, same) ↦
+        subst (λ n. Calm h.ip.streams n.streams) (sym (ap (λ h. h.ip) is)) (whole-calm now h between out' none whole) ]
+
+gives-up-calm : (h h' : Host) (now : ℕ) → GivesUp h h' now → h'.ip ≡ h.ip
+gives-up-calm h h' now (r, none, expires, same) = ap (λ h. h.ip) same
+gives-up-calm h h' now (r, some (from, to), expires, inl (same, why)) = ap (λ h. h.ip) same
+gives-up-calm h h' now (r, some (from, to), expires, inr (p, between, is_room, complains)) = complains.base.ip
+
+pub host-calm : (now : ℕ) (h h' : Host) (out : List ℕ) (result : Option ℕ) → Host-transmits now h h' out result → Host-calm h h'
+host-calm now h h' out result (between, writes, inl (early, same)) =
+  calm-both h.ip.streams between.ip.streams h'.ip.streams (ip-calm h between (ap (λ h. h.ip) same)) (writes-calm now between h' out result writes)
+host-calm now h h' out result (between, writes, inr (late, gives_up)) =
+  calm-both h.ip.streams between.ip.streams h'.ip.streams (ip-calm h between (gives-up-calm h between now gives_up)) (writes-calm now between h' out result writes)
+
+abbrev Link-calm : (l l' : LinkStation) → Type 0
+Link-calm l l' = Host-calm l.host l'.host
+
+hosts-calm : (l l' : LinkStation) → l'.host ≡ l.host → Link-calm l l'
+hosts-calm l l' same = ip-calm l.host l'.host (ap (λ h. h.ip) same)
+
+link-sends : (now : ℕ) (l l' : LinkStation) (out : List ℕ) (result : Sent) → Link-sends now l l' out result → Link-calm l l'
+link-sends now l l' out Nothing (quiet, empty) = let (out', does) = quiet.host in host-calm now l.host l'.host out' none does
+link-sends now l l' out Asks_again (inl (quiet, some_wait)) = let (out', does) = quiet.host in host-calm now l.host l'.host out' none does
+link-sends now l l' out Asks_again (inr (same, out', len, does, holds)) = host-calm now l.host l'.host out' (some len) does
+link-sends now l l' out (Frame n) (same, len, n_is, does, carries, waiting_is, lost) = host-calm now l.host l'.host _ (some len) does
+
+releases-one : (now : ℕ) (l l' : LinkStation) (out : List ℕ) (result : Sent) → ReleasesOne now l l' out result → Link-calm l l'
+releases-one now l l' out Nothing does = absurd does
+releases-one now l l' out Asks_again (released, same, does) = hosts-calm l l' same.host
+releases-one now l l' out (Frame n) (r, n_is, released, same, does, to) = hosts-calm l l' same.host
+
+link-step : (now : ℕ) (l l' : LinkStation) (out : List ℕ) (result : Sent) → Steps now l l' out result → Link-calm l l'
+link-step now l l' out result (inl (had, answers)) = hosts-calm l l' answers.0.host
+link-step now l l' out result (inr (inl (late, asks))) = hosts-calm l l' asks.0.host
+link-step now l l' out result (inr (inr (inl (released, does)))) = releases-one now l l' out result does
+link-step now l l' out result (inr (inr (inr (early, released, turn, does)))) = link-sends now l l' out result does
+
+link-quiet : (now count : ℕ) (l l' : LinkStation) → Quiet now count l l' → Link-calm l l'
+link-quiet now count l l' (stay _) = λ j on. on
+link-quiet now count l l' (more n _ between _ out before step) =
+  calm-both l.host.ip.streams between.host.ip.streams l'.host.ip.streams (link-quiet now n l between before) (link-step now between l' out Asks_again step)
+
+link-transmits : (now : ℕ) (l l' : LinkStation) (out : List ℕ) (result : Option ℕ) → Link-transmits now l l' out result → Link-calm l l'
+link-transmits now l l' out none (inl quiet) = link-quiet now 16 l l' quiet
+link-transmits now l l' out none (inr (between, count, few, before, step)) =
+  calm-both l.host.ip.streams between.host.ip.streams l'.host.ip.streams (link-quiet now count l between before) (link-step now between l' out Nothing step)
+link-transmits now l l' out (some len) (between, count, few, before, step) =
+  calm-both l.host.ip.streams between.host.ip.streams l'.host.ip.streams (link-quiet now count l between before) (link-step now between l' out (Frame len) step)
+
+abbrev Station-calm : (s s' : Station) → Type 0
+Station-calm s s' = Calm (x-of s) (x-of s')
+
+groups-calm : (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) → FromGroups s s' now out result → Station-calm s s'
+groups-calm s s' now out result from = link-calm s s' from.rest.0
+
+from-link-calm : (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) → FromLink s s' now out result → Station-calm s s'
+from-link-calm s s' now out result from = link-transmits now s.link s'.link out result from.does
+
+pub station-calm : (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) → Station-transmits s s' now out result → Station-calm s s'
+station-calm s s' now out result (Station.first_groups had does some_is) = groups-calm s s' now out result does
+station-calm s s' now out result (Station.then_link mid o had quiet does) =
+  calm-both (x-of s) (x-of mid) (x-of s') (groups-calm s mid now o none quiet) (from-link-calm mid s' now out result does)
+station-calm s s' now out result (Station.first_link had does some_is) = from-link-calm s s' now out result does
+station-calm s s' now out result (Station.then_groups mid o had quiet does) =
+  calm-both (x-of s) (x-of mid) (x-of s') (from-link-calm s mid now o none quiet) (groups-calm mid s' now out result does)
+
+ip-host-calm : (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) → HostSends s s' now out result → Station-calm s s'
+ip-host-calm s s' now out result does = host-calm now s.link.host s'.link.host out result does.sends
+
+ip-groups-calm : (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) → GroupsSend s s' now out result → Station-calm s s'
+ip-groups-calm s s' now out result does = same-calm (x-of s) (x-of s') (ap (λ s. s.link.host.ip.streams.connections) does.rest)
+
+pub packet-calm : (s s' : Station) (now : ℕ) (out : List ℕ) (result : Option ℕ) → SendsPacket s s' now out result → Station-calm s s'
+packet-calm s s' now out result (first_groups had does some_is) = ip-groups-calm s s' now out result does
+packet-calm s s' now out result (then_host mid o had quiet does) =
+  calm-both (x-of s) (x-of mid) (x-of s') (ip-groups-calm s mid now o none quiet) (ip-host-calm mid s' now out result does)
+packet-calm s s' now out result (first_host had does some_is) = ip-host-calm s s' now out result does
+packet-calm s s' now out result (then_groups mid o had quiet does) =
+  calm-both (x-of s) (x-of mid) (x-of s') (ip-host-calm s mid now o none quiet) (ip-groups-calm mid s' now out result does)
+
+-- ---- The line
+
+abbrev may : Streams → List Place → ℕ → Bool
+may x places j = is_open (conn x j) && is_untaken (get_elem? places j)
+
+abbrev Has : Ready → ℕ → Type 0
+Has r j = (k : ℕ) × Waits r j k
+
+abbrev All : Streams → Lists → Type 0
+All x l = (j : ℕ) → may x l.places j ≡ true → Has l.accepts j
+
+abbrev AllBut : (i : ℕ) → Streams → Lists → Type 0
+AllBut i x l = (j : ℕ) → j ≢ i → may x l.places j ≡ true → Has l.accepts j
+
+parts : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+parts true b is = (refl, is)
+parts false b is = absurd (grind only (is))
+
+whole : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+whole a b a_is b_is = grind only (a_is, b_is)
+
+-- Whoever could be had before still waits.
+kept : (x x' : Streams) (l l' : Lists) (j : ℕ) → (is_open (conn x' j) ≡ true → is_open (conn x j) ≡ true) → get_elem? l'.places j ≡ get_elem? l.places j
+    → (may x l.places j ≡ true → Has l'.accepts j) → may x' l'.places j ≡ true → Has l'.accepts j
+kept x x' l l' j opens place had on =
+  let (is_on, free) = parts (is_open (conn x' j)) (is_untaken (get_elem? l'.places j)) on in had (whole (is_open (conn x j)) (is_untaken (get_elem? l.places j)) (opens is_on) (ap is_untaken (sym place) ∙ free))
+
+calm-all : (x x' : Streams) (l l' : Lists) → Calm x x' → SameLists l l' → All x l → All x' l'
+calm-all x x' l l' calm same all j = kept x x' l l' j (calm j) (ap (λ p. get_elem? p j) same.places) (λ on. subst (λ r. Has r j) (sym same.accepts) (all j on))
+
+calm-but : (i : ℕ) (x x' : Streams) (l l' : Lists) → CalmBut i x x' → SameLists l l' → All x l → AllBut i x' l'
+calm-but i x x' l l' calm same all j ne = kept x x' l l' j (calm j ne) (ap (λ p. get_elem? p j) same.places) (λ on. subst (λ r. Has r j) (sym same.accepts) (all j on))
+
+same-but : (i : ℕ) (x : Streams) (l l' : Lists) → SameLists l l' → AllBut i x l → AllBut i x l'
+same-but i x l l' same all j ne = kept x x l l' j (λ on. on) (ap (λ p. get_elem? p j) same.places) (λ on. subst (λ r. Has r j) (sym same.accepts) (all j ne on))
+
+-- With one more that is in line, or can't be had, there are all.
+and-one : (i : ℕ) (x : Streams) (l : Lists) → AllBut i x l → (may x l.places i ≡ true → Has l.accepts i) → All x l
+and-one i x l all one j on = elim (either i j) [
+    | inl is ↦ subst (Has l.accepts) (sym is) (one (subst (λ j. may x l.places j ≡ true) is on))
+    | inr ne ↦ all j ne on ]
+
+closed-one : (x : Streams) (places : List Place) (i : ℕ) → is_open (conn x i) ≡ false → {A : Type 0} → may x places i ≡ true → A
+closed-one x places i closed on = absurd (grind only (closed, (parts (is_open (conn x i)) (is_untaken (get_elem? places i)) on).0))
+
+taken-one : (x : Streams) (places : List Place) (i : ℕ) → is_untaken (get_elem? places i) ≡ false → {A : Type 0} → may x places i ≡ true → A
+taken-one x places i taken on = absurd (grind only (taken, (parts (is_open (conn x i)) (is_untaken (get_elem? places i)) on).1))
+
+noticed : (x : Streams) (l l' : Lists) (i : ℕ) (p : Option Place) (e : Event_of) → get_elem? l.places i ≡ p → AllBut i x l → Notices l l' i p e → All x l'
+noticed x l l' i none e is all (nothing, same) =
+  and-one i x l' (same-but i x l l' same all) (taken-one x l'.places i (ap (λ q. is_untaken (get_elem? q i)) same.places ∙ ap is_untaken is))
+noticed x l l' i (some p) e is all (inl (taken, tcp, same)) =
+  and-one i x l' (same-but i x l l' same all) (taken-one x l'.places i (ap (λ q. is_untaken (get_elem? q i)) same.places ∙ ap is_untaken is ∙ ap not taken))
+noticed x l l' i (some p) e is all (inr (free, accept, same, pushes)) =
+  and-one i x l' (λ j ne. kept x x l l' j (λ on. on) (ap (λ q. get_elem? q j) same) (λ on. let (k, waits) = all j ne on in (k, pushes.stay j k waits))) (λ on. pushes.waits)
+
+announced : (x : Streams) (l l' : Lists) (i : ℕ) (e : Event_of) → AllBut i x l → Announces x l l' i e → All x l'
+announced x l l' i e all (random, inl (closed, nothing, same)) = and-one i x l' (same-but i x l l' same all) (closed-one x l'.places i closed)
+announced x l l' i e all (random, inr (is_on, notices)) = noticed x l l' i (get_elem? l.places i) e refl all notices
+
+renewed : (x x' : Streams) (l l' : Lists) (i : ℕ) → CalmBut i x x' → Renews l l' i → All x l → AllBut i x' l'
+renewed x x' l l' i calm (random, accepts, places) all j ne = kept x x' l l' j (calm j ne) (place places) (λ on. subst (λ r. Has r j) (sym accepts) (all j on))
+  where
+    place : ((get_elem? l.places i ≡ none) × (l'.places ≡ l.places))
+        ⊎ ((p : Place) × (get_elem? l.places i ≡ some p) × (l'.places ≡ set l.places i record { id = p.id; is_taken = false }))
+        → get_elem? l'.places j ≡ get_elem? l.places j
+    place (inl (none_is, same)) = ap (λ q. get_elem? q j) same
+    place (inr (p, here, is)) = ap (λ q. get_elem? q j) is ∙ set-other l.places i j _ ne
+
+itself : (l : Lists) → SameLists l l
+itself l = record { places = refl; accepts = refl }
+
+-- `x'` are the connections after the packet, and `l'` is what we note of it.
+noted : (x x' : Streams) (l l' : Lists) (kind : Kind) (e : Event_of) → Moves x x' kind → Notes x' l l' kind e → All x l → All x' l'
+noted x x' l l' (Changed i) e moves notes all = announced x' l l' i e (calm-but i x x' l l moves (itself l) all) notes
+noted x x' l l' (Fresh i) e moves notes all =
+  and-one i x' l' (renewed x x' l l' i moves.0 notes.1 all) (closed-one x' l'.places i moves.1)
+noted x x' l l' (Fresh_open i) e moves (mid, renews, announces) all = announced x' mid l' i e (renewed x x' l mid i moves renews all) announces
+noted x x' l l' (Texted i) e moves (e_is, random, same) all = calm-all x x' l l' moves same all
+noted x x' l l' (Full_socket i) e moves (e_is, random, same) all = calm-all x x' l l' moves same all
+noted x x' l l' Grouped e moves (e_is, random, same) all = calm-all x x' l l' moves same all
+noted x x' l l' Else e moves (e_is, random, same) all = calm-all x x' l l' moves same all
+
+-- ---- Each call keeps the line
+
+abbrev Stays : (s s' : Stack) → Type 0
+Stays s s' = InLine s → InLine s'
+
+nothing-new : (s s' : Stack) → s' ≡ s → Stays s s'
+nothing-new s s' same line = subst InLine (sym same) line
+
+calm-stays : (s s' : Stack) → Calm (streams s) (streams s') → s'.places ≡ s.places → s'.accepts ≡ s.accepts → Stays s s'
+calm-stays s s' calm places accepts line = calm-all (streams s) (streams s') (lists s) (lists s') calm record { places = places; accepts = accepts } line
+
+same-stays : (s s' : Stack) → (streams s').connections ≡ (streams s).connections → s'.places ≡ s.places → s'.accepts ≡ s.accepts → Stays s s'
+same-stays s s' same = calm-stays s s' (same-calm (streams s) (streams s') same)
+
+abbrev connections_of : Station → List Connection
+connections_of s = s.link.host.ip.streams.connections
+
+pub receives-stays : (s s' : Stack) (now : ℕ) (bytes : List ℕ) (r : Result Event_of Refusal) → Receives s s' now bytes r → Stays s s'
+receives-stays s s' now bytes (Err why) (why_is, late, same) = nothing-new s s' same
+receives-stays s s' now bytes (Ok e) h = noted (streams s) (streams s') (lists s) (lists s') (kind_of h.got) e (by s.is_ethernet refl) h.notes
+  where
+    by : (b : Bool) → s.is_ethernet ≡ b → Moves (streams s) (streams s') (kind_of h.got)
+    by true is = framed s.station s'.station (clock s now) (clock s now) (drawn s) bytes h.got (h.frame is)
+    by false is = packet s.station s'.station (clock s now) (drawn s) bytes h.got (h.packet is)
+
+pub transmits-stays : (s s' : Stack) (now : ℕ) (out out' : List ℕ) (r : Result (Option ℕ) Refusal) → Transmits s s' now out out' r → Stays s s'
+transmits-stays s s' now out out' (Ok result) sends = calm-stays s s' (by s.is_ethernet refl) sends.same.places sends.same.accepts
+  where
+    by : (b : Bool) → s.is_ethernet ≡ b → Calm (streams s) (streams s')
+    by true is = station-calm s.station s'.station (clock s now) out' result (sends.frame is)
+    by false is = packet-calm s.station s'.station (clock s now) out' result (sends.packet is)
+transmits-stays s s' now out out' (Err Time) (late, same, rest) = nothing-new s s' same
+transmits-stays s s' now out out' (Err Buffer) (short, same, rest) = nothing-new s s' same
+transmits-stays s s' now out out' (Err _) does = absurd does
+
+-- Whoever goes before the one that is given couldn't be had, and the others stay.
+pub accepts-stays : (s s' : Stack) (r : Result ℕ Refusal) → Accepts s s' r → Stays s s'
+accepts-stays s s' (Err Has_nothing) (station, random, ethernet, now_is, places, nobody, empty) line = λ j on.
+  let was : may_accept s j ≡ true = rw (sym station, sym places) on in
+  let (k, waits) = line j was in absurd (grind only (nobody j k waits, was))
+accepts-stays s s' (Err _) does line = absurd does
+accepts-stays s s' (Ok id) (station, random, ethernet, now_is, i, k, waits, may_be, before, leaves, gives) line = and-one i (streams s') (lists s') others mine
+  where
+    mine : may (streams s') s'.places i ≡ true → Has s'.accepts i
+    mine = taken-one (streams s') s'.places i (ap (λ q. is_untaken (get_elem? q i)) gives.places ∙ ap is_untaken (set-here s.places i _ gives.was gives.here))
+    left : (j : ℕ) → j ≢ i → may (streams s) s.places j ≡ true → Has s'.accepts j
+    left j ne on = let (n, there) = line j on in elim (where-is n k) [
+        | inl low ↦ absurd (grind only (before j n low there, on))
+        | inr (inl is) ↦ absurd (ne (sym (subst (Waits s.accepts j) is there).here ∙ waits.here))
+        | inr (inr (m, is)) ↦ (m, leaves.stay j m (subst (Waits s.accepts j) is there)) ]
+    others : AllBut i (streams s') (lists s')
+    others j ne = kept (streams s) (streams s') (lists s) (lists s') j (λ on. subst (λ t. is_open (conn t.link.host.ip.streams j) ≡ true) station on)
+      (ap (λ q. get_elem? q j) gives.places ∙ set-other s.places i j _ ne) (left j ne)
+
+-- ---- TCP
+
+-- C has the connection, so nobody waits for it to be accepted.
+is-given : (p : Option Place) (id : ℕ) → is_given p id ≡ true → is_untaken p ≡ false
+is-given none id is = absurd (grind only (is))
+is-given (some p) id is = grind only (is)
+
+live-taken : (s : Stack) (id : ℕ) → is_live s id ≡ true → is_untaken (get_elem? s.places (place_of id)) ≡ false
+live-taken s id live = is-given (get_elem? s.places (place_of id)) id
+    (parts (is_given (get_elem? s.places (place_of id)) id) (is_used (get_elem? (streams s).connections (place_of id))) live).0
+
+on-stays : (s s' : Stack) (id : ℕ) (Step : (c c' : Connection) → Type 0) → On s s' id Step → s'.places ≡ s.places → Stays s s'
+on-stays s s' id Step on places line = and-one (place_of id) (streams s') (lists s')
+  (calm-but (place_of id) (streams s) (streams s') (lists s) (lists s') (others-calm (place_of id) (streams s) (streams s') on.does.others)
+    record { places = places; accepts = on.same.rest.2 } line)
+  (taken-one (streams s') s'.places (place_of id) (ap (λ q. is_untaken (get_elem? q (place_of id))) places ∙ live-taken s id on.live))
+
+pub writes-stays : (s s' : Stack) (id : ℕ) (text : List ℕ) (r : Result ℕ Refusal) → Stack-writes s s' id text r → Stays s s'
+writes-stays s s' id text (Ok count) (on, places, now_is) = on-stays s s' id _ on places
+writes-stays s s' id text (Err Stale) (stale, same) = nothing-new s s' same
+writes-stays s s' id text (Err Closed) past = nothing-new s s' past.same
+writes-stays s s' id text (Err _) does = absurd does
+
+pub reads-stays : (s s' : Stack) (id : ℕ) (out out' : List ℕ) (r : Result ℕ Refusal) → Reads s s' id out out' r → Stays s s'
+reads-stays s s' id out out' (Ok count) (on, places, now_is) = on-stays s s' id _ on places
+reads-stays s s' id out out' (Err Stale) ((stale, same), rest) = nothing-new s s' same
+reads-stays s s' id out out' (Err End) (past, rest) = nothing-new s s' past.same
+reads-stays s s' id out out' (Err Closed) (past, rest) = nothing-new s s' past.same
+reads-stays s s' id out out' (Err _) does = absurd does
+
+-- `close` and `abort`.
+pub steps-stays : (s s' : Stack) (id : ℕ) (Step : (c c' : Connection) → Type 0) (r : Result ⊤ Refusal) → Steps-of s s' id Step r → Stays s s'
+steps-stays s s' id Step (Ok _) (on, places, now_is) = on-stays s s' id Step on places
+steps-stays s s' id Step (Err Stale) (stale, same) = nothing-new s s' same
+steps-stays s s' id Step (Err _) does = absurd does
+
+released : (now patience : ℕ) (c c' : Connection) → Releases now patience c c' → is_open (some c') ≡ false
+released now patience c c' (inl (over, is)) = grind only (is)
+released now patience c c' (inr (known, ends, at_is, is)) = grind only (is)
+
+clock-stays : (s s' : Stack) → SameButClock s s' → Stays s s'
+clock-stays s s' same = same-stays s s' (ap connections_of same.station) same.places same.rest.2
+
+-- Its place is free for the line again, but the connection isn't open any more.
+pub release-stays : (s s' : Stack) (now id patience : ℕ) (r : Result ⊤ Refusal) → Lets_go s s' now id patience r → Stays s s'
+release-stays s s' now id patience (Ok _) (early, on, forgets, now_is) = λ line. and-one i (streams s') (lists s') (others line)
+    (closed-one (streams s') s'.places i (ap is_open on.does.here.1 ∙ released (clock s now) patience on.does.was on.does.now on.does.step))
+  where
+    i : ℕ
+    i = place_of id
+    others : InLine s → AllBut i (streams s') (lists s')
+    others line j ne = kept (streams s) (streams s') (lists s) (lists s') j (others-calm i (streams s) (streams s') on.does.others j ne)
+      (ap (λ q. get_elem? q j) forgets.places ∙ set-other s.places i j _ ne) (λ on_was. subst (λ r. Has r j) (sym on.same.rest.2) (line j on_was))
+release-stays s s' now id patience (Err Time) (late, same) = nothing-new s s' same
+release-stays s s' now id patience (Err Stale) (stale, same, now_is) = clock-stays s s' same
+release-stays s s' now id patience (Err _) does = absurd does
+
+pub ended-stays : (s s' : Stack) (r : Result (ℕ × Why) Refusal) → Tells s s' r → Stays s s'
+ended-stays s s' (Ok (id, why)) (same, places, now_is, i, ended, id_is) = same-stays s s' (ap (λ x. x.connections) ended.0) places same.rest.2
+ended-stays s s' (Err Has_nothing) (same, places, now_is, ended) = same-stays s s' (ap (λ x. x.connections) ended.0) places same.rest.2
+ended-stays s s' (Err _) does = absurd does
+
+pub listens-stays : (s s' : Stack) (l : ℕ) (local : Option Address) (port : ℕ) (r : Result ⊤ Refusal) → Listens s s' l local port r → Stays s s'
+listens-stays s s' l local port (Ok _) (inside, bound, same, places, now_is) = same-stays s s' bound.connections places same.rest.2
+listens-stays s s' l local port (Err Index) (outside, same) = nothing-new s s' same
+listens-stays s s' l local port (Err Port) (zero_is, same) = nothing-new s s' same
+listens-stays s s' l local port (Err InUse) (same, inside, why) = nothing-new s s' same
+listens-stays s s' l local port (Err Full_table) (same, why) = nothing-new s s' same
+listens-stays s s' l local port (Err _) does = absurd does
+
+pub unlistens-stays : (s s' : Stack) (l : ℕ) (r : Result ⊤ Refusal) → Unlistens s s' l r → Stays s s'
+unlistens-stays s s' l (Ok _) (inside, unbinds, same, places, now_is) = same-stays s s' unbinds.connections places same.rest.2
+unlistens-stays s s' l (Err Index) (outside, same) = nothing-new s s' same
+unlistens-stays s s' l (Err _) does = absurd does
+
+turn-stays : (s s' : Stack) → SameButTurn s s' → Stays s s'
+turn-stays s s' same = same-stays s s' (ap (λ x. x.connections) same.setup.2) same.places same.rest.2
+
+past-the-end : {A : Type 0} (l : List A) (i : ℕ) → length l ≤ i → get_elem? l i ≡ none
+past-the-end l i le = grind only (le, get_elem?-eq-none)
+
+-- The new connection is C's at once.
+opens-stays : (s s' : Stack) (to : Address) (a : Option Addresses) (port remote_port : ℕ) (r : Result ℕ Refusal) → OpensFrom s s' to a port remote_port r
+    → Stays s s'
+opens-stays s s' to a port remote_port (Ok id) (from, from_is, c) = λ line. and-one c.i (streams s') (lists s') (others line)
+    (taken-one (streams s') s'.places c.i (ap (λ q. is_untaken (get_elem? q c.i)) c.gives.places ∙ ap is_untaken (set-here s.places c.i _ c.gives.was c.gives.here)))
+  where
+    others : InLine s → AllBut c.i (streams s') (lists s')
+    others line j ne = kept (streams s) (streams s') (lists s) (lists s') j (joins-calm (streams s) (streams s') s.now c.i _ _ _ false _ c.opens.1 j ne)
+      (ap (λ q. get_elem? q j) c.gives.places ∙ set-other s.places c.i j _ ne) (λ on. subst (λ r. Has r j) (sym c.rest.2) (line j on))
+opens-stays s s' to a port remote_port (Err Unreachable) (same, why) = turn-stays s s' same
+opens-stays s s' to a port remote_port (Err InUse) (same, from, from_is, taken) = turn-stays s s' same
+opens-stays s s' to a port remote_port (Err Full_table) (inl (same, why)) = turn-stays s s' same
+opens-stays s s' to a port remote_port (Err Full_table) (inr (from, i, past, (unicast, joins), places, accepts, random)) = λ line.
+  and-one i (streams s') (lists s')
+    (calm-but i (streams s) (streams s') (lists s) (lists s') (joins-calm (streams s) (streams s') s.now i _ _ _ false _ joins) record { places = places; accepts = accepts } line)
+    (taken-one (streams s') s'.places i (ap (λ q. is_untaken (get_elem? q i)) places ∙ ap is_untaken (past-the-end s.places i past)))
+opens-stays s s' to a port remote_port (Err _) does = absurd does
+
+ready-stays : (s s' : Stack) (now : ℕ) (a : Option Addresses) (asked remote_port : ℕ) (port : Result ℕ Refusal)
+    → Ready_to_dial s s' now a asked remote_port port → Stays s s'
+ready-stays s s' now a asked remote_port port ready = same-stays s s' (ap connections_of ready.station) ready.places ready.rest.2
+
+pub connects-stays : (s s' : Stack) (now : ℕ) (to : Address) (port remote_port : ℕ) (r : Result ℕ Refusal) → Connects s s' now to port remote_port r → Stays s s'
+connects-stays s s' now to port remote_port r (inl (late, is, same)) = nothing-new s s' same
+connects-stays s s' now to port remote_port r (inr (inl (early, zero_is, is, same))) = clock-stays s s' same
+connects-stays s s' now to port remote_port r (inr (inr (early, some_port, inl (why, is, ready)))) = ready-stays s s' now _ port remote_port _ ready
+connects-stays s s' now to port remote_port r (inr (inr (early, some_port, inr (mid, picked, ready, opens)))) =
+  λ line. opens-stays mid s' to _ picked remote_port r opens (ready-stays s mid now _ port remote_port _ ready line)
+
+-- ---- Ours, UDP and groups, which have nothing to do with it
+
+pub owns-stays : (s s' : Stack) (a : Address) (len : ℕ) (r : Result ⊤ Refusal) → Owns s s' a len r → Stays s s'
+owns-stays s s' a len (Ok _) (unicast, adds, same) = same-stays s s' (ap (λ s. connections_of s.station) same) (ap (λ s. s.places) same) (ap (λ s. s.accepts) same)
+owns-stays s s' a len (Err Bad_address) (why, same) = nothing-new s s' same
+owns-stays s s' a len (Err Prefix) (why, same) = nothing-new s s' same
+owns-stays s s' a len (Err InUse) (why, same) = nothing-new s s' same
+owns-stays s s' a len (Err Full_table) (why, same) = nothing-new s s' same
+owns-stays s s' a len (Err _) does = absurd does
+
+pub leads-stays : (s s' : Stack) (net : Address) (len : ℕ) (gateway : Address) (r : Result ⊤ Refusal) → Leads s s' net len gateway r → Stays s s'
+leads-stays s s' net len gateway (Ok _) (unicast, adds, same) = same-stays s s' (ap (λ s. connections_of s.station) same) (ap (λ s. s.places) same) (ap (λ s. s.accepts) same)
+leads-stays s s' net len gateway (Err Bad_address) (why, same) = nothing-new s s' same
+leads-stays s s' net len gateway (Err Prefix) (why, same) = nothing-new s s' same
+leads-stays s s' net len gateway (Err Full_table) (why, same) = nothing-new s s' same
+leads-stays s s' net len gateway (Err _) does = absurd does
+
+udp-stays : (s s' : Stack) → SameButUdp s s' → Stays s s'
+udp-stays s s' same = same-stays s s' (ap connections_of same.station) same.tables.places same.tables.rest.1
+
+group-stays : (s s' : Stack) → SameButGroups s s' → Stays s s'
+group-stays s s' same = same-stays s s' (ap connections_of same.station) same.tables.places same.tables.rest.1
+
+tables-stays : (s s' : Stack) → s'.station ≡ s.station → SameTables s s' → Stays s s'
+tables-stays s s' station tables = same-stays s s' (ap connections_of station) tables.places tables.rest.1
+
+random-stays : (s s' : Stack) (r : Random) → SameButRandom s s' r → Stays s s'
+random-stays s s' r same = same-stays s s' (ap connections_of same.station) same.places same.rest.2
+
+pub binds-stays : (s s' : Stack) (i : ℕ) (local : Option Address) (asked : ℕ) (r : Result ℕ Refusal) → Sockets.Opens s s' i local asked r → Stays s s'
+binds-stays s s' i local asked (Ok port) (has, asks, bound, same) = same-stays s s' (ap connections_of same.station) same.places same.rest.2
+binds-stays s s' i local asked (Err Index) (outside, same) = nothing-new s s' same
+binds-stays s s' i local asked (Err _) does = random-stays s s' _ does.1
+
+pub shuts-stays : (s s' : Stack) (i : ℕ) (r : Result ⊤ Refusal) → Shuts s s' i r → Stays s s'
+shuts-stays s s' i (Ok _) (has, closes, same, now_is) = udp-stays s s' same
+shuts-stays s s' i (Err why) (outside, why_is, same) = nothing-new s s' same
+
+pub limits-stays : (s s' : Stack) (i hops : ℕ) (r : Result ⊤ Refusal) → Limits_hops s s' i hops r → Stays s s'
+limits-stays s s' i hops (Ok _) (has, some_hops, limits, same, now_is) = udp-stays s s' same
+limits-stays s s' i hops (Err Index) (outside, same) = nothing-new s s' same
+limits-stays s s' i hops (Err Setting) (zero_is, same) = nothing-new s s' same
+limits-stays s s' i hops (Err _) does = absurd does
+
+pub hands-out-stays : (s s' : Stack) (i : ℕ) (r : Result (Path × List ℕ) Refusal) → Hands_out s s' i r → Stays s s'
+hands-out-stays s s' i (Ok (path, text)) (has, received, same, now_is) = udp-stays s s' same
+hands-out-stays s s' i (Err Index) (outside, same) = nothing-new s s' same
+hands-out-stays s s' i (Err Has_nothing) (has, received, same, now_is) = udp-stays s s' same
+hands-out-stays s s' i (Err _) does = absurd does
+
+ip-sent : (n n' : Interface) (i : ℕ) (a : Option Addresses) (port : ℕ) (text : List ℕ) (r : Result ⊤ SendError) → Interface-sent n n' i a port text r
+    → n'.streams ≡ n.streams
+ip-sent n n' i none port text r (same, is) = ap (λ n. n.streams) same
+ip-sent n n' i (some a) port text r (same, queued) = same.streams
+
+long-sent : (h h' : Host) (i : ℕ) (a : Option Addresses) (port : ℕ) (text : List ℕ) (r : Result ⊤ SendError) → SentLong h h' i a port text r → h'.ip ≡ h.ip
+long-sent h h' i none port text r (same, is) = ap (λ h. h.ip) same
+long-sent h h' i (some a) port text r (inl (same, is, long)) = ap (λ h. h.ip) same
+long-sent h h' i (some a) port text r (inr (fits, same, is_room, is, pushes)) = ap (λ h. h.ip) same
+
+host-sent : (h h' : Host) (i : ℕ) (a : Option Addresses) (port : ℕ) (text : List ℕ) (r : Result ⊤ SendError) → Host-sent h h' i a port text r
+    → h'.ip.streams ≡ h.ip.streams
+host-sent h h' i a port text r (inl (same, sent, fits)) = ip-sent h.ip h'.ip i a port text r sent
+host-sent h h' i a port text r (inr (n, sent, long)) =
+  ap (λ n. n.streams) (long-sent (record h { ip = n }) h' i a port text r long) ∙ ip-sent h.ip n i a port text _ sent
+
+sent-stays : (s s' : Stack) (i : ℕ) (a : Option Addresses) (port : ℕ) (text : List ℕ) (r : Result ⊤ SendError)
+    → Host-sent (host s) (host s') i a port text r → SameTables s s'
+    → Stays s s'
+sent-stays s s' i a port text r sent tables = same-stays s s' (ap (λ x. x.connections) (host-sent (host s) (host s') i a port text r sent)) tables.places tables.rest.1
+
+pub mails-stays : (s s' : Stack) (i : ℕ) (to : Address) (port : ℕ) (text : List ℕ) (r : Result ⊤ Refusal) → Mails s s' i to port text r → Stays s s'
+mails-stays s s' i to port text (Ok _) (has, sent, station, tables, now_is) = sent-stays s s' i _ port text _ sent tables
+mails-stays s s' i to port text (Err Index) (outside, same) = nothing-new s s' same
+mails-stays s s' i to port text (Err _) does = sent-stays s s' i (addresses_to (routes s) to) port text (Err does.1) does.3 does.5
+
+pub binds-group-stays : (s s' : Stack) (i port : ℕ) (r : Result ⊤ Refusal) → Opens_group s s' i port r → Stays s s'
+binds-group-stays s s' i port (Ok _) (has, binds, same, now_is) = group-stays s s' same
+binds-group-stays s s' i port (Err Index) (outside, same) = nothing-new s s' same
+binds-group-stays s s' i port (Err Port) (has, zero_is, same) = nothing-new s s' same
+binds-group-stays s s' i port (Err InUse) (has, some_port, binds, station, tables, now_is) = tables-stays s s' station tables
+binds-group-stays s s' i port (Err _) does = absurd does
+
+pub tunes-group-stays : (s s' : Stack) (i hops : ℕ) (loops : Bool) (r : Result ⊤ Refusal) → Tunes_group s s' i hops loops r → Stays s s'
+tunes-group-stays s s' i hops loops (Ok _) (has, tunes, same, now_is) = group-stays s s' same
+tunes-group-stays s s' i hops loops (Err Index) (outside, same) = nothing-new s s' same
+tunes-group-stays s s' i hops loops (Err Setting) (has, zero_is, station, tables, now_is) = tables-stays s s' station tables
+tunes-group-stays s s' i hops loops (Err _) does = absurd does
+
+wrong-stays : (s s' : Stack) (now i : ℕ) (why : Refusal) → IsWrong s s' now i why → Stays s s'
+wrong-stays s s' now i Time (late, same) = nothing-new s s' same
+wrong-stays s s' now i Index (outside, same) = nothing-new s s' same
+wrong-stays s s' now i _ does = absurd does
+
+pub joins-stays : (s s' : Stack) (now i : ℕ) (group : Address) (source : Option Address) (r : Result ⊤ Refusal) → Joins-group s s' now i group source r → Stays s s'
+joins-stays s s' now i group source (Ok _) (right, joined) = group-stays s s' right.same
+joins-stays s s' now i group source (Err why) (inl wrong) = wrong-stays s s' now i why wrong
+joins-stays s s' now i group source (Err why) (inr (right, e, is, joined)) = group-stays s s' right.same
+
+pub quits-stays : (s s' : Stack) (now i : ℕ) (group : Address) (source : Option Address) (r : Result ⊤ Refusal) → Quits s s' now i group source r → Stays s s'
+quits-stays s s' now i group source (Ok _) (right, left) = group-stays s s' right.same
+quits-stays s s' now i group source (Err NotMember) (right, left) = group-stays s s' right.same
+quits-stays s s' now i group source (Err why) wrong = wrong-stays s s' now i why wrong
+
+pub shuts-group-stays : (s s' : Stack) (now i : ℕ) (r : Result ⊤ Refusal) → Shuts_group s s' now i r → Stays s s'
+shuts-group-stays s s' now i (Ok _) (right, leaves) = group-stays s s' right.same
+shuts-group-stays s s' now i (Err why) wrong = wrong-stays s s' now i why wrong
+
+pub hands-out-group-stays : (s s' : Stack) (i : ℕ) (r : Result (Path × ℕ × List ℕ) Refusal) → Hands_out_group s s' i r → Stays s s'
+hands-out-group-stays s s' i (Ok it) (has, takes, same, now_is) = group-stays s s' same
+hands-out-group-stays s s' i (Err Index) (outside, same) = nothing-new s s' same
+hands-out-group-stays s s' i (Err Has_nothing) (has, takes, same, now_is) = group-stays s s' same
+hands-out-group-stays s s' i (Err _) does = absurd does
+
+pub mails-group-stays : (s s' : Stack) (now i : ℕ) (group : Address) (port : ℕ) (text : List ℕ) (r : Result ⊤ Refusal)
+    → Mails_group s s' now i group port text r → Stays s s'
+mails-group-stays s s' now i group port text (Ok _) (right, a, is, sends) = group-stays s s' right.same
+mails-group-stays s s' now i group port text (Err why) (inl wrong) = wrong-stays s s' now i why wrong
+mails-group-stays s s' now i group port text (Err why) (inr (inl (why_is, early, has, same, none_is))) = clock-stays s s' same
+mails-group-stays s s' now i group port text (Err why) (inr (inr (right, a, e, why_is, is, sends))) = group-stays s s' right.same
+
+-- ---- All of them
+
+-- What C can do to a stack, by the contracts of the calls. `rn_deadline`, `rn_buffer_bytes` and `rn_tcp_info` change nothing, and after
+-- `rn_free` there is no stack.
+pub data Call (s s' : Stack) : Type 0 where
+  receive : (now : ℕ) (bytes : List ℕ) (r : _) → Receives s s' now bytes r → Call s s'
+  transmit : (now : ℕ) (out out' : List ℕ) (r : _) → Transmits s s' now out out' r → Call s s'
+  add_address : (a : Address) (len : ℕ) (r : _) → Owns s s' a len r → Call s s'
+  add_route : (net : Address) (len : ℕ) (gateway : Address) (r : _) → Leads s s' net len gateway r → Call s s'
+  tcp_connect : (now : ℕ) (to : Address) (port remote_port : ℕ) (r : _) → Connects s s' now to port remote_port r → Call s s'
+  tcp_listen : (l : ℕ) (local : Option Address) (port : ℕ) (r : _) → Listens s s' l local port r → Call s s'
+  tcp_unlisten : (l : ℕ) (r : _) → Unlistens s s' l r → Call s s'
+  tcp_accept : (r : _) → Accepts s s' r → Call s s'
+  tcp_write : (id : ℕ) (text : List ℕ) (r : _) → Stack-writes s s' id text r → Call s s'
+  tcp_read : (id : ℕ) (out out' : List ℕ) (r : _) → Reads s s' id out out' r → Call s s'
+  tcp_close : (id : ℕ) (r : _) → Steps-of s s' id CloseIt r → Call s s'
+  tcp_abort : (id : ℕ) (r : _) → Steps-of s s' id AbortIt r → Call s s'
+  tcp_release : (now id patience : ℕ) (r : _) → Lets_go s s' now id patience r → Call s s'
+  tcp_ended : (r : _) → Tells s s' r → Call s s'
+  udp_bind : (i : ℕ) (local : Option Address) (asked : ℕ) (r : _) → Sockets.Opens s s' i local asked r → Call s s'
+  udp_unbind : (i : ℕ) (r : _) → Shuts s s' i r → Call s s'
+  udp_set_hop_limit : (i hops : ℕ) (r : _) → Limits_hops s s' i hops r → Call s s'
+  udp_send : (i : ℕ) (to : Address) (port : ℕ) (text : List ℕ) (r : _) → Mails s s' i to port text r → Call s s'
+  udp_receive : (i : ℕ) (r : _) → Hands_out s s' i r → Call s s'
+  group_bind : (i port : ℕ) (r : _) → Opens_group s s' i port r → Call s s'
+  group_unbind : (now i : ℕ) (r : _) → Shuts_group s s' now i r → Call s s'
+  group_tune : (i hops : ℕ) (loops : Bool) (r : _) → Tunes_group s s' i hops loops r → Call s s'
+  group_join : (now i : ℕ) (group : Address) (source : Option Address) (r : _) → Joins-group s s' now i group source r → Call s s'
+  group_leave : (now i : ℕ) (group : Address) (source : Option Address) (r : _) → Quits s s' now i group source r → Call s s'
+  group_send : (now i : ℕ) (group : Address) (port : ℕ) (text : List ℕ) (r : _) → Mails_group s s' now i group port text r → Call s s'
+  group_receive : (i : ℕ) (r : _) → Hands_out_group s s' i r → Call s s'
+
+pub stays : (s s' : Stack) → Call s s' → InLine s → InLine s'
+stays s s' (receive now bytes r does) = receives-stays s s' now bytes r does
+stays s s' (transmit now out out' r does) = transmits-stays s s' now out out' r does
+stays s s' (add_address a len r does) = owns-stays s s' a len r does
+stays s s' (add_route net len gateway r does) = leads-stays s s' net len gateway r does
+stays s s' (tcp_connect now to port remote_port r does) = connects-stays s s' now to port remote_port r does
+stays s s' (tcp_listen l local port r does) = listens-stays s s' l local port r does
+stays s s' (tcp_unlisten l r does) = unlistens-stays s s' l r does
+stays s s' (tcp_accept r does) = accepts-stays s s' r does
+stays s s' (tcp_write id text r does) = writes-stays s s' id text r does
+stays s s' (tcp_read id out out' r does) = reads-stays s s' id out out' r does
+stays s s' (tcp_close id r does) = steps-stays s s' id CloseIt r does
+stays s s' (tcp_abort id r does) = steps-stays s s' id AbortIt r does
+stays s s' (tcp_release now id patience r does) = release-stays s s' now id patience r does
+stays s s' (tcp_ended r does) = ended-stays s s' r does
+stays s s' (udp_bind i local asked r does) = binds-stays s s' i local asked r does
+stays s s' (udp_unbind i r does) = shuts-stays s s' i r does
+stays s s' (udp_set_hop_limit i hops r does) = limits-stays s s' i hops r does
+stays s s' (udp_send i to port text r does) = mails-stays s s' i to port text r does
+stays s s' (udp_receive i r does) = hands-out-stays s s' i r does
+stays s s' (group_bind i port r does) = binds-group-stays s s' i port r does
+stays s s' (group_unbind now i r does) = shuts-group-stays s s' now i r does
+stays s s' (group_tune i hops loops r does) = tunes-group-stays s s' i hops loops r does
+stays s s' (group_join now i group source r does) = joins-stays s s' now i group source r does
+stays s s' (group_leave now i group source r does) = quits-stays s s' now i group source r does
+stays s s' (group_send now i group port text r does) = mails-group-stays s s' now i group port text r does
+stays s s' (group_receive i r does) = hands-out-group-stays s s' i r does
+
+-- A new stack has no connections.
+pub starts : (settings : RnSettings) (s : Stack) → Builds settings s → InLine s
+starts settings s builds = λ j on. absurd (by j (conn (streams s) j) refl (parts (is_open (conn (streams s) j)) (is_untaken (get_elem? s.places j)) on).0)
+  where
+    by : (j : ℕ) (c : Option Connection) → conn (streams s) j ≡ c → is_open (conn (streams s) j) ≡ true → ⊥
+    by j none is on = grind only (is, on)
+    by j (some c) is on = let new = builds.room.connections.1 j c is in grind only (is, on, new.free.unused)
+
+-- Whatever C does, and whatever comes.
+pub data Reached (settings : RnSettings) : Stack → Type 0 where
+  made : (s : Stack) → Builds settings s → Reached settings s
+  then : (s s' : Stack) → Reached settings s → Call s s' → Reached settings s'
+
+pub in-line : (settings : RnSettings) (s : Stack) → Reached settings s → InLine s
+in-line settings s (made _ builds) = starts settings s builds
+in-line settings s (then before _ reached call) = stays before s call (in-line settings before reached)
+
+-- So `rn_tcp_accept` gives a connection whenever there is one that can be had.
+pub never-missed : (settings : RnSettings) (s s' : Stack) (i : ℕ) → Reached settings s → may_accept s i ≡ true → Accepts s s' (Err Has_nothing) → ⊥
+never-missed settings s s' i reached may_be (station, random, ethernet, now_is, places, nobody, empty) =
+  let (k, waits) = in-line settings s reached i may_be in grind only (nobody i k waits, may_be)

@@ -20,6 +20,7 @@ from Rattle.net.specs.Streams use
     AbortIt, Bound, CantBind, CloseIt, Connected, Does, Ended, IsFreePort, NoPlace, Nobody, ReadsFrom, Releases, Unbinds, WritesTo, conn
 from Rattle.net.types.datagrams-BindError use IsBound, Full as Is_full, InUse as Is_in_use
 from Rattle.net.types.streams-ConnectError use InUse as In_use, NoAddress, NoPort, NoRoom
+from Rattle.net.types use ready-Ready as Ready
 from Rattle.net.types use interface-Interface as Interface, streams-ConnectError as ConnectError
 from Rattle.net.types use
     connection-Connection as Connection, connection-End as Why, routes-Routes as Routes, streams-Ending as Ending, streams-Streams as Streams
@@ -232,7 +233,8 @@ OpensFrom s s' to a port remote_port (Err Unreachable) = SameButTurn s s' × IsB
 OpensFrom s s' to a port remote_port (Err InUse) = SameButTurn s s' × (from : Addresses) × (a ≡ some from) × ¬ Nobody (streams s) (swapped from) remote_port port
 -- The second can't be, but isn't proved: we have as many places as `net` has connections.
 OpensFrom s s' to a port remote_port (Err Full) = (SameButTurn s s' × NoPlace (streams s))
-    ⊎ ((from : Addresses) × (i : ℕ) × (length s.places ≤ i) × Connected (streams s) (streams s') s.now from port remote_port (drawn s) (Ok i))
+    ⊎ ((from : Addresses) × (i : ℕ) × (length s.places ≤ i) × Connected (streams s) (streams s') s.now from port remote_port (drawn s) (Ok i)
+        × (s'.places ≡ s.places) × (s'.accepts ≡ s.accepts) × (s'.random ≡ random.moved s.random))
 OpensFrom s s' to a port remote_port (Err _) = ⊥
 
 -- The clock is right, and a port was picked, if one was asked for, or there is none.
@@ -280,12 +282,22 @@ is_untaken (some p) = not p.is_taken
 abbrev pub may_accept : Stack → ℕ → Bool
 may_accept s i = is_open (conn (streams s) i) && is_untaken (get_elem? s.places i)
 
--- The first in line that can be had.
+-- Nobody is forgotten: whoever can be had is in line. No call breaks this (`Lemmas.Line`).
+abbrev pub InLine : Stack → Type 0
+InLine s = (i : ℕ) → may_accept s i ≡ true → (k : ℕ) × Waits s.accepts i k
+
+-- Whoever waited behind `k` others still waits, in the same order, and nobody else does.
+pub record Leaves (old new : Ready) (k : ℕ) : Type 0 where
+  pub stay : (j n : ℕ) → Waits old j (n + (k + 1)) → Waits new j n
+  pub only : (j n : ℕ) → Waits new j n → Waits old j (n + (k + 1))
+
+-- The first in line that can be had. Those before it couldn't be, and only they go with it.
 abbrev pub Accepts : (s s' : Stack) → Result ℕ Refusal → Type 0
 Accepts s s' (Ok id) = (s'.station ≡ s.station) × (s'.random ≡ s.random) × (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now)
     × (i : ℕ) × (k : ℕ) × Waits s.accepts i k × (may_accept s i ≡ true)
-    × ((j n : ℕ) → n < k → Waits s.accepts j n → may_accept s j ≡ false) × Gives s.places s'.places i id
-Accepts s s' (Err Nothing) = (s'.station ≡ s.station) × (s'.random ≡ s.random) × (s'.is_ethernet ≡ s.is_ethernet) × (s'.places ≡ s.places) × ((j n : ℕ) → Waits s.accepts j n → may_accept s j ≡ false)
+    × ((j n : ℕ) → n < k → Waits s.accepts j n → may_accept s j ≡ false) × Leaves s.accepts s'.accepts k × Gives s.places s'.places i id
+Accepts s s' (Err Nothing) = (s'.station ≡ s.station) × (s'.random ≡ s.random) × (s'.is_ethernet ≡ s.is_ethernet) × (s'.now ≡ s.now)
+    × (s'.places ≡ s.places) × ((j n : ℕ) → Waits s.accepts j n → may_accept s j ≡ false) × (s'.accepts.count ≡ 0)
 Accepts s s' (Err _) = ⊥
 
 abbrev pub id_at : Option Place → ℕ

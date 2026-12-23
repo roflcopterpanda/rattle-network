@@ -40,15 +40,17 @@ pub tcp-impl-Stack-accept-returns {𝓁} : tcp-impl-Stack-accept-returns-goal {�
 tcp-impl-Stack-accept-returns known =
   let first = known.args.self.old in
   let s = record first { accepts = known.loop-self.self-accepts } in
-  rw known.end-self (refl, refl, refl, refl, nobody first s known.loop-self.invariant (grind_qf))
+  let empty : s.accepts.count ≡ 0 = grind_qf in
+  rw known.end-self (refl, refl, refl, refl, refl, nobody first s known.loop-self.invariant empty, empty)
 
 pub tcp-impl-Stack-accept-returns-then-may_accept {𝓁} : tcp-impl-Stack-accept-returns-then-may_accept-goal {𝓁}
 tcp-impl-Stack-accept-returns-then-may_accept known =
   let first = known.args.self.old in
   let s = record first { accepts = known.loop-self.self-accepts } in
   let may : may_accept s known.pop.result ≡ true = grind only (known.may_accept.ensures, known.if-may_accept, known.i) in
-  let (k, waits, can, before) = finds first s known.pop.result known.loop-self.invariant known.pop.ensures.value.first may in
-  rw known.end-self (refl, refl, refl, refl, known.pop.result, k, waits, can, before, subst (λ i. Gives first.places known.borrow-give.new i known.give.result) (known.i.is) known.give.ensures.value)
+  let (k, waits, can, before, left) =
+      finds first s known.borrow-pop.new (length s.accepts.is_in) known.pop.result known.loop-self.invariant known.pop.ensures.value may in
+  rw known.end-self (refl, refl, refl, refl, known.pop.result, k, waits, can, before, left, subst (λ i. Gives first.places known.borrow-give.new i known.give.result) (known.i.is) known.give.ensures.value)
 
 pub tcp-impl-Stack-open-returns-in-Err-clause-done {𝓁} : tcp-impl-Stack-open-returns-in-Err-clause-done-goal {𝓁}
 tcp-impl-Stack-open-returns-in-Err-clause-done known =
@@ -68,7 +70,8 @@ tcp-impl-Stack-open-returns-then-i-len-clause-done known =
   let it = opened (ip s) known.borrow-connect.new s.now to a known.args.port known.args.remote_port known.next-random.result i
         (subst (Opens (ip s) known.borrow-connect.new s.now to a known.args.port known.args.remote_port known.next-random.result) known.in-Ok.is known.connect.ensures.done) in
   rw known.end-self (inr (it.from, i, grind only (known.len.ensures.value, known.if-i-len.is)
-    , subst (λ r. Connected (ip s).streams known.borrow-connect.new.streams s.now it.from known.args.port known.args.remote_port r (Ok i)) known.next-random.ensures.value it.opens))
+    , subst (λ r. Connected (ip s).streams known.borrow-connect.new.streams s.now it.from known.args.port known.args.remote_port r (Ok i)) known.next-random.ensures.value it.opens
+    , refl, refl, known.next-random.ensures.moves))
 
 pub tcp-impl-Stack-connect-returns-clause-done {𝓁} : tcp-impl-Stack-connect-returns-clause-done-goal {𝓁}
 tcp-impl-Stack-connect-returns-clause-done known early some_port =

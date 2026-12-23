@@ -1432,6 +1432,11 @@ estimate of 0, one buffer for each connection instead of two, and the comparison
 numbers, so every connection could have had the same one. `Ready_to_dial`, `SameTables`, `Accepts` and `Sends` say it now, and they refuse a source that
 starts again at `rn_tcp_connect`, `rn_tcp_accept`, `rn_udp_bind`, `rn_udp_unbind` or `rn_transmit`, and a port and a connection with the same number.
 
+**Nobody is forgotten.** `Accepts` says that `rn_tcp_accept` gives the first in line that can be had, that whoever it drops before that one couldn't be, and
+that all behind it still wait in the same order. `RN_NOTHING` means that nobody in line could be had. `ffi/lemmas/Line.antt` has the rest: from `rn_new` on,
+whatever C calls and whatever comes, each open connection of a listener that C hasn't got is in line (`in-line`). So `rn_tcp_accept` doesn't say
+`RN_NOTHING` while there is one (`never-missed`). It is a theorem about the contracts, whose list of calls (`Call`) is written by hand.
+
 **What isn't proved.**
 - That `rn_new` asks the system for as much as its estimate, and what the system says. The contract has the estimate as a formula, `bytes_of`, and a stack is
   only made if that is within `memory_limit`. If it is, and `rn_new` still says `RN_MEMORY`, the contract blames the system, but it can't check that,
@@ -1439,7 +1444,6 @@ starts again at `rn_tcp_connect`, `rn_tcp_accept`, `rn_udp_bind`, `rn_udp_unbind
   there is memory.
 - That there are as many places as connections later on. It holds after `rn_new`. If it didn't, `rn_tcp_connect` would say `RN_FULL`, and that is
   in its contract.
-- What `rn_tcp_accept` leaves in line. `Accepts` says that it gives the first that can be had, but not that the others still wait.
 - If frames aren't Ethernet, datagrams for groups that come in fragments are dropped.
 
 ## 15. Threat model
