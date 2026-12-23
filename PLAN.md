@@ -35,12 +35,12 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
 |---|---|
 | Rattle only targets x86-64 Linux user processes. | The stack runs as a Linux user process on a TAP device or raw packet socket. That is fine for a network library. |
 | `#![total]` code is proved to terminate and never panic, but it cannot do IO. | The design is **sans-IO**: a total, pure core, plus a thin IO driver that is not total. |
-| Proofs are about MIR. The backend theorem carries them to the executable **only without foreign code**. | The verified core and its drivers stay pure Rattle. The C export layer is a separate, unverified binary. |
+| Proofs are about MIR. The backend theorem carries them to the executable **only without foreign code**. | The verified core and its drivers stay pure Rattle. The C export layer is proved as Rattle, but its shared object has no theorem (section 14). |
 | `os::linux` already wraps `socket`, `bind`, `sendto`, `recvfrom`, `ioctl`, `epoll_*` and `poll`. It **lacks `mmap` and `io_uring`.** Its `ioctl` knows only a few fixed requests, and not the one that attaches to a TAP device. | TAP works today, with a descriptor that another program has opened (`tools/tap.py`). So should `AF_PACKET`. Kernel-bypass fast paths (AF_XDP, `PACKET_MMAP`) need memory that the kernel shares, which Rattle's model of Linux leaves out: it has no `AF_XDP` sockets, no packet rings, and no `mmap` of anything but regular files (U1 and U3 of its `CLAIM.md`). So a wrapper alone wouldn't help, and such a driver needs foreign code with axioms. |
 | `Simd<T, N>` lanes need no proofs, and `asm fn` is verified against its contract. | SIMD by hand is there if we need it. The checksum didn't: at O3 its plain loop is as fast as our SIMD version was. |
 | The `zlib` example proves an optimised implementation equal to a ~500-line reference twin. | We use the same pattern: **a reference spec, then a fast implementation proved equal to it**. |
 | There is no package manager, the build uses Bazel, and Anthropic publishes no compiler binary. | Anyone can bootstrap it from upstream's source. For convenience, our fork's CI does so (4 h on a standard GitHub runner) and publishes the result. We need nothing else from the fork. |
-| The proofs trust Rattle's models of x86 and of Linux 6.18. | We test on Linux 6.18 or later and document this in our threat model. |
+| The proofs trust Rattle's models of x86 and of Linux 6.18. | We test on Linux 6.18 or later and say so in our threat model (section 15). |
 
 ## 2. Architecture
 
@@ -1344,3 +1344,54 @@ catches that one. In the unproved part 8 were planted, in the header and in the 
   in its contract.
 - `net`'s contract for `release` only says that the connection is given up after `patience` at the latest.
 - If frames aren't Ethernet, datagrams for groups that come in fragments are dropped.
+
+## 15. Threat model
+
+Who may attack, and what holds then. "Proved" means that a contract or a theorem says it. All of that is only as good as our
+specs, and nobody outside has audited them ([README](README.md)). So **don't use this yet on a network that you don't trust.**
+
+**What we want to keep safe:** our process's memory, that it goes on running, the order and the bytes of each TCP stream, who gets which datagram,
+and that others are still served. What a peer sends is never trusted. What a caller promises is, unless the caller goes through `ffi`.
+
+**What every proof rests on:** Rattle's checker and compiler, its models of x86 and Linux 6.18, the processor, and good random numbers. The code after our
+proofs isn't covered for every program (sections 13 and 14).
+
+**1. A stranger on the network** sends us any packet, also with forged addresses, but doesn't see ours.
+
+| | |
+|---|---|
+| Proved | No bytes make the stack panic, run for ever in one call, or touch memory that isn't its own. A RST ends an established connection only with exactly the next sequence number, and so do malformed options. Other RSTs in the window, a SYN, and an ACK that is too old get a challenge ACK at most (`Step` in `tcp/specs/State.antt`). An ICMP error changes no connection. A SYN takes only a free place, or that of a connection in TIME-WAIT or half open, never of one in use (`GivesWay` in `net/specs/Streams.antt`). Challenge ACKs, ICMP errors and other answers have limits. Fragments that overlap are never delivered |
+| Tested, or read | Nothing allocates after the setup. What `compare/stack/src/strangers.rs` and `groups/attacks.rs` do: clients come through a small flood of SYNs, a RST doesn't tell what became of forged segments, timestamps can't be moved from outside of the window |
+| Not covered | Guessing: whoever hits the ports, and a sequence number and an ACK in their windows, puts text into a stream. The random numbers make that unlikely, and no proof says how unlikely. Larger floods of SYNs, as there are no SYN cookies. A full line to us. What can be learned from the time that an answer takes. Processor time: that a search in the hash table is short, and that more than about 1000 connections aren't too slow (section 8). Fragments from many forged sources, which push out others' (section 10). UDP has no protection against forged sources, so the application needs its own |
+
+**2. Somebody on the same link** can do all of that, and answer for others.
+
+| | |
+|---|---|
+| Proved | An answer to ARP or neighbor discovery counts only within 3 seconds of our own question for that address. A question never changes an address that is still right. Whom we want to reach always gets a slot. Neighbor discovery needs a hop limit of 255, so it comes from the link. Others' reports don't change our groups, and after `disable_old_modes` nothing changes how we report (sections 9 and 11) |
+| Tested | Hostile IGMP and MLD, forged old questions, floods of questions, by `tools/multicast.py` and `tools/compare.sh test` |
+| Not covered | ARP and neighbor discovery have no protection. Whoever answers our question first, or asks us before we know the real one, gets our traffic. **They can then read, change and end every connection, as can every router on the way.** Nothing here encrypts or signs, so use TLS or the like above it. They can also push out neighbors (section 8), and by default stop us from naming sources for minutes (section 11) |
+
+**3. A peer** has a real connection, and keeps to no rule.
+
+| | |
+|---|---|
+| Proved | It gives our application no text that is out of order or has a gap, and no more than there is room for. One endpoint's state isn't touched by another's segments. Whoever has something to send is asked after a bounded number of packets, whatever the others do. With a user timeout, a peer that acknowledges nothing new loses its connection, and one that we released ends after the caller's patience at the latest, if the caller calls `transmit` when `deadline` says. If both sides are ours, what one reads is a prefix of what the other wrote (`tcp/lemmas/Network.antt`) |
+| Tested | Windows that open and shut to gain time, floods of old segments, many connections that the peer ends (`strangers.rs`) |
+| Not covered | **Without a user timeout, which is the default, it can hold a connection for ever.** With one, it still can if it goes on taking a little, or if nothing waits to be sent. Nothing limits how many connections one address has. The application has to end these. What the text does to the application is the application's own matter |
+
+**4. A program on the same machine.**
+
+| | |
+|---|---|
+| Proved | Nothing |
+| Tested | With AF_XDP: another program can't get a port that we took, and the program without power gets only the ports and groups on its list (`tools/xdp/shared.py`) |
+| Not covered | Root, and any process of our own user: they can read and write our memory and take our sockets, and then no proof holds. The machine's firewall rules, which don't see our traffic with AF_XDP. Another XDP or BPF program that breaks K9. A program that starves us of processor time or memory. What it learns from shared caches. Sections 13 and [README](README.md) have the list |
+
+**5. A wrong caller.** This is a mistake more often than an attack, but wrong arguments may come from an attacker through the application.
+
+| | |
+|---|---|
+| Proved | A caller in Rattle that is proved itself can't break a `requires`. For a C caller, each function of `ffi` says what happens with any index, id, time, length, prefix, setting and freed stack, and no arguments make it panic, if the pointers are good (section 14) |
+| Tested | The header, the Rust crate and the joined library: every misuse that we could think of, and arbitrary calls (`tools/ffi.sh test`) |
+| Not covered | C with a pointer that is wrong or too short for its length, a made-up `rn_stack *`, or two threads at once. **An unproved caller in Rattle or Rust that calls `net`, `link` or `multicast` without `ffi`: nothing checks it, and it can read and write outside of memory** (README, "Calling it"). Bad keys: only zeros are refused. No memory, or no call stack: the process ends. A caller that doesn't call often enough |

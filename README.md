@@ -15,6 +15,7 @@ and IPv6 autoconfiguration are left to the host's own kernel. See [PLAN.md](PLAN
 **Not ready for production, or for networks that you don't trust.** "Proved" means that the code does what our
 specifications say, and these can be incomplete: a review in December 2026 found 16 bugs that the first proofs of TCP and
 the interface had allowed. They are fixed, and the specifications now forbid them, but nobody outside has audited it.
+[PLAN.md](PLAN.md), section 15, says who may attack, and what is proved, tested or open against each.
 
 ## Building
 
