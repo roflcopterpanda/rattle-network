@@ -1,0 +1,205 @@
+-- SPDX-License-Identifier: MIT
+
+-- SYN cookies (RFC 4987, 3.6). A listener without a place for one more connection answers a SYN with an ISS that it can
+-- check later, and keeps nothing. The ACK of that ISS then has all that is needed to make the connection:
+--   bits 3 to 31: part of a keyed hash of the addresses, the ports, the client's ISN, the time, and what bits 1 and 2 and
+--     the timestamp say. The size of our ring is hashed too, since the window scale that we offer comes from it
+--   bits 1 and 2: which of 4 sizes the client's MSS was at least
+--   bit 0: whether the time was odd, in units of 67 seconds
+-- If the client sends timestamps, then the last 5 bits of ours have its window scale, and whether it permits SACK. It sends
+-- them back with the ACK. Without timestamps, both options are given up.
+--
+-- `before` turns the ACK back into the SYN. So there is one function for the cookie, for a SYN and for an ACK.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.tcp.specs.Endpoint use Accepts, HasAgreed, HasPatience, IsOffer, Untouched, learned
+from Rattle.tcp.specs.Seq use min
+from Rattle.tcp.specs.Siphash use siphash
+from Rattle.tcp.specs.State use agree, is_some, max, mss_of, one
+from Rattle.tcp.types use
+    Nothing, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment, endpoint-Stamps as Stamps, state-Terms as Terms
+from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses, tcp-Header as Header, tcp-Options as Options
+from RattleGenerated.Prelude use Err, Ok, Result, ◌≢◌
+from native.Bool use eqb, leb
+from native.List use get_or, replicate
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use [], List, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What is hashed
+
+abbrev pub eight : List ℕ → (at : ℕ) → ℕ
+eight a at = of_little_endian
+  [ get_or a at 0, get_or a (at + 1) 0, get_or a (at + 2) 0, get_or a (at + 3) 0
+  , get_or a (at + 4) 0, get_or a (at + 5) 0, get_or a (at + 6) 0, get_or a (at + 7) 0 ]
+
+abbrev pub is_v6 : Addresses → Bool
+is_v6 (V4 _ _) = false
+is_v6 (V6 _ _) = true
+
+abbrev pub with_addresses : Addresses → List ℕ → List ℕ
+with_addresses (V4 source destination) rest = source ∷ 0 ∷ destination ∷ 0 ∷ rest
+with_addresses (V6 source destination) rest = eight source 0 ∷ eight source 8 ∷ eight destination 0 ∷ eight destination 8 ∷ rest
+
+-- lemmas/Cookie.antt has that no two of these are the same, unless all in them is.
+abbrev pub words : Addresses → Header → (period what : ℕ) → List ℕ
+words a syn period what = with_addresses a
+  [ syn.source_port + 65536 * syn.destination_port + 4294967296 * syn.sequence, period, one (is_v6 a) + 2 * what ]
+
+-- ---- What is kept of a SYN
+
+-- 48 is the least that `mss_of` gives. The last ones are for a path with packets of 1500 bytes, and 1360 for one through a tunnel.
+abbrev pub size : (is_v6 : Bool) → (index : ℕ) → ℕ
+size v6 index = cond (eqb index 0) 48 (cond (eqb index 1) (cond v6 1220 536) (cond (eqb index 2) 1360 (cond v6 1440 1460)))
+
+abbrev pub index_of : (is_v6 : Bool) → (mss : ℕ) → ℕ
+index_of v6 mss = cond (leb (size v6 3) mss) 3 (cond (leb (size v6 2) mss) 2 (cond (leb (size v6 1) mss) 1 0))
+
+abbrev pub no_options : Options
+no_options = record {
+  mss = none; window_scale = none; sack_permitted = false; sack_blocks = 0; sack_edges = replicate 8 0; timestamps = none;
+}
+
+abbrev pub options_of : Header → Options
+options_of h = elim h.options [ none ↦ no_options | some o ↦ o ]
+
+abbrev pub is_stamped : Config → Header → Bool
+is_stamped c h = c.timestamps && is_some (options_of h).timestamps
+
+-- The window scale, or 15 for none, and whether SACK is permitted.
+abbrev pub asks_of : Config → Header → ℕ
+asks_of c syn = cond (is_stamped c syn)
+    (one (c.sack && (options_of syn).sack_permitted) + 2 * elim (options_of syn).window_scale [ none ↦ 15 | some scale ↦ min scale 14 ]) 30
+
+abbrev pub index_in : Config → Addresses → Header → ℕ
+index_in c a syn = index_of (is_v6 a) (mss_of c.usual_mss (options_of syn).mss)
+
+-- ---- The cookie
+
+abbrev pub unit : ℕ
+unit = 67108864
+
+abbrev pub hash_of : (incoming : ℕ) → (key : List ℕ) → Addresses → (syn : Header) → (period index : ℕ) → (is_stamped : Bool) → (asks : ℕ) → ℕ
+hash_of incoming key a syn period index stamped asks = siphash key (words a syn period (index + 4 * one stamped + 8 * asks + 256 * incoming)) 0 56
+
+abbrev pub number : (hash index period : ℕ) → ℕ
+number h index period = h % 536870912 * 8 + 2 * index + period % 2
+
+abbrev pub hash : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (syn : Header) → (period : ℕ) → ℕ
+hash c incoming key a syn period = hash_of incoming key a syn period (index_in c a syn) (is_stamped c syn) (asks_of c syn)
+
+abbrev pub cookie : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (syn : Header) → (period : ℕ) → ℕ
+cookie c incoming key a syn period = number (hash c incoming key a syn period) (index_in c a syn) period
+
+-- What our timestamps count from.
+abbrev pub base : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (syn : Header) → (period : ℕ) → ℕ
+base c incoming key a syn period = hash c incoming key a syn period / 4294967296
+
+-- The last number up to `ticks` that ends with these 5 bits. So no later timestamp is less than it.
+abbrev pub ending : (ticks asks : ℕ) → ℕ
+ending ticks asks = (ticks + 4294967296 - (ticks + 32 - asks) % 32) % 4294967296
+
+abbrev pub stamp : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (syn : Header) → (now : ℕ) → Option (ℕ × ℕ)
+stamp c incoming key a syn now = cond (is_stamped c syn)
+    (some ( ending ((now / 1024 + base c incoming key a syn (now / unit)) % 4294967296) (asks_of c syn)
+          , elim (options_of syn).timestamps [ none ↦ 0 | some (value, _) ↦ value ]))
+    none
+
+-- ---- The SYN-ACK
+
+-- Without the options that are given up.
+abbrev pub invitation : Config → (incoming : ℕ) → (ours : Terms) → (key : List ℕ) → Addresses → (syn : Header) → (now : ℕ) → Segment
+invitation c incoming ours key a syn now = record {
+  control = record {
+    sequence = cookie c incoming key a syn (now / unit); acknowledgment = (syn.sequence + 1) % 4294967296;
+    syn = true; ack = true; rst = false;
+  };
+  fin = false; window = min incoming 65535; mss = some c.mss;
+  window_scale = cond (eqb (asks_of c syn / 2) 15) none (some ours.receive_scale);
+  timestamps = stamp c incoming key a syn now; sack_permitted = eqb (asks_of c syn % 2) 1;
+  blocks = 0; edges = replicate 8 0; offset = 0; count = 0;
+}
+
+abbrev pub IsSyn : Header → Type 0
+IsSyn h = (h.sequence < 4294967296) × (h.syn ≡ true) × (h.ack ≡ false) × (h.rst ≡ false) × (is_some h.options ≡ true)
+
+abbrev pub Invites : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (syn : Header) → (now : ℕ) → Segment → Type 0
+Invites c incoming key a syn now s = IsSyn syn × (ours : Terms) × IsOffer c incoming ours × (s ≡ invitation c incoming ours key a syn now)
+
+-- ---- The ACK
+
+abbrev pub less_one : ℕ → ℕ
+less_one n = (n + 4294967295) % 4294967296
+
+abbrev pub scale_in : (asks : ℕ) → Option ℕ
+scale_in asks = cond (eqb (asks / 2) 15) none (some (asks / 2))
+
+abbrev pub echo_of : Header → ℕ
+echo_of h = elim (options_of h).timestamps [ none ↦ 0 | some (_, echo) ↦ echo ]
+
+abbrev pub asked : Config → (ack : Header) → ℕ
+asked c h = cond (is_stamped c h) (echo_of h % 32) 30
+
+-- The SYN that this ACK belongs to, as far as it is known. Its window doesn't matter: the ACK has another.
+abbrev pub before : Config → Addresses → (ack : Header) → Header
+before c a h = record {
+  source_port = h.source_port; destination_port = h.destination_port; sequence = less_one h.sequence; acknowledgment = 0;
+  header_len = 20; cwr = false; ece = false; urg = false; ack = false; psh = false; rst = false; syn = true; fin = false;
+  window = 0; urgent = 0;
+  options = some (record {
+    mss = some (size (is_v6 a) (less_one h.acknowledgment / 2 % 4)); window_scale = scale_in (asked c h);
+    sack_permitted = eqb (asked c h % 2) 1; sack_blocks = 0; sack_edges = replicate 8 0;
+    timestamps = cond c.timestamps (options_of h).timestamps none;
+  });
+}
+
+-- The last unit of time that is odd if the cookie says so. A cookie is good for 67 seconds, and for no more than 134.
+abbrev pub period_of : (now iss : ℕ) → ℕ
+period_of now iss = now / unit - (now / unit + iss) % 2
+
+abbrev pub is_cookie : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (ack : Header) → (now : ℕ) → Bool
+is_cookie c incoming key a h now = h.ack && (not h.syn && (not h.rst
+    && eqb (cookie c incoming key a (before c a h) (period_of now (less_one h.acknowledgment))) (less_one h.acknowledgment)))
+
+-- The connection is as `accept` makes it of the SYN, with the cookie as its ISS. But the SYN-ACK is already out.
+pub record Redeems (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (h : Header) (now : ℕ) (first e : Endpoint) : Type 0 where
+  pub accepts : Accepts c incoming (less_one h.acknowledgment) (base c incoming key a (before c a h) (period_of now (less_one h.acknowledgment))) (before c a h) (Ok first)
+  pub patience : HasPatience c false now first
+  pub untouched : Untouched c first
+  pub agrees : HasAgreed c incoming (before c a h) first.connection.terms
+  pub learns : (fresh : Stamps) × (fresh.base ≡ base c incoming key a (before c a h) (period_of now (less_one h.acknowledgment)))
+      × (first.stamps ≡ learned fresh now first.connection.terms.timestamps (before c a h))
+  pub but : e ≡ record first { answer = Nothing }
+
+-- We sent this cookie to this client less than 134 seconds ago, or would have, if it had sent this SYN.
+abbrev pub WasSent : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (ack : Header) → (now : ℕ) → Type 0
+WasSent c incoming key a h now = (sent : ℕ) × (sent ≤ now) × (now < sent + 2 * unit)
+    × (syn : Header) × IsSyn syn × (syn.source_port ≡ h.source_port) × (syn.destination_port ≡ h.destination_port)
+    × ((syn.sequence + 1) % 4294967296 ≡ h.sequence)
+    × ((cookie c incoming key a syn (sent / unit) + 1) % 4294967296 ≡ h.acknowledgment)
+
+-- An ACK as a client sends it when it gets the SYN-ACK `s`, with or without text.
+pub record Answers (c : Config) (syn : Header) (s : Segment) (h : Header) : Type 0 where
+  pub flags : (h.ack ≡ true) × (h.syn ≡ false) × (h.rst ≡ false)
+  pub ports : (h.source_port ≡ syn.source_port) × (h.destination_port ≡ syn.destination_port)
+  pub numbers : (h.sequence ≡ (syn.sequence + 1) % 4294967296) × (h.acknowledgment ≡ (s.control.sequence + 1) % 4294967296)
+  -- RFC 7323, 3.2: all its segments have timestamps if both SYNs did, and none otherwise.
+  pub stamps : (is_some (options_of h).timestamps ≡ is_some s.timestamps)
+      × ((ours theirs : ℕ) → s.timestamps ≡ some (ours, theirs) → echo_of h ≡ ours)
+
+-- What becomes of the options of a SYN. `terms` is what we agree on with a cookie.
+pub record Keeps (c : Config) (ours terms : Terms) (syn : Header) : Type 0 where
+  pub less : 48 ≤ c.usual_mss → terms.mss ≤ (agree ours (options_of syn)).mss
+  pub with_stamps : is_stamped c syn ≡ true → terms ≡ record (agree ours (options_of syn)) { mss = terms.mss }
+  pub without : is_stamped c syn ≡ false → terms ≡ record { mss = terms.mss; send_scale = 0; receive_scale = 0; sack = false; timestamps = false; }
+
+-- Who answers in time gets in.
+abbrev pub MustOpen : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (ack : Header) → (now : ℕ) → Option Endpoint → Type 0
+MustOpen c incoming key a h now result = (syn : Header) (sent : ℕ) (s : Segment) → Invites c incoming key a syn sent s → Answers c syn s h
+    → sent ≤ now → now < sent + unit
+    → (e : Endpoint) × (result ≡ some e) × (ours : Terms) × IsOffer c incoming ours × Keeps c ours e.connection.terms syn
+      -- Our timestamps go on from the one in the SYN-ACK, so the client doesn't take what follows for old (PAWS).
+      × ((value theirs : ℕ) → s.timestamps ≡ some (value, theirs)
+         → (now / 1024 + e.stamps.base + 4294967296 - value) % 4294967296 < now / 1024 - sent / 1024 + 32)
