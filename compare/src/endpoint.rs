@@ -14,6 +14,7 @@
 //!   anyway. An update goes out by itself only if the peer has at most half of the ring left.
 
 pub mod attacks;
+pub mod backoff;
 mod sack;
 
 use crate::transport::{Pair, addresses};
@@ -50,6 +51,7 @@ struct Calls {
     call: unsafe extern "C" fn(*mut Host, u32),
     look: unsafe extern "C" fn(*const Host, *mut [u64; 12]),
     congestion: unsafe extern "C" fn(*const Host, *mut [u64; 6]),
+    timing: unsafe extern "C" fn(*const Host, *mut [u64; 6]),
 }
 
 impl Calls {
@@ -68,6 +70,7 @@ impl Calls {
                 call: transmute(rattle_function("rattle_end_call")),
                 look: transmute(rattle_function("rattle_end_look")),
                 congestion: transmute(rattle_function("rattle_end_congestion")),
+                timing: transmute(rattle_function("rattle_end_timing")),
             }
         }
     }
@@ -194,6 +197,11 @@ impl End {
     fn congestion(&self) -> [u64; 6] {
         let mut out = [0; 6];
         unsafe { (self.calls.congestion)(&self.host, &mut out) };
+        out
+    }
+    fn timing(&self) -> [u64; 6] {
+        let mut out = [0; 6];
+        unsafe { (self.calls.timing)(&self.host, &mut out) };
         out
     }
     fn state(&self) -> State {
@@ -1241,6 +1249,7 @@ pub fn test() {
     test_reset_with_text_at_zero_window();
     test_junk_is_not_heard();
     test_old_timestamps();
+    test_timestamp_of_what_comes_again();
     test_time_wait_restarts();
     test_close_before_established();
     test_silly_window_of_the_peer();
@@ -1248,6 +1257,7 @@ pub fn test() {
     test_network();
     sack::test();
     attacks::test();
+    backoff::test();
 }
 
 pub use sack::loss;
@@ -1367,6 +1377,27 @@ fn test_old_timestamps() {
     p.wait(2000);
     p.put(timed(seg("PA", R.wrapping_add(6), L, 256, b"ghi"), 502));
     assert_eq!(p.end.read(9), b"ghi", "PAWS drops what the peer sends from now on");
+}
+
+/// RFC 7323, 4.3: "If SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent, then SEG.TSval is copied to TS.Recent". If the
+/// peer sends old text again, our ACK for it was lost, and the next one must not have it take its timeout for a round trip.
+fn test_timestamp_of_what_comes_again() {
+    let mut settings = PLAIN;
+    settings[7] = 1;
+    let timed = |s: Seg, value| Seg { times: Some((value, 0)), ..s };
+    let mut p = Play::open_with(settings, 64, 64, timed(syn(), 500));
+    p.put(timed(seg("PA", R, L, 256, b"abcdef"), 501));
+    p.put(timed(seg("PA", R.wrapping_add(6), L, 256, b"ghijkl"), 501));
+    p.alarm();
+    assert_eq!(p.expect("A", L, R.wrapping_add(12), b"").times.unwrap().1, 501);
+    // It is lost, and the first of the two comes again.
+    p.put(timed(seg("PA", R, L, 256, b"abcdef"), 900));
+    assert_eq!(p.expect("A", L, R.wrapping_add(12), b"").times.unwrap().1, 900);
+    // What the peer can't have under way tells nothing, and the ring has 64 bytes.
+    p.put(timed(seg("PA", R.wrapping_sub(53), L, 256, b"x"), 1000));
+    assert_eq!(p.expect("A", L, R.wrapping_add(12), b"").times.unwrap().1, 900);
+    p.put(timed(seg("PA", R.wrapping_sub(52), L, 256, b"x"), 1000));
+    assert_eq!(p.expect("A", L, R.wrapping_add(12), b"").times.unwrap().1, 1000);
 }
 
 /// RFC 9293, 3.10.7.4 restarts the timeout for "a retransmission of the remote FIN", which has a certain number.

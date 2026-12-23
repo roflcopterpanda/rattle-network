@@ -567,8 +567,8 @@ impl Endpoint {
             let is_quiet = count == 0 && len == 0 && !header.fin && window == self.connection.send_window;
             self.selective(header, is_quiet);
         }
-        if self.stamps.is_on && self.stamps.acked.wrapping_sub(header.sequence) <= len {
-            self.remember(now, header, &out);
+        if self.stamps.is_on {
+            self.remember(now, header, incoming.len(), out.heard || matches!(out.reply, Reply::Ack));
         }
         self.answers(config, now, &out, readable);
         if repeat.is_some() && (out.heard || (matches!(out.reply, Reply::Ack) && self.timer.ack_at <= now)) {
@@ -649,17 +649,18 @@ impl Endpoint {
         false
     }
 
-    /// TS.Recent, by RFC 7323, 4.3: from a segment that spans Last.ACK.sent. This may be the last segment again, since
-    /// our ACK for it was lost. If its timestamp weren't echoed, the peer would measure a far too long round trip. But a
-    /// segment that we drop leaves nothing behind.
+    /// TS.Recent, by RFC 7323, 4.3: from a segment that doesn't begin after Last.ACK.sent. This may be an old one that came
+    /// again, since our ACK for it was lost. If its timestamp weren't echoed, the peer would take its timeout for a round
+    /// trip. But a segment that we drop leaves nothing behind, nor does one from further back than the ring has `room`.
     #[inline(always)]
-    fn remember(&mut self, now: u64, header: &Header, out: &Outcome)
+    fn remember(&mut self, now: u64, header: &Header, room: usize, is_credible: bool)
+        requires on { self.old.stamps.is_on ≡ true }
         ensures same { parts.Keeps self.old self.new × (self.new.timer ≡ self.old.timer) × (self.new.resend ≡ self.old.resend) }
         ensures repeat { self.new.repeat ≡ self.old.repeat }
-        ensures stamps { self.new.stamps ≡ spec.taken self.old.stamps now header.now out.now }
+        ensures stamps { self.new.stamps ≡ spec.remembered self.old.stamps now header.now room is_credible }
         ensures trip { self.new.trip ≡ self.old.trip }
     {
-        if !(out.heard || matches!(out.reply, Reply::Ack)) {
+        if self.stamps.acked.wrapping_sub(header.sequence) as usize > room || !is_credible {
             return;
         }
         if let Some(options) = &header.options
@@ -755,7 +756,7 @@ impl Endpoint {
             (self.new.timer.is_timing ≡ cond (spec.ends_timing self.old.timer header.now.acknowledgment) false self.old.timer.is_timing)
               × (self.new.timer.timed_at ≡ self.old.timer.timed_at) × (self.new.timer.timed_end ≡ self.old.timer.timed_end)
         }
-        ensures permits { pace.Permits self.old.timer self.new.timer }
+        ensures learns { timer_spec.Learns config.now.timers self.old.timer self.new.timer (spec.shown self.old.timer self.old.stamps now header.now) }
         ensures restarts { self.old.timer.wait ≡ types.timer-Wait.Flight → self.new.timer.at ≡ now + self.new.timer.timeout }
         ensures opening { was_opening ≡ true → self.new.congestion ≡ self.old.congestion }
     {
@@ -773,7 +774,9 @@ impl Endpoint {
     }
 
     /// How long ago we sent the timestamp that the peer echoes.
-    fn echoed(&self, now: u64, header: &Header) -> Option<u64> {
+    fn echoed(&self, now: u64, header: &Header) -> Option<u64>
+        ensures { result ≡ spec.age_of self.now.stamps now header.now }
+    {
         let Some(options) = &header.options else {
             return None;
         };
@@ -909,7 +912,7 @@ impl Endpoint {
         ensures paces { (self.new.trip ≡ self.old.trip) × timer_spec.SameTiming self.old.timer self.new.timer }
         ensures timer { timer_spec.Sound config.now.timers self.new.timer }
         ensures repeat { self.new.repeat ≡ self.old.repeat }
-        ensures probed { (self.new.timer.is_probed ≡ self.old.timer.is_probed) × (self.new.timer.estimate ≡ self.old.timer.estimate) }
+        ensures probed { (self.new.timer.is_probed ≡ self.old.timer.is_probed) × timer_spec.SameRtt self.old.timer self.new.timer }
         ensures replies { spec.Replies config.now now self.old.timer self.new out.now }
         ensures lasts {
             out.now.heard ≡ false → out.now.time_wait ≡ false
@@ -976,6 +979,8 @@ impl Endpoint {
         ensures watches { spec.IsCalm now self.old → spec.Watches config.now now self.old self.new result }
         // Only an ACK of something new allows the next one (`Measures`).
         ensures once { self.old.timer.is_probed ≡ true → self.new.timer.is_probed ≡ true }
+        // Nor does anything else end the back-off of RTO.
+        ensures backed_off { self.old.timer.timeout ≤ self.new.timer.timeout }
         ensures tail {
             result ≡ None → self.new.connection.state ≢ types.state-State.Closed
             → (now < self.new.timer.tail_at) × (self.new.timer.tail_at ≡ spec.tail_for config.now self.new)
@@ -1104,6 +1109,7 @@ impl Endpoint {
         ensures done { result ≡ None → spec.IsDone config.now now incoming self.new }
         ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.tasks config.now now incoming self.new < spec.tasks config.now now incoming self.old }
         ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
+        ensures backed_off { self.old.timer.timeout ≤ self.new.timer.timeout }
         ensures pauses {
             result ≡ None → self.new.connection.state ≢ types.state-State.Closed → self.new.connection.syn_acked ≡ true
             → parts.Paused self.old self.new
@@ -1185,6 +1191,7 @@ impl Endpoint {
         ensures rests { result ≡ None → parts.HasRested config.now now self.old self.new }
         ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.tasks config.now now incoming self.new < spec.tasks config.now now incoming self.old }
         ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
+        ensures backed_off { self.old.timer.timeout ≤ self.new.timer.timeout }
     {
         if let Answer::Refusal(reply) = self.answer {
             self.answer = Answer::Nothing;
@@ -1287,6 +1294,7 @@ impl Endpoint {
         }
         ensures times { (self.new.trip ≡ self.old.trip) × parts.TimesSyn now self.old self.new result }
         ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
+        ensures backed_off { self.new.timer.timeout ≡ self.old.timer.timeout }
         ensures timed {
             self.old.answer ≡ types.endpoint-Answer.Syn → self.old.timer.syn_resent ≡ false → self.old.timer.is_timing ≡ false
             → (self.new.timer.is_timing ≡ true) × (self.new.timer.timed_at ≡ now) × (self.new.timer.timed_end ≡ self.old.connection.next)
@@ -1503,6 +1511,7 @@ impl Endpoint {
         ensures news { spec.is_news config.now incoming self.new.edge self.new.connection ≡ false }
         ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) }
         ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
+        ensures backed_off { self.new.timer.timeout ≡ self.old.timer.timeout }
         requires config { spec.IsConfig config.now }
     {
         let expected = self.connection.expected;

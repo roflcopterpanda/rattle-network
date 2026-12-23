@@ -5,19 +5,18 @@
 from Rattle.tcp.specs.Endpoint use has_fresh
 from Rattle.tcp.specs.Endpoint use IsProbe
 from Rattle.tcp.specs.Lemmas.Endpoint use some-injective
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
 from Rattle.tcp.specs.Congestion use Notes, SameUse, SameWindow, TimesOut, initial_window, is_filled
-from Rattle.tcp.specs.Endpoint use Awaits, Measures, Nexts, Paces, Sound, StandsStill, Times, ends_timing, flight_of, has_moved, smoothed_with, waits_for
+from Rattle.tcp.specs.Endpoint use Awaits, Measures, Nexts, Paces, Sound, StandsStill, Times, ends_timing, flight_of, has_moved, shown, smoothed_with, waits_for
 from Rattle.tcp.specs.Lemmas.Endpoint use Keeps, Paced, Passed, Timed, TimesSyn, still, with_events
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.State use Is, Tcb, one
-from Rattle.tcp.specs.Timer use Measures as MeasuresTrip
-from Rattle.tcp.specs.Timer use SameTiming, is_stale, max_timeout
+from Rattle.tcp.specs.Timer use Learns, SameRtt, SameTiming, Shows, is_stale, max_timeout, timeout_of
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
-    Flight, congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment,
+    Flight, congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment, endpoint-Stamps as Stamps,
     timer-Settings as Settings, timer-Timer as Timer
 from Rattle.wire.types use tcp-Header as Header
 from native.Bool use ltb
@@ -234,21 +233,50 @@ prepared-usual now e early = record {
   either = inl (refl, (refl, refl, refl), refl, λ _ due _. absurd (omega (early, due)));
 }
 
--- Whether a tail loss probe may follow.
-abbrev pub Permits : Timer → Timer → Type 0
-Permits old new = (new.is_probed ≡ old.is_probed) ⊎ ((new.is_probed ≡ false) × (r : ℕ) × MeasuresTrip old.estimate r new.estimate)
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+-- What `Shows` says of any two positions, said of the numbers.
+pub shows-it : (m : Timer) (now ack : ℕ) (echoed took : Option ℕ) → Shows m now ack echoed took → ack < 4294967296 → m.timed_end < 4294967296
+    → (m.is_timing ≡ true → echoed ≡ none)
+    → took ≡ cond m.is_timing (cond (ltb ((ack + 4294967296 - m.timed_end) % 4294967296) 2147483648) (some (now - m.timed_at)) none) echoed
+shows-it m now ack (some r) took is small small_too first = is ∙ grind_qf only (untimed (either m.is_timing))
+  where
+    untimed : (m.is_timing ≡ true) ⊎ (m.is_timing ≡ false) → m.is_timing ≡ false
+    untimed (inl on) = absurd (other (first on))
+      where
+        other : some r ≡ none → ⊥
+        other is = grind_qf only (is)
+    untimed (inr off) = off
+shows-it m now ack none took is small small_too first = elim (either (ltb d 2147483648)) [
+    | inl over ↦
+        let less : d < 2147483648 = grind only (over) in
+        is (m.timed_end + 4294967296 + d) (m.timed_end + 4294967296) omega omega omega omega
+          ∙ grind only (over, less)
+    | inr early ↦
+        let more : 2147483648 ≤ d = grind only (early) in
+        is (m.timed_end + d) (m.timed_end + 4294967296) omega omega omega omega
+          ∙ grind only (early, more, range)
+  ]
+  where
+    d : ℕ
+    d = (ack + 4294967296 - m.timed_end) % 4294967296
+    range : d < 4294967296
+    range = omega
 
 -- What an ACK of `count` new sequence numbers makes of the round trip.
-pub measured : (now count : ℕ) (e x z w : Endpoint) (h : Header) → (x.trip ≡ e.trip) × (x.timer ≡ e.timer)
+pub measured : (c : Config) (now count : ℕ) (e x z w : Endpoint) (h : Header) → (x.trip ≡ e.trip) × (x.timer ≡ e.timer)
+    → (w.stamps.is_on ≡ x.stamps.is_on) × (w.stamps.base ≡ x.stamps.base)
     → (count ≡ 0 → (z.trip ≡ x.trip) × (z.timer ≡ x.timer))
     → (count ≢ 0 → (z.trip ≡ cond (cond (not e.connection.syn_acked) false (ends_timing x.timer h.acknowledgment))
           (smoothed_with x.trip (min (now - x.timer.timed_at) max_timeout)) x.trip)
         × (z.timer.is_timing ≡ cond (ends_timing x.timer h.acknowledgment) false x.timer.is_timing)
-        × (z.timer.timed_at ≡ x.timer.timed_at) × (z.timer.timed_end ≡ x.timer.timed_end) × Permits x.timer z.timer)
-    → (w.trip ≡ z.trip) × SameTiming z.timer w.timer × (w.timer.is_probed ≡ z.timer.is_probed) × (w.timer.estimate ≡ z.timer.estimate)
+        × (z.timer.timed_at ≡ x.timer.timed_at) × (z.timer.timed_end ≡ x.timer.timed_end) × Learns c.timers x.timer z.timer (shown x.timer x.stamps now h))
+    → (w.trip ≡ z.trip) × SameTiming z.timer w.timer × (w.timer.is_probed ≡ z.timer.is_probed) × SameRtt z.timer w.timer
     → (count ≡ 0 → w.connection.unacked ≡ e.connection.unacked) × (count ≢ 0 → w.connection.unacked ≢ e.connection.unacked)
-    → Measures now e w h
-measured now count e x z w h was none_ some_ then moves = elim (cases count) [
+    → Measures c now e w h
+measured c now count e x z w h was alike none_ some_ then moves = elim (cases count) [
     | inl zero_ ↦
         let is = none_ zero_ in
         let moved : has_moved e w ≡ false = grind_qf only (moves.0 zero_) in
@@ -256,25 +284,31 @@ measured now count e x z w h was none_ some_ then moves = elim (cases count) [
           trip = grind_qf only (moved, was, is, then.0);
           ends = grind_qf only (moved, was, is, then.1);
           same = (then.1.2 ∙ ap (λ m. m.timed_at) (is.1 ∙ was.1), then.1.1 ∙ ap (λ m. m.timed_end) (is.1 ∙ was.1));
-          probed = inl (then.2 ∙ ap (λ m. m.is_probed) (is.1 ∙ was.1));
+          learns = λ way. absurd (grind_qf only (moved, way));
+          keeps = λ _. grind_qf only (then, is.1, was.1);
         }
     | inr any ↦
         let is = rw was.1 at (some_ any) in
+        let shows : shown e.timer x.stamps now h ≡ shown e.timer w.stamps now h = shown-same e.timer x.stamps w.stamps now h alike in
         let moved : has_moved e w ≡ true = grind_qf only (moves.1 any) in
         record {
           trip = grind_qf only (moved, was.0, is.0, then.0);
           ends = grind_qf only (moved, is.1, then.1.0);
           same = (then.1.2 ∙ is.2, then.1.1 ∙ is.3);
-          probed = elim is.4 [
-            | inl kept ↦ inl (then.2 ∙ kept)
-            | inr new ↦ inr (moved, then.2 ∙ new.0, new.1, rw then.3 new.2)
-          ];
+          learns = λ _. learnt c.timers e.timer z.timer w.timer (shown e.timer w.stamps now h) then.2 then.3 (subst (λ took. Learns c.timers e.timer z.timer took) shows is.4);
+          keeps = λ way. absurd (grind_qf only (moved, way));
         }
   ]
   where
     cases : (n : ℕ) → (n ≡ 0) ⊎ (n ≢ 0)
     cases zero = inl refl
     cases (suc n) = inr (λ is. absurd (omega is))
+    shown-same : (m : Timer) (s s' : Stamps) (now : ℕ) (h : Header) → (s'.is_on ≡ s.is_on) × (s'.base ≡ s.base)
+        → shown m s now h ≡ shown m s' now h
+    shown-same m s s' now h alike = grind only (alike)
+    learnt : (s : Settings) (m n o : Timer) (took : Option ℕ) → (o.is_probed ≡ n.is_probed) → SameRtt n o → Learns s m n took → Learns s m o took
+    learnt s m n o none probed same is = grind_qf only (probed, same, is)
+    learnt s m n o (some r) probed same is = (rw same.1 is.0, same.0 ∙ is.1 ∙ ap (λ g. timeout_of g s.min_timeout) (sym same.1), probed ∙ is.2)
 
 -- ---- Tail loss probes
 
