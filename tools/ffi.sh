@@ -55,7 +55,7 @@ case "${1:-}" in
       compile host
       INTEROP=1 exec unshare --net --mount "$0" linux
     fi
-    trap 'kill $(jobs -p) 2> /dev/null' EXIT
+    trap 'kill $(jobs -p) 2> /dev/null || true' EXIT
     ip link set lo up
     ip tuntap add t0 mode tap
     ip addr add 10.1.0.1/24 dev t0

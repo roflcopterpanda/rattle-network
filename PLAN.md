@@ -1406,9 +1406,9 @@ on the development machine, which others used too:
 
 | | C | Rattle | More for each call |
 |---|---|---|---|
-| `rn_deadline` | 9.4 ns | 1.3 ns | 8 ns |
-| UDP, 32 bytes one way: send, transmit, receive, take | 146 ns | 86 ns | 15 ns |
-| TCP, 32 bytes there and back: 8 calls | 385 ns | 257 ns | 16 ns |
+| `rn_deadline` | 9.5 ns | 1.3 ns | 8 ns |
+| UDP, 32 bytes one way: send, transmit, receive, take | 145 ns | 87 ns | 14 ns |
+| TCP, 32 bytes there and back: 8 calls | 372 ns | 280 ns | 12 ns |
 
 About 8 ns are the way in and out of Rattle: the adapter changes the call stack and saves registers. The rest is that the compiler can't join the
 calls, and turning addresses and answers into C's. No call copies text or packets for the sake of C.
