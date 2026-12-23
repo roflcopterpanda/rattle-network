@@ -51,15 +51,11 @@ from Rattle.net.crate.needs use
     streams-impl-Streams-redeem-hears-requires-clause-whose-goal,
     streams-impl-Streams-redeem-returns-clause-some-goal,
     streams-impl-Streams-new-returns-clause-sound-goal,
-    streams-impl-Streams-write-cast-i-2-goal,
-    streams-impl-Streams-read-cast-i-2-goal,
     streams-impl-Streams-close-cast-i-2-goal,
     streams-impl-Streams-abort-cast-i-2-goal,
     streams-impl-Streams-release-cast-i-2-goal,
     streams-impl-Streams-release-cast-i-3-goal,
     streams-impl-Streams-begin-cast-i-3-goal,
-    streams-impl-Streams-write-settle-requires-goal,
-    streams-impl-Streams-read-settle-requires-goal,
     streams-impl-Streams-close-settle-requires-goal,
     streams-impl-Streams-abort-settle-requires-goal,
     streams-impl-Streams-release-settle-requires-goal,
@@ -167,7 +163,7 @@ from Rattle.net.specs.Key use exact_key
 from Rattle.net.specs.Lemmas.Lists use item-is, next-is, next-port, tried-all, tried-more
 from Rattle.net.specs.Lemmas.Owners use binds, unbinds
 from Rattle.net.specs.Lemmas.Streams use
-    accepts-well, again-rests, all-free, can-settle, goes-held, hears-held, no-place-by, place-is, settled, settled-now, begun, begun-by, table-has-room, surely, both-setups, changed-since, config-same, discarded, owner-of, conn-of, connects-well, count-few, family-swapped,
+    accepts-well, again-rests, all-free, can-settle, goes-held, hears-held, no-place-by, place-is, settled, settled-now, settled-same, begun, begun-by, table-has-room, surely, both-setups, changed-since, config-same, discarded, owner-of, conn-of, connects-well, count-few, family-swapped,
     config-for-same, dropped, evicted, held, nobody-told, over-sound, quiet-after, same_or_not, sends-after, sends-turned, setup-turned, joins-by, starts-as, told-more, turned,
     fits-mtu, forgotten-sound, found, inside, is-nobody, is-owner, kept, kept-by, knows-gone, knows-kept, listener-now, listener-other, listeners-kept, located, looked,
     no-both, nobody, nobody-has, not-woken, nothing-new, now-here, one-item, others, place-taken, popped-rests, refusals-sound, refusing-setup, sent-text, served-none, served-sends, served-step, set-itself, sleeps-until, small, unknown-is, waking-more, waking-none, all-sleep, nothing-due, may-note, there-or-not, notes-after, notes-asked, notes-lowered, notes-same, Waking
@@ -284,7 +280,7 @@ streams-impl-Streams-write-returns-clause-sound known =
   kept old new i c c' sound x right owner refl (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
     (ap (λ s. s.deadlines) known.end-self) (ap (λ s. s.refusals) known.end-self, ap (λ s. s.over) known.end-self) (ap (λ s. s.last) known.end-self)
     (ap (λ s. s.last_owner) known.end-self)
-    (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle.new known.is_held-was_held.result sound here known.is_held-was_held.ensures.value (λ kept_it. (kept_it, refl)) known.settle.ensures.held known.settle.ensures.other))
+    (rw (ap (λ s. s.places) known.end-self) (settled-same old i c c' sound here (refl, refl, refl, refl, refl) (((wrote.sound (config_of old c) (length c.incoming) t end).is).state ∙ sym end.is.state) wrote.pace.0))
     (rw (ap (λ s. s.ready) known.end-self) known.push.ensures.value)
 
 pub streams-impl-Streams-write-returns-clause-done {𝓁} : streams-impl-Streams-write-returns-clause-done-goal {𝓁}
@@ -332,13 +328,13 @@ streams-impl-Streams-read-returns-clause-sound known =
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self } in
   let ring : known.deref.result.now ≡ c.incoming = grind_qf in
   let has_read : Reads (length c.incoming) c.end c'.end known.read-count.result = rw (sym ring) known.read-count.ensures.reads in
-  let (t', end', _, _) = has_read.sound (config_of old c) (length c.outgoing) t end in
+  let (t', end', frees, _) = has_read.sound (config_of old c) (length c.outgoing) t end in
   let right : Connection-is-sound (config_of old c) c' = record { sizes = was.sizes; known = was.known; end = λ _. (t', end') } in
   let owner : SameOwner c c' = record { used = refl; addresses = refl; ports = (refl, refl); began = refl; sizes = (refl, refl) } in
   kept old new i c c' sound x right owner refl (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
     (ap (λ s. s.deadlines) known.end-self) (ap (λ s. s.refusals) known.end-self, ap (λ s. s.over) known.end-self) (ap (λ s. s.last) known.end-self)
     (ap (λ s. s.last_owner) known.end-self)
-    (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle.new known.is_held-was_held.result sound here known.is_held-was_held.ensures.value (λ kept_it. (kept_it, refl)) known.settle.ensures.held known.settle.ensures.other))
+    (rw (ap (λ s. s.places) known.end-self) (settled-same old i c c' sound here (refl, refl, refl, refl, refl) (end'.is.state ∙ frees.2 ∙ sym end.is.state) has_read.pace.0))
     (rw (ap (λ s. s.ready) known.end-self) known.push.ensures.value)
 
 pub streams-impl-Streams-read-returns-clause-done {𝓁} : streams-impl-Streams-read-returns-clause-done-goal {𝓁}
@@ -1579,16 +1575,6 @@ streams-impl-Streams-free_port-returns known =
   let from = known.swapped-from.ensures.value in
   tried-all (known.args.random % 16384) known.loop-n.n (λ port. ¬ Nobody s (swapped a) known.args.remote_port port) known.loop-n.invariant omega known.loop-n-test.is
 
-pub streams-impl-Streams-write-settle-requires {𝓁} : streams-impl-Streams-write-settle-requires-goal {𝓁}
-streams-impl-Streams-write-settle-requires known =
-  let (c, here, used) = known.requires.used in
-  can-settle known.args.self.old known.args.i c known.requires.sound here
-
-pub streams-impl-Streams-read-settle-requires {𝓁} : streams-impl-Streams-read-settle-requires-goal {𝓁}
-streams-impl-Streams-read-settle-requires known =
-  let (c, here, used) = known.requires.used in
-  can-settle known.args.self.old known.args.i c known.requires.sound here
-
 pub streams-impl-Streams-close-settle-requires {𝓁} : streams-impl-Streams-close-settle-requires-goal {𝓁}
 streams-impl-Streams-close-settle-requires known =
   let (c, here, used) = known.requires.used in
@@ -1629,16 +1615,6 @@ streams-impl-Streams-arrives_long-settle-requires known =
   let i = known.in_ok-self.field-0 in
   let old = known.args.self.old in
   can-settle old i known.element-value.value known.requires.sound (conn-of old i known.deref_mut-it.result.old known.element-value.value grind_qf known.element-value.is)
-
-pub streams-impl-Streams-write-cast-i-2 {𝓁} : streams-impl-Streams-write-cast-i-2-goal {𝓁}
-streams-impl-Streams-write-cast-i-2 known =
-  let (c, here, used) = known.requires.used in
-  (small known.args.self.old known.args.i c known.requires.sound here).0
-
-pub streams-impl-Streams-read-cast-i-2 {𝓁} : streams-impl-Streams-read-cast-i-2-goal {𝓁}
-streams-impl-Streams-read-cast-i-2 known =
-  let (c, here, used) = known.requires.used in
-  (small known.args.self.old known.args.i c known.requires.sound here).0
 
 pub streams-impl-Streams-close-cast-i-2 {𝓁} : streams-impl-Streams-close-cast-i-2-goal {𝓁}
 streams-impl-Streams-close-cast-i-2 known =

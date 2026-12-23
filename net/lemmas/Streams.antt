@@ -1301,6 +1301,29 @@ held-rank c c' rank h h' used has = elim has [
     not-half : (c : Connection) → is_held c ≡ true → ¬ IsHalfOpen c
     not-half c h half = no-both (is_held c) h (grind (half.new))
 
+-- What a rank is made of stays, so the rank does too, and the heap isn't asked.
+pub settled-same : (s : Streams) (i : ℕ) (c c' : Connection) → Sound s → conn s i ≡ some c
+    → (c'.is_used ≡ c.is_used) × (c'.is_known ≡ c.is_known) × (c'.is_new ≡ c.is_new) × (c'.is_left ≡ c.is_left) × (c'.began_at ≡ c.began_at)
+    → c'.end.connection.state ≡ c.end.connection.state → c'.end.timer ≡ c.end.timer
+    → Settles (length s.connections) s.places s.places i c'
+settled-same s i c c' sound here (used, known, new, left, began) state timer =
+  record { sound = sound.places.0; here = same (sound.places.1 i c here); others = λ j lt ne. refl }
+  where
+    spent : IsSpent c' → IsSpent c
+    spent is = record { left = sym left ∙ is.left; known = sym known ∙ is.known; waits = sym state ∙ is.waits }
+    half : IsHalfOpen c' → IsHalfOpen c
+    half is = record { new = sym new ∙ is.new; known = sym known ∙ is.known }
+    same : HasRank c (key_at s.places i) → HasRank c' (key_at s.places i)
+    same has = elim has [
+      | inl (free, is) ↦ inl (used ∙ free, is)
+      | inr (inl (in_use, was, small, is)) ↦ inr (inl (used ∙ in_use
+          , record { left = left ∙ was.left; known = known ∙ was.known; waits = state ∙ was.waits }
+          , rw timer small, rw timer is))
+      | inr (inr (inl (in_use, not_spent, was, small, is))) ↦ inr (inr (inl (used ∙ in_use, λ x. not_spent (spent x)
+          , record { new = new ∙ was.new; known = known ∙ was.known }, rw began small, rw began is)))
+      | inr (inr (inr (in_use, not_spent, not_half, is))) ↦ inr (inr (inr (used ∙ in_use, λ x. not_spent (spent x), λ x. not_half (half x), is)))
+    ]
+
 pub can-settle : (s : Streams) (i : ℕ) (c : Connection) → Sound s → conn s i ≡ some c → Has_place s.places i
 can-settle s i c sound here = rw sound.places.0.tree.sizes.0 (sound.places.0, inside s.connections i c here)
 
