@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: MIT
+
+//! TCP, UDP and multicast groups through an AF_XDP socket, beside Linux's own stack on the same address.
+//!
+//! `drivers/xdp/filter/start` starts it, and puts numbers in the places of the words with `@`:
+//!
+//!   shared @interface @queue @map @filter @asks4 @asks6 MAC ADDRESS/PREFIX[,…] ADDRESS6 GATEWAY4|- GATEWAY6|- NEIGHBOR=MAC[,…]
+//!
+//! MAC is the device's, and ADDRESS6 the link-local address that MLD reports come from, or `::`. TCP has an echo server on
+//! port 7, one that discards on port 9, and one that sends without end on port 19. UDP has an echo server on port 7. Then
+//! each line of the standard input, which shouldn't block, is a command: those of `commands`, and
+//!
+//!   connect OWN_PORT ADDRESS PORT BYTES | take tcp|udp PORT | give tcp|udp PORT | counts | quit
+//!
+//! `connect` sends so many bytes to an echo server, checks what comes back, and says so by a line that begins with `connect`.
+
+#![targets("x86_64-linux")]
+
+use commands::{MTU, address, command, routes, show, start};
+use line::filter::{Filter, NONE};
+use line::hops::Hops;
+use line::line::Line;
+use link::neighbors::Hop;
+use multicast::station::Station;
+use net::streams::PATIENCE;
+use random::random;
+use std::hint::black_box;
+use std::io::Write;
+use std::os::linux;
+use tcp::state::State;
+use wire::pseudo::Address;
+use xdp::open;
+
+ghost { from native.List use length };
+ghost { use Rattle.line.specs.Line as line_spec };
+ghost { use Rattle.multicast.specs.Station as spec };
+
+const USAGE: &str = "usage: shared @interface @queue @map @filter @asks4 @asks6 MAC ADDRESS/PREFIX[,…] ADDRESS6 GATEWAY4|- GATEWAY6|- NEIGHBOR=MAC[,…]";
+const SLOTS: u32 = 2048;
+/// Enough for all rings at a time, so that sending never leaves the kernel without chunks for what comes.
+const CHUNKS: u32 = 8192;
+const CONNECTIONS: usize = 64;
+const PIECE: usize = 65536;
+const ECHO: u16 = 7;
+const DISCARD: u16 = 9;
+const SOURCE: u16 = 19;
+
+/// What the application does with a connection.
+#[derive(Drop)]
+struct Task {
+    /// The bytes that wait to be written, from `at` on.
+    pending: Vec<u8>,
+    at: usize,
+    /// If we connected: how many bytes to send, and how many were sent and have come back right.
+    count: u64,
+    sent: u64,
+    back: u64,
+    is_ours: bool,
+    is_wrong: bool,
+    since: u64,
+}
+
+impl Task {
+    fn new() -> Task {
+        Task { pending: Vec::new(), at: 0, count: 0, sent: 0, back: 0, is_ours: false, is_wrong: false, since: 0 }
+    }
+}
+
+// ---- Connections, whatever index is given
+
+fn write(it: &mut Station, i: usize, text: &[u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.link.host.ip.streams.connections.get(i) && connection.is_used {
+        it.link.host.ip.streams.write(i, text)
+    } else {
+        0
+    }
+}
+
+fn read(it: &mut Station, i: usize, out: &mut [u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.link.host.ip.streams.connections.get(i) && connection.is_used {
+        it.link.host.ip.streams.read(i, out)
+    } else {
+        0
+    }
+}
+
+/// Done with it. What is written still goes out, and a minute later it is over whatever the peer does.
+fn release(it: &mut Station, now: u64, i: usize)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if let Some(connection) = it.link.host.ip.streams.connections.get(i) && connection.is_used {
+        it.link.host.ip.streams.release(now, i, PATIENCE);
+    }
+}
+
+/// The state and our port, if the connection is ours: a listener's is not until it is open, nor is one that we released.
+fn look(it: &Station, i: usize) -> Option<(State, u16)> {
+    match it.link.host.ip.streams.connections.get(i) {
+        Some(connection) if connection.is_used && !connection.is_new && !connection.is_left => Some((connection.end.connection.state, connection.port)),
+        _ => None,
+    }
+}
+
+/// Whether the peer sends nothing more.
+fn has_ended(state: &State) -> bool {
+    match state {
+        State::CloseWait | State::Closing | State::LastAck | State::TimeWait | State::Closed => true,
+        _ => false,
+    }
+}
+
+fn listen(it: &mut Station, i: usize, port: u16) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    i < it.link.host.ip.streams.listeners.len() && it.link.host.ip.streams.listen(i, None, port).is_ok()
+}
+
+fn bind(it: &mut Station, i: usize, port: u16) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    i < it.link.host.ip.datagrams.sockets.len() && it.link.host.ip.datagrams.bind(i, None, port).is_ok()
+}
+
+/// Sends a datagram for `ECHO` back, if there is one.
+fn echo(it: &mut Station) -> bool
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if it.link.host.ip.datagrams.sockets.is_empty() {
+        return false;
+    }
+    let Some((path, text)) = it.link.host.ip.datagrams.receive(0) else {
+        return false;
+    };
+    let (to, port, text) = (link::host::source(&path.addresses), path.source_port, text.to_vec());
+    if 0 < it.link.host.ip.datagrams.sockets.len() {
+        black_box(it.link.host.send(0, &to, port, &text).is_ok());
+    }
+    true
+}
+
+/// The numbers from 0 to 250 over and over.
+fn pattern() -> Vec<u8> {
+    let mut all = Vec::with_capacity(PIECE);
+    let mut next: u8 = 0;
+    for _ in 0..PIECE {
+        all.push(next);
+        next = if next >= 250 { 0 } else { next + 1 };
+    }
+    all
+}
+
+/// Whether `text` is what `pattern` has from the `at`th byte on.
+fn is_pattern(text: &[u8], at: u64) -> bool {
+    let mut next = (at % 251) as u8;
+    for byte in text {
+        if *byte != next {
+            return false;
+        }
+        next = if next >= 250 { 0 } else { next + 1 };
+    }
+    true
+}
+
+/// Sends the next bytes of a connection that we opened, and checks those that came. It says when that is over.
+#[unconfined]
+fn ask(it: &mut Station, now: u64, i: usize, task: &mut Task, state: &State, buffer: &mut [u8], pattern: &[u8]) -> Option<String>
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    for _ in 0..16 {
+        let from = (task.sent % 251) as usize;
+        let left = task.count.saturating_sub(task.sent).min(pattern.len().saturating_sub(from) as u64) as usize;
+        if let Some(piece) = pattern.get(from..from.saturating_add(left)) {
+            task.sent = task.sent.saturating_add(write(it, i, piece) as u64);
+        }
+        let count = read(it, i, buffer);
+        let Some(text) = buffer.get(..count) else {
+            return None;
+        };
+        task.is_wrong = task.is_wrong || !is_pattern(text, task.back);
+        task.back = task.back.saturating_add(count as u64);
+        if count == 0 {
+            break;
+        }
+    }
+    if task.back < task.count && !has_ended(state) {
+        return None;
+    }
+    let word = if task.back == task.count && !task.is_wrong { "ok" } else { "WRONG" };
+    let text = format!("connect {word}: {} of {} bytes came back in {} us\n", task.back, task.count, now.saturating_sub(task.since));
+    release(it, now, i);
+    *task = Task::new();
+    Some(text)
+}
+
+#[unconfined]
+fn serve(it: &mut Station, now: u64, i: usize, task: &mut Task, buffer: &mut [u8], pattern: &[u8], out: &mut String)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    let Some((state, port)) = look(it, i) else {
+        return;
+    };
+    if task.is_ours {
+        if let Some(text) = ask(it, now, i, task, &state, buffer, pattern) {
+            out.push_str(&text);
+        }
+        return;
+    }
+    if let State::Closed = state {
+        release(it, now, i);
+        *task = Task::new();
+        return;
+    }
+    if port == SOURCE {
+        black_box(write(it, i, pattern));
+        if has_ended(&state) {
+            release(it, now, i);
+        }
+        return;
+    }
+    for _ in 0..16 {
+        if let Some(rest) = task.pending.get(task.at..) {
+            task.at = task.at.saturating_add(write(it, i, rest));
+        }
+        if task.at < task.pending.len() {
+            return;
+        }
+        task.pending.clear();
+        task.at = 0;
+        let count = read(it, i, buffer);
+        if count == 0 {
+            if has_ended(&state) {
+                release(it, now, i);
+                *task = Task::new();
+            }
+            return;
+        }
+        if port == ECHO && let Some(text) = buffer.get(..count) {
+            task.pending.extend_from_slice(text);
+        }
+    }
+}
+
+// ---- Commands
+
+fn mac(text: &str) -> Option<[u8; 6]> {
+    let mut all: [u8; 6] = [0; 6];
+    let mut i: usize = 0;
+    for part in text.split(':') {
+        *all.get_mut(i)? = u8::from_str_radix(part, 16).ok()?;
+        i += 1;
+    }
+    if i == 6 { Some(all) } else { None }
+}
+
+#[unconfined]
+fn hops(text: &str) -> Option<Hops> {
+    let mut all = Vec::new();
+    for word in text.split(',') {
+        let (at, mac_text) = word.split_once('=')?;
+        let hop = match address(at)? {
+            Address::V4(it) => Hop { is_v6: false, address: it as u128 },
+            Address::V6(it) => Hop { is_v6: true, address: u128::from_be_bytes(it) },
+        };
+        all.push((hop, mac(mac_text)?));
+    }
+    Some(Hops { all })
+}
+
+/// Takes a port on all of our addresses, or gives it back to Linux.
+#[partial]
+#[unconfined]
+fn set_port(line: &mut Line, own: &str, is_on: bool, is_tcp: bool, port: u16) -> bool
+    requires { line_spec.Sound line.old }
+    ensures { line_spec.Sound line.new }
+{
+    let mut is_ok = true;
+    for text in own.split(',') {
+        if let Some((ip, _)) = text.split_once('/') && let Some(ip) = address(ip) {
+            is_ok = line.filter.set_port(is_on, is_tcp, &ip, port) && is_ok;
+        }
+    }
+    line.filter.settle() && is_ok
+}
+
+/// Does what a line says, and gives the answer.
+#[partial]
+#[unconfined]
+fn obey(line: &mut Line, it: &mut Station, tasks: &mut Vec<Task>, own: &str, text: &str) -> String
+    requires line { line_spec.Sound line.old }
+    requires station { spec.Sound it.old }
+    ensures line { line_spec.Sound line.new }
+    ensures station { spec.Sound it.new }
+{
+    let now = line.now();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let word = |i: usize| words.get(i).map_or("", |it| *it);
+    let number = |i: usize| word(i).parse::<u64>().unwrap_or(0);
+    match word(0) {
+        "quit" => std::process::exit(0),
+        "counts" => format!(
+            "{} came, {} went, {} bad, {} lost, {} unanswered, {} refused by the filter, the last with error {}", line.counts.received,
+            line.counts.sent, line.counts.bad, line.counts.lost, line.counts.unanswered, line.filter.failed, line.filter.last_error,
+        ),
+        "take" | "give" => {
+            let is_ok = set_port(line, own, word(0) == "take", word(1) == "tcp", (number(2) % 65536) as u16);
+            String::from(if is_ok { "ok" } else { "no" })
+        }
+        "connect" => {
+            let Some(to) = address(word(2)) else {
+                return String::from("no address");
+            };
+            let opened = it.link.host.ip.connect(now, &to, (number(1) % 65536) as u16, (number(3) % 65536) as u16, random());
+            if let Ok(i) = opened && let Some(task) = tasks.get_mut(i) {
+                *task = Task::new();
+                task.is_ours = true;
+                task.count = number(4);
+                task.since = now;
+                return String::from("ok");
+            }
+            String::from("no")
+        }
+        _ => command(it, now, text),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run(line: Line, station: Station, own: String) -> !
+    requires line { line_spec.Sound line }
+    requires station { spec.Sound station }
+{
+    let mut line = line;
+    let mut it = station;
+    let mut is_ready = bind(&mut it, 0, ECHO) && set_port(&mut line, &own, true, false, ECHO);
+    for (i, port) in [ECHO, DISCARD, SOURCE].into_iter().enumerate() {
+        is_ready = listen(&mut it, i, port) && set_port(&mut line, &own, true, true, port) && is_ready;
+    }
+    if !is_ready {
+        eprintln!("some port isn't free: error {}", line.filter.last_error);
+        std::process::exit(1);
+    }
+    let mut tasks = Vec::new();
+    for _ in 0..CONNECTIONS {
+        tasks.push(Task::new());
+    }
+    let mut buffer: Vec<u8> = vec![0; PIECE];
+    let mut lines: Vec<u8> = Vec::new();
+    let pattern = pattern();
+    let mut stdout = std::io::stdout();
+    println!("ready");
+    let mut is_idle = true;
+    // It never leaves the loop, as a line can't be dropped.
+    loop {
+        let mut out = String::new();
+        if is_idle {
+            let len = linux::read(0, &mut buffer);
+            if len == 0 {
+                std::process::exit(0);
+            }
+            if len > 0 && let Some(text) = buffer.get(..len as usize) {
+                lines.extend_from_slice(text);
+                while let Some(end) = lines.iter().position(|it| *it == b'\n') {
+                    let rest = lines.split_off(end.saturating_add(1));
+                    let text = String::from_utf8_lossy(&lines).into_owned();
+                    lines = rest;
+                    out.push_str("= ");
+                    out.push_str(&obey(&mut line, &mut it, &mut tasks, &own, text.trim()));
+                    out.push('\n');
+                }
+            }
+        }
+        let count = line.receive(&mut it);
+        for _ in 0..64 {
+            if !echo(&mut it) {
+                break;
+            }
+        }
+        let now = line.now();
+        for (i, task) in tasks.iter_mut().enumerate() {
+            serve(&mut it, now, i, task, &mut buffer, &pattern, &mut out);
+        }
+        show(&mut it, &mut out);
+        line.send(&mut it);
+        if !out.is_empty() {
+            black_box(stdout.write_all(out.as_bytes()).is_ok());
+            black_box(stdout.flush().is_ok());
+        }
+        is_idle = count == 0;
+        if is_idle {
+            line.wait(&it, &[0, NONE]);
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |i: usize| args.get(i).map_or("", |it| it.as_str());
+    let number = |i: usize| arg(i).parse::<u32>().ok();
+    let own4 = match arg(8).split_once('/') {
+        Some((ip, _)) => address(ip),
+        None => None,
+    };
+    let (Some(interface), Some(queue), Some(map), Some(filter), Some(asks4), Some(asks6), Some(mac)) =
+        (number(1), number(2), number(3), number(4), number(5), number(6), mac(arg(7)))
+    else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let (Some(Address::V4(own4)), Some(Address::V6(own6)), Some(routes), Some(hops)) =
+        (own4, address(arg(9)), routes(arg(8), [arg(10), arg(11)]), hops(arg(12)))
+    else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let station = start(routes, mac, own4, own6, true, true);
+    let port = match open(interface, queue, map, SLOTS, CHUNKS) {
+        Ok(port) => port,
+        Err(error) => {
+            eprintln!("no AF_XDP socket: error {error}");
+            return 1;
+        }
+    };
+    run(Line::new(port, hops, Filter::new(filter), [asks4, asks6]), station, String::from(arg(8)))
+}
