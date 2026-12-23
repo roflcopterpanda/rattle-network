@@ -127,9 +127,9 @@ fn test_syn_acks_end(calls: Calls) {
     assert_eq!((last.0, last.1 & RST), (180, RST), "and one RST, for a peer whose ACK was lost");
     assert_eq!(host.state(0), 99);
     let mut now = 1;
-    connect(&mut host, now, &[10, 0, 0, 2], 50_000);
+    let i = connect(&mut host, now, &[10, 0, 0, 2], 50_000);
     pass(&mut host, &mut now, 24 * 3600 * 1000);
-    assert_eq!(host.state(0), 0, "SYN-SENT");
+    assert_eq!(host.state(i), 0, "SYN-SENT");
 }
 
 /// The client `from` connects, and we end the connection first, or the client does, which then never answers our FIN.
@@ -183,29 +183,32 @@ fn test_random(calls: Calls) {
 fn test_time_wait_gives_way(calls: Calls) {
     let mut host = listening(calls, 8);
     let client = [10, 0, 0, 2];
-    // 0 to 2 are in TIME-WAIT, and 1 is still the application's. 3 waits for the client's ACK, and 4 is half-open.
-    assert_eq!(opens_and_ends(&mut host, 10, &client, 1000, true, true), 0);
-    assert_eq!(opens_and_ends(&mut host, 5, &client, 1001, true, false), 1);
-    assert_eq!(opens_and_ends(&mut host, 20, &client, 1002, true, true), 2);
-    assert_eq!(opens_and_ends(&mut host, 30, &client, 1003, false, true), 3);
-    assert_eq!(host.receive(1, 77, &segment(&client, 1004, &HOST, 80, [5, 0], SYN, b"")), BEGAN + 4);
-    assert_eq!([0, 1, 2, 3, 4].map(|i| host.state(i)), [8, 8, 8, 7, 1]);
+    // `a` to `c` are in TIME-WAIT, and `b` is still the application's. `d` waits for the client's ACK, and `e` is half-open.
+    let a = opens_and_ends(&mut host, 10, &client, 1000, true, true);
+    let b = opens_and_ends(&mut host, 5, &client, 1001, true, false);
+    let c = opens_and_ends(&mut host, 20, &client, 1002, true, true);
+    let d = opens_and_ends(&mut host, 30, &client, 1003, false, true);
+    let e = host.receive(1, 77, &segment(&client, 1004, &HOST, 80, [5, 0], SYN, b"")) - BEGAN;
+    assert_eq!([a, b, c, d, e].map(|i| host.state(i)), [8, 8, 8, 7, 1]);
     let mut n = 0;
     let mut syn = |host: &mut Host| {
         n += 1;
         host.receive(100, 77, &segment(&[10, 0, 0, 3], n, &HOST, 80, [5, 0], SYN, b""))
     };
-    assert_eq!([(); 3].map(|_| syn(&mut host)), [5, 6, 7].map(|i| BEGAN + i), "free places first");
-    assert_eq!(syn(&mut host), BEGAN, "then the one that has been longest in TIME-WAIT");
-    assert_eq!(connect(&mut host, 101, &client, 50_000), 2, "for our own connections too");
-    assert_eq!(syn(&mut host), BEGAN + 4, "then the oldest half-open one");
+    for _ in 0..3 {
+        let got = syn(&mut host);
+        assert!(got & BEGAN != 0 && ![a, b, c, d, e].contains(&(got - BEGAN)), "free places first");
+    }
+    assert_eq!(syn(&mut host), BEGAN + a, "then the one that has been longest in TIME-WAIT");
+    assert_eq!(connect(&mut host, 101, &client, 50_000), c, "for our own connections too");
+    assert_eq!(syn(&mut host), BEGAN + e, "then the oldest half-open one");
     for _ in 0..100 {
         let got = syn(&mut host);
-        assert!(got & BEGAN != 0 && ![1, 2, 3].contains(&(got - BEGAN)), "{got}");
+        assert!(got & BEGAN != 0 && ![b, c, d].contains(&(got - BEGAN)), "{got}");
     }
-    assert_eq!([1, 2, 3].map(|i| host.state(i)), [8, 0, 7]);
+    assert_eq!([b, c, d].map(|i| host.state(i)), [8, 0, 7]);
     let mut text = [0; 9];
-    assert_eq!(unsafe { (calls.read)(host.it, 1, text.as_mut_ptr(), 9) }, 3, "what the application has yet to read");
+    assert_eq!(unsafe { (calls.read)(host.it, b, text.as_mut_ptr(), 9) }, 3, "what the application has yet to read");
     // A client in a hurry gets all the connections that it wants, and so does everybody else.
     let mut host = listening(calls, 8);
     for k in 0..1000 {
