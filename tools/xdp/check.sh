@@ -34,7 +34,10 @@ check() {  # NAME COMMAND...
 }
 
 for mode in generic native; do
-  check "AF_XDP, $mode: the kernel does what we assume" timeout 400 "$DIR/kernel" x0 x1 $mode "$FRAMES"
+  for slots in 64 65536 2 1; do
+    [ $slots -ge 64 ] && frames=$FRAMES || frames=$((FRAMES / 10))
+    check "AF_XDP, $mode, $slots slots: the kernel does what we assume" timeout 400 "$DIR/kernel" x0 x1 $mode "$frames" $slots
+  done
   check "AF_XDP, $mode: every frame comes back" timeout 400 "$DIR/echo" x0 x1 $mode "$FRAMES" bazel-bin/drivers/xdp/echo/echo
 done
 exit $FAILED

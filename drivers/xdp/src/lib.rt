@@ -34,6 +34,13 @@ fn opened(interface: u32, queue: u32, map: u32, slots: u32, chunks: u32) -> Hand
 
 /// Opens a socket, or says which error came up. The result can't be dropped, so no chunk is lost, and the memory is never
 /// used for anything else.
+///
+/// While this runs, no other thread may close or replace a descriptor that isn't its own, as with `dup2` onto a number. Then
+/// two calls could get one ring, and no contract keeps a program from that.
+///
+/// Only the XDP program of `filter/` may lead frames to `map`: see K9 in `rings/specs/Kernel.antt`.
+///
+/// A socket stops only when its process ends. Closing the descriptor doesn't stop it, since the rings are still mapped.
 pub fn open(interface: u32, queue: u32, map: u32, slots: u32, chunks: u32) -> Result<Port, u32>
     ensures sound { (port : _) → result ≡ Ok port → spec.Sound port }
     ensures all_free { (port : _) → result ≡ Ok port → length port.free ≡ chunks }

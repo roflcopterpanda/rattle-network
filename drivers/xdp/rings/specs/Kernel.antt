@@ -35,11 +35,26 @@
 --     completion entry has an address within the buffer, the chunk there is one that the kernel had, and it is done with it.
 --     So no chunk comes back twice, or without having been given.
 --     [xsk.c: __xsk_rcv, xsk_destruct_skb, xsk_cq_submit_addr_locked. xsk_buff_pool.c: xp_alloc, xp_free]
+--     For virtio_net with the option napi_tx=0 this is false: it has the device read a chunk that has come back
+--     (IFF_TX_SKB_NO_LINEAR in xsk_build_skb, skb_orphan in start_xmit). open.c refuses that device. Linux lets the option
+--     change only while the device is down, so nobody may do that while we run.
+--
+-- K9. Frames reach the socket only from the NAPI of its own queue, or in generic mode. The way for native mode takes no lock
+--     and relies on there being one writer, while the generic one has the pool's rx_lock. Two writers at once would break K2
+--     and K7: a chunk could come back twice, and this is then not safe.
+--     [xsk.c: __xsk_map_redirect, xsk_rcv, and xsk_generic_rcv with the lock]
+--     So what leads frames to the socket has to be trusted. It is the program in drivers/xdp/filter, attached to the queue's
+--     own device. These would break it: a program in a cpumap that redirects to the socket's map, as it runs on other
+--     processors and all its frames have queue 0; two threads that write to one queue of a tun device with a native program
+--     (start.c refuses such devices); and BPF_PROG_TEST_RUN with live frames. All of them need a map or a program of ours,
+--     so the map isn't pinned, and only start.c and the program that it starts have it. Root can get it all the same.
 --
 -- The setup:
 -- K8. After the calls in open.c all four indices are 0 and the buffer is ours. The memory is shared with nobody else: a
---     child of `fork` doesn't get it (madvise(2), MADV_DONTFORK), and open.c never unmaps it, whatever becomes of the
---     socket or the device.
+--     child of `fork` doesn't get it (madvise(2), MADV_DONTFORK), and open.c doesn't unmap what it handed over, whatever
+--     becomes of the socket or the device.
+--     This holds only if nobody closes or replaces a descriptor that isn't his while open.c runs (`close`, `dup2`). Its
+--     calls name the socket by number, so another socket behind that number would give its rings twice.
 --     [xskq_create, xsk_mmap, xdp_umem_reg. If the device goes away, xsk_notifier unbinds the socket, and the rings stand
 --     still.]
 --
@@ -48,14 +63,14 @@
 --
 -- Evidence: `opens_met` in proofs/Met.antt proves that the contract can be met, so it contradicts nothing. `other` is a
 -- proved program that takes the kernel's steps with the kernel's half. And tools/xdp/kernel.c compares a running kernel with
--- the statements, but for the memory order in K3 and K4, and the last part of K8, which nothing shows.
+-- the statements, but for the memory order in K3 and K4, K9, and the conditions in K7 and K8, which nothing shows.
 --
 -- What we must do for this to be true, which the contracts of `Ring` ask for:
 -- * A TX descriptor is valid: 0 < len, it ends in its chunk, no options. Otherwise Linux drops it, and in 6.18.0 the chunk
 --   never comes back. [xskq_cons_read_desc, xp_aligned_validate_desc]
 -- * We never store to the kernel's indices, since it reads its own back from this memory. [xskq_prod_submit_n]
 -- And open.c sees to the rest: one socket for a queue, no XDP_SHARED_UMEM, aligned chunks, no headroom of ours, and the
--- flag XDP_COPY. Nothing here was checked for zero-copy.
+-- flag XDP_COPY. Nothing here was checked for zero-copy, or for a kernel before 6.6, which open.c refuses.
 mod Kernel {𝓁} where
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
 from Rattle.rings.specs.Data use Setup, completed, fill, received, sending, fresh_of, hand_of, setup_at, unused
