@@ -1374,6 +1374,9 @@ it turns null, freed stacks and C's addresses into errors, and answers into C's 
   after it are errors and not undefined. The price is a few bytes for each stack that a program ever makes.
 - **Random numbers.** C gives 32 bytes. SipHash-2-4 makes the seeds of the tables from the first half and all later numbers (ports, sequence
   numbers, delays of reports) from the second. So C can't forget to pass a new one.
+- **SYN cookies** (section 8) are always on. Their key is two numbers from the first half that nothing else gets (`HasSeeds.cookies`), so each stack
+  has its own if C gives each its own bytes, which the header asks for. A connection that a cookie opens goes to `rn_tcp_accept` at once
+  (`Notes`, `Fresh_open`). 256 replies can wait, `net`'s `REPLIES`.
 - **Settings** have a version, and limits with which everything can be made (`specs/Settings.antt`, `IsValid`). A valid one gives a stack that is as large as
   was asked for and behaves so (`Builds`).
 - **UDP's bytes** are passed on without a copy: they are good until the next call. `rn_tcp_read` and `rn_tcp_write` copy once, as in Rattle.
@@ -1424,7 +1427,6 @@ it. `misuse.c` catches that one. In the unproved part 8 were planted, in the hea
   whenever there is memory.
 - That there are as many places as connections later on. It holds after `rn_new`. If it didn't, `rn_tcp_connect` would say `RN_FULL`, and that is
   in its contract.
-- `net`'s contract for `release` only says that the connection is given up after `patience` at the latest.
 - If frames aren't Ethernet, datagrams for groups that come in fragments are dropped.
 
 ## 15. Threat model
@@ -1442,9 +1444,9 @@ proofs isn't covered for every program (sections 13 and 14).
 
 | | |
 |---|---|
-| Proved | No bytes make the stack panic, run for ever in one call, or touch memory that isn't its own. A RST ends an established connection only with exactly the next sequence number, and so do malformed options. Other RSTs in the window, a SYN, and an ACK that is too old get a challenge ACK at most (`Step` in `tcp/specs/State.antt`). An ICMP error changes no connection. A SYN takes only a free place, or that of a connection in TIME-WAIT or half open, never of one in use (`GivesWay` in `net/specs/Streams.antt`). Challenge ACKs, ICMP errors and other answers have limits. Fragments that overlap are never delivered |
-| Tested, or read | Nothing allocates after the setup. What `compare/stack/src/strangers.rs` and `groups/attacks.rs` do: clients come through a small flood of SYNs, a RST doesn't tell what became of forged segments, timestamps can't be moved from outside of the window |
-| Not covered | Guessing: whoever hits the ports, and a sequence number and an ACK in their windows, puts text into a stream. The random numbers make that unlikely, and no proof says how unlikely. Larger floods of SYNs, as there are no SYN cookies. A full line to us. What can be learned from the time that an answer takes. Processor time: that a search in the hash table is short, and that more than about 1000 connections aren't too slow (section 8). Fragments from many forged sources, which push out others' (section 10). UDP has no protection against forged sources, so the application needs its own |
+| Proved | No bytes make the stack panic, run for ever in one call, or touch memory that isn't its own. A RST ends an established connection only with exactly the next sequence number, and so do malformed options. Other RSTs in the window, a SYN, and an ACK that is too old get a challenge ACK at most (`Step` in `tcp/specs/State.antt`). An ICMP error changes no connection. A SYN takes only a free place, or that of a connection in TIME-WAIT or half open, never of one in use (`GivesWay` in `net/specs/Streams.antt`). With cookies a SYN takes no place in a flood and changes no connection, and a client that answers a cookie of the last 67 seconds isn't refused, if a place is free or only half open then (section 8). Challenge ACKs and ICMP errors have limits. Fragments that overlap are never delivered |
+| Tested, or read | Nothing allocates after the setup. What `compare/stack/src/strangers.rs` and `groups/attacks.rs` do: clients come through a flood of SYNs that takes all places, by SYN cookies, a RST doesn't tell what became of forged segments, timestamps can't be moved from outside of the window |
+| Not covered | Guessing: whoever hits the ports, and a sequence number and an ACK in their windows, puts text into a stream. The random numbers make that unlikely, and no proof says how unlikely. Whether SipHash and the caller's keys keep the cookies secret: a blind ACK is right once in 2^29 and then opens a connection with a forged address (section 8). Clients that come during a flood while all places have open connections, and those whose answer was lost since more packets came at once than `replies`. A full line to us. What can be learned from the time that an answer takes. Processor time: that a search in the hash table is short. What thousands of connections cost was only measured (section 8). Fragments from many forged sources, which push out others' (section 10). UDP has no protection against forged sources, so the application needs its own |
 
 **2. Somebody on the same link** can do all of that, and answer for others.
 
@@ -1458,7 +1460,7 @@ proofs isn't covered for every program (sections 13 and 14).
 
 | | |
 |---|---|
-| Proved | It gives our application no text that is out of order or has a gap, and no more than there is room for. One endpoint's state isn't touched by another's segments. Whoever has something to send is asked after a bounded number of packets, whatever the others do. With a user timeout, a peer that acknowledges nothing new loses its connection, and one that we released ends after the caller's patience at the latest, if the caller calls `transmit` when `deadline` says. If both sides are ours, what one reads is a prefix of what the other wrote (`tcp/lemmas/Network.antt`) |
+| Proved | It gives our application no text that is out of order or has a gap, and no more than there is room for. One endpoint's state isn't touched by another's segments. Whoever has something to send is asked after a bounded number of packets, whatever the others do. With a user timeout, a peer that acknowledges nothing new loses its connection, and one that we released has the caller's patience, no more and no less, before it is aborted, if the caller calls `transmit` when `deadline` says. If both sides are ours, what one reads is a prefix of what the other wrote (`tcp/lemmas/Network.antt`) |
 | Tested | Windows that open and shut to gain time, floods of old segments, many connections that the peer ends (`strangers.rs`) |
 | Not covered | **Without a user timeout, which is the default, it can hold a connection for ever.** With one, it still can if it goes on taking a little, or if nothing waits to be sent. Nothing limits how many connections one address has. The application has to end these. What the text does to the application is the application's own matter |
 

@@ -106,7 +106,9 @@ typedef struct {
     uint8_t mac[6]; /* with is_ethernet */
     uint8_t unused[2];
     /* 32 random bytes from the system's generator, such as getrandom. New ones for each stack. With numbers that others can guess,
-     * all works, and they can break into connections. Nothing here can tell good keys from bad ones; it only refuses zeros. */
+     * all works, and they can break into connections, or open some with addresses that aren't theirs: the key for SYN cookies
+     * comes from these too. So never use fixed ones, never give two stacks the same, and tell nobody. Nothing here can tell good
+     * keys from bad ones; it only refuses zeros. */
     uint64_t keys[4];
 } rn_settings;
 
@@ -212,7 +214,10 @@ int64_t rn_transmit(rn_stack *stack, uint64_t now, uint8_t *buffer, size_t len);
 uint64_t rn_deadline(const rn_stack *stack);
 
 /* ---- TCP. An id is never 0. It is good until rn_tcp_release, also when the connection is over. A new connection in the
- * same place has another id. Ids repeat after 2^44 connections in one place. */
+ * same place has another id. Ids repeat after 2^44 connections in one place.
+ *
+ * If no place is free, a SYN is answered with a cookie (RFC 4987, 3.6), and nothing is kept until the peer's ACK. Up to 256 such
+ * answers and RSTs wait for rn_transmit. If more packets come in one go, some peers have to ask again. */
 
 /* Opens a connection from `port`, or from any free one if that is 0. The id comes at once, and RN_EVENT_TCP when the peer
  * answers. RN_TIME, RN_ADDRESS, RN_PORT, RN_UNREACHABLE, RN_IN_USE, RN_FULL */

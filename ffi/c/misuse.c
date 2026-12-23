@@ -23,8 +23,9 @@ static rn_stack *made(const rn_settings *s) {
     return it.stack;
 }
 
-static rn_stack *host(int last, uint32_t is_ethernet) {
+static rn_stack *host_for(int last, uint32_t is_ethernet, uint32_t connections) {
     rn_settings s = usual();
+    s.connections = connections;
     s.is_ethernet = is_ethernet;
     s.mac[0] = 2;
     s.mac[5] = (uint8_t)last;
@@ -34,6 +35,10 @@ static rn_stack *host(int last, uint32_t is_ethernet) {
     IS(rn_add_address(it, &own, 24), RN_OK);
     IS(rn_add_address(it, &six, 64), RN_OK);
     return it;
+}
+
+static rn_stack *host(int last, uint32_t is_ethernet) {
+    return host_for(last, is_ethernet, 4);
 }
 
 static int carry(rn_stack *from, rn_stack *to) {
@@ -494,6 +499,122 @@ static void connections(uint32_t is_ethernet) {
     rn_free(b);
 }
 
+/* What `a` sends goes to 10.0.0.2 and 10.0.0.3, or nowhere. It gives how many packets the second got. */
+static int spread(rn_stack *a, rn_stack *two, rn_stack *three) {
+    int count = 0;
+    int64_t len;
+    while ((len = rn_transmit(a, clock_now, packet, sizeof packet)) > 0) {
+        rn_stack *to = packet[19] == 2 ? two : packet[19] == 3 ? three : NULL;
+        if (to) IS(rn_receive(to, clock_now, packet, (size_t)len).status, RN_OK);
+        count += packet[19] == 3;
+    }
+    IS(len, 0);
+    return count;
+}
+
+static void turns(rn_stack *a, rn_stack *two, rn_stack *three) {
+    for (int i = 0; i < 20; i++) {
+        spread(a, two, three);
+        carry(two, a);
+        carry(three, a);
+        clock_now += 50000;
+    }
+}
+
+/* `c` got in, and it is the next for rn_tcp_accept. Text goes both ways. */
+static uint64_t is_served(rn_stack *a, rn_stack *b, rn_stack *c, uint64_t client) {
+    uint8_t text[8];
+    rn_id it = rn_tcp_accept(a);
+    IS(it.status, RN_OK);
+    IS(rn_tcp_info(a, it.id).state, RN_ESTABLISHED);
+    IS(rn_tcp_info(a, it.id).remote.bytes[3], 3);
+    IS(rn_tcp_read(a, it.id, text, 8), 5);
+    CHECK(!memcmp(text, "hello", 5));
+    IS(rn_tcp_write(a, it.id, (const uint8_t *)"you", 3), 3);
+    turns(a, b, c);
+    IS(rn_tcp_read(c, client, text, 8), 3);
+    CHECK(!memcmp(text, "you", 3));
+    return it.id;
+}
+
+/* No place is free, so a SYN is answered with a cookie, and nothing is kept. */
+static void cookies(void) {
+    uint8_t text[8];
+    rn_address to = four(10, 0, 0, 1);
+    /* Both places have an open connection. */
+    rn_stack *a = host_for(1, 0, 2), *b = host(2, 0), *c = host(3, 0);
+    IS(rn_tcp_listen(a, 0, NULL, 7), RN_OK);
+    rn_id peers[2], ours[2];
+    for (int i = 0; i < 2; i++) {
+        peers[i] = rn_tcp_connect(b, clock_now, &to, 0, 7);
+        turns(a, b, c);
+        ours[i] = rn_tcp_accept(a);
+        IS(ours[i].status, RN_OK);
+    }
+    rn_id client = rn_tcp_connect(c, clock_now, &to, 0, 7);
+    IS(client.status, RN_OK);
+    IS(carry(c, a), 1);
+    IS(spread(a, b, c), 1);
+    IS(rn_tcp_info(c, client.id).state, RN_ESTABLISHED);
+    IS(rn_tcp_accept(a).status, RN_NOTHING);
+    IS(rn_tcp_write(c, client.id, (const uint8_t *)"hello", 5), 5);
+    /* Its ACK is still on the way when the first connection ends. That one waits in TIME-WAIT, and we have its id. */
+    IS(rn_tcp_close(a, ours[0].id), RN_OK);
+    IS(rn_tcp_close(b, peers[0].id), RN_OK);
+    for (int i = 0; i < 5; i++) {
+        spread(a, b, c);
+        carry(b, a);
+        clock_now += 50000;
+    }
+    IS(rn_tcp_info(a, ours[0].id).state, RN_TIME_WAIT);
+    /* Now it comes. The place is ours until we let go of it, so there is none yet. */
+    carry(c, a);
+    IS(rn_tcp_info(a, ours[0].id).state, RN_TIME_WAIT);
+    IS(rn_tcp_accept(a).status, RN_NOTHING);
+    IS(rn_tcp_release(a, clock_now, ours[0].id, 1000000), RN_OK);
+    is_stale(a, ours[0].id);
+    /* Then the client sends its text again, which has the cookie too. It is in at once, and the old id stays bad. */
+    clock_now = rn_deadline(c);
+    int64_t len = rn_transmit(c, clock_now, packet, sizeof packet);
+    CHECK(len > 0);
+    rn_event event = rn_receive(a, clock_now, packet, (size_t)(len > 0 ? len : 0));
+    IS(event.kind, RN_EVENT_ACCEPT);
+    is_stale(a, ours[0].id);
+    uint64_t id = is_served(a, b, c, client.id);
+    CHECK(id != ours[0].id && id % (1u << 20) == ours[0].id % (1u << 20));
+    is_stale(a, ours[0].id);
+    IS(rn_tcp_accept(a).status, RN_NOTHING);
+    IS(rn_tcp_write(b, peers[1].id, (const uint8_t *)"still", 5), 5);
+    turns(a, b, c);
+    IS(rn_tcp_read(a, ours[1].id, text, 8), 5);
+    rn_free(a);
+    rn_free(b);
+    rn_free(c);
+    /* One open connection, and SYNs of somebody who never answers take the rest. */
+    a = host_for(1, 0, 2), b = host(2, 0), c = host(3, 0);
+    rn_stack *flood = host_for(4, 0, 64);
+    IS(rn_tcp_listen(a, 0, NULL, 7), RN_OK);
+    peers[0] = rn_tcp_connect(b, clock_now, &to, 0, 7);
+    turns(a, b, c);
+    ours[0] = rn_tcp_accept(a);
+    IS(ours[0].status, RN_OK);
+    for (int i = 0; i < 64; i++) IS(rn_tcp_connect(flood, clock_now, &to, 0, 7).status, RN_OK);
+    IS(carry(flood, a), 64);
+    client = rn_tcp_connect(c, clock_now, &to, 0, 7);
+    IS(carry(c, a), 1);
+    IS(spread(a, b, c), 1);
+    IS(rn_tcp_write(c, client.id, (const uint8_t *)"hello", 5), 5);
+    carry(c, a);
+    is_served(a, b, c, client.id);
+    IS(rn_tcp_write(b, peers[0].id, (const uint8_t *)"still", 5), 5);
+    turns(a, b, c);
+    IS(rn_tcp_read(a, ours[0].id, text, 8), 5);
+    rn_free(a);
+    rn_free(b);
+    rn_free(c);
+    rn_free(flood);
+}
+
 int main(void) {
     all_say(NULL, RN_NULL);
     settings();
@@ -503,6 +624,7 @@ int main(void) {
         connections(is_ethernet);
     }
     groups();
+    cookies();
     rn_settings s = usual();
     rn_stack *gone = made(&s);
     IS(rn_free(gone), RN_OK);

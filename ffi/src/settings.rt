@@ -10,7 +10,7 @@ use multicast::station::Station;
 use net::key::Seed;
 use net::ready::Ready;
 use net::routes::Routes;
-use net::setup::repeat;
+use net::setup::{REPLIES, repeat};
 use tcp::endpoint::Config;
 use tcp::timer::Settings;
 
@@ -147,7 +147,7 @@ fn each(count: u32, bytes: u64) -> u64 {
 
 /// About how much memory it takes. In every case that we measured it is more than Linux really gives.
 pub fn bytes(s: &RnSettings) -> u64 {
-    let tcp = each(s.connections, (s.stream_bytes as u64).saturating_mul(2).saturating_add(2048));
+    let tcp = each(s.connections, (s.stream_bytes as u64).saturating_mul(2).saturating_add(2112));
     let queue = each(s.datagrams, 64).saturating_add(s.datagram_bytes as u64);
     let udp = each(s.sockets, queue.saturating_mul(2).saturating_add(512));
     let queue = each(s.group_datagrams, 72).saturating_add(s.group_bytes as u64);
@@ -155,7 +155,7 @@ pub fn bytes(s: &RnSettings) -> u64 {
     let link = each(s.waiting, s.mtu as u64 + 128).saturating_add(each(s.neighbors, 128)).saturating_add(each(s.messages, 128));
     let parts = each(s.parts, (s.part_bytes as u64 + s.part_bytes as u64 / 2 + 4096) * 2).saturating_add(each(s.long_datagrams, 64)).saturating_add(s.long_bytes as u64);
     tcp.saturating_add(udp).saturating_add(groups).saturating_add(link).saturating_add(parts)
-        .saturating_add((s.message_bytes as u64) * 2).saturating_add(each(s.listeners, 192)).saturating_add(4194304)
+        .saturating_add((s.message_bytes as u64) * 2).saturating_add(each(s.listeners, 192)).saturating_add(REPLIES as u64 * 128).saturating_add(4194304)
 }
 
 /// Whether the system gives so much memory now.
@@ -222,13 +222,15 @@ pub fn build(s: &RnSettings) -> Stack
     let mtu = s.mtu as usize;
     let sizes = net::setup::Sizes {
         sockets: s.sockets as usize, datagrams: s.datagrams as usize, datagram_bytes: s.datagram_bytes as usize,
-        connections: s.connections as usize, stream_bytes: s.stream_bytes as usize, listeners: s.listeners as usize,
+        connections: s.connections as usize, stream_bytes: s.stream_bytes as usize, listeners: s.listeners as usize, replies: REPLIES,
     };
     // The IP header and TCP's take 40 bytes, or 60 with IPv6. RFC 9293, 3.7.1: 536 or 1220 if the peer doesn't say.
     let config4 = config(s, (s.mtu - 40) as u16, 536);
     let config6 = config(s, (s.mtu - 60) as u16, 1220);
     let seeds = [seed(&mut random), seed(&mut random), seed(&mut random)];
-    let ip = net::setup::interface(mtu, Routes::new(ADDRESSES, ADDRESSES), config4, config6, seeds, &sizes);
+    // Another number for each stack, and only from C's keys: whoever knows it can make connections with forged addresses.
+    let cookies = [random.next(), random.next()];
+    let ip = net::setup::interface(mtu, Routes::new(ADDRESSES, ADDRESSES), config4, config6, seeds, Some(cookies), &sizes);
     let sizes = link::setup::Sizes {
         neighbors: s.neighbors as usize, waiting: s.waiting as usize, messages: s.messages as usize, message_bytes: s.message_bytes as usize,
         parts: s.parts as usize, part_bytes: s.part_bytes as usize, long: s.long_datagrams as usize, long_bytes: s.long_bytes as usize,

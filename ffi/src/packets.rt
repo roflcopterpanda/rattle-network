@@ -39,6 +39,8 @@ pub enum Kind {
     Changed(usize),
     /// A connection has just begun here.
     Fresh(usize),
+    /// The same, and it is open already, from an ACK with a cookie.
+    Opened(usize),
     Taken(usize),
     Full_socket(usize),
     Grouped,
@@ -51,6 +53,7 @@ fn kind(got: &Got) -> Kind
     match got {
         Got::Link(link::station::Got::Host(Heard::Ip(Received::Tcp(Change::Changed(i))))) => Kind::Changed(*i),
         Got::Link(link::station::Got::Host(Heard::Ip(Received::Tcp(Change::Began(i))))) => Kind::Fresh(*i),
+        Got::Link(link::station::Got::Host(Heard::Ip(Received::Tcp(Change::Opened(i))))) => Kind::Opened(*i),
         Got::Link(link::station::Got::Host(Heard::Ip(Received::Udp(Arrival::Taken(i))))) => Kind::Taken(*i),
         Got::Link(link::station::Got::Host(Heard::Ip(Received::Udp(Arrival::Dropped(i))))) => Kind::Full_socket(*i),
         Got::Group(Seen::Data(_)) => Kind::Grouped,
@@ -144,6 +147,18 @@ impl Stack {
         Event::Accept
     }
 
+    /// Another connection has this place now, so the old id ends.
+    fn renew(&mut self, i: usize)
+        ensures notes { spec.Renews (spec.lists self.old) (spec.lists self.new) i }
+        ensures same { (self.new.station ≡ self.old.station) × (self.new.now ≡ self.old.now) × (self.new.is_ethernet ≡ self.old.is_ethernet) }
+    {
+        // It may have used the random number.
+        self.random.next();
+        if i < self.places.len() {
+            self.places[i].is_taken = false;
+        }
+    }
+
     fn note(&mut self, kind: Kind) -> Event
         ensures notes { spec.Notes (stack_spec.streams self.old) (spec.lists self.old) (spec.lists self.new) kind result }
         ensures same { (self.new.station ≡ self.old.station) × (self.new.now ≡ self.old.now) × (self.new.is_ethernet ≡ self.old.is_ethernet) }
@@ -157,15 +172,18 @@ impl Stack {
         if let Kind::Full_socket(i) = kind {
             return Event::Dropped(i);
         }
-        // It may have used the random number.
-        self.random.next();
         if let Kind::Fresh(i) = kind {
-            if i >= self.places.len() {
-                return Event::Nothing;
-            }
-            self.places[i].is_taken = false;
+            self.renew(i);
             return Event::Nothing;
         }
+        if let Kind::Opened(i) = kind {
+            // First the old id ends, whoever had it. `net` gives nobody's place away before `release`, but no contract says that
+            // of our ids.
+            self.renew(i);
+            return self.notice(i);
+        }
+        // It may have used the random number.
+        self.random.next();
         if let Kind::Grouped = kind {
             return Event::Group;
         }

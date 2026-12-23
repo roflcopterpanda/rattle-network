@@ -7,7 +7,7 @@ from Rattle.ffi.specs.Stack use clock, drawn, is_open, streams
 from Rattle.ffi.types use random-Random as Random
 from Rattle.ffi.types use packets-Event as Event, packets-Kind as Kind, stack-Place as Place, stack-Stack as Stack, status-Refusal as Refusal
 from Rattle.ffi.types.packets-Event use Accept, Dropped, Group as For_group, Nothing, Tcp as For_tcp, Udp as For_udp
-from Rattle.ffi.types.packets-Kind use Changed, Fresh, Full_socket, Grouped, Other as Else, Taken as Texted
+from Rattle.ffi.types.packets-Kind use Changed, Fresh, Full_socket, Grouped, Opened as Fresh_open, Other as Else, Taken as Texted
 from Rattle.ffi.types.status-Refusal use Buffer, Time
 from Rattle.link.specs.Host use IsNextTime as Host-next-time, Receives as Host-receives, Transmits as Host-transmits
 from Rattle.link.types use host-Heard as Heard, host-Host as Host, station-Got as LinkGot
@@ -23,7 +23,7 @@ from Rattle.net.specs.Streams use conn
 from Rattle.net.types use ready-Ready as Ready, streams-Streams as Streams
 from Rattle.net.types.datagrams-Arrival use Dropped as Was_dropped, Taken
 from Rattle.net.types.interface-Received use Tcp, Udp
-from Rattle.net.types.streams-Event use Began, Changed as Was_changed
+from Rattle.net.types.streams-Event use Began, Changed as Was_changed, Opened as Was_opened
 from RattleGenerated.Prelude use Err, Ok, Result, ◌≢◌, ◌⊎◌
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, true
@@ -51,6 +51,7 @@ pub record HearsPacket (s s' : Station) (now random : ℕ) (packet : List ℕ) (
 abbrev pub kind_of : Got → Kind
 kind_of (Link (Is_host (Ip (Tcp (Was_changed i))))) = Changed i
 kind_of (Link (Is_host (Ip (Tcp (Began i))))) = Fresh i
+kind_of (Link (Is_host (Ip (Tcp (Was_opened i))))) = Fresh_open i
 kind_of (Link (Is_host (Ip (Udp (Taken i))))) = Texted i
 kind_of (Link (Is_host (Ip (Udp (Was_dropped i))))) = Full_socket i
 kind_of (Group (Data _)) = Grouped
@@ -76,15 +77,24 @@ Notices l l' i none e = (e ≡ Nothing) × SameLists l l'
 Notices l l' i (some p) e = ((p.is_taken ≡ true) × (e ≡ For_tcp p.id) × SameLists l l')
     ⊎ ((p.is_taken ≡ false) × (e ≡ Accept) × (l'.places ≡ l.places) × Pushes (length l.accepts.is_in) l.accepts l'.accepts i)
 
--- `x` are the connections as they are after the packet.
-abbrev pub Notes : (x : Streams) (l l' : Lists) → Kind → Event → Type 0
-Notes x l l' (Changed i) e = (l'.random ≡ l.random)
+-- A connection that C has or can have.
+abbrev pub Announces : (x : Streams) (l l' : Lists) (i : ℕ) → Event → Type 0
+Announces x l l' i e = (l'.random ≡ l.random)
     × (((is_open (conn x i) ≡ false) × (e ≡ Nothing) × SameLists l l')
       ⊎ ((is_open (conn x i) ≡ true) × Notices l l' i (get_elem? l.places i) e))
+
 -- Another connection has the place now. No old id is good for it.
-Notes x l l' (Fresh i) e = (e ≡ Nothing) × (l'.random ≡ random.moved l.random) × (l'.accepts ≡ l.accepts)
+abbrev pub Renews : (l l' : Lists) (i : ℕ) → Type 0
+Renews l l' i = (l'.random ≡ random.moved l.random) × (l'.accepts ≡ l.accepts)
     × (((get_elem? l.places i ≡ none) × (l'.places ≡ l.places))
       ⊎ ((p : Place) × (get_elem? l.places i ≡ some p) × (l'.places ≡ set l.places i record { id = p.id; is_taken = false })))
+
+-- `x` are the connections as they are after the packet.
+abbrev pub Notes : (x : Streams) (l l' : Lists) → Kind → Event → Type 0
+Notes x l l' (Changed i) e = Announces x l l' i e
+Notes x l l' (Fresh i) e = (e ≡ Nothing) × Renews l l' i
+-- It is C's to accept at once. The old id ends before that, so nobody hears of the new connection by it.
+Notes x l l' (Fresh_open i) e = (mid : Lists) × Renews l mid i × Announces x mid l' i e
 Notes x l l' (Texted i) e = (e ≡ For_udp i) × (l'.random ≡ l.random) × SameLists l l'
 Notes x l l' (Full_socket i) e = (e ≡ Dropped i) × (l'.random ≡ l.random) × SameLists l l'
 Notes x l l' Grouped e = (e ≡ For_group) × (l'.random ≡ random.moved l.random) × SameLists l l'
