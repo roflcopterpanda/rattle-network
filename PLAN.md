@@ -354,18 +354,25 @@ allocated after the setup.
 - *The tables* have no list for a stranger to make longer, but runs of full slots. In a simulation of 400 random seeds with half-full tables and
   addresses and ports in a row, a search looked at 1.5 to 2.5 slots on average, with 1000 keys as with 65,536. The worst seed of all
   had a mean of 226. That isn't proved.
-- *What it costs with few*, against the code before, TCP round trips of 64 bytes in shuffled turns, median of the ratios (`compare/whole`;
-  the same program twice differs by 0.3 % at most with 1 and 256 connections, and by 2 % with 1000):
+- *What it costs with few*, against main before the heaps, TCP round trips of 64 bytes. Both sides run the same `compare/whole`, but for
+  the arguments of the setup. Each number is the mean over six places of the code in the program, of the median ratio in shuffled turns.
+  The same program twice differs by 0.1 % with one connection, 0.2 % with 256 and up to 2 % with 1000:
 
-| Connections in use | 1 | 256 | 1000 | 16,384 |
-|---|---|---|---|---|
-| With a clock near real time | +1.6 % | +1.8 % | +5 % | the same within the noise |
-| With a clock that goes 16 times too fast | +1.2 % | +3.9 % | +11 % | 155 µs before, 1 to 1.5 µs now |
+| Connections in use | 1 | 256 | 1000 |
+|---|---|---|---|
+| With a clock near real time | +0.5 % | +1.3 % | +0.5 % |
+| With a clock that goes 16 times too fast | -0.1 % | +3.7 % | +11 % |
+| The same, with the `compare/whole` that main had before | +4.7 % | +5 % | +12 % |
 
   `compare/whole` moves its clock by a microsecond with each poll, so by about 4 for a round trip that takes 0.25. So timers are due 16 times more often
-  for the work that is done, and each that is due moves in the heap. The first row is the same program with a last argument of 1.
-  Before, one look through a few hundred connections served all that were due, which is cheaper than a heap as long as they are few. Bulk TCP is the same
-  (-0.6 %, and -1.0 % between two runs of the same program).
+  for the work that is done, and each that is due moves in the heap: twice for each round trip with 256 connections, for 61 instructions each.
+  The first row is the same program with a last argument of 1. Before, one look through a few hundred connections served all that were due,
+  which is cheaper than a heap as long as they are few.
+  The last row isn't explained. The code before takes 200 ns for a round trip with the old program and 207 ns with the new one, though the new one adds only
+  about 10 instructions to 4525, and none of them is slow. The code with the heaps takes 208 ns with both, and adds about 60. So main with its old program is 7 ns faster
+  than any other of the four. It isn't where the code or the data lie, which we moved.
+- With 16,384 connections and the fast clock a round trip took 155 µs before, and takes 1 to 1.5 µs. Bulk TCP is the same
+  (-0.6 %, and -1.0 % between two runs of the same program). Both were measured before the last change here.
 
 **What strangers can still do.** The tests in `compare/stack/src/strangers.rs` say what they can't.
 - **SYN floods.** With SYN cookies (below) they keep nobody out, but they cost: each forged SYN gets a SYN-ACK, which isn't
