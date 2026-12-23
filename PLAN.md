@@ -23,7 +23,7 @@ As of 23 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
 | `fragments/`: splitting and joining for IPv4 and IPv6, and `link`'s host with them | Proved (section 10), and tested against smoltcp over IPv4 both ways, against itself over a simulated bad network, against a model with random and hostile fragments, and with Linux over IPv4 |
 | `multicast/`: groups for IPv4 and IPv6 with IGMPv3, IGMPv2, MLDv2 and MLDv1, for any source or named ones, many sockets for one group, and sending | Proved (section 11), and tested over IPv4 with Linux and with a switch that drops what isn't reported, and over both IP versions against a model of a router and smoltcp. IPv6 isn't tested with Linux, as our test machine's kernel has none |
-| `drivers/xdp`: our side of the rings that an AF_XDP socket shares with Linux, and frames through them | Proved but for one axiom, about what Linux does (section 13). `drivers/xdp/line` joins them to `multicast`, `link` and `net`. Tested with Linux 6.18 on a veth pair, never with a real card. Neighbors and routes are given at the start |
+| `drivers/xdp`: our side of the rings that an AF_XDP socket shares with Linux, and frames through them | Proved but for one axiom, about what Linux does (section 13). `drivers/xdp/line` joins them to `multicast`, `link` and `net`. `drivers/netlink`, which takes routes and neighbors from Linux, is proved without an axiom. Tested with Linux 6.18 on a veth pair, over IPv4, never with a real card |
 | The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Met over IP packets in memory in the last run, for both IP versions (section 8): round trips and packet rates are well ahead, and so is bulk TCP at MTU 1500. At MTU 9000 and 65535 we lead by 2 to 16%, which is less than the rounds differ. Over Ethernet in memory (section 9) it is the same but for bulk TCP over IPv4 at MTU 9000 and 65535: level by medians, and behind by 16% and 5% by best times. Over TAP both are level within the noise. Ours is a proved program in all of these |
 
 ## 1. What Rattle gives us, and what it doesn't
@@ -104,7 +104,7 @@ Each milestone ends with green proofs **and** green interop tests.
 
 ### The AF_XDP driver shares Linux's address
 
-How it works is in section 13. Only the next hop from Linux is still to do.
+How it works is in section 13.
 
 Linux keeps the card, the IP address and all that belongs to them. We only take the traffic of our own ports, connections and
 groups.
@@ -112,8 +112,8 @@ groups.
 - **ARP, neighbor discovery, ping, DHCP and DNS are Linux's.** The XDP program passes them on to Linux, so forged ones never
   reach our code. `link`'s own ARP stays for a station with an address of its own, such as with TAP.
 - **The Ethernet address of the next hop comes from Linux.** We read its neighbor table over netlink, follow its changes, and
-  ask Linux to find a neighbor that it doesn't know yet. The same goes for its routes. No proof covers what Linux tells us.
-  To do: today both are given when the program starts.
+  ask Linux to find a neighbor that it doesn't know yet. The same goes for its routes. No proof covers what Linux tells us, but
+  one covers what we make of it.
 - **Multicast groups are ours.** We join and leave them, and answer the routers' questions about them. Linux joins none for us.
 
 ### Changing groups quickly
@@ -1040,7 +1040,8 @@ with no call for a frame and no axiom for one.
 | `drivers/xdp/open.c`, and the crate `drivers/xdp` with the axiom | opens a socket |
 | `drivers/xdp/rings` | our side of the rings, proved |
 | `drivers/xdp/line` | the loop's steps `receive`, `send` and `wait`, for a `multicast::station::Station` |
-| `drivers/xdp/filter` | the XDP program (`ours.c`), and the process that attaches it and starts ours (`start.c`) |
+| `drivers/netlink` | what Linux says of its routes, addresses and neighbors, and what we ask it, proved |
+| `drivers/xdp/filter` | the XDP program (`ours.c`), and the process that attaches it, opens all sockets and starts ours (`start.c`) |
 | `examples/shared` | servers and groups on Linux's own address |
 
 **What is trusted**, beyond what any proved program here trusts:
@@ -1048,7 +1049,7 @@ with no call for a frame and no axiom for one.
 - **One axiom, the contract of `xdp_open`.** `drivers/xdp/rings/specs/Kernel.antt` says in nine statements, K1 to K9, what it
   assumes of Linux, each with its place in the kernel's source, and what it doesn't assume. In short: the kernel moves only its
   own index of a ring, writes an entry before it publishes it, touches a chunk only while it has it, and gives it back at most once.
-- **`drivers/xdp/open.c`**, some 200 lines of C, which has to keep to what makes that true, and the C compiler and linker.
+- **`drivers/xdp/open.c`**, some 250 lines of C, which has to keep to what makes that true, and the C compiler and linker.
 - **The machine code.** With foreign code, Rattle's verdict is about MIR. The backend and libc are trusted too.
 - **Who leads frames to the socket (K9).** For native mode Linux takes no lock on that way, and relies on one writer. An XDP program
   that breaks this has Linux write from two processors at once, and then a chunk may come back twice. So for memory safety we
@@ -1056,20 +1057,22 @@ with no call for a frame and no axiom for one.
   cpumap, not on a tun device in native mode, which `start.c` refuses, and no test run with live frames. Which frames the
   program picks doesn't matter for safety.
 - **The rest of our own program, while `xdp_open` runs (K8).** If another thread closes or replaces a descriptor that isn't its own, two
-  calls can get one ring. Rattle's `close` asks for nothing, so no proof keeps a program from that. `examples/shared` has one thread.
+  calls can get one ring. Rattle's `close` asks for nothing, so no proof keeps a program from that. `examples/shared` has one thread. `xdp_open` can also be given
+  a socket, which `start.c` opens. Then no other process may have it, and `start.c` closes its own (a test looks).
 - **Whoever can reach into our process or our socket:** a process that may write to our memory (`ptrace`, `/proc/PID/mem`) or take our
   descriptors (`pidfd_getfd`), our own writes to `/proc/self/mem`, and BPF programs of a cgroup that change what `setsockopt` and
   `getsockopt` do. All of that needs root or our own user.
 - **The kernel's version.** The source was read for 6.6 to 6.18 and the tests ran on 6.18. `open.c` refuses kernels before 6.6, since 5.4 and
   5.10 lose a chunk whose frame ends where the chunk does. Nothing checks later versions.
 - **virtio_net's option napi_tx.** Without it, this driver gives a chunk back before the device has read it, and what we write next could go
-  out in the old frame. `open.c` refuses the device then. Linux allows a change only while the device is down, and nobody may make it while we run.
+  out in the old frame. `open.c` asks for our own queue's setting, as each queue can have one of its own, and refuses the device if it is off or unknown. Linux allows a
+  change only while the device is down, and nobody may make it while we run. No machine with such a queue was there to test this.
 
 The wake-up is `sendto` of Rattle's own `os::linux`, with no bytes, so it needs no axiom. What Rattle's library assumes of that
 call it assumes for every program.
 
 A verdict lists the axiom, and a binary has to name it in `axioms`. `wire`, `tcp`, `udp`, `net`, `fragments`, `link`, `multicast`,
-`drivers/xdp/rings` and `drivers/xdp/line` have none: only `drivers/xdp` has the foreign function, and only what uses that crate gets the axiom.
+`drivers/netlink`, `drivers/xdp/rings` and `drivers/xdp/line` have none: only `drivers/xdp` has the foreign function, and only what uses that crate gets the axiom.
 
 **What is proved of the rings** (`drivers/xdp/rings`):
 
@@ -1080,8 +1083,14 @@ A verdict lists the axiom, and a binary has to name it in `axioms`. `wire`, `tcp
   if no more than that is left or a new look showed the ring to be full. An address or a length that makes no sense is checked,
   not trusted. The check is one comparison each.
 
-**What is proved of the loop** (`drivers/xdp/line`):
+**What is proved of the loop** (`drivers/xdp/line`). A review found in December 2026 that the first contracts allowed a loop that does nothing. Now they say what is done, and
+some 45 planted bugs of this kind are refused:
 
+- `receive` gives the station each frame of the ring in order, as just its bytes. It stops only after 64, or if a fresh look at the kernel's index showed no
+  more. Then it gives chunks back to the kernel, each 10 ms it reads the packet sockets and netlink, and all that is thrown away is counted.
+- `send` asks the station until it has nothing, for at most 64 frames. Only without a chunk or room does it stop earlier, and then `wait` comes back soon. `Filter::follow` told the starter
+  of every group that was joined or left before that, or says that it couldn't.
+- `wait` sleeps until the station's deadline at the latest, a second at most, and the socket, the questions, netlink and the program's own descriptors all wake it.
 - Nothing is forgotten in `sending`. After each step, all that was put there was told to the kernel, and the kernel was called after that
   (`Sound`). Only `wake` can make what this asks for. While the kernel hasn't taken all of it, has no chunk to put a frame into, or
   one of our frames found no room, `wait` sleeps 100 us and no longer, as nothing would wake us.
@@ -1090,33 +1099,45 @@ A verdict lists the axiom, and a binary has to name it in `axioms`. `wire`, `tcp
   counts it. For the stack that is a loss on the wire.
 - An entry names just the bytes that the station wrote for that frame (`PutsFrame`). A chunk has had other connections' frames before, and none of
   it goes out. The stack's contracts say what each of these bytes is.
-- `wait` says when the device has gone away. It asks at least once a second, as Linux wakes nobody then. The chunks in the rings are lost, and the
+- `wait` says when the device has gone away. It asks each second, also while something else wakes it all the time, as Linux wakes nobody then. The chunks in the rings are lost, and the
   process has to end.
 
-What isn't: that anything ever arrives or a chunk ever comes back, which nobody can promise, and what the filter and Linux's packet sockets do.
+What isn't: that anything ever arrives or a chunk ever comes back, which nobody can promise, what `examples/shared` does between the steps, and what the filter, the starter and Linux's sockets do.
 
 **Stopping.** A socket stops when its process ends. Closing its descriptor doesn't stop it, since the mapped rings keep it, and to unmap
 them we would need a second foreign function that takes everything back. Linux frees the queue a moment later, so a new process may get EBUSY for some
 milliseconds.
 
-**Who gets which frame** (`ours.c`; `tools/xdp/shared.py` tests 44 kinds of frames):
+**Who has which power.** `start.c` runs as root. It opens every socket, the AF_XDP one too, and attaches the filter. Then it keeps what it needs for the program's wishes:
+CAP_NET_ADMIN, CAP_KILL if the program is another user's, and CAP_NET_BIND_SERVICE if ports below 1024 are on the list. The program has no capability, can't get one (`no_new_privs`),
+and is a user of its own if one is named. It asks the starter for ports and groups in numbered messages, and gets only those on the list of the command line. One that is refused comes
+back with its error (`Filter::refused`). At most 64 messages wait for their answer. Three limits:
+
+- Linux counts the buffer's pages, so the starter takes the limit for locked memory away. In a container that doesn't allow this, as our test machine, the program keeps CAP_IPC_LOCK.
+- Without a user of its own, or as one that others have too, other programs can look into its memory and take its sockets. The proof excludes that (above).
+- What asks Linux to find a neighbor takes CAP_NET_ADMIN, so the starter passes it on. It makes the message itself, and takes only the address from the program's.
+
+The starter ends with the program. If it is told to end, it tells the program, and kills it after three seconds. If the starter is killed, Linux kills the program.
+
+**Who gets which frame** (`ours.c`; `tools/xdp/shared.py` tests 50 kinds of frames):
 
 | Frame | Goes to |
 |---|---|
 | TCP or UDP, not fragmented, to our address and a port that we took | us |
 | UDP to a group that we are in, to any port, and all its fragments | us |
-| The first fragment of a TCP segment to a port of ours | nobody |
 | All else: ARP, neighbor discovery, ICMP, IGMP and MLD, DHCP, broadcasts, other fragments, VLAN tags, IPv6 extension headers | Linux |
 
-- **Ports.** `start.c` binds a socket of Linux's to each port that we take, and nobody reads it. So no other program gets the port, and we don't get
-  one that another has. Linux sends no RST, as it never sees the segments.
-- **Fragments.** A later one has no port, so those to our own address are Linux's, and we get no fragmented unicast UDP over AF_XDP. The first fragment
-  of a TCP segment has to be dropped: if it goes to Linux too, Linux joins the segment, finds no connection and resets ours (we tried).
-  TCP then sees a loss and sends again. A path that splits every segment doesn't work, but most senders forbid that with the DF bit.
-- **IPv6 extension headers** before TCP or UDP are rare, and the program would have to walk them. Such frames are Linux's, which
-  answers a TCP segment for a port of ours with a RST. So a peer that sends such headers can't use our TCP.
+- **Ports.** `start.c` binds a socket of Linux's to each port that we take. So no other program gets the port, and we don't get one that another has. For TCP this socket listens, and
+  its filter drops all. Linux gets some segments for our ports: with a tag for priority, in fragments, with IPv6 extension headers. Without a socket that listens it would
+  answer with a RST, which ends our connection. As it is, it drops them before anything else, so there is no answer and nothing that a stranger could fill. The tests send 3000 SYNs
+  over IPv4 and see neither. For IPv6 we only read that the source has the same order (`tcp_v6_rcv`), as our test machine's kernel has none.
+- **Fragments.** Only the first has a port, so those to our own address are Linux's, and we get no fragmented unicast UDP over AF_XDP. TCP sees a loss and sends
+  again. A path that splits every segment doesn't work, but most senders forbid that with the DF bit.
+- **IPv6 extension headers** before TCP or UDP are rare, and the program would have to walk them. Such frames are Linux's, which drops them. So a peer that sends
+  such headers can't use our TCP.
 - **VLANs.** We take only frames without a tag. But if the card takes the tag out, the program can't see that there was one. So `start.c` refuses a card
-  that does (`ethtool -K DEVICE rxvlan off`). On veth it is the peer's `txvlan` that decides, and nothing checks that.
+  that does, for both kinds of tags (`ethtool -K DEVICE rxvlan off`, and `rx-vlan-stag-hw-parse off`). If that is turned on later, the starter sees it within a second or so of quiet, and ends.
+  On veth it is the peer's `txvlan` that decides, and nothing checks that.
 - **Questions about groups** go to Linux, which answers for its own groups. We read a copy through a packet socket, at least each 10 ms, and answer for ours.
 - **The card** lets a group's Ethernet address in by `PACKET_ADD_MEMBERSHIP`, so that Linux isn't in the group. Leaving takes it out again, unless
   another group has the same address.
@@ -1125,8 +1146,11 @@ milliseconds.
 
 What a program should know:
 
+- **No rule of iptables or nftables, no conntrack and no queueing discipline sees our traffic**, in either direction.
+- A peer that leaves its checksums to a card which isn't there, as over veth or a bridge on one host, can't connect: we drop what has a wrong
+  checksum. `Counts::broken` counts it.
 - While we are in a group, a program of Linux's on this machine that is in it too gets nothing from this card.
-- A program on this machine can't talk to our ports: Linux sends such packets over `lo`, where the filter isn't.
+- A program on this machine can't talk to our ports: Linux sends such packets over `lo`, where the filter isn't, and the socket that holds the port drops them without a word.
 - A broadcast to a UDP port of ours goes to Linux.
 - Linux and we share the device's queue. If our traffic fills it, the device drops frames of Linux's too. In one test our bulk TCP over veth cost Linux
   an ARP answer. When the device dropped nothing, Linux lost nothing.
@@ -1142,9 +1166,36 @@ line that tells `examples/shared` to join or leave, over veth on a machine with 
 
 A frame to the group comes each 20 us or so, and the times are no finer than that. How long a switch takes isn't in them.
 
-**The next hop** is static today: the program gets the neighbors and routes at its start. The stack still asks by ARP and neighbor discovery, but the line answers
-itself (`hops.rs`), and none of these frames goes out. Linux's table would come in at the same place. Rattle's `os::linux` can't open an `AF_NETLINK` socket. It can
-read and write one that it is given, so `start.c` could open it.
+**The next hop comes from Linux** (`drivers/netlink`). The starter opens a netlink socket and puts it into the groups for interfaces, addresses, routes, rules and
+neighbors. Rattle's `os::linux` can read and write it, so the parser is Rattle and proved, and needs no axiom.
+
+- **Routes.** At each change that may matter we read all again: interface, rules, addresses, routes. A reading counts only if nothing changed meanwhile, and until then the last one stays. Two readings start at least
+  50 ms apart. The longest prefix wins, then the lowest metric, and that `net::routes` picks the same route is proved. No packet costs more than before: the lookup is the one that the stack always had.
+- **Neighbors.** When the station needs an address, we ask what Linux knows (`RTM_GETNEIGH`). If it knows nothing, the starter has it look (`RTM_NEWNEIGH` with
+  `NTF_USE`). Linux asks three times, a second apart. After that, or after four seconds without a word, the address can't be reached, and `Linux::refusal` says so.
+- **Staying fresh.** Linux doesn't see our traffic, so it calls an entry stale after 15 to 45 s and tells us. For one that the station uses we have it ask the neighbor again at once
+  (`NUD_PROBE`). So a neighbor that says nothing of its new address is noticed after 15 to 45 s and three more for the questions, and one that says so at once. We
+  look after 64 addresses. If there are more, those that aren't known go first.
+- **A stranger's slot is free at once.** SYNs from addresses that nobody has would else fill the 16 slots of `link::neighbors`. Once Linux says that it doesn't know the address, others may have the slot.
+  With 2000 such SYNs a second, ten newcomers were served within a millisecond, or in one run of six after their second SYN.
+- **What is believed.** Only datagrams from number 0, which is Linux. Every length is checked, and what isn't well-formed counts as a loss.
+- **After a loss** (ENOBUFS) Linux drops all further messages until the socket was read empty. So we first read it empty, and then ask for everything
+  again. Meanwhile the station has the old routes and addresses. `is_current` says whether all that we were told is in use.
+
+| | native | generic |
+|---|---|---|
+| a new route, until the first segment goes that way | 8, at most 13 ms | 12, at most 13 ms |
+| a neighbor says that its Ethernet address is new: the connection's longest pause, of the slowest round | 8 ms | 9 ms |
+| the same if it says nothing, with Linux's own times | 51 s | not run |
+| nobody has the address: until that is known | 3.1 s | 3.1 s |
+
+- **Our own address goes away:** nothing new starts (`NoAddress`). Running connections send nothing and wait, and go on if the address is back before their user timeout, a minute in
+  `examples/shared`. Then they end. In the test one went on 1.5 s after the address was back.
+- **The device goes down:** connections wait too. If it is removed, the program ends.
+- **Refused, with a reason** for each new connection: an interface in a bridge, a bond or a VRF, any rule besides the three usual ones, multipath and other routes that aren't plain, routes over
+  another interface, and more than 256 routes of an IP version or 256 addresses. Connections that run go on if only a rule or a master is new.
+- **Not noticed:** a preferred source address in a route, routes for a type of service only, the router preference of IPv6, a table of one's own without a rule for it, missing usual rules, changes of the MTU, and what Linux learned by ICMP
+  redirects. If a table changes all the time, no reading of it is ever complete, and the last one stays in use.
 
 **Why the axiom should be true.** A false one proves anything, and nothing would show it, so there are three checks.
 `opens_met` in `rings/proofs/Met.antt` proves that plain memory becomes both halves of all four rings, so the contract
@@ -1180,5 +1231,5 @@ This is veth in copy mode, which says little about a real card. A round trip is 
 rounds differ by up to a factor of two, so only the rates of TCP and of the echoes show a difference. Over TAP the peer needs no second device. What AF_XDP
 is for, no interrupt and no copy, isn't there to be seen.
 
-**To do:** Linux's neighbors and routes over netlink; a real card; zero-copy, which needs its own look at K3 to K7;
+**To do:** a real card; IPv6 with Linux; zero-copy, which needs its own look at K3 to K7;
 `XDP_USE_NEED_WAKEUP`; frames in several chunks; more than one queue.

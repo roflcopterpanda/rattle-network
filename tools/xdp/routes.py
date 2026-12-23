@@ -461,7 +461,9 @@ def fresh(place, ours, seconds=100):
 
     def asked(wait):
         """Linux's questions for the peer, and how many of them went to him alone."""
-        all_ = [it for it in shared.frames(wire, wait) if it[12:14] == b"\x08\x06" and it[20:22] == b"\0\1" and it[38:42] == socket.inet_aton(PEER)]
+        all_, end = [], time.monotonic() + wait
+        while time.monotonic() < end:  # In pieces, as the connection's frames would fill the memory.
+            all_ += [it for it in shared.frames(wire, 0.2) if it[12:14] == b"\x08\x06" and it[20:22] == b"\0\1" and it[38:42] == socket.inet_aton(PEER)]
         return len(all_), sum(it[:6] != b"\xff" * 6 for it in all_)
 
     with running(place, ours, PEER) as it:
