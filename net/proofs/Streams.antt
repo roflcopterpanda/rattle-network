@@ -23,6 +23,8 @@ mod Streams ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌<◌, ◌≤◌, ◌/◌
 from Rattle.net.crate.needs use
+    streams-impl-Streams-wake_up-returns-clause-notes-goal, streams-impl-Streams-ask-returns-then-not-is_used-clause-notes-goal, streams-impl-Streams-ask-returns-clause-notes-goal, streams-impl-Streams-ask-returns-else-next-clause-notes-goal,
+    streams-impl-Streams-serve-returns-clause-notes-goal, streams-impl-Streams-transmit-returns-clause-notes-goal, streams-impl-Streams-serve-returns-in-Some-clause-notes-goal,
     streams-impl-Streams-wake_up-loop-self-init-goal, streams-impl-Streams-wake_up-loop-self-preserved-goal, streams-impl-Streams-wake_up-loop-self-smaller-goal, streams-impl-Streams-wake_up-returns-clause-sound-goal, streams-impl-Streams-deadline-returns-goal,
     streams-impl-Streams-ask-returns-else-next-clause-later-goal,
     streams-impl-Streams-hears-in_bounds-value-goal,
@@ -168,13 +170,13 @@ from Rattle.net.specs.Lemmas.Streams use
     accepts-well, again-rests, all-free, can-settle, goes-held, hears-held, no-place-by, place-is, settled, settled-now, begun, begun-by, table-has-room, surely, both-setups, changed-since, config-same, discarded, owner-of, conn-of, connects-well, count-few, family-swapped,
     config-for-same, dropped, evicted, held, nobody-told, over-sound, quiet-after, same_or_not, sends-after, sends-turned, setup-turned, joins-by, starts-as, told-more, turned,
     fits-mtu, forgotten-sound, found, inside, is-nobody, is-owner, kept, kept-by, knows-gone, knows-kept, listener-now, listener-other, listeners-kept, located, looked,
-    no-both, nobody, nobody-has, not-woken, nothing-new, now-here, one-item, others, place-taken, popped-rests, refusals-sound, refusing-setup, sent-text, served-none, served-sends, served-step, set-itself, sleeps-until, small, unknown-is, waking-more, waking-none, all-sleep, nothing-due, Waking
+    no-both, nobody, nobody-has, not-woken, nothing-new, now-here, one-item, others, place-taken, popped-rests, refusals-sound, refusing-setup, sent-text, served-none, served-sends, served-step, set-itself, sleeps-until, small, unknown-is, waking-more, waking-none, all-sleep, nothing-due, may-note, there-or-not, notes-after, notes-asked, notes-lowered, notes-same, Waking
 from Rattle.net.specs.Owners use Keeps, unbound
 from Rattle.net.specs.Refusals use putting, taking
 from Rattle.net.specs.Ready use Pops, Pushes, Waits
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
 from Rattle.net.specs.Streams use
-    Asks, Changed, IsOver, IsPlace, Joins, Knows, Serves, Sound, TellsEnd, Wakes, ListensTo, config_for, config_of, conn, key_of, listener_at, listeners_of, no_listener, refused, Nobody
+    Asks, Changed, IsOver, IsPlace, Joins, Knows, MayNote, Notes, Serves, Sound, TellsEnd, Wakes, ListensTo, config_for, config_of, conn, key_of, listener_at, listeners_of, no_listener, refused, Nobody
 from Rattle.net.specs.Table use Finds, Has, Removes
 from Rattle.net.types.connection-End use Aborted
 from Rattle.net.types use connection-End as End, connection-Connection as Connection, streams-Listener as Listener, streams-Streams as Streams
@@ -1170,14 +1172,15 @@ streams-impl-Streams-arrives_long-returns-clause-done known =
 pub streams-impl-Streams-serve-loop-_n-preserved {𝓁} : streams-impl-Streams-serve-loop-_n-preserved-goal {𝓁}
 streams-impl-Streams-serve-loop-_n-preserved known =
   let s = known.args.self.old in
-  let (sound, served, later) = known.loop-_n.invariant in
+  let (sound, served, later, notes) = known.loop-_n.invariant in
   let n = known.loop-_n._n in
   let few : n < 1073741824 = omega (known.loop-_n-test.is, count-few (length s.connections) s.ready known.requires.sound.ready) in
   let asks = subst (λ r. Asks known.args.now known.loop-_n.self known.borrow-ask-2.new known.borrow-ask.new r) known.in-None.is known.ask.ensures.asks in
   let (i, c, c', asked, how, only, count) = asks in
   rw (next-is n (address_space known.target) few known.wide_words.address_space)
     (known.ask.ensures.sound, served-step known.args.now n (length s.connections) s known.loop-_n.self known.borrow-ask-2.new known.requires.sound.ready served i c c' asked how only count,
-      λ before. known.ask.ensures.later known.in-None.is (later before))
+      (λ before. known.ask.ensures.later known.in-None.is (later before)),
+      notes-asked s known.loop-_n.self known.borrow-ask-2.new i (served.waits i 0 asked.first).1 served.setup.count asked.others notes known.ask.ensures.notes)
 
 pub streams-impl-Streams-ask-returns-then-not-is_used-clause-sound {𝓁} : streams-impl-Streams-ask-returns-then-not-is_used-clause-sound-goal {𝓁}
 streams-impl-Streams-ask-returns-then-not-is_used-clause-sound known =
@@ -1492,25 +1495,25 @@ streams-impl-Streams-ask-returns-clause-asks known =
 pub streams-impl-Streams-serve-ask-requires-clause-sound {𝓁} : streams-impl-Streams-serve-ask-requires-clause-sound-goal {𝓁}
 streams-impl-Streams-serve-ask-requires-clause-sound known =
   let s = known.args.self.old in
-  let (sound, served, later) = known.loop-_n.invariant in
+  let (sound, served, later, notes) = known.loop-_n.invariant in
   sound
 
 pub streams-impl-Streams-serve-ask-requires-clause-some {𝓁} : streams-impl-Streams-serve-ask-requires-clause-some-goal {𝓁}
 streams-impl-Streams-serve-ask-requires-clause-some known =
   let s = known.args.self.old in
-  let (sound, served, later) = known.loop-_n.invariant in
+  let (sound, served, later, notes) = known.loop-_n.invariant in
   omega (served.count, known.loop-_n-test.is)
 
 pub streams-impl-Streams-serve-ask-requires-clause-room {𝓁} : streams-impl-Streams-serve-ask-requires-clause-room-goal {𝓁}
 streams-impl-Streams-serve-ask-requires-clause-room known =
   let s = known.args.self.old in
-  let (sound, served, later) = known.loop-_n.invariant in
+  let (sound, served, later, notes) = known.loop-_n.invariant in
   omega (served.setup.mtu, known.loop-_n.out-keeps_length, known.requires.room)
 
 pub streams-impl-Streams-serve-returns-in-Some-clause-serves {𝓁} : streams-impl-Streams-serve-returns-in-Some-clause-serves-goal {𝓁}
 streams-impl-Streams-serve-returns-in-Some-clause-serves known =
   let s = known.args.self.old in
-  let (sound, served, later) = known.loop-_n.invariant in
+  let (sound, served, later, notes) = known.loop-_n.invariant in
   let asks = subst (λ r. Asks known.args.now known.loop-_n.self known.borrow-ask-2.new known.borrow-ask.new r) known.in-Some.is known.ask.ensures.asks in
   let (i, c, c', asked, segment, goes, packs, short, again) = asks in
   rw (known.end-self, known.end-out)
@@ -1523,13 +1526,13 @@ streams-impl-Streams-serve-returns-in-Some-clause-serves known =
 pub streams-impl-Streams-serve-returns-clause-sound {𝓁} : streams-impl-Streams-serve-returns-clause-sound-goal {𝓁}
 streams-impl-Streams-serve-returns-clause-sound known =
   let s = known.args.self.old in
-  let (sound, served, later) = known.loop-_n.invariant in
+  let (sound, served, later, notes) = known.loop-_n.invariant in
   rw known.end-self sound
 
 pub streams-impl-Streams-serve-returns-clause-serves {𝓁} : streams-impl-Streams-serve-returns-clause-serves-goal {𝓁}
 streams-impl-Streams-serve-returns-clause-serves known =
   let s = known.args.self.old in
-  let (sound, served, later) = known.loop-_n.invariant in
+  let (sound, served, later, notes) = known.loop-_n.invariant in
   rw known.end-self (served-none known.args.now known.loop-_n._n s known.loop-_n.self known.args.out.new served (omega (known.loop-_n-test.is, known.loop-_n.is-between)))
 
 pub streams-impl-Streams-free_port-returns-then-is_none {𝓁} : streams-impl-Streams-free_port-returns-then-is_none-goal {𝓁}
@@ -1717,11 +1720,15 @@ streams-impl-Streams-wake_up-loop-self-preserved known =
         (λ c here used. let is : it ≡ c = grind_qf in inr (elim known.if-is_used.branch [
           | inl used_one ↦ rw (sym is, used_one.time-is) (sleeps-until it used_one.deadline-time.result used_one.deadline-time.result used_one.deadline-time.ensures.open omega)
           | inr free ↦ absurd (no-both c.is_used used (sym (ap (λ c. c.is_used) is) ∙ free.if-is_used.is))
+        ]))
+        (λ c here. let is : it ≡ c = grind_qf in rw (sym is) (elim known.if-is_used.branch [
+          | inl used_one ↦ rw used_one.time-is (may-note it used_one.deadline-time.result used_one.deadline-time.ensures.closed used_one.deadline-time.ensures.exact)
+          | inr free ↦ inl free.time-is
         ])))
     | inr way ↦
         let pushed : Pushes n was.self-ready way.borrow-push.new i = subst (λ n. Pushes n was.self-ready way.borrow-push.new i) w.sound.flags way.push.ensures.value in
         rw (way.self-ready-is, way.self-deadlines-is) (waking-more i never s was.self-ready way.borrow-push.new was.self-deadlines way.borrow-set-else-time-now.new w
-          (subst (λ n. Sets n was.self-deadlines way.borrow-set-else-time-now.new i never) sizes way.set-else-time-now.ensures.value) pushed.sound pushed.stay (λ c here used. inl pushed.waits))
+          (subst (λ n. Sets n was.self-deadlines way.borrow-set-else-time-now.new i never) sizes way.set-else-time-now.ensures.value) pushed.sound pushed.stay (λ c here used. inl pushed.waits) (λ c here. inl refl))
   ]
 
 pub streams-impl-Streams-wake_up-loop-self-smaller {𝓁} : streams-impl-Streams-wake_up-loop-self-smaller-goal {𝓁}
@@ -2147,3 +2154,63 @@ streams-impl-Streams-redeem-returns-clause-some known =
         (λ d at. subst (λ c. StartsFrom (config_for old a) key a h known.args.now (length c.incoming) end) (one-item (conn old i) c d place.here at) starts)) in
   λ event is. subst (Redeemed old known.args.self.new known.args.now a h known.args.text.now) (some-injective _ _ is) record
     { soon = known.requires.until; key = key; secret = known.in_ok-self.is; mid = known.borrow-join.new; joins = joins; hears = known.hears.ensures.done }
+
+pub streams-impl-Streams-wake_up-returns-clause-notes {𝓁} : streams-impl-Streams-wake_up-returns-clause-notes-goal {𝓁}
+streams-impl-Streams-wake_up-returns-clause-notes known = λ j c c' at at'.
+  elim (known.loop-self.invariant.notes j c at) [
+    | inl same ↦ inl (rw (ap (λ s. s.deadlines) known.end-self) same)
+    | inr may ↦ inr (inl (rw (ap (λ s. s.deadlines) known.end-self) may))
+  ]
+
+pub streams-impl-Streams-ask-returns-then-not-is_used-clause-notes {𝓁} : streams-impl-Streams-ask-returns-then-not-is_used-clause-notes-goal {𝓁}
+streams-impl-Streams-ask-returns-then-not-is_used-clause-notes known = notes-same known.args.self.old known.args.self.new (ap (λ s. s.deadlines) known.end-self)
+
+pub streams-impl-Streams-ask-returns-clause-notes {𝓁} : streams-impl-Streams-ask-returns-clause-notes-goal {𝓁}
+streams-impl-Streams-ask-returns-clause-notes known = notes-same known.args.self.old known.args.self.new (ap (λ s. s.deadlines) known.end-self)
+
+pub streams-impl-Streams-ask-returns-else-next-clause-notes {𝓁} : streams-impl-Streams-ask-returns-else-next-clause-notes-goal {𝓁}
+streams-impl-Streams-ask-returns-else-next-clause-notes known =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let i = known.pop-i.result in
+  let c = known.element-value.value in
+  let c' = known.borrow-it.new in
+  let here : conn old i ≡ some c = conn-of old i known.deref_mut-it.result.old c grind_qf known.element-value.is in
+  let at = known.deadline-time.result in
+  let x : Changed old new i c c' = record
+      { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
+      ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self } in
+  notes-lowered old new i at c'
+    (rw (ap (λ s. s.deadlines) known.end-self) (subst (λ n. Lowers n old.deadlines known.borrow-lower.new i at) known.requires.sound.deadlines.tree.sizes.0 known.lower.ensures.value))
+    (now-here old new i c c' x)
+    (rw known.end-it (may-note known.borrow-next.new at known.deadline-time.ensures.closed known.deadline-time.ensures.exact))
+
+pub streams-impl-Streams-serve-returns-clause-notes {𝓁} : streams-impl-Streams-serve-returns-clause-notes-goal {𝓁}
+streams-impl-Streams-serve-returns-clause-notes known =
+  let (sound, served, later, notes) = known.loop-_n.invariant in
+  rw known.end-self notes
+
+pub streams-impl-Streams-serve-returns-in-Some-clause-notes {𝓁} : streams-impl-Streams-serve-returns-in-Some-clause-notes-goal {𝓁}
+streams-impl-Streams-serve-returns-in-Some-clause-notes known =
+  let s = known.args.self.old in
+  let (sound, served, later, notes) = known.loop-_n.invariant in
+  let asks = subst (λ r. Asks known.args.now known.loop-_n.self known.borrow-ask-2.new known.borrow-ask.new r) known.in-Some.is known.ask.ensures.asks in
+  let (i, c, c', asked, segment, goes, packs, short, again) = asks in
+  rw known.end-self (notes-asked s known.loop-_n.self known.borrow-ask-2.new i (served.waits i 0 asked.first).1 served.setup.count asked.others notes known.ask.ensures.notes)
+
+pub streams-impl-Streams-transmit-returns-clause-notes {𝓁} : streams-impl-Streams-transmit-returns-clause-notes-goal {𝓁}
+streams-impl-Streams-transmit-returns-clause-notes known =
+  let s = known.args.self.old in
+  let woken = known.if-wake-now.self in
+  let after = known.borrow-serve-2.new in
+  let new = known.args.self.new in
+  let first : (woken.connections ≡ s.connections) × Notes s woken = elim known.if-wake-now.branch [
+      | inl way ↦ rw way.self-is (ap (λ s. s.connections) way.wake_up.ensures.wakes.same, way.wake_up.ensures.notes)
+      | inr way ↦ rw way.self-is (refl, notes-same s s refl)
+    ] in
+  let last : (new.connections ≡ after.connections) × (new.deadlines ≡ after.deadlines) = elim (there-or-not known.turn_away-2.result) [
+      | inl is ↦ let same = (known.turn_away-2.ensures.none is).0 in (ap (λ s. s.connections) same, ap (λ s. s.deadlines) same)
+      | inr (len, is) ↦ let sends = (known.turn_away-2.ensures.some len is).1 in (ap (λ s. s.connections) sends.rest, ap (λ s. s.deadlines) sends.rest)
+    ] in
+  notes-after s woken new first.0 first.1
+    (λ j c c' at at'. rw last.1 (known.serve.ensures.notes j c c' at (sym (ap (λ all. get_elem? all j) last.0) ∙ at')))

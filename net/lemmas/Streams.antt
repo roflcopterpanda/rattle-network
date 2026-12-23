@@ -20,6 +20,7 @@ from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Heap use Has as Has_place
 from Rattle.net.specs.Heap use IsFirst as Is_first
 from Rattle.net.specs.Heap use Sound as Heap-is-sound
+from Rattle.net.specs.Heap use Lowers
 from Rattle.net.specs.Heap use key as key_at
 from Rattle.net.specs.Heap use Sets, weight
 from Rattle.net.specs.Lemmas.Heap use earliest-least
@@ -37,7 +38,7 @@ from Rattle.net.specs.Refusals use Sound as Refusals-is-sound
 from Rattle.net.specs.Streams use
     HasCookie, HasNoCookie, HeardBy, IsShort, StartsFrom,
     Arrived, Asked, Asks, Begun, Changed, Evicts, GivesWay, IsFirst, Joins, NoneIs, IsPlace, began, waits_until, IsQuiet, NoPlace, SendsRefusal, ServesTimers, Settles, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Ranks, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
-    LeavesRefusals, StaysOrQuiets, TakesPlace, Transmits, Unknown, Wakes, wake, binding_of, config_for, config_of, conn, base_of, iss_of, key_of, listener_at, listeners_of,
+    LeavesRefusals, MayNote, Notes, StaysOrQuiets, TakesPlace, Transmits, Unknown, Wakes, wake, binding_of, config_for, config_of, conn, base_of, iss_of, key_of, listener_at, listeners_of,
     no_listener, refused, refusing, reply_to
 from Rattle.net.specs.Table use Finds, Has, Inserts, IsFull, Removes
 from Rattle.net.specs.Table use Sound as Table-is-sound
@@ -768,15 +769,17 @@ pub record Waking (s : Streams) (ready : Ready) (deadlines : Heap) : Type 0 wher
   pub heap : Heap-is-sound (length s.connections) deadlines
   pub stay : (j k : ℕ) → Waits s.ready j k → Waits ready j k
   pub rests : (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true → Rests ready deadlines j c
+  pub notes : (j : ℕ) (c : Connection) → conn s j ≡ some c → (key_at deadlines j ≡ key_at s.deadlines j) ⊎ MayNote c (key_at deadlines j)
 
 pub waking-none : (s : Streams) → Sound s → Waking s s.ready s.deadlines
-waking-none s sound = record { sound = sound.ready; heap = sound.deadlines; stay = λ j k w. w; rests = sound.rests }
+waking-none s sound = record { sound = sound.ready; heap = sound.deadlines; stay = λ j k w. w; rests = sound.rests; notes = λ j c at. inl refl }
 
 -- One that was due has its next deadline in the heap now, or it is in line.
 pub waking-more : (i time : ℕ) (s : Streams) (r r' : Ready) (at at' : Heap) → Waking s r at → Sets (length s.connections) at at' i time
     → Ready-is-sound (length s.connections) r' → ((j k : ℕ) → Waits r j k → Waits r' j k)
-    → ((c : Connection) → conn s i ≡ some c → c.is_used ≡ true → ((k : ℕ) × Waits r' i k) ⊎ Sleeps time c) → Waking s r' at'
-waking-more i time s r r' at at' w sets sound stay rests = record
+    → ((c : Connection) → conn s i ≡ some c → c.is_used ≡ true → ((k : ℕ) × Waits r' i k) ⊎ Sleeps time c)
+    → ((c : Connection) → conn s i ≡ some c → MayNote c time) → Waking s r' at'
+waking-more i time s r r' at at' w sets sound stay rests may = record
   { sound = sound
   ; heap = sets.sound
   ; stay = λ j k was. stay j k (w.stay j k was)
@@ -787,7 +790,68 @@ waking-more i time s r r' at at' w sets sound stay rests = record
           | inr sleeps ↦ inr (rw (sets.others j (inside s.connections j c here) ne) sleeps)
         ]
     ]
+  ; notes = λ j c here. elim (same_or_not j i) [
+      | inl is ↦ inr (rw is (rw sets.here (may c (ap (conn s) (sym is) ∙ here))))
+      | inr ne ↦ rw (sets.others j (inside s.connections j c here) ne) (w.notes j c here)
+    ]
   }
+
+pub may-note : (c : Connection) (at : ℕ) → (c.end.connection.state ≡ Closed → at ≡ never)
+    → (c.end.connection.state ≢ Closed → (first : ℕ) × IsNext c.end.timer first × ((at ≡ first) ⊎ (at ≡ c.leave_at))) → MayNote c at
+may-note c at closed exact = elim (closed-or-not c.end.connection.state) [ | inl is ↦ inl (closed is) | inr isnt ↦ inr (isnt, exact isnt) ]
+  where
+    closed-or-not : (s : State) → (s ≡ Closed) ⊎ (s ≢ Closed)
+    closed-or-not s = grind
+
+pub notes-same : (s s' : Streams) → s'.deadlines ≡ s.deadlines → Notes s s'
+notes-same s s' is j c c' at at' = inl (rw is refl)
+
+pub notes-lowered : (s s' : Streams) (i time : ℕ) (c : Connection) → Lowers (length s.connections) s.deadlines s'.deadlines i time → conn s' i ≡ some c
+    → MayNote c time → Notes s s'
+notes-lowered s s' i time c lowers here may j d d' at at' = elim (same_or_not j i) [
+    | inl is ↦ rw is (elim lowers.here.1 [
+        | inl set_to ↦ inr (inr (rw set_to (subst (λ c. MayNote c time) (some-injective _ _ (sym here ∙ ap (conn s') (sym is) ∙ at')) may)))
+        | inr kept_it ↦ inl kept_it
+      ])
+    | inr ne ↦ inl (lowers.others j (inside s.connections j d at) ne)
+  ]
+
+pub there-or-not : {A : Type 0} (o : Option A) → (o ≡ none) ⊎ ((d : A) × (o ≡ some d))
+there-or-not none = inl refl
+there-or-not (some d) = inr (d, refl)
+
+-- Only `i` was asked, for the first time.
+pub notes-asked : (s mid s' : Streams) (i : ℕ) → conn mid i ≡ conn s i → length mid.connections ≡ length s.connections → Others i mid s' → Notes s mid → Notes mid s' → Notes s s'
+notes-asked s mid s' i first count others a b j c c' at at' = elim (there-or-not (conn mid j)) [
+    | inl gone ↦ absurd (none-ne-some _ (sym (elim (same_or_not j i) [
+        | inl is ↦ ap (conn s) is ∙ sym first ∙ ap (conn mid) (sym is) ∙ gone
+        | inr ne ↦ absurd (none-ne-some _ (sym gone ∙ sym (others.same j ne) ∙ at'))
+      ]) ∙ at))
+    | inr (d, there) ↦ elim (b j d c' there at') [
+        | inl is ↦ rw is (elim (a j c d at there) [
+            | inl same ↦ inl same
+            | inr (inl may) ↦ inr (inl may)
+            | inr (inr may) ↦ elim (same_or_not j i) [
+                | inl on ↦ inr (inl (subst (λ c. MayNote c (key_at mid.deadlines j)) (some-injective _ _ (sym there ∙ ap (conn mid) on ∙ first ∙ ap (conn s) (sym on) ∙ at)) may))
+                | inr ne ↦ inr (inr (subst (λ c. MayNote c (key_at mid.deadlines j)) (some-injective _ _ (sym there ∙ sym (others.same j ne) ∙ at')) may))
+              ]
+          ])
+        | inr (inr may) ↦ inr (inr may)
+        | inr (inl may) ↦ elim (same_or_not j i) [
+            | inl on ↦ inr (inl (subst (λ c. MayNote c (key_at s'.deadlines j)) (some-injective _ _ (sym there ∙ ap (conn mid) on ∙ first ∙ ap (conn s) (sym on) ∙ at)) may))
+            | inr ne ↦ inr (inr (subst (λ c. MayNote c (key_at s'.deadlines j)) (some-injective _ _ (sym there ∙ sym (others.same j ne) ∙ at')) may))
+          ]
+      ]
+  ]
+
+-- After the timers, whose calls change no connection.
+pub notes-after : (s mid s' : Streams) → mid.connections ≡ s.connections → Notes s mid → Notes mid s' → Notes s s'
+notes-after s mid s' same a b j c c' at at' =
+  let there : conn mid j ≡ some c = ap (λ all. get_elem? all j) same ∙ at in
+  elim (b j c c' there at') [
+    | inl is ↦ rw is (elim (a j c c at there) [ | inl kept_it ↦ inl kept_it | inr (inl may) ↦ inr (inl may) | inr (inr may) ↦ inr (inl may) ])
+    | inr may ↦ inr may
+  ]
 
 pub all-sleep : (s : Streams) → Sound s → s.ready.count ≡ 0 → (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Sleeps (wake s) c
 all-sleep s sound none_wait i c here used = elim (sound.rests i c here used) [

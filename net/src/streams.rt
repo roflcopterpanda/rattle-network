@@ -595,6 +595,7 @@ impl Streams {
         requires soon { now < timer_spec.latest }
         ensures sound { spec.Sound self.new }
         ensures wakes { spec.Wakes now self.old self.new }
+        ensures notes { spec.Notes self.old self.new }
     {
         while let Some(i) = self.deadlines.due(now) {
             let it = &self.connections[i as usize];
@@ -618,6 +619,7 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures asks { spec.Asks now self.old self.new out.new result }
+        ensures notes { spec.Notes self.old self.new }
         ensures later { result ≡ None → now < spec.wake self.old → now < spec.wake self.new }
     {
         let i = self.ready.pop();
@@ -656,6 +658,7 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures serves { spec.Serves now self.old self.new out.new result }
+        ensures notes { spec.Notes self.old self.new }
         ensures later { result ≡ None → now < spec.wake self.old → now < spec.wake self.new }
     {
         for _n in 0..self.ready.count {
@@ -691,6 +694,8 @@ impl Streams {
         ensures done { spec.Transmits now self.old self.new out.new result }
         // So whoever waits for the deadline won't find it again.
         ensures later { result ≡ None → now < spec.wake self.new }
+        // Nor soon after, unless a timer was set to that.
+        ensures notes { spec.Notes self.old self.new }
     {
         if self.refusals.count != 0 && !self.was_refusal {
             return self.turn_away(out);

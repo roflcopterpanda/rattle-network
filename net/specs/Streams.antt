@@ -16,7 +16,7 @@ from Rattle.net.specs.Ready use Sound as Ready-is-sound
 from Rattle.net.specs.Refusals use Gives, putting, taking
 from Rattle.net.specs.Refusals use Sound as Refusals-is-sound
 from Rattle.net.specs.Table use Has, IsFull
-from Rattle.tcp.specs.Timer use never
+from Rattle.tcp.specs.Timer use IsNext, never
 from Rattle.net.types use connection-End as End
 from Rattle.net.types.connection-End use Aborted
 from Rattle.net.specs.Table use Sound as Table-is-sound
@@ -87,6 +87,17 @@ Sleeps wake c = c.end.connection.state ≢ Closed
 -- that is set anew most often moves on. So the heap changes only for one that is earlier, and when the time has come.
 abbrev pub Rests : Ready → Heap → (i : ℕ) → Connection → Type 0
 Rests r deadlines i c = ((k : ℕ) × Waits r i k) ⊎ Sleeps (key deadlines i) c
+
+-- A time that the heap may have for a connection: when the first of its timers is due, or when its time since `release` is over.
+abbrev pub MayNote : Connection → ℕ → Type 0
+MayNote c at = (at ≡ never) ⊎ ((c.end.connection.state ≢ Closed) × ((first : ℕ) × IsNext c.end.timer first × ((at ≡ first) ⊎ (at ≡ c.leave_at))))
+
+-- How early a time in the heap may be: it was right when it was noted. `transmit` doesn't come back to one that is over
+-- (`later`), so each time that a timer was set wakes a host once at most. Otherwise a host could be woken again a microsecond
+-- later, and then again.
+abbrev pub Notes : (s s' : Streams) → Type 0
+Notes s s' = (j : ℕ) (c c' : Connection) → conn s j ≡ some c → conn s' j ≡ some c'
+    → (key s'.deadlines j ≡ key s.deadlines j) ⊎ (MayNote c (key s'.deadlines j) ⊎ MayNote c' (key s'.deadlines j))
 
 -- When the first of them has to be asked.
 abbrev pub wake : Streams → ℕ
