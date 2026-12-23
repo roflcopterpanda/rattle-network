@@ -100,6 +100,12 @@ ethtool -K eth0 rxvlan off
 ```
 
 Neighbors are given there, as we don't read Linux's table yet. [PLAN.md](PLAN.md) (section 13) says what else is trusted and what doesn't work.
+Two limits matter where several programs on one machine use the same feed:
+
+- **While we are in a group, no other program on this machine gets that group's datagrams from this card,** even if it joined first. They
+  come to us instead of Linux, not to both.
+- **A program on the same machine can't reach our ports.** Linux sends such packets over `lo`, where our filter isn't.
+
 `sudo tools/xdp/check.sh` checks on a veth pair that the kernel does what `drivers/xdp` assumes, and `sudo tools/xdp/shared.py` tests
 `examples/shared` with another Linux, and with Linux's own traffic on the same address. `sudo tools/xdp/timing.py` times it.
 
