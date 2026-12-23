@@ -18,7 +18,13 @@ use crate::filter::{Filter, NONE};
 use crate::hops;
 use crate::linux::Linux;
 use crate::wake::{Woken, wake};
-use multicast::station::Station;
+use link::host::Heard;
+use link::station;
+use multicast::look::Seen;
+use multicast::station::{Got, Station};
+use net::datagrams;
+use net::interface::Received;
+use net::streams::Event;
 use random::Pool;
 use rings::{CHUNK, Chunk};
 use rings::port::{Arrival, Port};
@@ -27,6 +33,8 @@ use std::os;
 use std::time::Instant;
 
 ghost { from native.List use length };
+ghost { from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌ };
+ghost { from RattleIntegers.Integer use pos };
 ghost { from std.Bool use false, true };
 ghost { use Rattle.line.specs.Line as spec };
 ghost { use Rattle.line.specs.Linux as linux_spec };
@@ -61,12 +69,17 @@ pub struct Counts {
     pub bad: u64,
     /// Frames of the station's that no chunk can hold.
     pub lost: u64,
+    /// Frames for us in which a length or a checksum was wrong, of the Ethernet card's too. If all of one host's are, it leaves
+    /// its checksums to a card that never does them, as another program of this machine or one behind a veth does.
+    pub broken: u64,
 }
 
 /// A socket's rings, and all else that a station needs of its driver. It can't be dropped, since the port can't.
 pub struct Line {
     port: Port,
     woken: Woken,
+    /// When `wait` calls the kernel again at the latest, to see whether the device is still there.
+    ask_at: u64,
     /// Whether something was put into `sending` since then.
     is_due: bool,
     /// The last frame found no chunk or no room.
@@ -113,6 +126,24 @@ fn nap(now: u64, until: u64, is_behind: bool, is_stuck: bool) -> Option<u64>
     Some(if until - now < most { until - now } else { most })
 }
 
+fn is_broken(got: &Got) -> bool
+    ensures { result ≡ spec.is_broken got.now }
+{
+    matches!(
+        got,
+        Got::Link(station::Got::Host(Heard::Ip(Received::Broken | Received::Udp(datagrams::Arrival::Broken) | Received::Tcp(Event::Broken))))
+            | Got::Group(Seen::Broken) | Got::Joined { seen: Seen::Broken, .. }
+    )
+}
+
+/// Whether to call the kernel again after a sleep: nothing came, or the last such call was long ago.
+fn asks_again(ready: isize, now: u64, ask_at: u64) -> bool
+    ensures yes { result ≡ true → (ready ≡ pos 0) ⊎ (ask_at ≤ now) }
+    ensures no { result ≡ false → (ready ≢ pos 0) × (now < ask_at) }
+{
+    ready == 0 || ask_at <= now
+}
+
 /// Six of `struct pollfd`, which wait for POLLIN. Linux passes over descriptor -1.
 fn entries(questions: &[u32; 2], socket: u32, others: &[u32; 2], linux: u32) -> [u8; 48]
     ensures { result ≡ spec.watched questions.now socket others.now linux }
@@ -155,8 +186,8 @@ impl Line {
         port.flush();
         let woken = wake(&port);
         Line {
-            port, woken, is_due: false, is_stuck: false, start: Instant::now(), pool: Pool::new(), linux, filter, questions,
-            buffer: vec![0; CHUNK], heard: 0, counts: Counts { received: 0, sent: 0, bad: 0, lost: 0 },
+            port, woken, ask_at: 0, is_due: false, is_stuck: false, start: Instant::now(), pool: Pool::new(), linux, filter, questions,
+            buffer: vec![0; CHUNK], heard: 0, counts: Counts { received: 0, sent: 0, bad: 0, lost: 0, broken: 0 },
         }
     }
 
@@ -228,7 +259,10 @@ impl Line {
                 let mut chunk = frame.chunk;
                 let bytes = chunk.bytes_mut();
                 let (start, end) = (frame.start as usize, frame.start as usize + frame.len as usize);
-                black_box(station.receive(now, now, self.pool.next(), &bytes[start..end]));
+                let got = station.receive(now, now, self.pool.next(), &bytes[start..end]);
+                if is_broken(&got) {
+                    self.counts.broken = self.counts.broken.wrapping_add(1);
+                }
                 self.counts.received = self.counts.received.wrapping_add(1);
                 self.port.release(chunk);
             }
@@ -495,14 +529,17 @@ impl Line {
         ensures io { spec.Waits self.old self.new station.now others.now io.old io.new }
     {
         let is_behind = self.is_behind();
-        let Some(micros) = nap(self.now(), station.deadline(), is_behind, self.is_stuck) else {
+        let now = self.now();
+        let Some(micros) = nap(now, station.deadline(), is_behind, self.is_stuck) else {
             return !self.is_dead();
         };
         let micros = if self.linux.is_busy() && TICK < micros { TICK } else { micros };
         let ready = self.sleep(others, micros);
-        if ready == 0 {
-            // Nothing says that the device has gone away, but the answer to this. So it is known after `LONGEST` at most.
+        if asks_again(ready, now, self.ask_at) {
+            // Nothing says that the device has gone away, but the answer to this. So it is known soon after `LONGEST`, also if
+            // something else wakes us all the time.
             self.woken = wake(&self.port);
+            self.ask_at = now + LONGEST;
         }
         !self.is_dead()
     }

@@ -126,6 +126,20 @@ fn wanted(now: u64, is_ours: bool, it: &Neighbor) -> Neighbor
     new
 }
 
+fn forgotten(it: &Neighbor) -> Neighbor
+    ensures { result ≡ spec.forgotten it.now }
+{
+    let mut new = *it;
+    new.until = 0;
+    if !it.is_ours {
+        new.tries = 0;
+        new.asked_until = 0;
+        new.waits_until = 0;
+        new.ask_at = 0;
+    }
+    new
+}
+
 impl Neighbors {
     pub fn new(all: Vec<Neighbor>) -> Neighbors
         requires { (i : ℕ) (n : _) → get_elem? all i ≡ Some n → n.is_used ≡ false }
@@ -359,7 +373,8 @@ impl Neighbors {
         true
     }
 
-    /// The same one says that `hop` isn't where we think. We ask when something is to go there.
+    /// The same one says that `hop` isn't where we think, or that it doesn't know where. We ask when something is to go there.
+    /// Unless we have something of our own for it, anybody else may have the slot now, and may be asked for at once.
     pub fn forget(&mut self, hop: &Hop) -> bool
         requires { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
@@ -368,8 +383,7 @@ impl Neighbors {
         let Some(i) = self.find(hop) else {
             return false;
         };
-        let mut it = self.all[i];
-        it.until = 0;
+        let it = forgotten(&self.all[i]);
         self.set(i, it);
         true
     }

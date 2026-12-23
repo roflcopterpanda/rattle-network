@@ -12,9 +12,11 @@ groups. What Linux gets of all frames is seen by a packet socket, which comes af
 
 import contextlib
 import ctypes
+import glob
 import json
 import os
 import queue
+import random
 import re
 import select
 import shutil
@@ -494,14 +496,84 @@ def power(place, ours):
     has, _ = capabilities(starter)
     needed = 1 << 12 | 1 << 5 | 1 << 10  # CAP_NET_ADMIN, CAP_KILL, CAP_NET_BIND_SERVICE
     need(has == {"CapInh": 0, "CapPrm": needed, "CapEff": needed, "CapBnd": needed, "CapAmb": 0, "NoNewPrivs": 1}, has)
+    sockets = [{os.readlink(it) for it in glob.glob(f"/proc/{it}/fd/*") if "socket:" in os.readlink(it)} for it in (starter, child)]
+    need(not sockets[0] & sockets[1] and len(sockets[1]) >= 6, f"the starter still has sockets of the program: {sockets}")
     index = open("/sys/class/net/x0/ifindex").read().strip() if os.path.exists("/sys/class/net/x0") else run("ip -o link show x0").split(":")[0]
     others = [it for it in open("/proc/net/packet").read().splitlines()[1:] if it.split()[3] != "0000" and it.split()[4] != index]
     need(not others, f"packet sockets for other devices: {others}")
     for word in ("tcp 10000", "udp 19"):
         ours.do(f"take {word}", "no")
-        need(ours.do("counts", None).endswith("the last with error 13"), word)
+        need(ours.do("counts", None).count("the last with error 13,") == 1, word)
         ours.refused += 1
     return "but for CAP_IPC_LOCK, as this machine lets nobody raise the limit for locked memory" if left else ""
+
+
+@check("frames with a wrong checksum are counted, as those of a program that leaves it to a card would be")
+def checksums(place, ours):
+    ours.do("bind 1 5000")
+    ours.do("join 1 239.1.2.3")
+    with place.peer():
+        out = raw("x1")
+    tcp = struct.pack("!HHIIBBHHH", 4000, 7, 1, 0, 5 << 4, 2, 1000, 0x1234, 0)
+    udp = struct.pack("!HHHH", 4000, 7, 12, 0x1234) + b"text"
+    group = struct.pack("!HHHH", 4000, 5000, 12, 0x1234) + b"text"
+    before = ours.counts()[-1]
+    for frame in (ip_frame(PEER, US, 6, tcp, mac=bytes.fromhex(place.mac.replace(":", "")), tos=0),
+                  ip_frame(PEER, US, 17, udp, mac=bytes.fromhex(place.mac.replace(":", "")), tos=0), ip_frame(PEER, "239.1.2.3", 17, group, tos=0)):
+        out.send(frame)
+        time.sleep(0.05)
+        need(ours.counts()[-1] == before + 1, "it isn't counted")
+        before += 1
+    ours.do("leave 1 239.1.2.3")
+    ours.do("close 1")
+    need(not ours.take(), "it was taken")
+
+
+@check("2000 forged SYNs a second from all addresses of the link don't keep a newcomer out")
+def forged(place, ours):
+    with place.peer():
+        out = raw("x1")
+    us, stop, sent = bytes.fromhex(place.mac.replace(":", "")), threading.Event(), [0]
+
+    def flood():
+        start = time.monotonic()
+        while not stop.is_set():
+            while sent[0] < (time.monotonic() - start) * 2000:
+                source = f"10.7.0.{20 + random.randrange(230)}"
+                text = struct.pack("!HHIIBBHHH", random.randrange(1024, 65536), 7, random.getrandbits(32), 0, 5 << 4, 2, 1000, 0, 0)
+                sum_ = multicast.checksum(socket.inet_aton(source) + socket.inet_aton(US) + struct.pack("!HH", 6, 20) + text)
+                out.send(ip_frame(source, US, 6, text[:16] + struct.pack("!H", sum_) + text[18:], mac=us, ttl=64, tos=0))
+                sent[0] += 1
+            time.sleep(0.001)
+
+    def echo(address):
+        start = time.monotonic()
+        with place.peer():
+            s = socket.create_connection((US, 7), 5, (address, 0))
+        s.settimeout(5)
+        s.sendall(b"hello")
+        need(s.recv(9) == b"hello", "no echo")
+        s.close()
+        return (time.monotonic() - start) * 1000
+
+    # Linux doesn't know them either, as the peer has our Ethernet address already and has nothing to ask.
+    newcomers = [f"10.7.0.{it}" for it in range(3, 13)]
+    with place.peer():
+        for it in newcomers:
+            run(f"ip addr add {it}/24 dev x1")
+    thread = threading.Thread(target=flood, daemon=True)
+    thread.start()
+    try:
+        time.sleep(3)
+        times = sorted(echo(it) for it in newcomers)
+        known = sorted(echo(PEER) for _ in range(20))
+    finally:
+        stop.set()
+        thread.join()
+        with place.peer():
+            for it in newcomers:
+                run(f"ip addr del {it}/24 dev x1")
+    return f"{sent[0]} came; ten newcomers were served in {times[0]:.1f} to {times[-1]:.1f} ms, a known peer in {known[10]:.1f}, at most {known[-1]:.1f} ms"
 
 
 @check("a group that is refused is named, and doesn't hold up others")
@@ -1051,7 +1123,7 @@ def main():
                 try:
                     said = function(place, ours)
                     print(f"ok    AF_XDP, {mode}: {name}" + (f"\n        {said}" if said else ""), flush=True)
-                except (Wrong, OSError, queue.Empty, subprocess.CalledProcessError) as error:
+                except (Wrong, OSError, queue.Empty, subprocess.SubprocessError) as error:
                     print(f"WRONG AF_XDP, {mode}: {name}: {error!r}", flush=True)
                     failed = True
             for name, stop in (("Linux's own TCP, ping and ARP on the same address, all that time", beside.stop), ("no frame was lost or refused", ours.stop),
@@ -1061,7 +1133,7 @@ def main():
                 try:
                     said = stop()
                     print(f"ok    AF_XDP, {mode}: {name}" + (f"\n        {said}" if said else ""), flush=True)
-                except (Wrong, OSError, queue.Empty) as error:
+                except (Wrong, OSError, queue.Empty, subprocess.SubprocessError) as error:
                     print(f"WRONG AF_XDP, {mode}: {name}: {error!r}", flush=True)
                     failed = True
         except Skip as why:

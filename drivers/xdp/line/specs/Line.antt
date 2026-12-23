@@ -9,6 +9,7 @@ mod Line where
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.core.specs.slice use between
+pub from Rattle.line.specs.Broken use is_broken
 from Rattle.line.specs.Wake use Calls
 from Rattle.line.specs.Filter use Follows as Filter-follows
 from Rattle.line.specs.Hops use is_talk, question
@@ -108,14 +109,14 @@ Polls l others micros before after ready =
     (it : Appends (request "ppoll" [ 6, 1, 0 ] [ watched l.questions l.port.socket others l.linux.socket, timespec micros ]) before after)
     × (ready ≡ it.call.result)
 
--- The kernel was asked again if nothing came, and only then.
-abbrev pub AsksAgain : (between new : Line) (ready : ℤ) (before after : List Exchange) → Type 0
-AsksAgain between new ready before after =
-    ((ready ≡ pos 0) × (new ≡ record between { woken = new.woken }) × Calls between.port.socket before after new.woken.answer)
-    ⊎ ((ready ≢ pos 0) × (after ≡ before) × (new ≡ between))
+-- The kernel was asked again if nothing came, or a second after the last time.
+abbrev pub AsksAgain : (between new : Line) (now : ℕ) (ready : ℤ) (before after : List Exchange) → Type 0
+AsksAgain between new now ready before after =
+    (((ready ≡ pos 0) ⊎ (between.ask_at ≤ now)) × (new ≡ record between { woken = new.woken; ask_at = now + 1000000 }) × Calls between.port.socket before after new.woken.answer)
+    ⊎ ((ready ≢ pos 0) × (now < between.ask_at) × (after ≡ before) × (new ≡ between))
 
 -- It is a shorter time than `Naps` allows only if Linux owes us an answer.
-pub record Sleeps (between new : Line) (others : List ℕ) (time : ℕ) (before after : List Exchange) : Type 0 where
+pub record Sleeps (between new : Line) (others : List ℕ) (now time : ℕ) (before after : List Exchange) : Type 0 where
   pub micros : ℕ
   pub short : (micros ≡ time) ⊎ ((micros ≡ 50000) × micros < time)
   pub slept : List Exchange
@@ -123,11 +124,11 @@ pub record Sleeps (between new : Line) (others : List ℕ) (time : ℕ) (before 
   pub polls : Polls between others micros before slept ready
   pub then : Line
   pub same : SameButHeard between then
-  pub again : AsksAgain then new ready slept after
+  pub again : AsksAgain then new now ready slept after
 
-abbrev pub SleepsIf : (between new : Line) (others : List ℕ) → Option ℕ → (before after : List Exchange) → Type 0
-SleepsIf between new others none before after = (after ≡ before) × (new ≡ between)
-SleepsIf between new others (some time) before after = Sleeps between new others time before after
+abbrev pub SleepsIf : (between new : Line) (others : List ℕ) (now : ℕ) → Option ℕ → (before after : List Exchange) → Type 0
+SleepsIf between new others now none before after = (after ≡ before) × (new ≡ between)
+SleepsIf between new others now (some time) before after = Sleeps between new others now time before after
 
 pub record Waits (old new : Line) (s : Station) (others : List ℕ) (before after : List Exchange) : Type 0 where
   pub is_behind : Bool
@@ -140,7 +141,7 @@ pub record Waits (old new : Line) (s : Station) (others : List ℕ) (before afte
   pub due : IsDeadline s until
   pub time : Option ℕ
   pub naps : Naps now until is_behind between.is_stuck time
-  pub sleeps : SleepsIf between new others time read after
+  pub sleeps : SleepsIf between new others now time read after
 
 -- The answer to the last call, which `Woken` has.
 pub record IsDead (l : Line) (result : Bool) : Type 0 where
@@ -165,7 +166,8 @@ TakesAs old new mid s s' now Bad result =
     (result ≡ true) × (s' ≡ s) × (new ≡ record old { port = mid; counts = record old.counts { bad = next old.counts.bad } })
 TakesAs old new mid s s' now (Frame f) result = (result ≡ true) × (random : ℕ) × (got : Got) × (back : Chunk)
     × Station-receives s s' now now random (between f.chunk.bytes f.start (f.start + f.len)) got
-    × (new ≡ record old { port = with_free mid [ back ]; pool = new.pool; counts = record old.counts { received = next old.counts.received } })
+    × (new ≡ record old { port = with_free mid [ back ]; pool = new.pool; counts = record old.counts {
+      received = next old.counts.received; broken = cond (is_broken got) (next old.counts.broken) old.counts.broken } })
 
 -- The next entry of the ring. There is none only if a look at the kernel's index just now showed none (`Arrives`).
 pub record Takes (old new : Line) (s s' : Station) (now : ℕ) (result : Bool) : Type 0 where

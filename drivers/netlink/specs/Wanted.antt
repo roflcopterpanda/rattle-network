@@ -42,7 +42,8 @@ soon now x = cond (eqb x.give_up 18446744073709551615) (later now 4000000) x.giv
 abbrev pub ask : (now : ℕ) → Wanted → Wanted
 ask now x = record x {
   need = cond (eqb x.give_up 18446744073709551615) Look x.need; is_asked = true; give_up = soon now x; until = later now 75000000
-  ; is_gone = not (eqb x.give_up 18446744073709551615) && x.is_gone }
+  ; is_gone = not (eqb x.give_up 18446744073709551615) && x.is_gone
+  ; is_news = x.is_news || is_find x.need || is_find x.asked }
 
 abbrev pub is_at : Option (List ℕ) → List ℕ → Bool
 is_at none _ = false
@@ -59,10 +60,10 @@ known now x mac is_stale = record x {
   ; is_news = is_new x mac; until = cond (is_new x mac) (later now 75000000) x.until }
 
 abbrev pub sought : (now : ℕ) → Wanted → Wanted
-sought now x = record x { mac = none; need = Nothing; asked = Find; give_up = soon now x; is_news = x.is_news || is_some x.mac }
+sought now x = record x { mac = none; need = Nothing; asked = Find; give_up = soon now x; is_news = x.is_news || x.is_asked || is_some x.mac }
 
 abbrev pub unknown : (now : ℕ) → Wanted → Wanted
-unknown now x = record x { mac = none; need = Find; asked = Nothing; give_up = soon now x; is_news = x.is_news || is_some x.mac }
+unknown now x = record x { mac = none; need = Find; asked = Nothing; give_up = soon now x; is_news = x.is_news || x.is_asked || is_some x.mac }
 
 abbrev pub gone : Wanted → Wanted
 gone x = record x {
@@ -119,9 +120,12 @@ abbrev pub Finds : List Wanted → Hop → Option ℕ → Type 0
 Finds all hop none = (i : ℕ) (x : Wanted) → ¬ IsAt all i hop x
 Finds all hop (some i) = (i < length all) × (x : Wanted) × IsAt all i hop x
 
+abbrev pub worth : Wanted → ℕ
+worth x = cond (is_some x.mac) (18446744073709551616 + x.until) x.until
+
 abbrev pub IsPlace : List Wanted → ℕ → Type 0
 IsPlace all i = (0 < length all → i < length all)
-    × ((j : ℕ) (x y : Wanted) → get_elem? all i ≡ some x → get_elem? all j ≡ some y → x.until ≤ y.until)
+    × ((j : ℕ) (x y : Wanted) → get_elem? all i ≡ some x → get_elem? all j ≡ some y → worth x ≤ worth y)
 
 -- One entry changes, and no other.
 abbrev pub Changes : (old new : List Wanted) (i : ℕ) (x x' : Wanted) → Type 0

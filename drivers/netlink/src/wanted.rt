@@ -63,13 +63,19 @@ pub fn is_usable(state: u16) -> bool
     }
 }
 
-fn is_finding(it: &Wanted) -> bool
-    ensures { result ≡ spec.is_finding it.now }
+fn is_find(need: Need) -> bool
+    ensures { result ≡ spec.is_find need }
 {
-    match it.asked {
+    match need {
         Need::Find => true,
         _ => false,
     }
+}
+
+fn is_finding(it: &Wanted) -> bool
+    ensures { result ≡ spec.is_finding it.now }
+{
+    is_find(it.asked)
 }
 
 fn soon(now: u64, it: &Wanted) -> u64
@@ -78,14 +84,14 @@ fn soon(now: u64, it: &Wanted) -> u64
     if it.give_up == NEVER { later(now, PATIENCE) } else { it.give_up }
 }
 
-/// The station asks for it. If it wasn't found, that was before.
+/// The station asks for it. If it wasn't found, that was before. If Linux looks for it, the station hears that at once.
 pub fn ask(now: u64, it: &Wanted) -> Wanted
     ensures { result ≡ spec.ask now it.now }
 {
     let is_new = it.give_up == NEVER;
     Wanted {
         need: if is_new { Need::Look } else { it.need }, is_asked: true, give_up: soon(now, it), until: later(now, LIFETIME),
-        is_gone: !is_new && it.is_gone, ..*it
+        is_gone: !is_new && it.is_gone, is_news: it.is_news || is_find(it.need) || is_find(it.asked), ..*it
     }
 }
 
@@ -109,18 +115,18 @@ fn known(now: u64, it: &Wanted, mac: &[u8; 6], is_stale: bool) -> Wanted
     }
 }
 
-/// Linux looks for it already.
+/// Linux looks for it already. The station hears that nothing is known yet, so that a stranger's slot is free for others.
 fn sought(now: u64, it: &Wanted) -> Wanted
     ensures { result ≡ spec.sought now it.now }
 {
-    Wanted { mac: None, need: Need::Nothing, asked: Need::Find, give_up: soon(now, it), is_news: it.is_news || it.mac.is_some(), ..*it }
+    Wanted { mac: None, need: Need::Nothing, asked: Need::Find, give_up: soon(now, it), is_news: it.is_news || it.is_asked || it.mac.is_some(), ..*it }
 }
 
 /// Linux doesn't know it, and should look.
 fn unknown(now: u64, it: &Wanted) -> Wanted
     ensures { result ≡ spec.unknown now it.now }
 {
-    Wanted { mac: None, need: Need::Find, asked: Need::Nothing, give_up: soon(now, it), is_news: it.is_news || it.mac.is_some(), ..*it }
+    Wanted { mac: None, need: Need::Find, asked: Need::Nothing, give_up: soon(now, it), is_news: it.is_news || it.is_asked || it.mac.is_some(), ..*it }
 }
 
 /// It can't be found.
@@ -208,6 +214,13 @@ fn find(all: &Vec<Wanted>, hop: &Hop) -> Option<usize>
     None
 }
 
+/// One whose address isn't known loses its place first, as strangers can make us look for any number of them.
+fn is_less(a: &Wanted, b: &Wanted) -> bool
+    ensures { result ≡ true ↔ spec.worth a.now < spec.worth b.now }
+{
+    if a.mac.is_some() == b.mac.is_some() { a.until < b.until } else { b.mac.is_some() }
+}
+
 /// The place that is free first, or was needed last the longest time ago.
 fn place(all: &Vec<Wanted>) -> usize
     ensures { spec.IsPlace all.now result }
@@ -215,7 +228,7 @@ fn place(all: &Vec<Wanted>) -> usize
     let mut best = 0;
     let mut i = 0;
     while i < all.len() {
-        if all[i].until < all[best].until {
+        if is_less(&all[i], &all[best]) {
             best = i;
         }
         i += 1;

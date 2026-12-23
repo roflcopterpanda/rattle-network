@@ -1,0 +1,55 @@
+-- SPDX-License-Identifier: MIT
+
+-- Which frames were for us but had a wrong length or checksum, as the station says it.
+
+from Rattle.link.types use host-Heard as Heard, station-Got as Link-got
+from Rattle.link.types.host-Heard use Echo, Ignored, Ip, Part as A_part, Pong, Report
+from Rattle.link.types.station-Got use Foreign as No_kind, Host, Link as Of_link
+from Rattle.multicast.types use look-Seen as Seen, station-Got as Got
+from Rattle.multicast.types.look-Seen use Asked, Broken as Broken_group, Data, Other as Unknown, Unjoined
+from Rattle.multicast.types.station-Got use Group, Joined, Link, Part
+from Rattle.net.types use interface-Received as Received
+from Rattle.net.types.datagrams-Arrival use Broken as Broken_udp, Dropped, Taken, Unowned as Unowned_udp
+from Rattle.net.types.interface-Received use Broken, Foreign, Other, Tcp, Udp
+from Rattle.net.types.streams-Event use Began, Broken as Broken_tcp, Changed, Full, Unowned
+from std.Bool use Bool, false, true
+
+abbrev pub is_broken_ip : Received → Bool
+is_broken_ip Broken = true
+is_broken_ip (Udp Broken_udp) = true
+is_broken_ip (Udp (Taken _)) = false
+is_broken_ip (Udp (Dropped _)) = false
+is_broken_ip (Udp Unowned_udp) = false
+is_broken_ip (Tcp Broken_tcp) = true
+is_broken_ip (Tcp (Changed _)) = false
+is_broken_ip (Tcp (Began _)) = false
+is_broken_ip (Tcp Unowned) = false
+is_broken_ip (Tcp Full) = false
+is_broken_ip Other = false
+is_broken_ip Foreign = false
+
+abbrev pub is_broken_seen : Seen → Bool
+is_broken_seen Broken_group = true
+is_broken_seen (Data _) = false
+is_broken_seen (Asked _) = false
+is_broken_seen Unjoined = false
+is_broken_seen Unknown = false
+
+abbrev pub is_broken_heard : Heard → Bool
+is_broken_heard (Ip it) = is_broken_ip it
+is_broken_heard (Echo _) = false
+is_broken_heard (Pong _) = false
+is_broken_heard (Report _) = false
+is_broken_heard Ignored = false
+is_broken_heard (A_part _) = false
+
+abbrev pub is_broken_link : Link-got → Bool
+is_broken_link (Host it) = is_broken_heard it
+is_broken_link Of_link = false
+is_broken_link No_kind = false
+
+abbrev pub is_broken : Got → Bool
+is_broken (Link it) = is_broken_link it
+is_broken (Group it) = is_broken_seen it
+is_broken (Joined _ _ seen) = is_broken_seen seen
+is_broken Part = false
