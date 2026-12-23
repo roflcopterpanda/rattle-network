@@ -110,7 +110,7 @@ class Place:
 class Ours:
     """Our program, by drivers/xdp/filter/start."""
 
-    def __init__(self, place, mode, directory):
+    def __init__(self, place, mode, directory, device="x0", number="0"):
         # The program has a user of its own, who can't look into everybody's directories.
         os.chmod(directory, 0o755)
         if not os.path.exists(f"{directory}/shared"):
@@ -118,7 +118,7 @@ class Ours:
         read, self.commands = os.pipe()
         os.set_blocking(read, False)
         self.program = subprocess.Popen(
-            [f"{directory}/start", mode, "x0", "0", f"{directory}/ours.o", USER, ALLOWED, f"{directory}/shared", "@interface", "@queue",
+            [f"{directory}/start", mode, device, number, f"{directory}/ours.o", USER, ALLOWED, f"{directory}/shared", "@interface", "@queue",
              "@socket", "@map", "@filter", "@asks4", "@asks6", "@routes", "@neighbors", f"{US}/24", "fe80::2"],
             stdin=read, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
         os.close(read)
@@ -1099,6 +1099,23 @@ def starter(place, mode):
     run("ip link del t0")
 
 
+def one_way(place, mode):
+    """A queue that can only receive is refused."""
+    run("ip link add v0 numrxqueues 2 numtxqueues 1 type veth peer name v1 numrxqueues 1 numtxqueues 2")
+    try:
+        for device in ("v0", "v1"):
+            run(f"ip link set {device} up")
+        for name in ("rxvlan", "rx-vlan-stag-hw-parse"):
+            run(f"ethtool -K v0 {name} off")
+        Ours(place, mode, place.directory, "v0", "1")
+    except Wrong as why:
+        need("queue 1 of v0 can't send" in str(why) and "error 6\n" in str(why), why)
+        return
+    finally:
+        run("ip link del v0")
+    raise Wrong("it starts")
+
+
 def main():
     words = sys.argv[1:]
     mode = words.pop(0) if words and words[0] in ("generic", "native") else "native"
@@ -1128,6 +1145,7 @@ def main():
                     failed = True
             for name, stop in (("Linux's own TCP, ping and ARP on the same address, all that time", beside.stop), ("no frame was lost or refused", ours.stop),
                                ("a card that hides VLAN tags is refused", lambda: hides(place, mode)),
+                               ("a queue that can't send is refused", lambda: one_way(place, mode)),
                                ("the starter reads its words strictly, ends with its program, and ends it", lambda: starter(place, mode)),
                                ("Linux has all again when the starter is killed, and we end with the device", lambda: endings(place, mode))):
                 try:

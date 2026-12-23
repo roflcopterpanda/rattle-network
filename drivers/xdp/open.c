@@ -110,36 +110,52 @@ static int check_map(uint32_t map) {
   return info.type == BPF_MAP_TYPE_XSKMAP && info.key_size == 4 && info.value_size == 4 ? 0 : -EINVAL;
 }
 
+// A device may have fewer queues for sending than for receiving. Linux takes a socket for such a queue, and drops nothing and
+// says nothing: `sendto` just does nothing. The first queue always sends.
+static int check_sending(int fd, struct ifreq *ask, uint32_t queue) {
+  struct ethtool_channels channels = {.cmd = ETHTOOL_GCHANNELS};
+  if (!queue) return 0;
+  ask->ifr_data = (void *)&channels;
+  if (ioctl(fd, SIOCETHTOOL, ask)) return -errno;
+  if (queue < channels.tx_count + channels.combined_count) return 0;
+  fprintf(stderr, "xdp: queue %u of %s can't send\n", queue, ask->ifr_name);
+  return -ENXIO;
+}
+
 // virtio_net sends our chunk itself instead of a copy. If its queue for sending has no NAPI (its option napi_tx=0), it
 // says that it is done with a chunk before the device has read it. Each queue can have its own answer, and the one for the
 // whole device is that of the first.
-static int check_device(uint32_t interface, uint32_t queue) {
-  struct ifreq ask;
+static int check_virtio(int fd, struct ifreq *ask, uint32_t queue) {
   struct ethtool_drvinfo driver = {.cmd = ETHTOOL_GDRVINFO};
   struct {
     struct ethtool_per_queue_op head;
     struct ethtool_coalesce sending;
   } one = {.head = {.cmd = ETHTOOL_PERQUEUE, .sub_command = ETHTOOL_GCOALESCE}};
-  memset(&ask, 0, sizeof ask);
   one.head.queue_mask[queue / 32] = 1u << queue % 32;
+  ask->ifr_data = (void *)&driver;
+  // A few virtual devices have no driver's name. None of them is virtio_net.
+  if (ioctl(fd, SIOCETHTOOL, ask)) return errno == EOPNOTSUPP ? 0 : -errno;
+  if (strncmp(driver.driver, "virtio_net", sizeof driver.driver)) return 0;
+  ask->ifr_data = (void *)&one;
+  if (ioctl(fd, SIOCETHTOOL, ask)) {
+    fprintf(stderr, "xdp: %s doesn't say whether queue %u sends by NAPI: %s\n", ask->ifr_name, queue, strerror(errno));
+    return -EOPNOTSUPP;
+  }
+  if (one.sending.tx_max_coalesced_frames) return 0;
+  fprintf(stderr, "xdp: queue %u of %s sends without NAPI, which isn't safe here. Load virtio_net with napi_tx=1, or, while "
+                  "the device is down: ethtool -C %s tx-frames 1\n", queue, ask->ifr_name, ask->ifr_name);
+  return -EOPNOTSUPP;
+}
+
+static int check_device(uint32_t interface, uint32_t queue) {
+  struct ifreq ask;
+  memset(&ask, 0, sizeof ask);
+  if (queue >= MAX_NUM_QUEUE) return -EINVAL;
   if (!if_indextoname(interface, ask.ifr_name)) return -errno;
   int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return -errno;
-  int status = 0;
-  ask.ifr_data = (void *)&driver;
-  // A few virtual devices have no driver's name. None of them is virtio_net.
-  if (ioctl(fd, SIOCETHTOOL, &ask)) status = errno == EOPNOTSUPP ? 0 : -errno;
-  else if (!strncmp(driver.driver, "virtio_net", sizeof driver.driver)) {
-    ask.ifr_data = (void *)&one;
-    if (ioctl(fd, SIOCETHTOOL, &ask)) {
-      status = -EOPNOTSUPP;
-      fprintf(stderr, "xdp: %s doesn't say whether queue %u sends by NAPI: %s\n", ask.ifr_name, queue, strerror(errno));
-    } else if (!one.sending.tx_max_coalesced_frames) {
-      status = -EOPNOTSUPP;
-      fprintf(stderr, "xdp: queue %u of %s sends without NAPI, which isn't safe here. Load virtio_net with napi_tx=1, or, "
-                      "while the device is down: ethtool -C %s tx-frames 1\n", queue, ask.ifr_name, ask.ifr_name);
-    }
-  }
+  int status = check_sending(fd, &ask, queue);
+  if (!status) status = check_virtio(fd, &ask, queue);
   close(fd);
   return status;
 }
@@ -150,14 +166,13 @@ static int bind_to(int fd, const struct sockaddr_xdp *address) {
     if (errno != EBUSY || i == 100) return -errno;
     usleep(10000);
   }
-  // A device may have fewer queues for sending than for receiving. Then nothing could ever go out.
-  return sendto(fd, NULL, 0, MSG_DONTWAIT, NULL, 0) && errno == ENXIO ? -ENXIO : 0;
+  return 0;
 }
 
 static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t map, uint32_t slots, uint32_t chunks,
                    struct opened *it, struct mapped *kept) {
-  // Linux refuses a number of slots that isn't a power of two, and cuts the queue's number to 16 bits.
-  if (!slots || slots > MOST_SLOTS || (slots & (slots - 1)) || !chunks || chunks > MOST_CHUNKS || queue > UINT16_MAX)
+  // Linux refuses a number of slots that isn't a power of two.
+  if (!slots || slots > MOST_SLOTS || (slots & (slots - 1)) || !chunks || chunks > MOST_CHUNKS)
     return -EINVAL;
   int status;
   if ((status = check_kernel()) || (status = check_device(interface, queue)) || (map != UINT32_MAX && (status = check_map(map))))

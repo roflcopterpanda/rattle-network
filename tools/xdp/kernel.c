@@ -364,7 +364,7 @@ static int some_map(int type, uint32_t value) {
 static uint32_t refused(uint32_t device, uint32_t queue, uint32_t map, uint32_t slots, uint32_t chunks) {
   int before = live, next = dup(0);
   close(next);
-  struct opened got = xdp_open(device, queue, map, slots, chunks);
+  struct opened got = xdp_open(UINT32_MAX, device, queue, map, slots, chunks);
   NEED(got.status, "it should fail");
   NEED(live == before, "%d mappings are left after a failure", live - before);
   int now = dup(0);
@@ -377,7 +377,7 @@ static uint32_t refused(uint32_t device, uint32_t queue, uint32_t map, uint32_t 
 static struct opened open_soon(uint32_t device, uint32_t map) {
   struct opened got;
   for (int i = 0; i < 1000; i++) {
-    got = xdp_open(device, 0, map, SLOTS, CHUNKS);
+    got = xdp_open(UINT32_MAX, device, 0, map, SLOTS, CHUNKS);
     if (got.status != EBUSY) break;
     usleep(1000);
   }
@@ -391,6 +391,7 @@ static void check_open(uint32_t device, uint32_t map) {
   NEED(refused(device, 0, map, SLOTS, 0) == EINVAL, "no chunks");
   NEED(refused(device, 0, map, SLOTS, MOST_CHUNKS + 1) == EINVAL, "too many chunks");
   NEED(refused(device, 65536, UINT32_MAX, SLOTS, CHUNKS) == EINVAL, "Linux would take queue 65536 for queue 0");
+  NEED(refused(device, MAX_NUM_QUEUE, UINT32_MAX, SLOTS, CHUNKS) == EINVAL, "a queue that ethtool can't name");
   NEED(refused(device, 0, some_map(BPF_MAP_TYPE_ARRAY, 4), SLOTS, CHUNKS) == EINVAL, "a map for numbers");
   NEED(refused(device, 0, some_map(BPF_MAP_TYPE_HASH, 4096), SLOTS, CHUNKS) == EINVAL, "a map that takes more than a number");
   NEED(refused(device, 0, 0, SLOTS, CHUNKS), "no map at all");
@@ -450,7 +451,7 @@ int main(int argc, char **argv) {
     printf("skipped: no XDP here\n");
     return 77;
   }
-  it = xdp_open(device, 0, UINT32_MAX, SLOTS, CHUNKS);
+  it = xdp_open(UINT32_MAX, device, 0, UINT32_MAX, SLOTS, CHUNKS);
   if (it.status) {
     printf("skipped: no AF_XDP here: %s\n", strerror(it.status));
     return 77;
@@ -469,9 +470,17 @@ int main(int argc, char **argv) {
   socklen_t length = sizeof options;
   NEED(!getsockopt(it.socket, SOL_XDP, XDP_OPTIONS, &options, &length) && !options.flags, "flags %x", options.flags);
   NEED(fcntl(it.socket, F_GETFD) == FD_CLOEXEC, "the socket is given to other programs");
+  // A given socket has to be one of AF_XDP that nobody has used. Otherwise it stays as it is.
+  int plain = socket(AF_UNIX, SOCK_DGRAM, 0);
+  NEED(xdp_open(plain, peer, 0, UINT32_MAX, SLOTS, CHUNKS).status == EINVAL, "a socket of another kind");
+  NEED(!close(plain), "a given socket is closed after a failure");
+  NEED(xdp_open(9999, peer, 0, UINT32_MAX, SLOTS, CHUNKS).status == EBADF, "no socket at all");
+  NEED(xdp_open(it.socket, peer, 0, UINT32_MAX, SLOTS, CHUNKS).status, "K8: a second call gets the rings of the first");
+  need_entries();
   // Another call shares nothing with this one, and one that fails doesn't touch it.
-  struct opened other = xdp_open(peer, 0, UINT32_MAX, SLOTS, CHUNKS);
-  NEED(!other.status, "a second socket: %s", strerror(other.status));
+  int fresh = socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0);
+  struct opened other = xdp_open(fresh, peer, 0, UINT32_MAX, SLOTS, CHUNKS);
+  NEED(!other.status && other.socket == (uint32_t)fresh, "a second socket: %s", strerror(other.status));
   other.buffers[0] = 1, *(volatile uint64_t *)other.fill.entries = 1, *(volatile uint64_t *)other.sending.entries = 1;
   need_entries();
   NEED(!it.buffers[0], "K8: two calls share a buffer");
