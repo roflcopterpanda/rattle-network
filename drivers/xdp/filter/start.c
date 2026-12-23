@@ -4,8 +4,11 @@
 // us over a socket which ports and groups it wants (drivers/xdp/line/src/filter.rt), and we set them. When either ends, so
 // does the other, and Linux has all frames again.
 //
-// This is a process of its own, since Rattle's os::linux has no bpf, no AF_PACKET, and not the options needed here. No
-// proof relies on it: all that it gives the program are three descriptors.
+// This is a process of its own, since Rattle's os::linux has no bpf, no AF_PACKET, and not the options needed here.
+//
+// The proofs rely on it in one point, K9 in rings/specs/Kernel.antt: what leads frames to the AF_XDP socket does it only on
+// the socket's own device and queue. So `sockets` isn't pinned, and nobody but the program gets it. What the XDP program lets
+// through doesn't matter for safety.
 //
 // Usage: start generic|native INTERFACE QUEUE OBJECT PROGRAM ARGUMENT...
 // In an argument that is one of these words it puts a number: @interface, @queue, @map (the map for the AF_XDP socket),
@@ -16,16 +19,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <linux/ethtool.h>
 #include <linux/filter.h>
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
 #include <linux/if_packet.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -141,6 +147,28 @@ static int load(const char *path) {
     fail("the XDP program");
   }
   return program;
+}
+
+// Refuses devices that would break an assumption.
+static void check_device(const char *name, int is_native) {
+  struct ethtool_drvinfo driver = {.cmd = ETHTOOL_GDRVINFO};
+  struct ethtool_value flags = {.cmd = ETHTOOL_GFLAGS};
+  struct ifreq ask = {.ifr_data = (void *)&driver};
+  strncpy(ask.ifr_name, name, IFNAMSIZ - 1);
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) fail("a socket");
+  // Whoever writes to a tun device runs the program himself, so two writers could fill one ring at once.
+  if (is_native && !ioctl(fd, SIOCETHTOOL, &ask) && !strcmp(driver.driver, "tun")) {
+    fprintf(stderr, "start: %s is a tun device, which is only safe in generic mode\n", name);
+    exit(1);
+  }
+  // Then the card takes a VLAN's tag out, and the program can't tell the frame from one without.
+  ask.ifr_data = (void *)&flags;
+  if (!ioctl(fd, SIOCETHTOOL, &ask) && flags.data & ETH_FLAG_RXVLAN) {
+    fprintf(stderr, "start: %s hides VLAN tags. Turn that off: ethtool -K %s rxvlan off\n", name, name);
+    exit(1);
+  }
+  close(fd);
 }
 
 static void attach(int program, __u32 mode) {
@@ -270,12 +298,17 @@ int main(int count, char **words) {
   }
   interface = if_nametoindex(words[2]);
   if (!interface) fail(words[2]);
-  int queue = atoi(words[3]);
+  int queue = atoi(words[3]), is_native = !strcmp(words[1], "native");
+  if (queue < 0 || queue > 65535) {
+    fprintf(stderr, "start: no queue %s\n", words[3]);
+    return 2;
+  }
+  check_device(words[2], is_native);
 
   sockets = new_map(BPF_MAP_TYPE_XSKMAP, 4, 4, queue + 1);
   ports = new_map(BPF_MAP_TYPE_HASH, sizeof(struct port_key), 4, MOST_PORTS);
   groups = new_map(BPF_MAP_TYPE_HASH, 16, 4, MOST_GROUPS);
-  attach(load(words[4]), strcmp(words[1], "native") ? XDP_FLAGS_SKB_MODE : XDP_FLAGS_DRV_MODE);
+  attach(load(words[4]), is_native ? XDP_FLAGS_DRV_MODE : XDP_FLAGS_SKB_MODE);
   members = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, 0);  // Protocol 0: it gets no frames.
   if (members < 0) fail("a packet socket");
   int four = asks4(), six = asks6(), pair[2];

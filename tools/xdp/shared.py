@@ -27,6 +27,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
+sys.dont_write_bytecode = True
 import multicast  # noqa: E402
 from multicast import Wrong, checksum, ip4, ip_frame, need, query, read_igmp  # noqa: E402
 
@@ -59,7 +60,7 @@ class Place:
         except subprocess.CalledProcessError:
             raise Skip("no veth")
         run(f"ip link set x1 netns {self.sleeper.pid}")
-        for command in (f"ip addr add {US}/24 dev x0", "ip link set x0 up", "ip link set lo up", "ip route add 224.0.0.0/4 dev x0"):
+        for command in ("ethtool -K x0 rxvlan off", f"ip addr add {US}/24 dev x0", "ip link set x0 up", "ip link set lo up", "ip route add 224.0.0.0/4 dev x0"):
             run(command)
         with self.peer():
             for command in (f"ip addr add {PEER}/24 dev x1", "ip link set x1 up", "ip link set lo up", "ip route add 224.0.0.0/4 dev x1",
@@ -134,6 +135,7 @@ class Ours:
         came, went, bad, lost, unanswered, refused, *_ = self.counts()
         os.write(self.commands, b"quit\n")
         need(self.program.wait(5) == 0, "it ended with an error")
+        need("xdp" not in run("ip link show x0"), "the XDP program is still there")
         need(bad == lost == 0 and refused == self.refused, f"{bad} bad, {lost} lost, {refused} refused")
 
 
@@ -714,6 +716,51 @@ while True:
     return ", ".join([shown("join: filter", joins), shown("report", join_reports), shown("leave: filter", leaves), shown("report", leave_reports)])
 
 
+def is_refused(place):
+    """Whether Linux itself answers for our port."""
+    with place.peer():
+        s = socket.socket()
+    s.settimeout(2)
+    try:
+        s.connect((US, 7))
+    except ConnectionRefusedError:
+        return True
+    finally:
+        s.close()
+    return False
+
+
+def endings(place, mode):
+    """What comes after an end that nobody planned."""
+    need(is_refused(place), "after our end Linux doesn't answer")
+    ours = Ours(place, mode, place.directory)
+    need(not is_refused(place), "we don't answer")
+    ours.program.kill()
+    ours.program.wait()
+    for _ in range(100):
+        if is_refused(place):
+            break
+        time.sleep(0.02)
+    else:
+        raise Wrong("Linux doesn't answer after the starter was killed")
+    ours = Ours(place, mode, place.directory)
+    run("ip link del x0")
+    need(ours.program.wait(9) == 1 and "the device is gone" in ours.program.stderr.read(), "it doesn't see that the device is gone")
+
+
+def hides(place, mode):
+    """The starter refuses a card that takes VLAN tags out."""
+    run("ethtool -K x0 rxvlan on")
+    try:
+        Ours(place, mode, place.directory)
+    except (Wrong, Skip) as why:
+        need("rxvlan off" in str(why), why)
+    else:
+        raise Wrong("it starts")
+    finally:
+        run("ethtool -K x0 rxvlan off")
+
+
 def main():
     words = sys.argv[1:]
     mode = words.pop(0) if words and words[0] in ("generic", "native") else "native"
@@ -743,17 +790,15 @@ def main():
                 except (Wrong, OSError, queue.Empty, subprocess.CalledProcessError) as error:
                     print(f"WRONG AF_XDP, {mode}: {name}: {error!r}", flush=True)
                     failed = True
-            for name, stop in (("Linux's own TCP, ping and ARP on the same address, all that time", beside.stop), ("no frame was lost or refused", ours.stop)):
+            for name, stop in (("Linux's own TCP, ping and ARP on the same address, all that time", beside.stop), ("no frame was lost or refused", ours.stop),
+                               ("a card that hides VLAN tags is refused", lambda: hides(place, mode)),
+                               ("Linux has all again when the starter is killed, and we end with the device", lambda: endings(place, mode))):
                 try:
                     said = stop()
                     print(f"ok    AF_XDP, {mode}: {name}" + (f"\n        {said}" if said else ""), flush=True)
                 except (Wrong, OSError, queue.Empty) as error:
                     print(f"WRONG AF_XDP, {mode}: {name}: {error!r}", flush=True)
                     failed = True
-            time.sleep(0.1)
-            if "xdp" in run("ip link show x0"):
-                print("WRONG the XDP program is still there")
-                failed = True
         except Skip as why:
             print(f"skip  AF_XDP beside Linux, {mode}: {why}")
         finally:
