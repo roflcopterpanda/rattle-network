@@ -325,10 +325,47 @@ future, a window of nothing or queues of size 0. So what makes something promise
 the end again if it sent. UDP and TCP have a line each and take turns. Proved: everybody in a line is asked after at
 most as many packets of that line as it has others, a connection that is touched gets into line, and none leaves it
 before it has nothing to send. So the packets of others don't cost more with thousands of
-connections. But all timers are looked through when the earliest one is due, and a new connection looks through all
-places for a free one. That is little up to some hundred places (a SYN 0.7 us with 64, a segment 0.4 us) and too much
-with thousands (81 us and 135 us with 16,384), where strangers could keep us busy. It needs a list of free places and a
-heap of deadlines. Until then have at most about 1000 places.
+connections.
+
+**Thousands of connections.** Two heaps (`heap.rt`, proved once) say which place a new connection gets and which timer is
+next. So neither looks through all connections, and both change in as many steps as their number has bits. Nothing is
+allocated after the setup.
+- `places` has each place by who has to give way first: a free one, then the one that has been longest in TIME-WAIT, then
+  the half-open one that began first. Proved: the first is the one that `IsPlace` asks for, and there is none only if nobody gives way
+  (`NoPlace`). Which of the free places comes first isn't promised.
+- `deadlines` has a time for each connection that isn't later than its first timer, so `deadline` is never too late, and at that time
+  the connection has a turn, or had nothing to do (`ServesTimers`). A timer that is set anew most often moves on, and then the
+  heap stays as it is until the old time has come. So `deadline` may be early, but not at will: each time in the heap was a real
+  one when it was noted (`Notes`), and `transmit` leaves none that is over (`later`). So a timer that was set wakes a host once at most.
+  In a test 1000 connections with their text and ACKs lost wake it 8000 times in 30 s, and never for nothing.
+- Measured through the C interface, on a busy machine, per packet:
+
+| Places | 64 | 1024 | 16,384 | 65,536 | 16,384 before |
+|---|---|---|---|---|---|
+| A SYN that takes the oldest half-open place | 0.6 µs | 0.7 µs | 1.3 µs | 1.4 µs | 127 to 153 µs |
+| A segment with a byte | 0.5 µs | 0.6 µs | 1.1 µs | 1.0 µs | 119 to 146 µs |
+
+  What is left of the growth are misses of the cache. `a packet costs no more with thousands of connections` in `strangers.rs`
+  fails with the code before.
+- *One call still grows*: if the timers of n connections are due at the same time, the next `transmit` finds them all, before
+  it gives a packet: 1 ms for 16,384 and 5 ms for 65,536. That is 0.1 µs each, once for each timer that was set.
+- *Memory* is about 0.7 KB for each connection and its two buffers. To open one takes 1 to 2 µs at both hosts together with 16,384
+  of them and with 65,536 (`compare/whole open`).
+- *The tables* have no list for a stranger to make longer, but runs of full slots. In a simulation of 400 random seeds with half-full tables and
+  addresses and ports in a row, a search looked at 1.5 to 2.5 slots on average, with 1000 keys as with 65,536. The worst seed of all
+  had a mean of 226. That isn't proved.
+- *What it costs with few*, against the code before, TCP round trips of 64 bytes in shuffled turns, median of the ratios (`compare/whole`;
+  the same program twice differs by 0.3 % at most with 1 and 256 connections, and by 2 % with 1000):
+
+| Connections in use | 1 | 256 | 1000 | 16,384 |
+|---|---|---|---|---|
+| With a clock near real time | +1.6 % | +1.8 % | +5 % | the same within the noise |
+| With a clock that goes 16 times too fast | +1.2 % | +3.9 % | +11 % | 155 µs before, 1 to 1.5 µs now |
+
+  `compare/whole` moves its clock by a microsecond with each poll, so by about 4 for a round trip that takes 0.25. So timers are due 16 times more often
+  for the work that is done, and each that is due moves in the heap. The first row is the same program with a last argument of 1.
+  Before, one look through a few hundred connections served all that were due, which is cheaper than a heap as long as they are few. Bulk TCP is the same
+  (-0.6 %, and -1.0 % between two runs of the same program).
 
 **What strangers can still do.** The tests in `compare/stack/src/strangers.rs` say what they can't.
 - **SYN floods.** With SYN cookies (below) they keep nobody out, but they cost: each forged SYN gets a SYN-ACK, which isn't
@@ -392,6 +429,8 @@ the application can write and read in place.
   without cookies, as the peer tries again.
 - `close` is half a close, without a limit, as the peer may send on (RFC 9293, 3.6). `release` is for an application that is
   done: it closes too, and aborts after a time that the caller gives (`PATIENCE` is a minute), whatever the peer does.
+  Until then what is left still goes out, and nobody gets the place, unless the connection is in TIME-WAIT or its handshake isn't
+  over. Proved is the exact time (`Releases`): not later, and not earlier either.
 - `ended` tells the application once of each connection that is over, and why. Its place stays taken until `release`.
 - RSTs and SYN-ACKs with a cookie wait in one queue, with a size from the setup (`REPLIES`, 256). Every segment that comes takes a
   place, also one for a connection, and so a reply is lost after as many others have come as there are places, whatever became of those (`others-leave-it`). With places for replies only, whoever forged a segment

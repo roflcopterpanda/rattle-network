@@ -87,6 +87,8 @@ outside of memory. Make everything with the functions in `net::setup` and `link:
   `transmit`, where a round goes on until it gives nothing. RSTs and SYN-ACKs with a cookie wait there, and with fewer places the oldest are
   lost: in a flood, clients that came first in each round get no answer. The default, `REPLIES`, is 256, four times what
   `drivers/tap` takes at once. A larger one costs about 120 bytes for each, and no time while none waits.
+- Up to 65,536 connections were tested. A packet costs about a microsecond then, and half of that with 64. Each connection takes about 0.7 KB
+  besides its two buffers.
 - The user timeout is off by default. Without one, a peer that keeps answering, or never closes, holds its connection as
   long as it likes. A server needs a user timeout, and a limit of its own for idle connections, which it aborts.
 
