@@ -10,10 +10,10 @@ use std::ffi::c_void;
 use std::mem::transmute_copy;
 
 /// `next`, `len`, the window, and `at` and `len` of each run.
-type State = [u32; 11];
+type State = [u32; 35];
 
 /// Enough for either of our structs.
-type Memory = [u64; 8];
+type Memory = [u64; 32];
 
 fn find<F: Copy>(name: &str) -> F {
     let found = rattle_function(name);
@@ -62,7 +62,7 @@ struct Receive {
 
 impl Receive {
     fn new(f: Functions, size: usize, next: u32) -> Receive {
-        let mut state = [0; 8];
+        let mut state = [0; 32];
         unsafe { (f.receive_new)(&mut state, next) };
         Receive { f, state, ring: vec![b'.'; size] }
     }
@@ -76,7 +76,7 @@ impl Receive {
         unsafe { (self.f.read)(&mut self.state, self.ring.as_ptr(), self.ring.len(), out.as_mut_ptr(), out.len()) }
     }
     fn state(&self) -> State {
-        let mut state = [0; 11];
+        let mut state = [0; 35];
         unsafe { (self.f.receive_state)(&self.state, self.ring.len(), &mut state) };
         state
     }
@@ -103,7 +103,7 @@ struct Send {
 
 impl Send {
     fn new(f: Functions, size: usize, first: u32) -> Send {
-        let mut state = [0; 8];
+        let mut state = [0; 32];
         unsafe { (f.send_new)(&mut state, first) };
         Send { f, state, ring: vec![b'.'; size] }
     }
@@ -143,7 +143,7 @@ fn stream(start: u64, len: usize) -> Vec<u8> {
 /// Segments by offset and length, then how much is in order, and each run's start and end.
 type Scenario = (&'static [(u32, usize)], usize, &'static [(usize, usize)]);
 
-const SCENARIOS: [Scenario; 26] = [
+const SCENARIOS: [Scenario; 25] = [
     // test_new, test_empty_*
     (&[], 0, &[]),
     (&[(0, 16)], 16, &[]),
@@ -159,8 +159,7 @@ const SCENARIOS: [Scenario; 26] = [
     (&[(4, 8), (10, 4)], 0, &[(4, 14)]),
     (&[(4, 8), (0, 16)], 16, &[]),
     (&[(4, 8), (2, 12)], 0, &[(2, 14)]),
-    // test_rejected_add_keeps_state, test_boundary_case_remove_front
-    (&[(10, 3), (20, 3), (30, 3), (40, 3), (1, 3)], 0, &[(10, 13), (20, 23), (30, 33), (40, 43)]),
+    // test_boundary_case_remove_front
     (&[(10, 3), (20, 3), (30, 3), (40, 3), (0, 2)], 2, &[(8, 11), (18, 21), (28, 31), (38, 41)]),
     // test_shrink_next_hole, test_join_*
     (&[(100, 10), (50, 10), (40, 30)], 0, &[(40, 70), (100, 110)]),
@@ -192,6 +191,14 @@ fn scenarios(f: Functions) {
             assert_eq!(receive.readable(), stream(0, len));
         }
     }
+
+    // test_rejected_add_keeps_state, with 16 runs
+    let mut receive = Receive::new(f, 128, 7);
+    let runs: Vec<_> = (1..17).map(|k| (6 * k, 6 * k + 3)).collect();
+    runs.iter().for_each(|&(from, _)| { receive.store(7 + from as u32, &stream(from as u64, 3)); });
+    assert_eq!(receive.runs(), runs);
+    receive.store(8, &stream(1, 3));
+    assert_eq!(receive.runs(), runs);
 
     // test_buffer_enqueue_slice and test_buffer_dequeue_slice, for both buffers
     let mut receive = Receive::new(f, 12, 7);

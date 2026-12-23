@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-//! Congestion control: slow start, congestion avoidance and fast retransmit (RFC 5681) with NewReno's fast recovery
-//! (RFC 6582), and what to send again after a timeout.
+//! Congestion control: slow start, congestion avoidance and fast retransmit (RFC 5681) or CUBIC (RFC 9438), with NewReno's
+//! fast recovery (RFC 6582) or that of selective acknowledgments (RFC 6675), and what to send again after a timeout.
 //!
 //! Everything here is counted from SND.UNA, in sequence numbers, so that nothing wraps. `flight` is SND.NXT - SND.UNA.
-//! SND.NXT never moves back. After a timeout, `place` goes through the flight once more instead.
+//! SND.NXT never moves back. What is lost lies before `lost`, and `place` goes through that once instead.
+//!
+//! Without selective acknowledgments the scoreboard stays empty, and the same rules give what RFC 5681 and RFC 6582 want.
+
+use crate::cubic::Cubic;
+use crate::scoreboard::Scoreboard;
 
 ghost { use Rattle.tcp.specs.Congestion as spec };
+ghost { use Rattle.tcp.specs.Scoreboard as board_spec };
 
 #[derive(Clone, Copy)]
 pub enum Phase {
     /// Nothing was lost lately.
     Open,
     /// Recovered, but duplicate ACKs may still come from what was sent again. So they don't count until
-    /// something newer is acknowledged.
+    /// something newer is acknowledged. Selective acknowledgments tell these apart, and count.
     Guarded,
     /// Fast recovery.
     Recovery,
@@ -25,6 +31,10 @@ pub enum Phase {
 pub struct Congestion {
     /// Whether `window` limits anything. Lost segments are sent again in the same way without.
     pub is_on: bool,
+    /// Whether `window` grows by CUBIC in congestion avoidance.
+    pub is_cubic: bool,
+    /// Whether both sides know selective acknowledgments.
+    pub is_sack: bool,
     pub phase: Phase,
     /// Whether the last timeout was followed by no progress yet.
     pub is_repeated: bool,
@@ -40,12 +50,25 @@ pub struct Congestion {
     pub counted: u32,
     /// Where `recover` of RFC 6582 is: SND.NXT when the loss was noticed. It is 0 once that is acknowledged.
     pub recover: u32,
-    /// In `Loss`, how much was sent again since the timeout, or acknowledged.
+    /// All that the peer doesn't have before `lost` is lost. Of it, what is before `again` was sent again, or acknowledged,
+    /// and what goes next ends at `hole`.
     pub again: u32,
+    pub hole: u32,
+    pub lost: u32,
+    /// How much of the flight isn't in the network any more: `flight - credit` is RFC 6675's pipe.
+    pub credit: u32,
+    /// Whether cwnd had no room for another segment when there was last nothing more to send. Only then does it grow.
+    pub is_used: bool,
+    /// Since when that isn't so, if it was before.
+    pub unused_at: u64,
+    pub cubic: Cubic,
+    pub board: Scoreboard,
 }
 
 /// No window can be larger (RFC 7323, 2.2).
 const LARGEST: u32 = 1073725440;
+
+const LARGEST_FLIGHT: u32 = 1073725441;
 
 #[inline(always)]
 fn min(a: u32, b: u32) -> u32
@@ -70,13 +93,15 @@ fn initial(mss: u32) -> u32
 }
 
 impl Congestion {
-    pub fn new(is_on: bool, mss: u16) -> Congestion
+    pub fn new(is_on: bool, is_cubic: bool, is_sack: bool, mss: u16) -> Congestion
         requires { 0 < mss }
-        ensures { spec.Starts is_on mss result }
+        ensures { spec.Starts is_on is_cubic is_sack mss result }
     {
         let mss = mss as u32;
         Congestion {
             is_on,
+            is_cubic,
+            is_sack,
             phase: Phase::Open,
             is_repeated: false,
             duplicates: 0,
@@ -86,6 +111,13 @@ impl Congestion {
             counted: 0,
             recover: 0,
             again: 0,
+            hole: 0,
+            lost: 0,
+            credit: 0,
+            is_used: false,
+            unused_at: 0,
+            cubic: Cubic::new(),
+            board: Scoreboard::new(),
         }
     }
 
@@ -97,6 +129,7 @@ impl Congestion {
     {
         self.window = self.mss;
         self.counted = 0;
+        self.cubic.paused();
     }
 
     /// Nothing was sent for longer than the retransmission timeout, and nothing is in flight.
@@ -107,49 +140,100 @@ impl Congestion {
     {
         self.window = min(initial(self.mss), self.window);
         self.counted = 0;
+        self.cubic.paused();
+    }
+
+    /// There is nothing more to send now, whether for cwnd, the peer's window or the application. RFC 9438, 5.8: cwnd and
+    /// CUBIC's time stand still unless it is cwnd.
+    #[inline(always)]
+    pub fn settled(&mut self, now: u64, flight: u32)
+        requires sound { spec.Sound self.old }
+        requires some { flight ≤ spec.largest_flight }
+        ensures { spec.Notes self.old now flight self.new }
+    {
+        let is_used = self.window + self.credit < flight + self.mss;
+        if is_used != self.is_used {
+            self.turns(now, is_used);
+        }
+    }
+
+    #[inline(never)]
+    fn turns(&mut self, now: u64, is_used: bool)
+        requires sound { spec.Sound self.old }
+        ensures { spec.Turns self.old now is_used self.new }
+    {
+        if is_used {
+            self.cubic.resumed(now, self.unused_at);
+        } else {
+            self.unused_at = now;
+        }
+        self.is_used = is_used;
     }
 
     /// `count` > 0 sequence numbers are newly acknowledged, and `flight` remain. Returns whether the segment at the
-    /// new SND.UNA has to be sent again at once.
+    /// new SND.UNA has to be sent again at once. `rtt` is the round trip, in the same unit as `now`.
     #[inline(always)]
-    pub fn acknowledged(&mut self, count: u32, flight: u32) -> bool
+    pub fn acknowledged(&mut self, now: u64, rtt: u64, count: u32, flight: u32) -> bool
         requires sound { spec.Sound self.old }
+        requires soon { now + rtt < 18446744073709551616 }
         requires some { (0 < count) × (count ≤ spec.largest_flight) × (flight ≤ spec.largest_flight) }
-        ensures { spec.Acknowledges self.old count flight self.new result }
+        ensures { spec.Acknowledges self.old now rtt count flight self.new result }
     {
         self.duplicates = 0;
         self.is_repeated = false;
-        if matches!(self.phase, Phase::Open) {
-            self.grow(count);
+        if matches!(self.phase, Phase::Open) && self.board.used == 0 {
+            self.credit = 0;
+            if self.is_used {
+                self.grow(now, rtt, count);
+            }
             return false;
         }
-        self.progress(count, flight)
+        self.progress(now, rtt, count, flight)
     }
 
-    fn progress(&mut self, count: u32, flight: u32) -> bool
-        requires sound { spec.Sound self.old }
+    #[inline(never)]
+    fn progress(&mut self, now: u64, rtt: u64, count: u32, flight: u32) -> bool
+        requires sound { spec.Holds self.old }
+        requires soon { now + rtt < 18446744073709551616 }
         requires some { (0 < count) × (count ≤ spec.largest_flight) × (flight ≤ spec.largest_flight) }
-        requires reset { (self.old.duplicates ≡ 0) × (self.old.is_repeated ≡ false) × (self.old.phase ≢ types.congestion-Phase.Open) }
-        ensures { spec.Acknowledges self.old count flight self.new result }
-        ensures count {
-            (self.old.phase ≡ types.congestion-Phase.Recovery → self.new.counted ≡ 0)
-              × (self.old.phase ≢ types.congestion-Phase.Recovery → self.old.recover ≤ count → self.new.again ≡ 0)
-        }
+        requires reset { (self.old.duplicates ≡ 0) × (self.old.is_repeated ≡ false) }
+        ensures { spec.Acknowledges self.old now rtt count flight self.new result }
+        ensures count { self.old.phase ≡ types.congestion-Phase.Recovery → self.new.counted ≡ 0 }
     {
         let is_full = count >= self.recover;
-        let after = if count > self.recover { Phase::Open } else { Phase::Guarded };
         let is_recovery = matches!(self.phase, Phase::Recovery);
-        self.recover = self.recover.saturating_sub(count);
-        self.again = self.again.saturating_sub(count);
+        self.board.acknowledged(count);
         if is_full {
-            self.phase = after;
+            if count > self.recover {
+                self.phase = Phase::Open;
+            } else if !matches!(self.phase, Phase::Open) {
+                self.phase = Phase::Guarded;
+            }
+            self.recover = 0;
             self.again = 0;
+            self.lost = 0;
+        } else {
+            self.recover -= count;
+            self.again = self.again.saturating_sub(count);
+            self.lost = self.lost.saturating_sub(count);
+            if is_recovery && self.is_sack {
+                self.lost = max(self.lost, min(self.first(flight), self.recover));
+            }
         }
+        self.seek();
         if !is_recovery {
-            self.grow(count);
+            if self.is_used {
+                self.grow(now, rtt, count);
+            }
             return false;
         }
         self.counted = 0;
+        if self.is_sack {
+            if is_full {
+                self.window = self.threshold;
+            }
+            return false;
+        }
         if is_full {
             self.window = min(self.threshold, max(flight, self.mss) + self.mss);
             return false;
@@ -160,13 +244,16 @@ impl Congestion {
     }
 
     #[inline(always)]
-    fn grow(&mut self, count: u32)
+    fn grow(&mut self, now: u64, rtt: u64, count: u32)
         requires sound { spec.Sound self.old }
+        requires soon { now + rtt < 18446744073709551616 }
         requires some { count ≤ spec.largest_flight }
-        ensures { spec.Grows self.old count self.new }
+        ensures { spec.Grows self.old now rtt count self.new }
     {
         if self.window < self.threshold {
             self.window = min(self.window + min(count, self.mss), LARGEST);
+        } else if self.is_cubic {
+            self.window = self.cubic.grow(now, rtt, self.window, count, self.mss);
         } else {
             self.counted += count;
             if self.counted >= self.window {
@@ -176,9 +263,67 @@ impl Congestion {
         }
     }
 
-    /// A duplicate ACK by RFC 5681, 2, has come. Returns whether the segment at SND.UNA has to be sent again at once.
+    /// How far the segment at SND.UNA goes at most: to what the peer has.
+    fn first(&self, flight: u32) -> u32
+        requires { spec.Holds self.now }
+        ensures { result ≡ spec.first_of self.now flight }
+    {
+        let end = if self.board.used == 0 { flight } else { self.board.ranges[0].from };
+        min(min(self.mss, flight), end)
+    }
+
+    /// Finds the next hole before `lost`, from `again` on, and what is in the network.
+    fn seek(&mut self)
+        requires { spec.Holds self.old }
+        ensures { spec.Seeks self.old self.new }
+    {
+        let (start, end) = self.board.hole(self.again, self.lost);
+        self.again = start;
+        self.hole = end;
+        // RFC 3042: a segment has left the network with each of the first two duplicate ACKs.
+        let early = if self.is_sack { 0 } else { self.duplicates as u32 * self.mss };
+        let known = self.board.count(0, LARGEST_FLIGHT);
+        let waiting = (self.lost - start).saturating_sub(self.board.count(start, self.lost));
+        self.credit = known + waiting + early;
+    }
+
+    /// ssthresh after a loss. What limited transmit has sent beyond cwnd doesn't count (RFC 5681, 3.2).
+    fn reduced(&self, flight: u32) -> u32
+        requires sound { spec.Holds self.now }
+        requires some { flight ≤ spec.largest_flight }
+        ensures { result ≡ spec.reduced self.now.is_cubic flight self.now.mss }
+    {
+        let part = if self.is_cubic { (flight as u64 * 7 / 10) as u32 } else { flight / 2 };
+        max(part, 2 * self.mss)
+    }
+
+    /// Fast recovery begins, and all before `lost` that the peer doesn't have is lost.
+    #[inline(never)]
+    fn enter(&mut self, flight: u32, lost: u32)
+        requires sound { spec.Holds self.old }
+        requires some { (flight ≤ spec.largest_flight) × (lost ≤ flight) }
+        requires plain { self.old.is_sack ≡ false → lost ≡ 0 }
+        ensures { spec.Enters self.old flight lost self.new }
+        ensures count { (self.new.counted ≡ 0) × (self.new.duplicates ≡ 0) }
+    {
+        self.threshold = self.reduced(min(flight, self.window));
+        self.phase = Phase::Recovery;
+        self.duplicates = 0;
+        self.cubic.reduced(self.window);
+        self.window = if self.is_sack { self.threshold } else { min(self.threshold + 3 * self.mss, LARGEST) };
+        self.counted = 0;
+        self.recover = flight;
+        self.again = 0;
+        self.lost = lost;
+        self.seek();
+    }
+
+    /// A duplicate ACK by RFC 5681, 2, has come, without selective acknowledgments. Returns whether the segment at
+    /// SND.UNA has to be sent again at once.
+    #[inline(never)]
     pub fn duplicate(&mut self, flight: u32) -> bool
         requires sound { spec.Sound self.old }
+        requires plain { self.old.is_sack ≡ false }
         requires some { flight ≤ spec.largest_flight }
         ensures { spec.Repeats self.old flight self.new result }
         ensures count { result ≡ true → (self.new.counted ≡ 0) × (self.new.duplicates ≡ 0) }
@@ -190,19 +335,60 @@ impl Congestion {
             }
             Phase::Open if self.duplicates < 2 => {
                 self.duplicates += 1;
+                self.seek();
                 false
             }
             Phase::Open => {
-                self.phase = Phase::Recovery;
-                self.duplicates = 0;
-                self.threshold = max(flight / 2, 2 * self.mss);
-                self.window = min(self.threshold + 3 * self.mss, LARGEST);
-                self.counted = 0;
-                self.recover = flight;
+                self.enter(flight, 0);
                 true
             }
             _ => false,
         }
+    }
+
+    /// An ACK for SND.UNA, which is `unacked`, has selective acknowledgments. Returns whether the segment there has to be
+    /// sent again at once. The edges come by value: a reference would keep every segment's options in memory.
+    #[inline(never)]
+    pub fn selective(&mut self, edges: [u32; 8], blocks: u8, unacked: u32, flight: u32) -> bool
+        requires sound { spec.Sound self.old }
+        requires sack { self.old.is_sack ≡ true }
+        requires some { flight ≤ spec.largest_flight }
+        ensures { spec.Selects self.old edges blocks unacked flight self.new result }
+        ensures within { spec.IsWithin self.old flight → spec.IsWithin self.new flight }
+    {
+        let mut news = false;
+        let mut k = 0;
+        'blocks: while k < 4 && k < blocks as usize {
+            let from = edges[2 * k].wrapping_sub(unacked);
+            let to = edges[2 * k + 1].wrapping_sub(unacked);
+            if from != 0 && from < to && to <= flight && self.board.add(from, to) {
+                news = true;
+            }
+            k += 1;
+        }
+        self.selected(flight, news)
+    }
+
+    /// RFC 6675, 5, once the scoreboard is up to date.
+    fn selected(&mut self, flight: u32, news: bool) -> bool
+        requires sound { spec.Holds self.old }
+        requires sack { self.old.is_sack ≡ true }
+        requires some { flight ≤ spec.largest_flight }
+        ensures { spec.Detects self.old flight news self.new result }
+    {
+        let edge = self.board.lost(self.mss);
+        match self.phase {
+            Phase::Recovery => self.lost = max(self.lost, min(edge, self.recover)),
+            Phase::Loss => {}
+            _ if edge != 0 || news && self.duplicates >= 2 => {
+                self.enter(flight, min(max(edge, self.first(flight)), flight));
+                return true;
+            }
+            _ if news => self.duplicates += 1,
+            _ => {}
+        }
+        self.seek();
+        false
     }
 
     /// The retransmission timer has expired. `place` now goes through the flight again.
@@ -213,7 +399,9 @@ impl Congestion {
         ensures count { self.new.counted ≡ 0 }
     {
         if !self.is_repeated {
-            self.threshold = max(flight / 2, 2 * self.mss);
+            let window = if let Phase::Recovery = self.phase { min(self.window, self.threshold) } else { self.window };
+            self.threshold = self.reduced(min(flight, window));
+            self.cubic.timed_out(self.window);
         }
         self.is_repeated = true;
         self.window = self.mss;
@@ -222,6 +410,10 @@ impl Congestion {
         self.phase = Phase::Loss;
         self.recover = flight;
         self.again = 0;
+        self.lost = flight;
+        // RFC 2018, 8: the peer may have dropped what it told of.
+        self.board.clear();
+        self.seek();
     }
 
     /// How far behind SND.UNA the next segment starts. It is new if that is `flight`, and otherwise sent again.
@@ -229,31 +421,35 @@ impl Congestion {
     pub fn place(&self, flight: u32) -> u32
         ensures { result ≡ spec.place self.now flight }
     {
-        if matches!(self.phase, Phase::Loss) && self.again < self.recover { self.again } else { flight }
+        if self.again < self.hole { self.again } else { flight }
     }
 
     /// How much may be sent from `place` on, where `peer` is SND.WND.
     #[inline(always)]
     pub fn room(&self, flight: u32, peer: u32) -> u32
+        requires { spec.Sound self.now }
         ensures allows { spec.Allows self.now flight peer result }
         ensures value {
-            result ≡ cond (spec.is_repeating self.now)
-              (spec.min (spec.limit self.now peer - self.now.again) (self.now.recover - self.now.again)) (spec.limit self.now peer - flight)
+            spec.place self.now flight ≤ flight → result ≡ cond (spec.is_repeating self.now)
+              (spec.min (spec.limit self.now flight peer - self.now.again) (self.now.hole - self.now.again)) (spec.limit self.now flight peer - flight)
         }
     {
-        let limit = if self.is_on && self.window < peer { self.window } else { peer };
-        if matches!(self.phase, Phase::Loss) && self.again < self.recover {
-            return min(limit.saturating_sub(self.again), self.recover - self.again);
+        let most = self.window + self.credit;
+        if self.again < self.hole {
+            let room = min(peer.saturating_sub(self.again), self.hole - self.again);
+            return if self.is_on { min(most.saturating_sub(flight), room) } else { room };
         }
+        let limit = if self.is_on && most < peer { most } else { peer };
         limit.saturating_sub(flight)
     }
 
     /// `count` more were sent again from `place` on.
     pub fn resent(&mut self, count: u32)
         requires sound { spec.Sound self.old }
-        requires some { self.old.again + count ≤ self.old.recover }
+        requires some { self.old.again + count ≤ self.old.hole }
         ensures { spec.Resends self.old count self.new }
     {
         self.again += count;
+        self.seek();
     }
 }

@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: MIT
+
+-- The arithmetic of CUBIC's curve.
+
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.tcp.specs.Congestion use max
+from Rattle.tcp.specs.Cubic use Estimates, IsCurve, IsRise, IsTarget, cube, far, largest_window, scale
+from Rattle.tcp.types use cubic-Cubic as Cubic
+from native.Bool use ltb
+from native.Nat use mod-lt, div-add-mod
+from std.Bool use cond
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- Two divisions one after the other lose less than 2 of the unit.
+pub rise-is : (mss x : ℕ) → mss ≤ 65535
+    → (x / 25000 * mss / 100000 * scale ≤ mss * x) × (mss * x < (x / 25000 * mss / 100000 + 2) * scale)
+rise-is mss x small =
+  let q = x / 25000 in
+  let e : x ≡ q * 25000 + x % 25000 = omega in
+  let product : mss * x ≡ q * mss * 25000 + mss * (x % 25000) = grind only (e) in
+  let left : mss * (x % 25000) ≤ mss * 25000 = grind in
+  let rest = x / 25000 * mss in
+  (omega only (product), omega only (product, left, small))
+
+pub rise-far : (mss : ℕ) → 0 < mss → largest_window ≤ cube far / 25000 * mss / 100000
+rise-far mss some = omega
+
+-- What a division leaves over is kept.
+pub divided : (base part unit : ℕ) → 0 < unit
+    → ((base + part / unit) * unit + part % unit ≡ base * unit + part) × (part % unit < unit)
+divided base part unit some = (grind only (div-add-mod part unit), mod-lt part some)
+
+pub least : (a b : ℕ) (result : ℕ) → ((a < b) × (result ≡ a)) ⊎ ((b ≤ a) × (result ≡ b)) → result ≡ cond (ltb a b) a b
+least a b result (inl way) = grind_qf (way.0, way.1)
+least a b result (inr way) = grind_qf (way.0, way.1)
+
+pub estimates : (s new : Cubic) (cwnd count mss share part reno : ℕ) → 0 < cwnd
+    → share ≡ cond (ltb s.reno s.prior) 9 17 → part ≡ s.reno_part + share * count * mss → reno ≡ s.reno + part / (17 * cwnd)
+    → new.reno_part ≡ part % (17 * cwnd) → new.reno ≡ cond (ltb reno largest_window) reno largest_window
+    → Estimates s new cwnd count mss
+estimates s new cwnd count mss share part reno some share-is part-is reno-is rest-is new-is =
+  let d = divided s.reno part (17 * cwnd) (omega some) in
+  let sum : part ≡ s.reno_part + cond (ltb s.reno s.prior) 9 17 * count * mss = part-is ∙ ap (λ n. s.reno_part + n * count * mss) share-is in
+  ( reno
+  , ap (λ n. n * (17 * cwnd) + new.reno_part) reno-is ∙ ap (λ n. (s.reno + part / (17 * cwnd)) * (17 * cwnd) + n) rest-is
+      ∙ d.0 ∙ omega only (sum)
+  , rw rest-is d.1
+  , new-is )
+
+pub steps : (cwnd part target count old-part : ℕ) → 0 < cwnd → part ≡ old-part + (target - cwnd) * count
+    → ((cwnd + part / cwnd) * cwnd + part % cwnd ≡ cwnd * cwnd + old-part + (target - cwnd) * count) × (part % cwnd < cwnd)
+steps cwnd part target count old-part some is =
+  let d = divided cwnd part cwnd some in (omega only (d.0, is), d.1)
+
+pub targets : (cwnd curve target : ℕ) → ((curve < cwnd + cwnd / 2) × (target ≡ curve)) ⊎ ((cwnd + cwnd / 2 ≤ curve) × (target ≡ cwnd + cwnd / 2))
+    → IsTarget cwnd curve (max cwnd target)
+targets cwnd curve target (inl way) = (grind_qf (way.0, way.1), λ far. absurd (omega (far, way.0)), grind_qf (way.0, way.1))
+targets cwnd curve target (inr way) = (λ near. absurd (omega (near, way.0)), grind_qf (way.0, way.1), grind_qf (way.0, way.1))

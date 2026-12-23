@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 # Tests and times the wire crate, as Rattle compiles it, against smoltcp. It proves nothing.
-# Usage: tools/compare.sh [test|bench|stack|whole|ethernet|multicast], where the last four time whole stacks. In whole and
+# Usage: tools/compare.sh [test|bench|loss|stack|whole|ethernet|multicast]. loss gives the goodput on a simulated link that loses
+# segments, and the last four time whole stacks. In whole and
 # ethernet our side is a proved program, and ethernet's hosts pass Ethernet frames instead of IP packets. It needs Rattle's compiler (see README.md), Bazel and rustup.
 set -euo pipefail
 cd "$(dirname "$0")/.."

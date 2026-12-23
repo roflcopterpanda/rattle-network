@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Cubic ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.tcp.crate.needs use
+    cubic-impl-Cubic-grow-returns-then-curve-reno-goal, cubic-impl-Cubic-grow-returns-goal, cubic-rise-returns-goal, cubic-root-overflow_mul-more-2-goal
+from Rattle.tcp.specs.Congestion use max
+from Rattle.tcp.specs.Cubic use Begins, Estimates, IsTarget, Sound, cube, largest_window
+from Rattle.tcp.specs.Lemmas.Cubic use estimates, least, rise-far, rise-is, steps, targets
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.Nat use mod-lt, mul-le-mul
+from native.Bool use ltb
+from std.Bool use cond, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub cubic-root-overflow_mul-more-2 {𝓁} : cubic-root-overflow_mul-more-2-goal {𝓁}
+cubic-root-overflow_mul-more-2 known =
+  let m = known.more.result in
+  let small : m ≤ 2097152 = grind_qf in
+  omega only (mul-le-mul (mul-le-mul small small) small)
+
+pub cubic-rise-returns {𝓁} : cubic-rise-returns-goal {𝓁}
+cubic-rise-returns known =
+  elim known.if-away-lt1400000.branch [
+    | inl way ↦ rw way.away-is (λ _. rise-is known.args.mss (cube known.args.away) known.requires.1, λ beyond. absurd (omega (beyond, way.if-away-lt1400000.is)))
+    | inr way ↦ rw way.away-is (λ near. let e : known.args.away ≡ 1400000 = omega (near, way.if-away-lt1400000.is) in rw e (rise-is known.args.mss (cube 1400000) known.requires.1), λ _. rise-far known.args.mss known.requires.0)
+  ]
+
+-- ---- `grow`
+
+pub cubic-impl-Cubic-grow-returns-then-curve-reno {𝓁} : cubic-impl-Cubic-grow-returns-then-curve-reno-goal {𝓁}
+cubic-impl-Cubic-grow-returns-then-curve-reno known =
+  let old = known.args.self.old in
+  let s = known.if-not-is_growing.self in
+  let w = known.args.window in
+  let mss = known.args.mss in
+  let begins : old.is_growing ≡ false → Begins old s known.args.now w mss = elim known.if-not-is_growing.branch [
+      | inl way ↦ λ _. rw way.self-is way.begin.ensures.value
+      | inr way ↦ λ no. absurd (grind_qf only (no, way.if-not-is_growing.is))
+    ] in
+  let same : old.is_growing ≡ true → s ≡ old = elim known.if-not-is_growing.branch [
+      | inl way ↦ λ yes. absurd (grind_qf only (yes, way.if-not-is_growing.is))
+      | inr way ↦ λ _. way.self-is
+    ] in
+  let count : known.if-count-window.count ≡ cond (ltb known.args.count w) known.args.count w =
+    elim known.if-count-window.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] in
+  let room : known.room.result ≡ w = known.room.is in
+  let share : known.if-reno-prior.share ≡ cond (ltb s.reno s.prior) 9 17 =
+    elim known.if-reno-prior.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] in
+  let sound-s : Sound s = elim known.if-not-is_growing.branch [
+      | inl way ↦ rw way.self-is way.begin.ensures.value.sound
+      | inr way ↦ rw way.self-is known.requires.sound
+    ] in
+  let growing : (s.is_growing ≡ true) × (s.is_flat ≡ false) × (s.prior ≡ old.prior) = elim known.if-not-is_growing.branch [
+      | inl way ↦ rw way.self-is (way.begin.ensures.value.begun.0, way.begin.ensures.value.begun.1, way.begin.ensures.value.begun.3)
+      | inr way ↦ rw way.self-is (way.if-not-is_growing.is, known.requires.sound.usual way.if-not-is_growing.is, refl)
+    ] in
+  let value : known.if-reno.value ≡ cond (ltb known.reno.result largest_window) known.reno.result largest_window =
+    least known.reno.result largest_window known.if-reno.value (elim known.if-reno.branch [
+      | inl way ↦ inl (way.if-reno.is, way.value-is) | inr way ↦ inr (way.if-reno.is, way.value-is) ]) in
+  let few : known.part.result % (17 * known.room.result) < 17 * w = rw room (mod-lt known.part.result (omega (known.requires.some))) in
+  let estimated = estimates s known.args.self.new w known.if-count-window.count mss known.if-reno-prior.share known.part.result
+    known.reno.result known.requires.some.2 share known.part.is (known.reno.is ∙ ap (λ n. s.reno + known.part.result / (17 * n)) room)
+    (rw known.end-self (ap (λ n. known.part.result % (17 * n)) room)) (rw known.end-self value) in
+  let time : known.saturating_sub-time.result ≡ known.args.now - s.began_at = known.saturating_sub-time.ensures.value in
+  let here = rw time at known.curve.ensures.value in
+  let low : known.if-reno-window.value ≡ cond (ltb known.if-reno.value w) w known.if-reno.value =
+    elim known.if-reno-window.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] in
+  record
+      { sound = rw known.end-self record { highest = sound-s.highest; prior = sound-s.prior; reno = grind_qf (value); delay = sound-s.delay; parts = (omega (few, known.requires.some), sound-s.parts.1); usual = sound-s.usual }
+      ; monotone = grind_qf (low, value, known.requires.some)
+      ; does = (s, same, begins, λ c c-is. rw (c-is ∙ sym count) (estimated, (known.curve.result, here,
+          λ _. rw known.end-self low, λ over. absurd (omega (rw known.end-self at over, known.if-curve-reno.is)))))
+      ; same = rw known.end-self growing
+      }
+
+pub cubic-impl-Cubic-grow-returns {𝓁} : cubic-impl-Cubic-grow-returns-goal {𝓁}
+cubic-impl-Cubic-grow-returns known =
+  let old = known.args.self.old in
+  let s = known.if-not-is_growing.self in
+  let w = known.args.window in
+  let mss = known.args.mss in
+  let begins : old.is_growing ≡ false → Begins old s known.args.now w mss = elim known.if-not-is_growing.branch [
+      | inl way ↦ λ _. rw way.self-is way.begin.ensures.value
+      | inr way ↦ λ no. absurd (grind_qf only (no, way.if-not-is_growing.is))
+    ] in
+  let same : old.is_growing ≡ true → s ≡ old = elim known.if-not-is_growing.branch [
+      | inl way ↦ λ yes. absurd (grind_qf only (yes, way.if-not-is_growing.is))
+      | inr way ↦ λ _. way.self-is
+    ] in
+  let count : known.if-count-window.count ≡ cond (ltb known.args.count w) known.args.count w =
+    elim known.if-count-window.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] in
+  let room : known.room.result ≡ w = known.room.is in
+  let share : known.if-reno-prior.share ≡ cond (ltb s.reno s.prior) 9 17 =
+    elim known.if-reno-prior.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] in
+  let sound-s : Sound s = elim known.if-not-is_growing.branch [
+      | inl way ↦ rw way.self-is way.begin.ensures.value.sound
+      | inr way ↦ rw way.self-is known.requires.sound
+    ] in
+  let growing : (s.is_growing ≡ true) × (s.is_flat ≡ false) × (s.prior ≡ old.prior) = elim known.if-not-is_growing.branch [
+      | inl way ↦ rw way.self-is (way.begin.ensures.value.begun.0, way.begin.ensures.value.begun.1, way.begin.ensures.value.begun.3)
+      | inr way ↦ rw way.self-is (way.if-not-is_growing.is, known.requires.sound.usual way.if-not-is_growing.is, refl)
+    ] in
+  let value : known.if-reno.value ≡ cond (ltb known.reno.result largest_window) known.reno.result largest_window =
+    least known.reno.result largest_window known.if-reno.value (elim known.if-reno.branch [
+      | inl way ↦ inl (way.if-reno.is, way.value-is) | inr way ↦ inr (way.if-reno.is, way.value-is) ]) in
+  let few : known.part.result % (17 * known.room.result) < 17 * w = rw room (mod-lt known.part.result (omega (known.requires.some))) in
+  let estimated = estimates s known.args.self.new w known.if-count-window.count mss known.if-reno-prior.share known.part.result
+    known.reno.result known.requires.some.2 share known.part.is (known.reno.is ∙ ap (λ n. s.reno + known.part.result / (17 * n)) room)
+    (rw known.end-self (ap (λ n. known.part.result % (17 * n)) room)) (rw known.end-self value) in
+  let time : known.saturating_sub-time.result ≡ known.args.now - s.began_at = known.saturating_sub-time.ensures.value in
+  let here = rw time at known.curve.ensures.value in
+  let target = known.if-target-most.target in
+  let most : known.most.result ≡ w + w / 2 = known.most.is ∙ ap (λ n. n + n / 2) room in
+  let aimed = targets w known.curve-target.result target (elim known.if-target-most.branch [
+      | inl way ↦ inl (rw most at way.if-target-most.is, way.target-is) | inr way ↦ inr (rw most at way.if-target-most.is, way.target-is ∙ most) ]) in
+  let up : max w target - w ≡ known.saturating_sub.result = grind_qf (known.saturating_sub.ensures.value, room) in
+  let part-is : known.part-2.result ≡ s.part + (max w target - w) * known.if-count-window.count =
+    known.part-2.is ∙ ap (λ n. s.part + n * known.if-count-window.count) (sym up) in
+  let stepped = steps w known.part-2.result (max w target) known.if-count-window.count s.part known.requires.some.2 part-is in
+  let left : known.part-2.result % known.room.result ≡ known.part-2.result % w = ap (λ n. known.part-2.result % n) room in
+  let sum = w + known.part-2.result / w in
+  let sum-is : known.room.result + known.more.result ≡ sum = omega (room, known.more.is ∙ ap (λ n. known.part-2.result / n) room) in
+  let next : known.if-room.value ≡ cond (ltb sum largest_window) sum largest_window =
+    least sum largest_window known.if-room.value (elim known.if-room.branch [
+      | inl way ↦ inl (omega (way.if-room.is, sum-is), way.value-is ∙ sum-is) | inr way ↦ inr (omega (way.if-room.is, sum-is), way.value-is) ]) in
+  let there = rw time at known.curve-target.ensures.value in
+  record
+      { sound = rw known.end-self record { highest = sound-s.highest; prior = sound-s.prior; reno = grind_qf (value); delay = sound-s.delay; parts = (omega (few, known.requires.some), omega (left, stepped.1, known.requires.some)); usual = sound-s.usual }
+      ; monotone = grind_qf (next, known.requires.some)
+      ; does = (s, same, begins, λ c c-is. rw (c-is ∙ sym count) (estimated, (known.curve.result, here,
+          λ under. absurd (omega (rw known.end-self at under, known.if-curve-reno.is)),
+          λ _. (known.curve-target.result, max w target, sum, there, aimed, rw known.end-self (rw left stepped.0), rw known.end-self (rw left stepped.1), next))))
+      ; same = rw known.end-self growing
+      }

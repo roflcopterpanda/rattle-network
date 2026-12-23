@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Compares the wire crate, as Rattle compiles it, with smoltcp: `../tools/compare.sh [test|bench]`.
+//! Compares the wire crate, as Rattle compiles it, with smoltcp: `../tools/compare.sh [test|bench|loss]`,
+//! where loss is the goodput over a network that loses segments, in simulated time.
 //!
 //! RATTLE_SO is the shared object with Rattle's code. With SMOLTCP set to a checkout of smoltcp, the tests also
 //! take the packets of its fuzzer's corpus.
@@ -272,6 +273,12 @@ fn bench() {
 
 fn main() {
     let what = std::env::args().nth(1);
+    if what.as_deref() == Some("attacks") {
+        return endpoint::attacks::show(std::env::args().nth(2).as_deref());
+    }
+    if what.as_deref() == Some("loss") {
+        return endpoint::loss();
+    }
     if what.as_deref() != Some("bench") {
         test();
         transport::test();

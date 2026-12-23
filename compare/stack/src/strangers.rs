@@ -459,6 +459,25 @@ fn test_forged_syn_ends_no_connect(calls: Calls) {
         assert_eq!(unsafe { (calls.write)(host.it, i, b"later".as_ptr(), 5) }, 5);
         let sent = drain(&mut host, 200_000);
         assert_eq!((sent.len(), sent[0].len()), (1, 20 + 32 + 5), "timestamps");
+        other.receive(200_000, 99, &sent[0]);
+        for packet in drain(&mut other, 220_000) {
+            host.receive(220_000, 77, &packet);
+        }
+        // The size of a segment is the real server's too: 536 without an option.
+        assert_eq!(unsafe { (calls.write)(host.it, i, [7; 2896].as_ptr(), 2896) }, 2896);
+        let sent = drain(&mut host, 220_000);
+        assert_eq!(sent.iter().map(|packet| packet.len()).collect::<Vec<_>>(), [1500, 1500], "MSS");
+        // So is SACK: we tell of text behind a gap.
+        for turn in 0..2 {
+            assert_eq!(unsafe { (calls.write)(other.it, 0, [7; 1448].as_ptr(), 1448) }, 1448);
+            let text = drain(&mut other, 220_001 + turn);
+            assert_eq!(text.len(), 1);
+            if turn == 1 {
+                host.receive(220_010, 77, &text[0]);
+            }
+        }
+        let told = drain(&mut host, 220_010);
+        assert_eq!((told.len(), told[0].len(), told[0][20 + 20 + 12 + 2..][..2].to_vec()), (1, 20 + 32 + 12, vec![5, 10]), "SACK");
     }
 }
 

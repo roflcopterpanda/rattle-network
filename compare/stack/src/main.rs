@@ -491,6 +491,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("test") {
         return tests::run();
     }
+    if std::env::args().nth(1).as_deref() == Some("attacks") {
+        return tests::attacks::run();
+    }
     if std::env::args().nth(1).as_deref() == Some("strangers") {
         tests::strangers::run();
         return;

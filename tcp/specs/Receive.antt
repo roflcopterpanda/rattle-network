@@ -10,12 +10,14 @@
 -- `Stores` and `Delivers` also say that the window's end stays or moves on, never back.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Ring use byte
 pub from Rattle.tcp.specs.Ring use Reads
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.types use receive-Receive as Receive, receive-Run as Run, seq-Part as Part
+from native.Bool use leb
 from native.List use drop, get_or, length, take
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌
 from std.Path use ◌≡◌
 
@@ -30,10 +32,17 @@ run runs k = get_or runs k free
 -- Every run in use leaves a gap before it, and ends within `room`.
 abbrev pub Within : (room : ℕ) → List Run → Type 0
 Within room runs =
-    (k : ℕ) → k < 4 → 0 < (run runs k).len → (0 < (run runs k).at) × ((run runs k).at + (run runs k).len ≤ room)
+    (k : ℕ) → k < 16 → 0 < (run runs k).len → (0 < (run runs k).at) × ((run runs k).at + (run runs k).len ≤ room)
+
+-- RFC 2018, 3: "Each block represents received bytes of data that are contiguous and isolated; that is, the bytes just below
+-- the block, (Left Edge of Block - 1), and just above the block, (Right Edge of Block), have not been received."
+abbrev pub AreIsolated : List Run → Type 0
+AreIsolated runs =
+    (j k : ℕ) → j < 16 → k < 16 → j ≢ k → 0 < (run runs j).len → 0 < (run runs k).len
+    → ((run runs j).at + (run runs j).len < (run runs k).at) ⊎ ((run runs k).at + (run runs k).len < (run runs j).at)
 
 abbrev pub AreUnused : List Run → Type 0
-AreUnused runs = (k : ℕ) → k < 4 → (run runs k).len ≡ 0
+AreUnused runs = (k : ℕ) → k < 16 → (run runs k).len ≡ 0
 
 pub record Sound (size : ℕ) (r : Receive) : Type 0 where
   pub small : size ≤ 1073741824
@@ -41,26 +50,32 @@ pub record Sound (size : ℕ) (r : Receive) : Type 0 where
   pub fits : r.len ≤ size
   -- Nothing is stored beyond the window.
   pub within : Within (size - r.len) r.runs
+  pub isolated : AreIsolated r.runs
   pub unused : r.has_runs ≡ false → AreUnused r.runs
 
 -- ---- Runs. `f` and `g` agree at every offset beyond RCV.NXT that a run has.
 
 abbrev pub Agree : (f g : ℕ → ℕ) → List Run → Type 0
 Agree f g runs =
-    (k i : ℕ) → k < 4 → i < (run runs k).len → f ((run runs k).at + i) ≡ g ((run runs k).at + i)
+    (k i : ℕ) → k < 16 → i < (run runs k).len → f ((run runs k).at + i) ≡ g ((run runs k).at + i)
 
 abbrev pub IsCovered : List Run → (at len : ℕ) → Type 0
 IsCovered runs at len =
-    (k : ℕ) × (k < 4) × ((run runs k).at ≤ at) × (at + len ≤ (run runs k).at + (run runs k).len)
+    (k : ℕ) × (k < 16) × ((run runs k).at ≤ at) × (at + len ≤ (run runs k).at + (run runs k).len)
 
 abbrev pub IsNoted : List Run → (at len : ℕ) → (result : Bool) → Type 0
 IsNoted runs at len true = IsCovered runs at len
-IsNoted runs at len false = (k : ℕ) → k < 4 → 0 < (run runs k).len
+IsNoted runs at len false = (k : ℕ) → k < 16 → 0 < (run runs k).len
 
 pub record Notes (old new : List Run) (at len : ℕ) (result : Bool) : Type 0 where
   pub within : (room : ℕ) → at + len ≤ room → Within room old → Within room new
   pub agree : (f g : ℕ → ℕ) → Agree f g old → ((i : ℕ) → i < len → f (at + i) ≡ g (at + i)) → Agree f g new
+  pub isolated : AreIsolated old → AreIsolated new
   pub noted : IsNoted new at len result
+  -- The latest is the first, and the others stay behind it in their order.
+  pub latest : result ≡ true → ((run new 0).at ≤ at) × (at + len ≤ (run new 0).at + (run new 0).len)
+  pub order : result ≡ true → (slot : ℕ) × ((k : ℕ) → 0 < k → k < 16 → 0 < (run new k).len
+      → run new k ≡ run old (cond (leb k slot) (k - 1) k))
 
 -- The first `len` bytes grow to `end`, and the runs that are left count from there, each behind a gap.
 pub record Joins (old new : List Run) (len end : ℕ) (has_runs : Bool) : Type 0 where
@@ -68,6 +83,8 @@ pub record Joins (old new : List Run) (len end : ℕ) (has_runs : Bool) : Type 0
   pub within : (room : ℕ) → len ≤ room → Within room old → (end ≤ room) × Within (room - end) new
   pub reached : (f g : ℕ → ℕ) → Agree f g old → ((i : ℕ) → i < len → f i ≡ g i) → (i : ℕ) → i < end → f i ≡ g i
   pub agree : (f g : ℕ → ℕ) → Agree f g old → Agree (λ n. f (end + n)) (λ n. g (end + n)) new
+  pub isolated : AreIsolated old → AreIsolated new
+  pub order : (k : ℕ) → k < 16 → 0 < (run new k).len → run old k ≡ record { at = (run new k).at + end; len = (run new k).len }
   pub unused : has_runs ≡ false → AreUnused new
 
 -- ---- The buffer

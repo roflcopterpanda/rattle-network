@@ -11,29 +11,20 @@ from Rattle.tcp.specs.Ring use Reads, Written, byte, wrap
 from Rattle.tcp.specs.Seq use Takes, min
 from Rattle.tcp.types use receive-Receive as Receive, receive-Run as Run, seq-Part as Part
 from native.List use
-    drop, drop_left, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, length-append, length-drop, length-take_of_le, replicate, take
+    drop, drop_left, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-replicate, get_or-take, length, length-append, length-drop, length-take_of_le, replicate, take
 from std.Bool use Bool, false, true
 from std.List use List, ◌++◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-none-used : (k : ℕ) → k < 4 → run (replicate 4 free) k ≡ free
-unfolding replicate
-none-used k lt = elim (cases) [
-    | inl e ↦ rw e refl
-    | inr (inl e) ↦ rw e refl
-    | inr (inr (inl e)) ↦ rw e refl
-    | inr (inr (inr e)) ↦ rw e refl
-  ]
-  where
-    cases : (k ≡ 0) ⊎ ((k ≡ 1) ⊎ ((k ≡ 2) ⊎ (k ≡ 3)))
-    cases = omega
+none-used : (k : ℕ) → k < 16 → run (replicate 16 free) k ≡ free
+none-used k lt = get_or-replicate free free 16 lt
 
-pub unused-none : AreUnused (replicate 4 free)
+pub unused-none : AreUnused (replicate 16 free)
 unused-none k lt = ap (λ r. r.len) (none-used k lt)
 
 pub starts : (first : ℕ)
-    → Starts first (record { next = first; start = 0; len = 0; has_runs = false; runs = replicate 4 free })
+    → Starts first (record { next = first; start = 0; len = 0; has_runs = false; runs = replicate 16 free })
 starts first = record
   { next = refl
   ; empty = refl
@@ -42,6 +33,7 @@ starts first = record
       ; start = some
       ; fits = omega
       ; within = λ k lt busy. absurd (omega (busy, unused-none k lt))
+      ; isolated = λ j k lt lt' ne busy. absurd (omega (busy, unused-none j lt))
       ; unused = λ _. unused-none
       }
   ; holds = λ stream ring small. record
@@ -192,6 +184,7 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (part : Part) (sound : Sound (l
         ; start = sound.start
         ; fits = sound.fits
         ; within = notes.within (length ring - r.len) fits.1 sound.within
+        ; isolated = notes.isolated sound.isolated
         ; unused = λ e. absurd (grind_qf only (e))
         }
     ; len = omega
@@ -231,6 +224,7 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (part : Part) (sound : Sound (l
         ; within =
             let e : length ring - r.len - more ≡ length ring - (r.len + more) = omega in
             subst (λ room. Within room runs) e within.1
+        ; isolated = joins.isolated sound.isolated
         ; unused = joins.unused
         }
     ; len = refl
@@ -337,7 +331,7 @@ still-holds stream read r ring ring' same holds = record
   }
 
 pub forgets : (r : Receive)
-    → Forgets r (record { next = r.next; start = r.start; len = r.len; has_runs = false; runs = replicate 4 free })
+    → Forgets r (record { next = r.next; start = r.start; len = r.len; has_runs = false; runs = replicate 16 free })
 forgets r = record
   { same = (refl, refl, refl)
   ; none = (refl, unused-none)
@@ -346,6 +340,7 @@ forgets r = record
       ; start = sound.start
       ; fits = sound.fits
       ; within = λ k lt busy. absurd (omega (busy, unused-none k lt))
+      ; isolated = λ j k lt lt' ne busy. absurd (omega (busy, unused-none j lt))
       ; unused = λ _. unused-none
       }
   ; holds = λ stream read ring holds. record
@@ -373,6 +368,7 @@ consumes size r count sound some = record
       ; within = λ k lt busy.
           let there = sound.within k lt busy in
           (there.0, omega there.1)
+      ; isolated = sound.isolated
       ; unused = sound.unused
       }
   ; len = refl
@@ -422,6 +418,7 @@ consumes-all size r count sound all no-runs = record
       ; start = omega sound.start
       ; fits = omega sound.fits
       ; within = λ k lt busy. absurd (omega (busy, sound.unused no-runs k lt))
+      ; isolated = sound.isolated
       ; unused = sound.unused
       }
   ; len = refl

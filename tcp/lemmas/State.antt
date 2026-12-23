@@ -19,7 +19,7 @@ from native.Nat use mul-le-mul
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, not, true, false, ◌&&◌, ◌||◌
 from std.Option use none, some
-from std.Path use refl, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 abbrev pub with_syn : Tcb → Segment → Options → Tcb
 with_syn t g options = record {
@@ -56,19 +56,21 @@ with_ack t ack = record {
   terms = t.terms;
 }
 
--- `t` with a segment's window, if it is newer. `current` says that its ACK isn't older than those before.
-abbrev pub with_window : Tcb → (seq ack window : ℕ) → (current : Bool) → Tcb
-with_window t seq ack window current =
-    let newer = leb t.wl1 seq in
-    let wnd = cond (newer && current) (window * 2 ^ t.terms.send_scale) t.wnd in
+-- `t` with a segment's window, if it is newer. `current` says that its ACK isn't older than those before, and `moved` that
+-- it is newer.
+abbrev pub with_window : Tcb → (seq ack window : ℕ) → (current moved : Bool) → Tcb
+with_window t seq ack window current moved =
+    let new = window * 2 ^ t.terms.send_scale in
+    let takes = current && (moved || (ltb t.wl1 seq || (eqb t.wl1 seq && (ltb t.wnd new || eqb window 0)))) in
+    let wnd = cond takes new t.wnd in
     record {
       state = t.state;
       iss = t.iss;
       una = t.una;
       nxt = t.nxt;
       wnd = wnd;
-      wl1 = cond newer seq t.wl1;
-      wl2 = cond (newer && current) ack t.wl2;
+      wl1 = max t.wl1 seq;
+      wl2 = cond takes ack t.wl2;
       max_wnd = max t.max_wnd wnd;
       fin_sent = t.fin_sent;
       irs = t.irs;
@@ -137,11 +139,11 @@ Acknowledges c acknowledgment c' bytes current =
     → (is_synchronized t.state ≡ true) → (t.una ≡ t.iss → ack ≡ t.nxt)
     → Is c' (with_ack t ack) × bytes_of t ack bytes × (current ≡ leb t.una ack)
 
-abbrev pub UpdatesWindow : Connection → (sequence window : ℕ) → (current : Bool) → Connection → Type 0
-UpdatesWindow c sequence window current c' =
+abbrev pub UpdatesWindow : Connection → (sequence window : ℕ) → (current moved : Bool) → Connection → Type 0
+UpdatesWindow c sequence window current moved c' =
     (t : Tcb) → Is c t → (seq ack : ℕ) → Near t.rcv sequence seq
     → seq ≤ t.rcv + t.rcv_wnd + 1 → t.rcv ≤ seq + longest_text + 1 → (current ≡ true → ack ≤ t.una)
-    → Is c' (with_window t seq ack window current)
+    → Is c' (with_window t seq ack window current moved)
 
 abbrev pub Synchronizes : Connection → Header → Options → Connection → Type 0
 Synchronizes c h options c' =
@@ -218,7 +220,8 @@ pub newer-is : (wl1 seq a b : ℕ) → wl1 % 4294967296 ≡ a → seq % 42949672
     → wl1 < seq + 2147483648 → seq < wl1 + 2147483648
     → ((b + 4294967296 - a) % 4294967296 < 2147483648 → wl1 ≤ seq)
       × (2147483648 ≤ (b + 4294967296 - a) % 4294967296 → seq < wl1)
-newer-is wl1 seq a b is_a is_b low high = (omega, omega)
+      × ((b + 4294967296 - a) % 4294967296 ≡ 0 → wl1 ≡ seq) × (b ≡ a → wl1 ≡ seq) × (wl1 ≡ seq → (b ≡ a) × ((b + 4294967296 - a) % 4294967296 ≡ 0))
+newer-is wl1 seq a b is_a is_b low high = (omega, omega, omega, omega, λ same. let numbers : b ≡ a = sym is_b ∙ ap (λ n. n % 4294967296) (sym same) ∙ is_a in (numbers, omega (numbers, ap (λ n. n % 4294967296) same, is_a, is_b)))
 
 -- What `acked` finds about an ACK that is at most `nxt`.
 pub acked-some : (una nxt n m a p count : ℕ) → una % 4294967296 ≡ n → nxt % 4294967296 ≡ m
@@ -241,17 +244,31 @@ window-fits window scale small low =
     let most : window ≤ 65535 = omega small in
     omega (mul-le-mul most power)
 
+-- The low bits of SND.UNA change with an ACK for more.
+pub moved-is : (una ack a b : ℕ) → una % 4294967296 ≡ a → max una ack % 4294967296 ≡ b → ack < una + 2147483648
+    → (ltb una ack ≡ true → b ≢ a) × (ltb una ack ≡ false → b ≡ a)
+moved-is una ack a b is_a is_b near =
+  let cases : (una < ack) ⊎ (ack ≤ una) = omega in
+  elim cases [
+    | inl more ↦
+      let most : max una ack ≡ ack = grind only (more) in
+      (λ _ same. omega (is_a, is_b, most, same, more, near), λ no_. absurd (grind only (no_, more)))
+    | inr less ↦
+      let most : max una ack ≡ una = grind only (less) in
+      (λ yes_. absurd (grind only (yes_, less)), λ _. sym is_b ∙ ap (λ n. n % 4294967296) most ∙ is_a)
+  ]
+
 -- `t` after the ACK and then the window is what the spec asks for.
 pub is-acknowledged : (t : Tcb) (g : Segment) (bytes : ℕ) → bytes_of t g.ack bytes → t.wl2 ≤ t.una
-    → Acknowledged t g (with_window (with_ack t g.ack) g.seq g.ack g.window (leb t.una g.ack)) bytes
+    → Acknowledged t g (with_window (with_ack t g.ack) g.seq g.ack g.window (leb t.una g.ack) (ltb t.una g.ack)) bytes
 is-acknowledged t g bytes text older = record {
   una = refl;
   state = refl;
   text = grind;
   window = record {
     taken = grind;
-    too_old = grind;
     kept = grind;
+    wl1 = refl;
     largest = refl;
   };
   same = (refl, refl, refl, refl, refl, refl, refl);

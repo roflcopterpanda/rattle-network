@@ -1,0 +1,264 @@
+-- SPDX-License-Identifier: MIT
+
+-- How `next` changes cwnd and takes the time of a segment, put together from what its pieces do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
+from Rattle.tcp.specs.Congestion use Notes, SameUse, SameWindow, TimesOut, initial_window, is_filled
+from Rattle.tcp.specs.Endpoint use Awaits, Measures, Nexts, Paces, Sound, StandsStill, Times, ends_timing, flight_of, has_moved, smoothed_with, waits_for
+from Rattle.tcp.specs.Lemmas.Endpoint use Keeps, Paced, Passed, Timed, TimesSyn, still, with_events
+from Rattle.tcp.specs.Seq use min
+from Rattle.tcp.specs.State use Is, Tcb, one
+from Rattle.tcp.specs.Timer use SameTiming, is_stale, max_timeout
+from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
+from Rattle.tcp.types use
+    Flight, congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment,
+    timer-Settings as Settings, timer-Timer as Timer
+from Rattle.wire.types use tcp-Header as Header
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_congestion : Endpoint → Congestion → Endpoint
+with_congestion e g = with_events e g e.timer e.trip e.edge e.answer e.resend e.stamps
+
+-- `Paces`, before it is looked at whether cwnd is used.
+pub record Slows (now : ℕ) (e e' : Endpoint) : Type 0 where
+  pub same : SameUse e.congestion e'.congestion
+  pub narrow : e'.congestion.window ≤ e.congestion.window
+  pub still : now < e.timer.at → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false) → SameWindow e.congestion e'.congestion
+  pub idle : now < e.timer.at → (min (initial_window e.congestion.mss) e.congestion.window ≤ e'.congestion.window)
+      × (e'.congestion.threshold ≡ e.congestion.threshold)
+  pub times_out : Awaits e Flight → e.connection.syn_acked ≡ true → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (x : Congestion) × TimesOut e.congestion (flight_of e.connection) x × SameWindow x e'.congestion
+
+unturned : (old new : Congestion) (now flight : ℕ) → Notes old now flight new → StandsStill old new
+unturned old new now flight is = (is.same.3, is.same.4, is.same.5, λ way. go way (is_filled old flight) refl (old.is_used) refl)
+  where
+    go : (old.is_used ≡ true) ⊎ (new.is_used ≡ false) → (f : Bool) → is_filled old flight ≡ f → (u : Bool) → old.is_used ≡ u → new.cubic ≡ old.cubic
+    go way true f true u = ap (λ g. g.cubic) (is.still (f ∙ sym u))
+    go way false f false u = ap (λ g. g.cubic) (is.still (f ∙ sym u))
+    go way false f true u = (is.rests f u).1
+    go way true f false u = absurd (grind_qf only (way, is.is_used, f, u))
+
+stands-then : (x b g : Congestion) → SameWindow x b → x.is_used ≡ b.is_used → StandsStill b g → StandsStill x g
+stands-then x b g same uses is = (is.0 ∙ same.0, is.1 ∙ same.1, is.2 ∙ same.2, λ way. is.3 (rw uses at way) ∙ same.3)
+
+pub slows-paces : (now : ℕ) (e e' : Endpoint) → Slows now e e' → Paces now e e'
+slows-paces now e e' is = record {
+  narrow = is.narrow;
+  still = λ early busy. let s = is.still early busy in (s.0, s.1, s.2, λ _. s.3);
+  idle = is.idle;
+  times_out = λ awaits opened due lives. let x = is.times_out awaits opened due lives in (x.0, x.1, (x.2.0, x.2.1, x.2.2, λ _. x.2.3));
+  used = inl is.same.0;
+  since = grind_qf only (is.same);
+  resumes = λ _ _ off on. absurd (grind_qf only (is.same.0, off, on));
+}
+
+pub noted-paces : (now : ℕ) (e b m : Endpoint) → Slows now e b → Notes b.congestion now (flight_of b.connection) m.congestion
+    → m.connection ≡ b.connection → Paces now e m
+noted-paces now e b m is notes same = record {
+  narrow = rw notes.same.3 is.narrow;
+  still = λ early busy. stands-then e.congestion b.congestion m.congestion (is.still early busy) (sym is.same.0) stays;
+  idle = λ early. (rw notes.same.3 (is.idle early).0, notes.same.4 ∙ (is.idle early).1);
+  times_out = λ awaits opened due lives. let x = is.times_out awaits opened due lives in
+    (x.0, x.1, stands-then x.0 b.congestion m.congestion x.2 (x.1.same.1.0 ∙ sym is.same.0) stays);
+  used = inr filled;
+  since = since (is_filled b.congestion (flight_of b.connection)) refl b.congestion.is_used refl;
+  resumes = λ early busy off on. rw ((is.still early busy).3, is.same.1) at
+    (notes.resumes (sym notes.is_used ∙ on) (is.same.0 ∙ off)).0;
+}
+  where
+    stays : StandsStill b.congestion m.congestion
+    stays = unturned b.congestion m.congestion now (flight_of b.connection) notes
+    filled : m.congestion.is_used ≡ is_filled m.congestion (flight_of m.connection)
+    filled = grind_qf only (notes.is_used, notes.same, same)
+    since : (f : Bool) → is_filled b.congestion (flight_of b.connection) ≡ f → (u : Bool) → b.congestion.is_used ≡ u
+      → m.congestion.unused_at ≡ cond (e.congestion.is_used && cond m.congestion.is_used false true) now e.congestion.unused_at
+    since true f true u = rw (sym is.same.0, u, notes.is_used, f) (ap (λ g. g.unused_at) (notes.still (f ∙ sym u)) ∙ is.same.1)
+    since false f false u = rw (sym is.same.0, u) (ap (λ g. g.unused_at) (notes.still (f ∙ sym u)) ∙ is.same.1)
+    since false f true u = rw (sym is.same.0, u, notes.is_used, f) (notes.rests f u).0
+    since true f false u = rw (sym is.same.0, u) ((notes.resumes f u).1 ∙ is.same.1)
+
+-- What waits for its ACK goes on, if what goes out after `next` found no text to send has none either.
+pub times-then : (now : ℕ) (e b m : Endpoint) (result : Option Segment) → Times now e b none → SameTiming b.timer m.timer
+    → m.trip ≡ b.trip → m.connection ≡ b.connection → ((s : Segment) → result ≡ some s → s.count + one s.fin ≡ 0) → Times now e m result
+times-then now e b m result is same trip alike empty = record {
+  trip = trip ∙ is.trip;
+  honest = λ on. elim (is.honest (sym same.0 ∙ on)) [
+      | inl old ↦ inl (old.0, (same.0 ∙ old.1.0, same.1 ∙ old.1.1, same.2 ∙ old.1.2))
+      | inr new ↦ absurd (grind_qf only (new.3))
+    ];
+  starts = λ s sends some_. absurd (omega (empty s sends, some_));
+  again = λ s sends some_. absurd (omega (empty s sends, some_));
+  goes_on = λ early _ on. same.0 ∙ is.goes_on early (λ s sends. absurd (grind_qf only (sends))) on;
+}
+
+-- A timer that takes no time.
+abbrev pub untimed : Timer → Timer
+untimed m = record m { is_timing = false }
+
+pub untimed-sound : (s : Settings) (m : Timer) → IsSoundTimer s m → IsSoundTimer s (untimed m)
+untimed-sound s m is = record {
+  timeout = is.timeout; probe_delay = is.probe_delay; estimate = is.estimate; runs = is.runs; answers = is.answers;
+}
+
+-- The connection is as sound with what is noted.
+pub passed-noted : (c : Config) (incoming outgoing : ℕ) (e m : Endpoint) (g : Congestion) (now flight : ℕ) (t u : Tcb)
+    → Passed c incoming outgoing e m t u → Notes m.congestion now flight g → Passed c incoming outgoing e (with_congestion m g) t u
+passed-noted c incoming outgoing e m g now flight t u is notes = record {
+  sound = still c incoming outgoing m g m.timer m.trip m.edge m.answer m.resend m.stamps u is.sound notes.sound
+    (notes.same.0.1, notes.same.0.3) (rw (notes.same.1.3, notes.same.2.0) is.sound.recover)
+    (λ at. notes.same.1.0 ∙ is.sound.opening at) is.sound.timer (λ on. on);
+  does = is.does;
+  ours = is.ours;
+  sides = is.sides;
+}
+
+-- Nothing went out, so what waits for its ACK goes on.
+pub times-none : (now : ℕ) (e b : Endpoint) → SameTiming e.timer b.timer → b.trip ≡ e.trip → Times now e b none
+times-none now e b same trip = record {
+  trip = trip;
+  honest = λ on. inl (sym same.0 ∙ on, same);
+  starts = λ s sends. absurd (grind_qf only (sends));
+  again = λ s sends. absurd (grind_qf only (sends));
+  goes_on = λ _ _ on. same.0 ∙ on;
+}
+
+-- ---- What `unusual` does first
+
+-- `d` is ready to send, after what a timer asked for.
+pub record Prepared (now : ℕ) (e d : Endpoint) : Type 0 where
+  pub same : (d.connection ≡ e.connection) × (d.trip ≡ e.trip)
+  pub either : ((d.congestion ≡ e.congestion) × SameTiming e.timer d.timer × (is_stale d.timer now ≡ is_stale e.timer now)
+        × (Awaits e Flight → e.timer.at ≤ now → now < e.timer.give_up_at → ⊥))
+      ⊎ ((e.timer.at ≤ now) × (d.timer.is_timing ≡ false) × TimesOut e.congestion (flight_of e.connection) d.congestion)
+
+pub flies : (e : Endpoint) (t : Tcb) → Is e.connection t → waits_for e ≡ Flight → flight_of e.connection ≢ 0
+flies e t is waits zero_ =
+  let same : e.connection.unacked ≡ e.connection.next = grind only (is, zero_) in
+  absurd (grind_qf only (waits, same))
+
+pub prepared-slows : (now : ℕ) (e d b : Endpoint) (t : Tcb) → Is e.connection t → IsSoundCongestion e.congestion → Prepared now e d → Paced now d b → Slows now e b
+prepared-slows now e d b t here sound is paced = elim is.either [
+    | inl calm ↦ record {
+        same = rw calm.0 at paced.same.0;
+        narrow = rw calm.0 at paced.narrow;
+        still = λ _ busy. rw calm.0 at (paced.still (rw (sym is.same.0, sym calm.2) at busy));
+        idle = λ _. rw calm.0 at paced.idle;
+        times_out = λ awaits _ due lives. absurd (calm.3 awaits due lives);
+      }
+    | inr late ↦ record {
+        same = (paced.same.0.0 ∙ late.2.same.1.0, paced.same.0.1 ∙ late.2.same.1.1);
+        narrow = omega (paced.narrow, late.2.window, sound.holds.window);
+        still = λ early _. absurd (omega (early, late.0));
+        idle = λ early. absurd (omega (early, late.0));
+        times_out = λ awaits _ _ _. (d.congestion, late.2, paced.still (inl (rw is.same.0 (flies e t here awaits.waits.1))));
+      }
+  ]
+
+pub times-text : (now : ℕ) (e d b m : Endpoint) (offset count : ℕ) (fin : Bool) (s : Segment) → Prepared now e d
+    → Timed now d b (some (offset, count, fin)) → SameTiming b.timer m.timer → m.trip ≡ e.trip → m.connection ≡ b.connection
+    → (s.offset ≡ offset) × (s.count ≡ count) × (s.fin ≡ fin) → Times now e m (some s)
+times-text now e d b m offset count fin s is timed same trip alike text = record {
+  trip = trip;
+  honest = λ on. elim (timed.honest (sym same.0 ∙ on)) [
+      | inl old ↦ elim is.either [
+          | inl calm ↦ inl (sym calm.1.0 ∙ old.0, (same.0 ∙ old.1.0 ∙ calm.1.0, same.1 ∙ old.1.1 ∙ calm.1.1, same.2 ∙ old.1.2 ∙ calm.1.2))
+          | inr late ↦ absurd (grind_qf only (late.1, old.0))
+        ]
+      | inr new ↦ inr (same.2 ∙ new.0, same.1 ∙ new.1 ∙ ap (λ d. d.next) (sym alike), s, refl,
+          inr (rw (text.1, text.2) some_.1, text.0 ∙ grind_qf only (new.4) ∙ flight))
+    ];
+  starts = λ x sends _ at _. same.0 ∙ timed.starts offset count fin refl (sym text.0 ∙ ap (λ y. y.offset) (that x sends) ∙ at ∙ sym flight);
+  again = λ x sends _ less. same.0 ∙ timed.again offset count fin refl (omega (less, ap (λ y. y.offset) (that x sends), text.0, flight));
+  goes_on = λ _ none _. elim cases [
+      | inl at ↦ same.0 ∙ timed.starts offset count fin refl at
+      | inr less ↦ absurd (none s refl (rw (text.1, text.2) some_.1) (omega (less, text.0, flight)))
+    ];
+}
+  where
+    some_ : (offset ≤ flight_of d.connection) × (0 < count + one fin)
+    some_ = timed.some offset count fin refl
+    flight : flight_of d.connection ≡ flight_of e.connection
+    flight = ap flight_of is.same.0
+    that : (x : Segment) → some s ≡ some x → s ≡ x
+    that x sends = grind_qf only (sends)
+    cases : (offset ≡ flight_of d.connection) ⊎ (offset < flight_of d.connection)
+    cases = omega some_.0
+
+pub times-syn : (now : ℕ) (e d b : Endpoint) (r : Option Segment) → b.trip ≡ e.trip
+    → SameTiming e.timer d.timer ⊎ ((d.timer.is_timing ≡ false) × (e.timer.at ≤ now)) → TimesSyn now d b r → Times now e b r
+times-syn now e d b r trip either is = record {
+  trip = trip;
+  honest = λ on. elim (is.honest on) [
+      | inl old ↦ elim either [
+          | inl same ↦ inl (sym same.0 ∙ old.0, (old.1.0 ∙ same.0, old.1.1 ∙ same.1, old.1.2 ∙ same.2))
+          | inr off ↦ absurd (grind_qf only (off.0, old.0))
+        ]
+      | inr new ↦ inr (new.0, new.1, new.2, new.3, inl (is.empty new.2 new.3).2)
+    ];
+  starts = λ s sends some_ _ _. absurd (grind_qf only (is.empty s sends, some_));
+  again = λ s sends some_ _. absurd (grind_qf only (is.empty s sends, some_));
+  goes_on = λ early _ on. elim either [
+      | inl same ↦ is.goes_on (same.0 ∙ on)
+      | inr off ↦ absurd (omega (early, off.1))
+    ];
+}
+
+pub slows-as : (now : ℕ) (e b m : Endpoint) → m.congestion ≡ b.congestion → Slows now e b → Slows now e m
+slows-as now e b m same is = record {
+  same = rw same is.same; narrow = rw same is.narrow; still = rw same is.still; idle = rw same is.idle; times_out = rw same is.times_out;
+}
+
+-- An answer that is dropped first changes nothing here.
+pub paced-from : (now : ℕ) (d b : Endpoint) (a : Answer) → Paced now (record d { answer = a }) b → Paced now d b
+paced-from now d b a is = record { same = is.same; narrow = is.narrow; still = is.still; idle = is.idle; }
+
+pub timed-from : (now : ℕ) (d b : Endpoint) (a : Answer) (r : Option (ℕ × ℕ × Bool))
+    → Timed now (record d { answer = a }) b r → Timed now d b r
+timed-from now d b a r is = record {
+  honest = is.honest; starts = is.starts; again = is.again; none = is.none; some = is.some;
+}
+
+-- `next` goes straight to new text if no timer has expired.
+pub prepared-usual : (now : ℕ) (e : Endpoint) → now < e.timer.at → Prepared now e e
+prepared-usual now e early = record {
+  same = (refl, refl);
+  either = inl (refl, (refl, refl, refl), refl, λ _ due _. absurd (omega (early, due)));
+}
+
+-- What an ACK of `count` new sequence numbers makes of the round trip.
+pub measured : (now count : ℕ) (e x z w : Endpoint) (h : Header) → (x.trip ≡ e.trip) × (x.timer ≡ e.timer)
+    → (count ≡ 0 → (z.trip ≡ x.trip) × (z.timer ≡ x.timer))
+    → (count ≢ 0 → (z.trip ≡ cond (cond (not e.connection.syn_acked) false (ends_timing x.timer h.acknowledgment))
+          (smoothed_with x.trip (min (now - x.timer.timed_at) max_timeout)) x.trip)
+        × (z.timer.is_timing ≡ cond (ends_timing x.timer h.acknowledgment) false x.timer.is_timing)
+        × (z.timer.timed_at ≡ x.timer.timed_at) × (z.timer.timed_end ≡ x.timer.timed_end))
+    → (w.trip ≡ z.trip) × SameTiming z.timer w.timer
+    → (count ≡ 0 → w.connection.unacked ≡ e.connection.unacked) × (count ≢ 0 → w.connection.unacked ≢ e.connection.unacked)
+    → Measures now e w h
+measured now count e x z w h was none_ some_ then moves = elim (cases count) [
+    | inl zero_ ↦
+        let is = none_ zero_ in
+        let moved : has_moved e w ≡ false = grind_qf only (moves.0 zero_) in
+        record {
+          trip = grind_qf only (moved, was, is, then.0);
+          ends = grind_qf only (moved, was, is, then.1);
+          same = (then.1.2 ∙ ap (λ m. m.timed_at) (is.1 ∙ was.1), then.1.1 ∙ ap (λ m. m.timed_end) (is.1 ∙ was.1));
+        }
+    | inr any ↦
+        let is = rw was.1 at (some_ any) in
+        let moved : has_moved e w ≡ true = grind_qf only (moves.1 any) in
+        record {
+          trip = grind_qf only (moved, was.0, is.0, then.0);
+          ends = grind_qf only (moved, is.1, then.1.0);
+          same = (then.1.2 ∙ is.2, then.1.1 ∙ is.3);
+        }
+  ]
+  where
+    cases : (n : ℕ) → (n ≡ 0) ⊎ (n ≢ 0)
+    cases zero = inl refl
+    cases (suc n) = inr (λ is. absurd (omega is))

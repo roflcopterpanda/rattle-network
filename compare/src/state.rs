@@ -7,6 +7,8 @@
 //! We differ on purpose:
 //! * [zero_window_fin] A FIN outside of the window waits, by the table of RFC 9293, 3.10.7.4. smoltcp takes it.
 //! * [last_ack_ack_not_of_fin] An old ACK in LAST-ACK gets no challenge ACK.
+//! * [established_send_window_shrink] A smaller window doesn't count if the segment has the numbers of the one before, for then
+//!   it came later than it was sent (as in Linux). smoltcp takes it.
 //! * [established_bad_ack] An ACK that is older than the largest window gets a challenge ACK (RFC 5961, 5). smoltcp
 //!   drops any old ACK, and all that comes with it.
 //! * [syn_received_rst] A listener is no connection, so there is none that goes back to LISTEN: ours is closed.
@@ -473,7 +475,10 @@ fn established(m: &Machine) {
     gets!(s, { ack: Some(7) }, Nothing);
     assert_eq!((s.acked(), s.send_room()), (6, 256));
     s.sent(6, false);
+    // The same numbers with less room are those of an older segment, unless all is taken back.
     gets!(s, { ack: Some(7), window: 3 }, Nothing);
+    assert_eq!((s.acked(), s.send_room()), (0, 250));
+    gets!(s, { ack: Some(7), window: 0 }, Nothing);
     assert_eq!((s.acked(), s.send_room()), (0, 0));
     // [data_retransmit_bursts_half_ack]
     gets!(s, { ack: Some(10), window: 8 }, Nothing);

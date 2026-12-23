@@ -1,0 +1,57 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Blocks ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.tcp.crate.needs use blocks-blocks-runs-init-goal, blocks-blocks-runs-preserved-goal
+from Rattle.tcp.specs.Blocks use Tells, begins, block, first, passes, tells
+from Rattle.tcp.specs.Receive use free, run
+from Rattle.tcp.types use receive-Run as Run
+from RattleGenerated.Prelude use inl, inr, ◌≢◌
+from native.List use get_elem?, get_elem?-eq-get_or, length, replicate
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+first-some : (repeat : Option (ℕ × ℕ)) (most : ℕ) (value : ℕ × ℕ) → repeat ≡ some value → most ≢ 0
+    → first repeat most ≡ (1, block (replicate 8 0) 0 value.0 value.1)
+first-some repeat most value is any = rw is (grind only (any))
+
+first-zero : (repeat : Option (ℕ × ℕ)) (most : ℕ) → most ≡ 0 → first repeat most ≡ (0, replicate 8 0)
+first-zero none most is = refl
+first-zero (some value) most is = rw is refl
+
+starts : (runs : List Run) (next most : ℕ) (start other : ℕ × List ℕ) → start ≡ other → Tells runs next most start 0 other.0 other.1
+starts runs next most start other is = subst (λ s. Tells runs next most start 0 s.0 s.1) is begins
+
+pub blocks-blocks-runs-init {𝓁} : blocks-blocks-runs-init-goal {𝓁}
+blocks-blocks-runs-init known = elim known.after-if-most-ne0.branch [
+    | inl way ↦ rw (way.n-is, way.edges-is) (omega, omega way.if-most-ne0.is,
+        starts known.args.runs.now known.args.next known.args.most _ _
+          (first-some known.args.repeat known.args.most way.in-Some.field-0 way.in-Some.is way.if-most-ne0.is))
+    | inr way ↦ rw (way.n-is, way.edges-is) (omega, omega,
+        starts known.args.runs.now known.args.next known.args.most _ _ (elim way.not-then-most-ne0.branch [
+            | inl none_ ↦ first-zero known.args.repeat known.args.most none_.if-most-ne0.is
+            | inr none_ ↦ rw none_.in-None.is refl
+          ]))
+  ]
+
+at-run : (runs : List Run) (k : ℕ) (value : Run) → k < length runs → get_elem? runs k ≡ some value → run runs k ≡ value
+at-run runs k value lt is = grind_qf only (is, get_elem?-eq-get_or runs free lt)
+
+pub blocks-blocks-runs-preserved {𝓁} : blocks-blocks-runs-preserved-goal {𝓁}
+blocks-blocks-runs-preserved known =
+  let was = known.runs.invariant in
+  let k = known.runs.k in
+  let here = at-run known.args.runs.now k known.element-runs.value (omega (known.ranges.runs-length, known.if-k-lt16.is)) known.element-runs.is in
+  elim known.if-len-ne0.branch [
+    | inl way ↦
+        let from : way.wrapping_add-from.result ≡ (known.args.next + (run known.args.runs.now k).at) % 4294967296 =
+          rw here (omega (way.wrapping_add-from.ensures.low_bits, way.wrapping_add-from.range)) in
+        let to : way.wrapping_add-edges.result ≡ (known.args.next + (run known.args.runs.now k).at + (run known.args.runs.now k).len) % 4294967296 =
+          rw here (omega (way.wrapping_add-from.ensures.low_bits, way.wrapping_add-from.range, way.wrapping_add-edges.ensures.low_bits, way.wrapping_add-edges.range)) in
+        rw (known.k.is, way.n-is, way.n.is, way.edges-is, from, to)
+          (omega known.if-k-lt16.is, omega known.if-n-most.is, tells was.2 known.if-n-most.is (rw here (omega way.if-len-ne0.is)))
+    | inr way ↦ rw (known.k.is, way.n-is, way.edges-is) (omega known.if-k-lt16.is, was.1, passes was.2 (rw here way.if-len-ne0.is))
+  ]

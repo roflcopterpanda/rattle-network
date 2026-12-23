@@ -1,0 +1,42 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a selective acknowledgment says. RFC 2018, 3: "The left edge of the block is the first sequence number of this block.
+-- The right edge of the block is the sequence number immediately following the last sequence number of this block."
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ◌⊎◌
+from Rattle.tcp.specs.Receive use run
+from Rattle.tcp.types use receive-Run as Run
+from native.Bool use ltb
+from native.List use replicate, set
+from std.Bool use cond
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- "A SACK option that specifies n blocks will have a length of 8*n+2 bytes", and 2 bytes align it. There are no more than 40.
+abbrev pub most_in : (room : ℕ) → ℕ
+most_in room = cond (ltb room 12) 0 (cond (ltb room 36) ((room - 4) / 8) 4)
+
+abbrev pub block : List ℕ → (n from to : ℕ) → List ℕ
+block edges n from to = set (set edges (2 * n) from) (2 * n + 1) to
+
+-- `n` blocks tell of the runs that are in use among the first `k`, in their order.
+pub data Tells (runs : List Run) (next most : ℕ) (start : ℕ × List ℕ) : (k n : ℕ) (edges : List ℕ) → Type 0 where
+  begins : Tells runs next most start 0 start.0 start.1
+  tells : {k n : ℕ} {edges : List ℕ} → Tells runs next most start k n edges → n < most → 0 < (run runs k).len
+      → Tells runs next most start (k + 1) (n + 1)
+          (block edges n ((next + (run runs k).at) % 4294967296) ((next + (run runs k).at + (run runs k).len) % 4294967296))
+  passes : {k n : ℕ} {edges : List ℕ} → Tells runs next most start k n edges → (run runs k).len ≡ 0
+      → Tells runs next most start (k + 1) n edges
+
+-- RFC 2883, 4: "The left edge of the D-SACK block specifies the first sequence number of the duplicate contiguous sequence",
+-- and "if the D-SACK option reports [it], it is the first block".
+abbrev pub first : Option (ℕ × ℕ) → (most : ℕ) → ℕ × List ℕ
+first none most = (0, replicate 8 0)
+first (some (from, to)) most = cond (ltb 0 most) (1, block (replicate 8 0) 0 from to) (0, replicate 8 0)
+
+-- RFC 2018, 4: "the data receiver SHOULD include as many distinct SACK blocks as possible in the SACK option".
+pub record Reports (runs : List Run) (next : ℕ) (repeat : Option (ℕ × ℕ)) (most n : ℕ) (edges : List ℕ) : Type 0 where
+  pub few : n ≤ most
+  pub all : (k : ℕ) × Tells runs next most (first repeat most) k n edges × ((k ≡ 16) ⊎ (n ≡ most))

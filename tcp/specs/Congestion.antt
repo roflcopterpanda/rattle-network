@@ -1,28 +1,27 @@
 -- SPDX-License-Identifier: MIT
 
--- Congestion control by RFC 5681 and RFC 6582, with the initial window of RFC 6928.
+-- Congestion control by RFC 5681 and RFC 6582 or RFC 6675, with the initial window of RFC 6928 and the growth of RFC 9438.
 --
 -- All amounts are sequence numbers from SND.UNA on. `flight` is SND.NXT - SND.UNA, the RFCs' FlightSize.
+--
+-- One rule says what is lost, with selective acknowledgments and without: all that the peer doesn't have before `lost`. After
+-- a timeout that is the whole flight. `again` is RFC 6675's HighRxt: nothing before it is sent again a second time, until a
+-- timeout.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use ◌≢◌
-from Rattle.tcp.types use Guarded, Loss, Open, Recovery, congestion-Congestion as Congestion, congestion-Phase as Phase
-from native.Bool use ltb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from Rattle.tcp.specs.Cubic use Grows as GrowsCubic, Pauses, Reduces, Resumes, Sound as IsSoundCubic, Starts as StartsCubic, TimesOut as TimesOutCubic
+from Rattle.tcp.specs.Scoreboard use Has, IsHole, IsLostEdge, Marks, Moves, Sound as IsSoundBoard, range, within
+pub from Rattle.tcp.specs.Scoreboard use largest_flight, max, min
+from Rattle.tcp.types use Guarded, Loss, Open, Recovery, congestion-Congestion as Congestion, congestion-Phase as Phase, scoreboard-Scoreboard as Scoreboard
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
 from std.Path use ◌≡◌
 
-abbrev pub min : ℕ → ℕ → ℕ
-min a b = cond (ltb a b) a b
-
-abbrev pub max : ℕ → ℕ → ℕ
-max a b = cond (ltb a b) b a
-
--- The largest window that a peer can offer, and one more for a FIN.
+-- The largest window that a peer can offer.
 abbrev pub largest_window : ℕ
 largest_window = 1073725440
-
-abbrev pub largest_flight : ℕ
-largest_flight = 1073725441
 
 -- RFC 6928, 2: IW = min (10*MSS, max (2*MSS, 14600)).
 abbrev pub initial_window : (mss : ℕ) → ℕ
@@ -32,144 +31,313 @@ initial_window mss = min (10 * mss) (max (2 * mss) 14600)
 abbrev pub halved : (flight mss : ℕ) → ℕ
 halved flight mss = max (flight / 2) (2 * mss)
 
-abbrev pub is_loss : Phase → Bool
-is_loss Loss = true
-is_loss Open = false
-is_loss Guarded = false
-is_loss Recovery = false
+-- RFC 9438, 4.6: "ssthresh = flight_size * beta_cubic", with beta_cubic = 0.7, and at least 2 segments.
+abbrev pub reduced : (is_cubic : Bool) (flight mss : ℕ) → ℕ
+reduced false flight mss = halved flight mss
+reduced true flight mss = max (flight * 7 / 10) (2 * mss)
 
--- cwnd is always at least one segment, and ssthresh at least two.
-pub record Sound (c : Congestion) : Type 0 where
+abbrev pub is_recovery : Phase → Bool
+is_recovery Recovery = true
+is_recovery Open = false
+is_recovery Guarded = false
+is_recovery Loss = false
+
+-- How much isn't in the network any more: what the peer has beyond SND.UNA, what is lost and wasn't sent again, and without
+-- selective acknowledgments a segment for each of the first two duplicate ACKs (RFC 3042).
+abbrev pub credited : Scoreboard → (again lost early : ℕ) → ℕ
+credited b again lost early =
+    within b.used b.ranges 0 largest_flight + (lost - again - within b.used b.ranges again lost) + early
+
+abbrev pub early_of : (is_sack : Bool) (duplicates mss : ℕ) → ℕ
+early_of true duplicates mss = 0
+early_of false duplicates mss = duplicates * mss
+
+-- Whether cwnd has no room for another full segment. A sender never fills all of it: what is left may be too little for a
+-- segment, and Nagle's algorithm lets no short one go.
+abbrev pub is_filled : Congestion → (flight : ℕ) → Bool
+is_filled c flight = ltb (c.window + c.credit) (flight + c.mss)
+
+-- What was in the network at most, for ssthresh. RFC 5681, 3.1: "FlightSize is the amount of outstanding data in the
+-- network". SND.NXT - SND.UNA also has what the peer holds beyond a gap. In fast recovery without selective acknowledgments,
+-- cwnd has a segment more for each of these, and only ssthresh doesn't.
+abbrev pub loaded : Congestion → (flight : ℕ) → ℕ
+loaded c flight = min flight (cond (is_recovery c.phase) (min c.window c.threshold) c.window)
+
+-- All but what `Seeks` finds. cwnd is always at least one segment, and ssthresh at least two.
+pub record Holds (c : Congestion) : Type 0 where
   pub mss : (0 < c.mss) × (c.mss ≤ 65535)
   pub window : (c.mss ≤ c.window) × (c.window ≤ largest_window)
   pub threshold : (2 * c.mss ≤ c.threshold) × (c.threshold ≤ largest_window)
   pub counted : c.counted ≤ largest_window
   pub duplicates : c.duplicates < 3
+  pub cubic : IsSoundCubic c.cubic
+  pub board : IsSoundBoard largest_flight c.board
+  -- What is lost was in flight when a loss was noticed first.
   pub recover : c.recover ≤ largest_flight
-  pub again : c.phase ≡ Loss → c.again ≤ c.recover
+  pub lost : (c.again ≤ c.lost) × (c.lost ≤ c.recover)
+  pub calm : c.phase ≡ Open → c.recover ≡ 0
+  pub all : c.phase ≡ Loss → c.lost ≡ c.recover
+  pub plain : c.is_sack ≡ false → (c.board.used ≡ 0) × (c.phase ≢ Loss → c.lost ≡ 0)
+
+pub record Sound (c : Congestion) : Type 0 where
+  pub holds : Holds c
+  -- What is sent again next is a hole, and there is one as long as any is left.
+  pub hole : (c.again ≤ c.hole) × (c.hole ≤ c.lost) × (c.again < c.lost → c.again < c.hole)
+  pub missing : (n : ℕ) → c.again ≤ n → n < c.hole → Has c.board n → ⊥
+  pub credit : c.credit ≡ credited c.board c.again c.lost (early_of c.is_sack c.duplicates c.mss)
+  pub small : c.credit ≤ 2147583648
+
+-- All of it lies in the flight.
+abbrev pub IsWithin : Congestion → (flight : ℕ) → Type 0
+IsWithin c flight = (c.recover ≤ flight) × IsSoundBoard flight c.board
 
 -- What no event changes.
 abbrev pub Same : Congestion → Congestion → Type 0
-Same old new = (new.is_on ≡ old.is_on) × (new.mss ≡ old.mss)
+Same old new = (new.is_on ≡ old.is_on) × (new.mss ≡ old.mss) × (new.is_cubic ≡ old.is_cubic) × (new.is_sack ≡ old.is_sack)
 
-pub record Starts (limits : Bool) (smss : ℕ) (c : Congestion) : Type 0 where
+-- Whether cwnd is used, and since when it isn't. Only `Notes` changes that.
+abbrev pub SameUse : Congestion → Congestion → Type 0
+SameUse old new = (new.is_used ≡ old.is_used) × (new.unused_at ≡ old.unused_at)
+
+-- The window and what it depends on.
+abbrev pub SameWindow : Congestion → Congestion → Type 0
+SameWindow old new =
+    (new.window ≡ old.window) × (new.threshold ≡ old.threshold) × (new.counted ≡ old.counted) × (new.cubic ≡ old.cubic)
+
+abbrev pub SameCounts : Congestion → Congestion → Type 0
+SameCounts old new =
+    (new.phase ≡ old.phase) × (new.is_repeated ≡ old.is_repeated) × (new.duplicates ≡ old.duplicates) × (new.recover ≡ old.recover)
+
+abbrev pub SameLosses : Congestion → Congestion → Type 0
+SameLosses old new =
+    (new.board ≡ old.board) × (new.lost ≡ old.lost) × (new.again ≡ old.again) × (new.hole ≡ old.hole) × (new.credit ≡ old.credit)
+
+-- What goes next is the first hole from `from` on.
+pub record Seeks (old new : Congestion) : Type 0 where
+  pub sound : Sound new
+  pub hole : IsHole new.board old.again new.lost new.again new.hole
+  pub same : Same old new × SameWindow old new × SameCounts old new × (new.board ≡ old.board) × (new.lost ≡ old.lost)
+      × SameUse old new
+
+pub record Starts (limits is_cubic is_sack : Bool) (smss : ℕ) (c : Congestion) : Type 0 where
   pub sound : Sound c
-  pub is_on : c.is_on ≡ limits
+  pub is_on : (c.is_on ≡ limits) × (c.is_cubic ≡ is_cubic) × (c.is_sack ≡ is_sack)
   pub mss : c.mss ≡ smss
-  pub phase : c.phase ≡ Open
+  pub phase : (c.phase ≡ Open) × (c.board.used ≡ 0) × (c.duplicates ≡ 0)
   pub window : c.window ≡ initial_window smss
   -- "The initial value of ssthresh SHOULD be set arbitrarily high".
   pub threshold : c.threshold ≡ largest_window
+  pub cubic : StartsCubic c.cubic
+  pub is_used : (c.is_used ≡ false) × (c.unused_at ≡ 0)
+  -- Nothing is lost or was sent again.
+  pub losses : (c.lost ≡ 0) × (c.again ≡ 0) × (c.hole ≡ 0) × (c.recover ≡ 0) × (c.is_repeated ≡ false)
 
--- Only cwnd changes. RFC 5681, 3.1, for a lost SYN, and 4.1, after an idle time: RW = min(IW,cwnd).
+-- Only cwnd changes. RFC 5681, 3.1, for a lost SYN, and 4.1, after an idle time: RW = min(IW,cwnd). CUBIC's time stops.
 pub record Shrinks (old new : Congestion) (cwnd : ℕ) : Type 0 where
   pub sound : Sound new
-  pub same : Same old new × (new.phase ≡ old.phase) × (new.threshold ≡ old.threshold) × (new.recover ≡ old.recover)
-      × (new.again ≡ old.again) × (new.duplicates ≡ old.duplicates) × (new.is_repeated ≡ old.is_repeated)
+  pub same : Same old new × SameCounts old new × SameLosses old new × (new.threshold ≡ old.threshold) × SameUse old new
   pub window : new.window ≡ cwnd
+  pub cubic : Pauses old.cubic new.cubic
+
+-- Its part once that has changed.
+pub record Turns (old : Congestion) (now : ℕ) (used : Bool) (new : Congestion) : Type 0 where
+  pub sound : Sound new
+  pub is_used : new.is_used ≡ used
+  pub rests : used ≡ false → (new.unused_at ≡ now) × (new.cubic ≡ old.cubic)
+  pub resumes : used ≡ true → Resumes old.cubic new.cubic now old.unused_at × (new.unused_at ≡ old.unused_at)
+  pub same : Same old new × SameCounts old new × SameLosses old new
+      × (new.window ≡ old.window) × (new.threshold ≡ old.threshold) × (new.counted ≡ old.counted)
+
+-- `next` has nothing more to send, with `flight` in flight. RFC 9438, 5.8: "A flow is application limited if it is currently
+-- sending less than what is allowed by the congestion window". The peer's window may be the reason too. Such a flow doesn't
+-- grow its window (`Acknowledges`), and that time isn't CUBIC's: "it is required that t in Figure 1 not include
+-- application-limited periods".
+pub record Notes (old : Congestion) (now flight : ℕ) (new : Congestion) : Type 0 where
+  pub sound : Sound new
+  pub is_used : new.is_used ≡ is_filled old flight
+  pub still : is_filled old flight ≡ old.is_used → new ≡ old
+  pub rests : is_filled old flight ≡ false → old.is_used ≡ true → (new.unused_at ≡ now) × (new.cubic ≡ old.cubic)
+  pub resumes : is_filled old flight ≡ true → old.is_used ≡ false
+      → Resumes old.cubic new.cubic now old.unused_at × (new.unused_at ≡ old.unused_at)
+  pub same : Same old new × SameCounts old new × SameLosses old new
+      × (new.window ≡ old.window) × (new.threshold ≡ old.threshold) × (new.counted ≡ old.counted)
 
 -- RFC 5681, 3.1, for an ACK of `count` new bytes.
-pub record Grows (old : Congestion) (count : ℕ) (new : Congestion) : Type 0 where
+pub record Grows (old : Congestion) (now rtt count : ℕ) (new : Congestion) : Type 0 where
   -- Equation (2): cwnd += min (N, SMSS).
   pub slow_start : old.window < old.threshold
-      → (new.window ≡ min (old.window + min count old.mss) largest_window) × (new.counted ≡ old.counted)
+      → (new.window ≡ min (old.window + min count old.mss) largest_window) × (new.counted ≡ old.counted) × (new.cubic ≡ old.cubic)
   -- "When the number of bytes acknowledged reaches cwnd, then cwnd can be incremented by up to SMSS bytes."
-  pub avoidance : old.threshold ≤ old.window → old.counted + count < old.window
+  pub avoidance : old.is_cubic ≡ false → old.threshold ≤ old.window → old.counted + count < old.window
       → (new.window ≡ old.window) × (new.counted ≡ old.counted + count)
-  pub avoidance_grows : old.threshold ≤ old.window → old.window ≤ old.counted + count
+  pub avoidance_grows : old.is_cubic ≡ false → old.threshold ≤ old.window → old.window ≤ old.counted + count
       → (new.window ≡ min (old.window + old.mss) largest_window) × (new.counted ≡ 0)
+  -- RFC 9438, 4.
+  pub curve : old.is_cubic ≡ true → old.threshold ≤ old.window
+      → GrowsCubic old.cubic new.cubic now rtt old.window count old.mss new.window
   pub sound : Sound new
-  pub same : Same old new × (new.phase ≡ old.phase) × (new.threshold ≡ old.threshold) × (new.recover ≡ old.recover)
-      × (new.again ≡ old.again) × (new.duplicates ≡ old.duplicates) × (new.is_repeated ≡ old.is_repeated)
+  pub same : Same old new × SameCounts old new × SameLosses old new × (new.threshold ≡ old.threshold) × SameUse old new
+
+-- What may be lost of the segment at SND.UNA: no more than a segment, and nothing that the peer has.
+abbrev pub first_of : Congestion → (flight : ℕ) → ℕ
+first_of c flight = min (min c.mss flight) (cond (eqb c.board.used 0) flight (range c.board 0).from)
 
 -- After `count` > 0 new sequence numbers, with `flight` left. `resend` is whether to send the segment at SND.UNA again.
-pub record Acknowledges (old : Congestion) (count flight : ℕ) (new : Congestion) (resend : Bool) : Type 0 where
+pub record Acknowledges (old : Congestion) (now rtt count flight : ℕ) (new : Congestion) (resend : Bool) : Type 0 where
   pub sound : Sound new
-  pub same : Same old new × (new.threshold ≡ old.threshold) × (new.duplicates ≡ 0) × (new.is_repeated ≡ false)
-  pub recover : old.phase ≢ Open → new.recover ≡ old.recover - count
-  -- Outside of fast recovery the window grows, also while lost segments are sent again.
-  pub slow_start : old.phase ≢ Recovery → old.window < old.threshold
-      → new.window ≡ min (old.window + min count old.mss) largest_window
-  pub avoidance : old.phase ≢ Recovery → old.threshold ≤ old.window
-      → new.window ≡ cond (ltb (old.counted + count) old.window) old.window (min (old.window + old.mss) largest_window)
+  pub same : Same old new × (new.threshold ≡ old.threshold) × (new.duplicates ≡ 0) × (new.is_repeated ≡ false) × SameUse old new
+  pub recover : new.recover ≡ old.recover - count
+  -- Outside of fast recovery the window grows, also while lost segments are sent again, with each ACK if it was used, and
+  -- with none if not.
+  pub unused : old.phase ≢ Recovery → old.is_used ≡ false → SameWindow old new
+  pub slow_start : old.phase ≢ Recovery → old.is_used ≡ true → old.window < old.threshold
+      → (new.window ≡ min (old.window + min count old.mss) largest_window) × (new.counted ≡ old.counted) × (new.cubic ≡ old.cubic)
+  pub avoidance : old.phase ≢ Recovery → old.is_used ≡ true → old.is_cubic ≡ false → old.threshold ≤ old.window
+      → (new.window ≡ cond (ltb (old.counted + count) old.window) old.window (min (old.window + old.mss) largest_window))
+        × (new.counted ≡ cond (ltb (old.counted + count) old.window) (old.counted + count) 0)
+  pub curve : old.phase ≢ Recovery → old.is_used ≡ true → old.is_cubic ≡ true → old.threshold ≤ old.window
+      → GrowsCubic old.cubic new.cubic now rtt old.window count old.mss new.window
   -- RFC 6582, 3.2, step 3. Full acknowledgments: cwnd = min (ssthresh, max(FlightSize, SMSS) + SMSS).
-  pub full : old.phase ≡ Recovery → old.recover ≤ count
+  pub full : old.is_sack ≡ false → old.phase ≡ Recovery → old.recover ≤ count
       → (new.window ≡ min old.threshold (max flight old.mss + old.mss)) × (resend ≡ false)
   -- Partial ones: "retransmit the first unacknowledged segment. Deflate the congestion window by the amount of new
   -- data acknowledged. If the partial ACK acknowledges at least one SMSS of new data, then add back SMSS bytes".
-  pub partial : old.phase ≡ Recovery → count < old.recover
+  pub partial : old.is_sack ≡ false → old.phase ≡ Recovery → count < old.recover
       → (new.window ≡ max old.mss (old.window - count + cond (ltb count old.mss) 0 old.mss)) × (resend ≡ true)
       × (new.phase ≡ Recovery)
-  pub quiet : old.phase ≢ Recovery → resend ≡ false
+  -- With selective acknowledgments, cwnd is ssthresh for all of fast recovery (RFC 6675, 5, step 4.2).
+  pub selective : old.is_sack ≡ true → old.phase ≡ Recovery
+      → new.window ≡ cond (ltb count old.recover) old.window old.threshold
+  pub quiet : (old.phase ≢ Recovery) ⊎ (old.is_sack ≡ true) → resend ≡ false
   -- After a loss, duplicate ACKs count again only once an ACK "covers more than 'recover'" (step 2).
   pub ordinary : old.phase ≡ Open → new.phase ≡ Open
-  pub over : old.phase ≢ Open → old.recover < count → new.phase ≡ Open
+  pub over : old.recover < count → new.phase ≡ Open
   pub guarded : old.phase ≢ Open → old.recover ≡ count → new.phase ≡ Guarded
-  pub still : old.phase ≢ Open → count < old.recover → new.phase ≡ old.phase
-  -- What was sent again stays so, less what is now acknowledged.
-  pub again : old.phase ≡ Loss → count < old.recover → new.again ≡ old.again - count
+  pub still : count < old.recover → new.phase ≡ old.phase
+  -- What the peer has, and what was sent again, stays so.
+  pub board : ((old.phase ≡ Open) × (old.board.used ≡ 0) × (new.board ≡ old.board)) ⊎ Moves old.board new.board count
+  pub again : count < old.recover → IsHole new.board (old.again - count) new.lost new.again new.hole
+  -- What was lost and isn't acknowledged still is. As without selective acknowledgments, a part of the flight that is
+  -- acknowledged in fast recovery shows that the segment behind it is lost too.
+  pub lost : count < old.recover
+      → new.lost ≡ cond (is_recovery old.phase && old.is_sack) (max (old.lost - count) (min (first_of new flight) new.recover)) (old.lost - count)
+  pub done : old.recover ≤ count → new.lost ≡ 0
 
--- After a duplicate ACK.
+-- Fast recovery begins. RFC 5681, 3.2, steps 2 and 3: "When the third duplicate ACK is received, a TCP MUST set ssthresh to
+-- no more than the value given in equation (4), where additional data sent in limited transmit is not included in this
+-- calculation". "The lost segment starting at SND.UNA MUST be retransmitted and cwnd set to ssthresh plus 3*SMSS". With
+-- selective acknowledgments, "ssthresh = cwnd = (FlightSize / 2)" (RFC 6675, 5, step 4.2).
+pub record Enters (old : Congestion) (flight edge : ℕ) (new : Congestion) : Type 0 where
+  pub sound : Sound new
+  pub same : Same old new × (new.is_repeated ≡ old.is_repeated) × (new.board ≡ old.board) × SameUse old new
+  pub phase : (new.phase ≡ Recovery) × (new.recover ≡ flight) × (new.duplicates ≡ 0)
+  pub threshold : new.threshold ≡ reduced old.is_cubic (min flight old.window) old.mss
+  pub window : new.window ≡ cond old.is_sack new.threshold (min (new.threshold + 3 * old.mss) largest_window)
+  pub cubic : Reduces old.cubic new.cubic old.window
+  pub lost : (new.lost ≡ edge) × IsHole new.board 0 edge new.again new.hole
+
+-- After a duplicate ACK, without selective acknowledgments.
 pub record Repeats (old : Congestion) (flight : ℕ) (new : Congestion) (resend : Bool) : Type 0 where
   pub sound : Sound new
-  pub same : Same old new
-  -- RFC 5681, 3.2, step 1 (without limited transmit): two of them change nothing.
+  pub same : Same old new × (new.board ≡ old.board) × SameUse old new
+  -- RFC 5681, 3.2, step 1: with two of them new segments may go out, which `credited` counts, but cwnd stays.
   pub first : old.phase ≡ Open → old.duplicates < 2
-      → (new.duplicates ≡ old.duplicates + 1) × (new.phase ≡ Open) × (new.window ≡ old.window)
-      × (new.threshold ≡ old.threshold) × (new.counted ≡ old.counted) × (resend ≡ false)
-  -- Steps 2 and 3: "When the third duplicate ACK is received, a TCP MUST set ssthresh to no more than the value given
-  -- in equation (4)". "The lost segment starting at SND.UNA MUST be retransmitted and cwnd set to ssthresh plus 3*SMSS".
-  pub third : old.phase ≡ Open → old.duplicates ≡ 2
-      → (new.phase ≡ Recovery) × (new.recover ≡ flight) × (new.threshold ≡ halved flight old.mss)
-      × (new.window ≡ min (halved flight old.mss + 3 * old.mss) largest_window) × (resend ≡ true)
+      → (new.duplicates ≡ old.duplicates + 1) × (new.phase ≡ Open) × SameWindow old new × (new.recover ≡ old.recover) × (resend ≡ false)
+  pub third : old.phase ≡ Open → old.duplicates ≡ 2 → Enters old flight 0 new × (resend ≡ true)
   -- Step 4: "For each additional duplicate ACK received, cwnd MUST be incremented by SMSS."
   pub more : old.phase ≡ Recovery
-      → (new.window ≡ min (old.window + old.mss) largest_window) × (new.phase ≡ Recovery)
-      × (new.recover ≡ old.recover) × (new.threshold ≡ old.threshold) × (resend ≡ false)
+      → (new.window ≡ min (old.window + old.mss) largest_window) × SameCounts old new × SameLosses old new
+      × (new.threshold ≡ old.threshold) × (resend ≡ false)
   -- RFC 6582, 3.2, step 2: these may be from segments that were sent twice.
   pub ignored : old.phase ≢ Open → old.phase ≢ Recovery → (new ≡ old) × (resend ≡ false)
+
+-- RFC 6675, 5, for an ACK after which the scoreboard is `old`'s. `news` is whether it told of anything that the peer has:
+-- only then is it a duplicate ACK (2). All before `edge` that the peer doesn't have is lost.
+pub record DetectsAt (edge : ℕ) (old : Congestion) (flight : ℕ) (news : Bool) (new : Congestion) (resend : Bool) : Type 0 where
+  pub sound : Sound new
+  pub same : Same old new × (new.board ≡ old.board) × SameUse old new
+  -- Steps 1, 2 and 4: "If DupAcks >= DupThresh", or "IsLost (HighACK + 1) returns true", fast recovery begins.
+  pub enters : (old.phase ≡ Open) ⊎ (old.phase ≡ Guarded)
+      → (0 < edge) ⊎ ((news ≡ true) × (old.duplicates ≡ 2))
+      → Enters old flight (min (max edge (first_of old flight)) flight) new × (resend ≡ true)
+  -- Step 3. The rest is as with duplicate ACKs.
+  pub waits : (old.phase ≡ Open) ⊎ (old.phase ≡ Guarded)
+      → edge ≡ 0 → (news ≡ false) ⊎ (old.duplicates < 2)
+      → (new.duplicates ≡ old.duplicates + cond news 1 0) × (new.phase ≡ old.phase) × (new.recover ≡ old.recover) × SameWindow old new
+        × (resend ≡ false)
+  -- Step C: what is lost by now goes out again, as far as it was in flight when the loss was noticed. What came later is
+  -- another loss, for once this one is recovered from (5.1 leaves it to us).
+  pub more : old.phase ≡ Recovery
+      → (new.lost ≡ max old.lost (min edge old.recover)) × IsHole new.board old.again new.lost new.again new.hole
+        × SameWindow old new × SameCounts old new × (resend ≡ false)
+  -- After a timeout all is lost anyway, but for what the peer has.
+  pub skips : old.phase ≡ Loss
+      → (new.lost ≡ old.lost) × IsHole new.board old.again new.lost new.again new.hole
+        × SameWindow old new × SameCounts old new × (resend ≡ false)
+
+abbrev pub Detects : (old : Congestion) (flight : ℕ) (news : Bool) (new : Congestion) (resend : Bool) → Type 0
+Detects old flight news new resend = (edge : ℕ) × IsLostEdge old.board old.mss edge × DetectsAt edge old flight news new resend
+
+abbrev pub with_board : Congestion → Scoreboard → Congestion
+with_board c b = record {
+  is_on = c.is_on; is_cubic = c.is_cubic; is_sack = c.is_sack; phase = c.phase; is_repeated = c.is_repeated; duplicates = c.duplicates;
+  mss = c.mss; window = c.window; threshold = c.threshold; counted = c.counted; recover = c.recover; again = c.again; hole = c.hole;
+  lost = c.lost; credit = c.credit; is_used = c.is_used; unused_at = c.unused_at; cubic = c.cubic; board = b
+}
+
+abbrev pub Selects : (old : Congestion) (edges : List ℕ) (blocks unacked flight : ℕ) (new : Congestion) (resend : Bool) → Type 0
+Selects old edges blocks unacked flight new resend =
+    (b : Scoreboard) × (news : Bool) × Marks edges unacked flight (min blocks 4) old.board b news × ((n : ℕ) → IsSoundBoard n old.board → flight ≤ n → IsSoundBoard n b)
+    × Detects (with_board old b) flight news new resend
 
 -- RFC 5681, 3.1, when the retransmission timer expires.
 pub record TimesOut (old : Congestion) (flight : ℕ) (new : Congestion) : Type 0 where
   pub sound : Sound new
-  pub same : Same old new
-  pub threshold : old.is_repeated ≡ false → new.threshold ≡ halved flight old.mss
+  pub same : Same old new × SameUse old new
+  pub threshold : old.is_repeated ≡ false → (new.threshold ≡ reduced old.is_cubic (loaded old flight) old.mss) × TimesOutCubic old.cubic new.cubic old.window
   -- "When the segment has already been retransmitted at least once, the value of ssthresh is held constant."
-  pub held : old.is_repeated ≡ true → new.threshold ≡ old.threshold
+  pub held : old.is_repeated ≡ true → (new.threshold ≡ old.threshold) × (new.cubic ≡ old.cubic)
   pub is_repeated : new.is_repeated ≡ true
   -- "cwnd MUST be set to no more than the loss window, LW, which equals 1 full-sized segment".
   pub window : new.window ≡ old.mss
-  -- All of the flight is presumed lost, and none of it sent again yet.
+  -- All of the flight is presumed lost, and none of it sent again yet. RFC 2018, 8: "After a retransmit timeout the data
+  -- sender SHOULD turn off all of the SACKed bits, since the timeout might indicate that the data receiver has reneged. The
+  -- data sender MUST retransmit the segment at the left edge of the window after a retransmit timeout, whether or not the
+  -- SACKed bit is on for that segment."
   pub phase : (new.phase ≡ Loss) × (new.recover ≡ flight) × (new.again ≡ 0) × (new.duplicates ≡ 0)
+  pub all : (new.lost ≡ flight) × (new.hole ≡ flight) × (new.board.used ≡ 0)
 
--- After a timeout, the flight is sent again from its start, and then comes new text.
-abbrev pub place : Congestion → (flight : ℕ) → ℕ
-place c flight = cond (is_loss c.phase && ltb c.again c.recover) c.again flight
-
--- The least of rwnd and cwnd, if that counts.
-abbrev pub limit : Congestion → (rwnd : ℕ) → ℕ
-limit c rwnd = cond (c.is_on && ltb c.window rwnd) c.window rwnd
-
--- Whether some of what was in flight at the last timeout was neither sent again nor acknowledged yet.
+-- Whether some of what is lost has yet to be sent again.
 abbrev pub is_repeating : Congestion → Bool
-is_repeating c = is_loss c.phase && ltb c.again c.recover
+is_repeating c = ltb c.again c.hole
+
+-- What is lost goes first, from its start on, and then comes new text.
+abbrev pub place : Congestion → (flight : ℕ) → ℕ
+place c flight = cond (is_repeating c) c.again flight
+
+-- How far from SND.UNA on anything may be sent: to the end of rwnd, and no more than cwnd at a time. RFC 6675, 5, step C.1:
+-- "If cwnd - pipe >= 1 SMSS, the sender SHOULD transmit one or more segments", where pipe is `flight - credit`.
+abbrev pub limit : Congestion → (flight rwnd : ℕ) → ℕ
+limit c flight rwnd =
+    cond (c.is_on && ltb (c.window + c.credit + place c flight - flight) rwnd) (c.window + c.credit + place c flight - flight) rwnd
 
 -- What may be sent from `place` on.
 pub record Allows (c : Congestion) (flight rwnd room : ℕ) : Type 0 where
   -- Never beyond the peer's window.
   pub peer : 0 < room → place c flight + room ≤ rwnd
-  -- "At any given time, a TCP MUST NOT send data with a sequence number higher than the sum of the highest
-  -- acknowledged sequence number and the minimum of cwnd and rwnd."
-  pub window : 0 < room → c.is_on ≡ true → place c flight + room ≤ c.window
-  -- What is sent again ends where the flight did.
-  pub again : c.phase ≡ Loss → c.again < c.recover → c.again + room ≤ c.recover
+  -- What is in the network, together with it, is never more than cwnd. This rests on a peer that tells the truth: `credit`
+  -- has what it says that it holds beyond SND.UNA. One that claims what never came gets us to send more than that, though
+  -- never beyond the window that it offers. An ACK of what never came does the same with any TCP.
+  pub window : 0 < room → c.is_on ≡ true → flight + room ≤ c.window + c.credit
+  -- What is sent again ends where the peer has something.
+  pub again : is_repeating c ≡ true → c.again + room ≤ c.hole
   -- And nothing else holds it back.
-  pub most : (more : ℕ) → place c flight + more ≤ rwnd → (c.is_on ≡ true → place c flight + more ≤ c.window)
-      → (c.phase ≡ Loss → c.again < c.recover → c.again + more ≤ c.recover) → more ≤ room
+  pub most : (more : ℕ) → place c flight + more ≤ rwnd → (c.is_on ≡ true → flight + more ≤ c.window + c.credit)
+      → (is_repeating c ≡ true → c.again + more ≤ c.hole) → more ≤ room
 
 pub record Resends (old : Congestion) (count : ℕ) (new : Congestion) : Type 0 where
   pub sound : Sound new
-  pub again : new.again ≡ old.again + count
-  pub same : Same old new × (new.phase ≡ old.phase) × (new.window ≡ old.window) × (new.threshold ≡ old.threshold)
-      × (new.counted ≡ old.counted) × (new.recover ≡ old.recover) × (new.duplicates ≡ old.duplicates)
-      × (new.is_repeated ≡ old.is_repeated)
+  -- No byte goes out a second time.
+  pub again : IsHole new.board (old.again + count) new.lost new.again new.hole
+  pub same : Same old new × SameWindow old new × SameCounts old new × (new.board ≡ old.board) × (new.lost ≡ old.lost)
+      × SameUse old new

@@ -13,6 +13,9 @@
 //! * The offered window grows only by half of the ring or a whole segment, also on a segment that is sent
 //!   anyway. An update goes out by itself only if the peer has at most half of the ring left.
 
+pub mod attacks;
+mod sack;
+
 use crate::transport::{Pair, addresses};
 use crate::{Random, rattle_function};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -24,7 +27,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::ffi::c_void;
 use std::mem::transmute;
 
-type Settings = [u64; 10];
+type Settings = [u64; 12];
 type Host = [u64; 128];
 
 #[derive(Clone, Copy)]
@@ -46,6 +49,7 @@ struct Calls {
     read: unsafe extern "C" fn(*mut Host, *const u8, usize, *mut u8, usize) -> usize,
     call: unsafe extern "C" fn(*mut Host, u32),
     look: unsafe extern "C" fn(*const Host, *mut [u64; 12]),
+    congestion: unsafe extern "C" fn(*const Host, *mut [u64; 6]),
 }
 
 impl Calls {
@@ -63,6 +67,7 @@ impl Calls {
                 read: transmute(rattle_function("rattle_end_read")),
                 call: transmute(rattle_function("rattle_end_call")),
                 look: transmute(rattle_function("rattle_end_look")),
+                congestion: transmute(rattle_function("rattle_end_congestion")),
             }
         }
     }
@@ -70,8 +75,9 @@ impl Calls {
 
 const NEVER: u64 = u64::MAX;
 const MS: u64 = 1000;
-/// Minimum RTO, delay of ACKs, TIME-WAIT, user timeout, keep-alive, MSS, usual MSS, timestamps, congestion and Nagle.
-const PLAIN: Settings = [1000 * MS, 10 * MS, 10_000 * MS, NEVER, NEVER, 1460, 536, 0, 0, 1];
+/// Minimum RTO, delay of ACKs, TIME-WAIT, user timeout, keep-alive, MSS, usual MSS, timestamps, congestion, Nagle,
+/// selective acknowledgments and CUBIC.
+const PLAIN: Settings = [1000 * MS, 10 * MS, 10_000 * MS, NEVER, NEVER, 1460, 536, 0, 0, 1, 0, 0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -184,6 +190,12 @@ impl End {
         unsafe { (self.calls.look)(&self.host, &mut out) };
         out
     }
+    /// cwnd, ssthresh, the phase (2 is fast recovery, and 3 follows a timeout), HighRxt, what is lost, and the ranges.
+    fn congestion(&self) -> [u64; 6] {
+        let mut out = [0; 6];
+        unsafe { (self.calls.congestion)(&self.host, &mut out) };
+        out
+    }
     fn state(&self) -> State {
         STATES[self.look()[1] as usize]
     }
@@ -203,11 +215,13 @@ struct Seg {
     mss: Option<u16>,
     scale: Option<u8>,
     times: Option<(u32, u32)>,
+    permitted: bool,
+    sack: Vec<(u32, u32)>,
     text: Vec<u8>,
 }
 
 fn seg(flags: &str, seq: u32, ack: u32, window: u16, text: &[u8]) -> Seg {
-    Seg { flags: flags.into(), seq, ack, window, mss: None, scale: None, times: None, text: text.to_vec() }
+    Seg { flags: flags.into(), seq, ack, window, mss: None, scale: None, times: None, permitted: false, sack: vec![], text: text.to_vec() }
 }
 
 fn write_seg(s: &Seg, is_v6: bool, pair: &Pair, ports: (u16, u16)) -> Vec<u8> {
@@ -216,12 +230,19 @@ fn write_seg(s: &Seg, is_v6: bool, pair: &Pair, ports: (u16, u16)) -> Vec<u8> {
         options.extend([2, 4, (mss >> 8) as u8, mss as u8]);
     }
     if let Some(scale) = s.scale {
-        options.extend([3, 3, scale, 0]);
+        options.extend([1, 3, 3, scale]);
     }
     if let Some((value, echo)) = s.times {
         options.extend([1, 1, 8, 10]);
         options.extend(value.to_be_bytes());
         options.extend(echo.to_be_bytes());
+    }
+    if s.permitted {
+        options.extend([1, 1, 4, 2]);
+    }
+    if !s.sack.is_empty() {
+        options.extend([1, 1, 5, 2 + 8 * s.sack.len() as u8]);
+        s.sack.iter().for_each(|&(from, to)| options.extend([from, to].map(u32::to_be_bytes).concat()));
     }
     let at = 20 + options.len();
     let mut bytes = vec![0; at + s.text.len()];
@@ -258,6 +279,15 @@ fn read_seg(bytes: &[u8], is_v6: bool, pair: &Pair) -> Seg {
             TcpOption::MaxSegmentSize(n) => s.mss = Some(n),
             TcpOption::WindowScale(n) => s.scale = Some(n),
             TcpOption::TimeStamp { tsval, tsecr } => s.times = Some((tsval, tsecr)),
+            TcpOption::SackPermitted => s.permitted = true,
+            // smoltcp's parser takes only three.
+            TcpOption::SackRange(_) => {
+                let end = options.len() - next.len();
+                s.sack = options[2..end].chunks(8).map(|b| {
+                    let edge = |at| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+                    (edge(0), edge(4))
+                }).collect();
+            }
             _ => {}
         }
         options = next;
@@ -431,7 +461,7 @@ fn test_opening() {
         let without = if connects { (NEVER, 65, 3_600_000) } else { (NEVER, 8, 180_000) };
         for (user_timeout, sent, end) in [(5_000, 8, 180_000), without, (200_000, 9, 200_000)] {
             let timeout = if user_timeout == NEVER { NEVER } else { user_timeout * MS };
-            let mut p = Play::new([1000 * MS, 10 * MS, 10_000 * MS, timeout, NEVER, 1460, 536, 0, 0, 1], 64, 64, connects);
+            let mut p = Play::new([1000 * MS, 10 * MS, 10_000 * MS, timeout, NEVER, 1460, 536, 0, 0, 1, 0, 0], 64, 64, connects);
             if !connects {
                 p.put(syn());
             }
@@ -592,7 +622,7 @@ fn test_gaps() {
 
 fn test_fast_retransmit() {
     let start = || {
-        let mut p = Play::open_with([1000 * MS, 10 * MS, 10_000 * MS, NEVER, NEVER, 6, 536, 0, 0, 1], 64, 64, syn());
+        let mut p = Play::open_with([1000 * MS, 10 * MS, 10_000 * MS, NEVER, NEVER, 6, 536, 0, 0, 1, 0, 0], 64, 64, syn());
         p.end.write(b"xxxxxxyyyyyywwwwwwzzzzzz");
         for (i, c) in [b'x', b'y', b'w', b'z'].into_iter().enumerate() {
             p.expect("PA", L + 6 * i as u32, R, &[c; 6]);
@@ -928,6 +958,12 @@ impl Peer {
         );
         socket.set_nagle_enabled(plan.settings[9] != 0);
         socket.set_ack_delay(Some(Duration::from_millis(10)));
+        // With both of its features on, smoltcp would take CUBIC.
+        socket.set_congestion_control(match (plan.settings[8], plan.settings[11]) {
+            (0, _) => tcp::CongestionControl::None,
+            (_, 0) => tcp::CongestionControl::Reno,
+            _ => tcp::CongestionControl::Cubic,
+        });
         if plan.settings[7] != 0 {
             socket.set_tsval_generator(Some(|| 12345));
         }
@@ -1075,7 +1111,7 @@ fn talk(ours: [bool; 2], plan: &Plan, weather: Weather, total: [usize; 2], rando
     let pause = if plan.is_lazy { 5 * MS } else { 200 };
     loop {
         steps += 1;
-        if steps > 3_000_000 || now > 20_000_000 * MS {
+        if steps > 30_000_000 || now > 20_000_000 * MS {
             let is = [peers[0].describe(), peers[1].describe()];
             panic!("stuck at {now} with {weather:?}: {written:?} {:?} of {total:?}, {is:#?}", got.each_ref().map(Vec::len));
         }
@@ -1171,7 +1207,8 @@ fn test_network() {
                     // A guess for a window of 16 MiB is too often right.
                     rings: [0; 4].map(|_| sizes[random.below(if is_attacked { 5 } else { 6 })]),
                     settings: [200 * MS, 10 * MS, 1000 * MS, [NEVER, 300_000 * MS][round / 3 % 2], [NEVER, 1000 * MS][round / 5 % 2], 0,
-                        0, (round / 2 % 2) as u64, (round / 4 % 2) as u64, (round / 8 % 2) as u64],
+                        0, (round / 2 % 2) as u64, (round / 4 % 2) as u64, (round / 8 % 2) as u64,
+                        (round / 3 % 2) as u64, (round / 6 % 2) as u64],
                     is_lazy: round % 5 == 4,
                     is_attacked,
                 };
@@ -1209,7 +1246,11 @@ pub fn test() {
     test_silly_window_of_the_peer();
     test_timeout_closes();
     test_network();
+    sack::test();
+    attacks::test();
 }
+
+pub use sack::loss;
 
 // ---- What RFC 9293 and others ask for where smoltcp has no test
 
