@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT
+
+//! Keeps up with Linux's tables. The caller sends what `request` gives, hands each datagram from Linux to `hear`, and says
+//! `lose` when Linux couldn't tell us everything (ENOBUFS), or when a datagram didn't fit.
+//!
+//! The tables are read as a whole: the interface, the rules, the addresses and the routes. Linux tells us when any of them
+//! changes, but not of each route that goes with an interface. So whatever changes, all are read again. While that takes, the
+//! tables from before are used, and `is_current` says no. They are replaced by a whole reading only if no change and no loss was
+//! told since it began (`specs/Follow.antt`).
+
+use crate::ask;
+use crate::choice::{self, add, best};
+use crate::message::{Head, large, split};
+use crate::wanted::{self, Wanted};
+use crate::words::{self, Found, Refusal, Told};
+use link::neighbors::{Hop, NEVER, later};
+use net::routes::Route;
+use std::mem;
+
+ghost { use Rattle.netlink.specs.Choice as choice_spec };
+ghost { use Rattle.netlink.specs.Follow as spec };
+ghost { use Rattle.netlink.specs.Words as words_spec };
+
+/// A reading that takes longer than this is given up. In microseconds, as all times here.
+pub const PATIENCE: u64 = 1_000_000;
+/// A reading begins no sooner than this after the one before.
+pub const GAP: u64 = 50_000;
+/// So many addresses can this machine have. With more, we send nothing.
+pub const MOST: usize = 256;
+
+#[derive(Drop)]
+pub struct Tables {
+    /// Linux has our interface.
+    pub is_there: bool,
+    pub mac: Option<[u8; 6]>,
+    /// It is a part of a bridge, a bond or a VRF.
+    pub has_master: bool,
+    /// All rules are the usual ones, so the main table decides.
+    pub is_plain: bool,
+    /// We understood all of it, and had room for it.
+    pub is_whole: bool,
+    /// The machine's addresses.
+    pub own: Vec<Hop>,
+    pub four: Vec<Found>,
+    pub six: Vec<Found>,
+}
+
+/// What is being read.
+#[derive(Clone, Copy)]
+pub enum Step {
+    Nothing,
+    Interface,
+    Rules,
+    Addresses,
+    Routes,
+}
+
+#[derive(Drop)]
+pub struct Follow {
+    pub interface: u32,
+    /// The number that Linux gave to our socket. Its answers have it, and what others cause doesn't.
+    pub port: u32,
+    pub now: Tables,
+    /// Something was read.
+    pub is_read: bool,
+    /// The caller hasn't looked at `now` yet.
+    pub is_new: bool,
+    /// What was read so far.
+    pub next: Tables,
+    pub step: Step,
+    /// The request for `step` isn't sent yet.
+    pub is_unsent: bool,
+    /// Something has changed or was lost since the reading began.
+    pub is_due: bool,
+    /// The last request's number, and that of the last one for `step`.
+    pub seq: u32,
+    pub read: u32,
+    pub start_at: u64,
+    pub until: u64,
+    pub wanted: Vec<Wanted>,
+}
+
+/// Why nothing goes to somebody.
+#[derive(Clone, Copy)]
+pub enum No {
+    /// Linux's tables aren't read yet.
+    NotYet,
+    /// Linux doesn't have the interface any more.
+    NoInterface,
+    /// The interface is a part of a bridge, a bond or a VRF.
+    HasMaster,
+    /// There are rules besides the usual ones ("policy routing").
+    HasRules,
+    /// There is more than we have room for, or something that we don't understand.
+    TooMuch,
+    /// Our own address isn't this machine's any more.
+    NoAddress,
+    NoRoute,
+    Route(Refusal),
+    /// The neighbor doesn't answer Linux.
+    Unreachable,
+}
+
+/// `add`, for a route of IPv4 or of IPv6.
+fn keep(all: &mut Vec<Found>, it: Found, is_v6: bool) -> bool
+    requires sound { spec.TableIsSound is_v6 all.old }
+    requires it { choice_spec.IsFound (words_spec.bits is_v6) it }
+    ensures sound { spec.TableIsSound is_v6 all.new }
+    ensures done { choice_spec.Adds all.old all.new it result }
+{
+    add(all, it)
+}
+
+impl Tables {
+    pub fn new() -> Tables
+        ensures { result ≡ spec.empty }
+    {
+        Tables {
+            is_there: false, mac: None, has_master: false, is_plain: true, is_whole: true, own: Vec::new(), four: Vec::new(), six: Vec::new(),
+        }
+    }
+
+    fn take_interface(&mut self, body: &[u8], index: u32)
+        requires { spec.AreSound self.old }
+        ensures sound { spec.AreSound self.new }
+        ensures done { self.new ≡ spec.take_interface self.old body.now index }
+    {
+        match words::interface(body) {
+            Some(it) if it.index == index => {
+                self.is_there = true;
+                self.mac = it.mac;
+                self.has_master = it.has_master;
+            }
+            _ => self.is_whole = false,
+        }
+    }
+
+    fn take_rule(&mut self, body: &[u8])
+        requires { spec.AreSound self.old }
+        ensures sound { spec.AreSound self.new }
+        ensures done { self.new ≡ spec.take_rule self.old body.now }
+    {
+        self.is_plain = words::is_usual_rule(body) && self.is_plain;
+    }
+
+    fn take_address(&mut self, body: &[u8])
+        requires { spec.AreSound self.old }
+        ensures sound { spec.AreSound self.new }
+        ensures done { self.new ≡ spec.take_address self.old body.now }
+    {
+        let Some(it) = words::address(body) else {
+            return;
+        };
+        if self.own.len() < MOST {
+            self.own.push(it);
+        } else {
+            self.is_whole = false;
+        }
+    }
+
+    fn take_route(&mut self, body: &[u8], index: u32)
+        requires { spec.AreSound self.old }
+        ensures sound { spec.AreSound self.new }
+        ensures done { spec.TakesRoute self.old self.new body.now index }
+    {
+        let is_kept = match words::route(body, index) {
+            Some(Told::Four(it)) => keep(&mut self.four, it, false),
+            Some(Told::Six(it)) => keep(&mut self.six, it, true),
+            Some(Told::Other) => true,
+            None => false,
+        };
+        self.is_whole = is_kept && self.is_whole;
+    }
+
+    /// The route for an address of IPv4 or of IPv6.
+    fn best(&self, to: &Hop) -> Option<Found>
+        ensures { result ≡ spec.best self.now to.now }
+    {
+        if to.is_v6 { best(&self.six, to.address) } else { best(&self.four, to.address) }
+    }
+
+    fn has(&self, own: &Hop) -> bool
+        ensures { result ≡ spec.has self.now.own own.now }
+    {
+        for it in self.own.iter() {
+            if it.is(own) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Linux tells everybody of a change to its interfaces, addresses, routes, rules or next hops.
+fn is_change(kind: u16) -> bool
+    ensures { result ≡ spec.is_change kind }
+{
+    match kind {
+        16 | 17 | 20 | 21 | 24 | 25 | 32 | 33 | 104 | 105 => true,
+        _ => false,
+    }
+}
+
+/// Whether a message that starts with a number says 0 there: "no error".
+fn is_fine(body: &[u8]) -> bool
+    ensures { result ≡ spec.is_fine body.now }
+{
+    match body.split_first_chunk::<4>() {
+        Some((front, _)) => large(front) == 0,
+        None => true,
+    }
+}
+
+impl Follow {
+    /// For our socket, which has the number `port`. `places` is how many neighbors can be known at a time.
+    pub fn new(interface: u32, port: u32, places: usize) -> Follow
+        ensures sound { spec.Sound result }
+        ensures due { result.is_due ≡ true }
+    {
+        Follow {
+            interface, port, now: Tables::new(), is_read: false, is_new: false, next: Tables::new(), step: Step::Nothing, is_unsent: false, is_due: true, seq: 0,
+            read: 0, start_at: 0, until: 0, wanted: vec![wanted::NOBODY; places],
+        }
+    }
+
+    fn is_reading(&self) -> bool
+        ensures { result ≡ spec.is_reading self.now.step }
+    {
+        match self.step {
+            Step::Nothing => false,
+            _ => true,
+        }
+    }
+
+    /// Whether `now` has all that Linux told us of.
+    pub fn is_current(&self) -> bool
+        ensures { result ≡ spec.is_current self.now }
+    {
+        !self.is_due && !self.is_reading()
+    }
+
+    // ---- What Linux says
+
+    /// Something was lost on the way.
+    pub fn lose(&mut self, now: u64)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Loses self.old self.new now }
+    {
+        self.is_due = true;
+        wanted::lose(&mut self.wanted, now);
+    }
+
+    /// The reading is over. It counts if it is still right.
+    fn finish(&mut self)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.finish self.old }
+    {
+        self.step = Step::Nothing;
+        if !self.is_due {
+            self.now = mem::replace(&mut self.next, Tables::new());
+            self.is_new = true;
+            self.is_read = true;
+        }
+    }
+
+    fn go_on(&mut self, step: Step)
+        ensures { self.new ≡ spec.go_on self.old step }
+    {
+        self.step = step;
+        self.is_unsent = true;
+    }
+
+    /// The end of what was asked for in this step.
+    fn end(&mut self, body: &[u8])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.end self.old body.now }
+    {
+        if !is_fine(body) {
+            self.is_due = true;
+        }
+        match self.step {
+            Step::Rules => self.go_on(Step::Addresses),
+            Step::Addresses => self.go_on(Step::Routes),
+            Step::Routes => self.finish(),
+            Step::Nothing | Step::Interface => {}
+        }
+    }
+
+    /// An answer to what was asked for in this step.
+    fn take(&mut self, kind: u16, body: &[u8])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Takes self.old self.new kind body.now }
+    {
+        if kind == 3 {
+            self.end(body);
+            return;
+        }
+        match self.step {
+            Step::Interface => if kind == 16 {
+                self.next.take_interface(body, self.interface);
+                self.go_on(Step::Rules);
+            },
+            Step::Rules => if kind == 32 {
+                self.next.take_rule(body);
+            },
+            Step::Addresses => if kind == 20 {
+                self.next.take_address(body);
+            },
+            Step::Routes => if kind == 24 {
+                self.next.take_route(body, self.interface);
+            },
+            Step::Nothing => {}
+        }
+    }
+
+    /// Linux refuses a request.
+    fn fail(&mut self, now: u64, seq: u32)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Fails self.old self.new now seq }
+    {
+        if !self.is_reading() || seq != self.read {
+            wanted::refuse(&mut self.wanted, now, seq);
+            return;
+        }
+        if let Step::Interface = self.step {
+            // It is gone, and there is nothing else to know.
+            self.finish();
+            return;
+        }
+        self.is_due = true;
+        self.step = Step::Nothing;
+    }
+
+    fn neighbor(&mut self, now: u64, kind: u16, body: &[u8])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.HearsNeighbor self.old self.new now kind body.now }
+    {
+        if let Some(it) = words::neighbor(body) && it.interface == self.interface {
+            wanted::hear(&mut self.wanted, now, &it.hop, if kind == 29 { 0 } else { it.state }, it.mac);
+        }
+    }
+
+    fn message(&mut self, now: u64, head: &Head, body: &[u8])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Hears self.old self.new now head.now body.now }
+    {
+        if head.kind == 28 || head.kind == 29 {
+            self.neighbor(now, head.kind, body);
+            return;
+        }
+        if head.port != self.port {
+            self.is_due = self.is_due || is_change(head.kind);
+            return;
+        }
+        if head.kind == 2 {
+            if !is_fine(body) {
+                self.fail(now, head.seq);
+            }
+            return;
+        }
+        if !self.is_reading() || head.seq != self.read {
+            return;
+        }
+        // NLM_F_DUMP_INTR: the table changed while Linux went through it.
+        self.is_due = self.is_due || head.flags / 16 % 2 == 1;
+        self.take(head.kind, body);
+    }
+
+    /// A datagram that came from Linux itself, and is whole.
+    pub fn hear(&mut self, now: u64, bytes: &[u8])
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures due { spec.Waits self.old self.new }
+    {
+        let mut rest = bytes;
+        'rest: while !rest.is_empty() {
+            let Some((head, body, next)) = split(rest) else {
+                self.lose(now);
+                return;
+            };
+            self.message(now, &head, body);
+            rest = next;
+        }
+    }
+
+    // ---- What we ask
+
+    fn begin(&mut self, now: u64)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.begin self.old now }
+    {
+        if self.is_reading() && self.until <= now {
+            self.is_due = true;
+            self.step = Step::Nothing;
+        }
+        if !self.is_reading() && self.is_due && self.start_at <= now {
+            self.next = Tables::new();
+            self.is_due = false;
+            self.start_at = later(now, GAP);
+            self.until = later(now, PATIENCE);
+            self.go_on(Step::Interface);
+        }
+    }
+
+    /// Asks for what the step is about.
+    fn read_on(&mut self, now: u64) -> Option<Vec<u8>>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Reads self.old self.new now result }
+    {
+        if !self.is_reading() || !self.is_unsent {
+            return None;
+        }
+        let seq = self.seq.wrapping_add(1);
+        self.seq = seq;
+        self.read = seq;
+        self.is_unsent = false;
+        self.until = later(now, PATIENCE);
+        let mut all = Vec::with_capacity(32);
+        match self.step {
+            Step::Rules => all.extend_from_slice(&ask::all(ask::GET_RULES, seq)),
+            Step::Addresses => all.extend_from_slice(&ask::all(ask::GET_ADDRESSES, seq)),
+            Step::Routes => all.extend_from_slice(&ask::all(ask::GET_ROUTES, seq)),
+            Step::Nothing | Step::Interface => all.extend_from_slice(&ask::interface(self.interface, seq)),
+        }
+        Some(all)
+    }
+
+    fn ask_neighbor(&mut self, now: u64) -> Option<Vec<u8>>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.AsksNeighbor self.old self.new now result }
+    {
+        let seq = self.seq.wrapping_add(1);
+        wanted::pass(&mut self.wanted, now);
+        let (need, hop) = wanted::next(&mut self.wanted, now, seq)?;
+        self.seq = seq;
+        Some(ask::neighbor(need, self.interface, &hop, seq))
+    }
+
+    /// The next message for Linux, if there is one now.
+    pub fn request(&mut self, now: u64) -> Option<Vec<u8>>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Requests self.old self.new now result }
+    {
+        self.begin(now);
+        if let Some(it) = self.read_on(now) {
+            return Some(it);
+        }
+        self.ask_neighbor(now)
+    }
+
+    /// Whether we wait for Linux, or have something to ask that isn't due yet. If so, the caller should be back soon.
+    pub fn is_busy(&self) -> bool {
+        if !self.is_current() {
+            return true;
+        }
+        for it in self.wanted.iter() {
+            if it.is_used && it.give_up != NEVER {
+                return true;
+            }
+        }
+        false
+    }
+
+    // ---- For the station
+
+    /// The station looks for `hop`.
+    pub fn want(&mut self, now: u64, hop: &Hop)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Wants self.old self.new now hop.now }
+    {
+        wanted::want(&mut self.wanted, now, hop);
+    }
+
+    /// Where somebody is that the station looked for, or that it isn't there any more. The caller asks until there is no more.
+    pub fn news(&mut self) -> Option<(Hop, Option<[u8; 6]>)>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Tells self.old self.new result }
+    {
+        wanted::news(&mut self.wanted)
+    }
+
+    /// The routes of IPv4 and of IPv6 for the station, once each time that they may have changed.
+    pub fn routes(&mut self) -> Option<(Vec<Option<Route>>, Vec<Option<Route>>)>
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.GivesRoutes self.old self.new result }
+    {
+        if !self.is_new {
+            return None;
+        }
+        self.is_new = false;
+        if !self.now.is_whole {
+            return Some((Vec::new(), Vec::new()));
+        }
+        Some((choice::routes(&self.now.four), choice::routes(&self.now.six)))
+    }
+
+    /// Why nothing goes from our address `own` to anybody.
+    fn general(&self, own: &Hop) -> Option<No>
+        ensures { result ≡ spec.general self.now own.now }
+    {
+        let it = &self.now;
+        if !self.is_read {
+            Some(No::NotYet)
+        } else if !it.is_there {
+            Some(No::NoInterface)
+        } else if it.has_master {
+            Some(No::HasMaster)
+        } else if !it.is_plain {
+            Some(No::HasRules)
+        } else if !it.is_whole {
+            Some(No::TooMuch)
+        } else if !it.has(own) {
+            Some(No::NoAddress)
+        } else {
+            None
+        }
+    }
+
+    /// Why nothing goes from our address `own` to `to`, if so.
+    pub fn refusal(&self, own: &Hop, to: &Hop) -> Option<No>
+        ensures { spec.Refuses self.now own.now to.now result }
+    {
+        if let Some(why) = self.general(own) {
+            return Some(why);
+        }
+        let Some(it) = self.now.best(to) else {
+            return Some(No::NoRoute);
+        };
+        let hop = match it.way {
+            Err(why) => return Some(No::Route(why)),
+            Ok(Some(gateway)) => Hop { is_v6: to.is_v6, address: gateway },
+            Ok(None) => *to,
+        };
+        if wanted::is_unreachable(&self.wanted, &hop) { Some(No::Unreachable) } else { None }
+    }
+}
