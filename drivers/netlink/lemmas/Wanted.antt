@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: MIT
+
+-- What follows for the neighbors. `Honest told x` says that `x` names only an address that Linux told us, of an entry that it
+-- would send to itself; every step keeps it (`honest-…`). And nothing but a stale entry is checked (`checks-stale`).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.link.specs.Neighbors use is_station
+from Rattle.netlink.specs.Wanted use Each, ask, gone, heard, is_finding, is_usable, known, late, lost, refused, refused_by, sent, sought, unknown, without
+from Rattle.netlink.types use ask-Need as Need, wanted-Wanted as Wanted
+from Rattle.netlink.types.ask-Need use Check, Find, Look, Nothing
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, leb
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Changing each entry, one after another
+
+pub record Until (f : Wanted → Wanted) (old new : List Wanted) (i : ℕ) : Type 0 where
+  pub size : length new ≡ length old
+  pub done : (j : ℕ) (x : Wanted) → j < i → get_elem? old j ≡ some x → get_elem? new j ≡ some (f x)
+  pub left : (j : ℕ) → i ≤ j → get_elem? new j ≡ get_elem? old j
+
+pub until-more : (f : Wanted → Wanted) (old new : List Wanted) (i : ℕ) (y : Wanted) → Until f old new i → get_elem? new i ≡ some y
+    → Until f old (set new i (f y)) (i + 1)
+until-more f old new i y u at = record {
+  size = length-set new i (f y) ∙ u.size;
+  done = λ j x low is. elim (same_or_not i j) [
+    | inl here ↦
+        let e : y ≡ x = grind_qf only (here, at, is, u.left i omega) in
+        ap (λ k. get_elem? (set new i (f y)) k) (sym here) ∙ at_set_same new i (f y) (at_bound new i at) ∙ ap (λ z. some (f z)) e
+    | inr other ↦ at_set_other new i j (f y) (λ e. other (sym e)) ∙ u.done j x (omega (low, other)) is
+  ];
+  left = λ j high. at_set_other new i j (f y) (omega (high)) ∙ u.left j (omega (high));
+}
+
+pub until-all : (f : Wanted → Wanted) (old new : List Wanted) (i : ℕ) → Until f old new i → length new ≤ i → Each f old new
+until-all f old new i u all = record { size = u.size; each = λ j x is. u.done j x (omega (at_bound old j {x = x} is, u.size, all)) is }
+
+-- ---- Where an address comes from
+
+-- `told state mac` is any property of what Linux says that the caller cares for.
+abbrev pub Honest : (told : List ℕ → Type 0) → Wanted → Type 0
+Honest told x = (mac : List ℕ) → x.mac ≡ some mac → told mac
+
+pub honest-heard : (told : List ℕ → Type 0) (now : ℕ) (x : Wanted) (state : ℕ) (mac : Option (List ℕ)) → Honest told x
+    → ((m : List ℕ) → mac ≡ some m → is_usable state ≡ true → is_station m ≡ true → told m) → Honest told (heard now x state mac)
+honest-heard told now x state none h new = nothing (eqb state 1) (is_finding x)
+  where
+    nothing : (a b : Bool) → Honest told (cond a (sought now x) (cond b (gone x) (unknown now x)))
+    nothing true _ m is = absurd (grind only (is))
+    nothing false true m is = absurd (grind only (is))
+    nothing false false m is = absurd (grind only (is))
+honest-heard told now x state (some mac) h new = by_cases (is_usable state) (is_station mac) refl refl
+  where
+    nothing : (a b : Bool) → Honest told (cond a (sought now x) (cond b (gone x) (unknown now x)))
+    nothing true _ m is = absurd (grind only (is))
+    nothing false true m is = absurd (grind only (is))
+    nothing false false m is = absurd (grind only (is))
+    by_cases : (a b : Bool) → is_usable state ≡ a → is_station mac ≡ b
+        → Honest told (cond (a && b) (known now x mac (eqb state 4)) (without now x state))
+    by_cases true true a b m is = new m is a (ap is_station (let e : m ≡ mac = grind only (is) in e) ∙ b)
+    by_cases true false a b m is = nothing (eqb state 1) (is_finding x) m is
+    by_cases false _ a b m is = nothing (eqb state 1) (is_finding x) m is
+
+-- What Linux tells asks for a check only if the entry is stale, so one that is permanent or that needs no answer never is.
+pub checks-stale : (now : ℕ) (x : Wanted) (state : ℕ) (mac : Option (List ℕ)) → (heard now x state mac).need ≡ Check → state ≡ 4
+checks-stale now x state none is = absurd (nothing (eqb state 1) (is_finding x) is)
+  where
+    nothing : (a b : Bool) → ¬ ((cond a (sought now x) (cond b (gone x) (unknown now x))).need ≡ Check)
+    nothing true _ e = grind only (e)
+    nothing false true e = grind only (e)
+    nothing false false e = grind only (e)
+checks-stale now x state (some mac) is = by_cases (is_usable state && is_station mac) (eqb state 4) refl is
+  where
+    nothing : (a b : Bool) → ¬ ((cond a (sought now x) (cond b (gone x) (unknown now x))).need ≡ Check)
+    nothing true _ e = grind only (e)
+    nothing false true e = grind only (e)
+    nothing false false e = grind only (e)
+    by_cases : (a b : Bool) → eqb state 4 ≡ b → (cond a (known now x mac b) (without now x state)).need ≡ Check → state ≡ 4
+    by_cases true true e _ = grind (e)
+    by_cases true false _ e = absurd (grind only (e))
+    by_cases false _ _ e = absurd (nothing (eqb state 1) (is_finding x) e)

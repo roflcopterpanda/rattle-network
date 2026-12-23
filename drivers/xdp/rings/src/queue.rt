@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MIT
+
+//! A ring as this program uses it: how much of it is left to use, and entries in batches.
+//!
+//! What is put or taken is told to the other side by `flush`, or when nothing is left and the program asks again.
+
+use crate::{CHUNK, Chunk, Ring};
+
+ghost { from native.List use length };
+ghost { from std.Bool use cond, false, true };
+ghost { use Rattle.rings.specs.Data as ring_spec };
+ghost { use Rattle.rings.specs.Queue as spec };
+
+pub struct Queue {
+    pub ring: Ring,
+    /// A power of two.
+    pub slots: u32,
+    pub chunks: u32,
+    /// Whether this side writes the entries.
+    pub produces: bool,
+    /// Whether an entry has a second word.
+    pub is_wide: bool,
+    /// How much was put or taken so far, in its lowest 32 bits.
+    pub at: u32,
+    /// How many slots or entries are left until the other side's index is read again.
+    pub left: u32,
+}
+
+/// Where a slot starts, in words.
+fn word_at(slot: u32, is_wide: bool) -> usize
+    ensures { result ≡ slot * cond is_wide 2 1 }
+{
+    if is_wide { slot as usize * 2 } else { slot as usize }
+}
+
+/// An entry that was read. The numbers are what the other side wrote, and nothing is known about them.
+pub struct Entry {
+    pub chunk: Option<Chunk>,
+    pub address: u64,
+    pub rest: u64,
+}
+
+impl Queue {
+    /// `ring` is new. If its size is no power of two, slots would be used out of turn after 2^32 of them.
+    pub fn new(ring: Ring, slots: u32, chunks: u32, produces: bool, is_wide: bool) -> Queue
+        requires of_slots { slots ≡ ring.setup.slots }
+        requires of_chunks { chunks ≡ ring.setup.chunks }
+        requires gives { produces ≡ ring.setup.produces }
+        requires of_kind { is_wide ≡ ring_spec.is_wide ring.setup.kind }
+        requires some_slots { 0 < slots }
+        requires few_slots { slots ≤ 2147483648 }
+        requires is_new { spec.IsNew ring }
+        requires in_turn { 4294967296 % slots ≡ 0 }
+        ensures ring { result.ring ≡ ring }
+        ensures sound { spec.Sound result }
+    {
+        Queue { ring, slots, chunks, produces, is_wide, at: 0, left: if produces { slots } else { 0 } }
+    }
+
+    /// Tells the other side of all that was put or taken.
+    pub fn flush(&mut self)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures ring { self.new.ring ≡ spec.flushed self.old.ring }
+    {
+        self.ring.publish(self.at);
+    }
+
+    /// How many slots to write or entries to read there are. If there were none left, it asks the other side.
+    pub fn available(&mut self) -> u32
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures count { result ≡ length self.new.ring.waiting }
+        ensures renews { spec.Renews self.old.ring self.new.ring }
+    {
+        if self.left == 0 {
+            self.flush();
+            let seen = self.ring.look();
+            let first = if self.produces { seen.wrapping_add(self.slots) } else { seen };
+            self.left = first.wrapping_sub(self.at);
+        }
+        self.left
+    }
+
+    /// Tells the other side of all that was put, and asks it how many entries it hasn't taken yet.
+    pub fn behind(&mut self) -> u32
+        requires sound { spec.Sound self.old }
+        requires writes { self.old.ring.setup.produces ≡ true }
+        ensures sound { spec.Sound self.new }
+        ensures count { result + length self.new.ring.waiting ≡ self.new.ring.setup.slots }
+        ensures looks { spec.LooksAgain self.old.ring self.new.ring }
+    {
+        self.flush();
+        let seen = self.ring.look();
+        self.left = seen.wrapping_add(self.slots).wrapping_sub(self.at);
+        self.slots - self.left
+    }
+
+    /// Passes a chunk on: we give one to be filled, or the kernel gives back one that was sent.
+    pub fn give(&mut self, chunk: Chunk)
+        requires sound { spec.Sound self.old }
+        requires { self.old.ring.setup.produces ≡ true }
+        requires is_narrow { ring_spec.is_wide self.old.ring.setup.kind ≡ false }
+        requires { 0 < length self.old.ring.waiting }
+        requires is_ours { chunk.home ≡ self.old.ring.setup.home }
+        requires in_buffer { chunk.index < self.old.ring.setup.chunks }
+        ensures sound { spec.Sound self.new }
+        ensures ring { self.new.ring ≡ ring_spec.prepares self.old.ring (spec.whole chunk) }
+    {
+        let mut chunk = chunk;
+        let address = chunk.number() as u64 * CHUNK as u64;
+        self.ring.put_address(word_at(self.at % self.slots, false), address, chunk);
+        self.at = self.at.wrapping_add(1);
+        self.left -= 1;
+    }
+
+    /// Passes on a chunk with a frame, which is the `len` bytes from `start` on: we give one to be sent, or the kernel one
+    /// that came.
+    ///
+    /// Linux never gives back a chunk that is sent with bad numbers, so those aren't allowed.
+    pub fn send(&mut self, chunk: Chunk, start: u32, len: u32)
+        requires sound { spec.Sound self.old }
+        requires { self.old.ring.setup.produces ≡ true }
+        requires is_two_words { ring_spec.is_wide self.old.ring.setup.kind ≡ true }
+        requires { 0 < length self.old.ring.waiting }
+        requires is_ours { chunk.home ≡ self.old.ring.setup.home }
+        requires in_buffer { chunk.index < self.old.ring.setup.chunks }
+        requires { 0 < len }
+        requires { start + len ≤ ring_spec.chunk_bytes }
+        ensures sound { spec.Sound self.new }
+        ensures ring { self.new.ring ≡ ring_spec.prepares self.old.ring (spec.part chunk start len) }
+    {
+        let mut chunk = chunk;
+        let address = chunk.number() as u64 * CHUNK as u64 + start as u64;
+        self.ring.put_packet(word_at(self.at % self.slots, true), address, len as u64, chunk);
+        self.at = self.at.wrapping_add(1);
+        self.left -= 1;
+    }
+
+    /// Takes the next entry, with the chunk that it names. If it names none of the buffer's, there is no chunk.
+    pub fn next(&mut self) -> Entry
+        requires sound { spec.Sound self.old }
+        requires { self.old.ring.setup.produces ≡ false }
+        requires { 0 < length self.old.ring.waiting }
+        ensures sound { spec.Sound self.new }
+        ensures ring { self.new.ring ≡ ring_spec.prepares self.old.ring (ring_spec.next_of self.old.ring.waiting) }
+        ensures says { spec.Says self.old.ring result }
+    {
+        let word = word_at(self.at % self.slots, self.is_wide);
+        let address = self.ring.read_address(word);
+        let rest = if self.is_wide { self.ring.read_rest(word) } else { 0 };
+        let index = address / CHUNK as u64;
+        let chunk = if index < self.chunks as u64 {
+            Some(self.ring.take(index as u32, index as usize * CHUNK))
+        } else {
+            self.ring.skip();
+            None
+        };
+        self.at = self.at.wrapping_add(1);
+        self.left -= 1;
+        Entry { chunk, address, rest }
+    }
+}

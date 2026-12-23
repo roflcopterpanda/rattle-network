@@ -1,0 +1,171 @@
+-- SPDX-License-Identifier: MIT
+
+-- What we do about one neighbor, by what happens (`ask`, `heard`, `refused`, `lost`, `late` and `sent`), and which of all entries
+-- change. `Lemmas.Wanted` has what follows: an address is one that Linux named and would send to itself, and only a stale entry is
+-- checked, so that no request of ours ends an entry that somebody set by hand.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Neighbors use is_station, later
+from Rattle.link.types use neighbors-Hop as Hop
+from Rattle.netlink.types use ask-Need as Need, wanted-Wanted as Wanted
+from Rattle.netlink.types.ask-Need use Check, Find, Look, Nothing
+from RattleGenerated.Prelude use ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub is_usable : (state : ℕ) → Bool
+is_usable s = eqb s 2 || eqb s 4 || eqb s 8 || eqb s 16 || eqb s 64 || eqb s 128
+
+abbrev pub is_find : Need → Bool
+is_find Find = true
+is_find Nothing = false
+is_find Look = false
+is_find Check = false
+
+abbrev pub is_finding : Wanted → Bool
+is_finding x = is_find x.asked
+
+abbrev pub is_some : Option (List ℕ) → Bool
+is_some none = false
+is_some (some _) = true
+
+-- ---- What happens to one
+
+-- 18446744073709551615 stands for never.
+abbrev pub soon : (now : ℕ) → Wanted → ℕ
+soon now x = cond (eqb x.give_up 18446744073709551615) (later now 4000000) x.give_up
+
+abbrev pub ask : (now : ℕ) → Wanted → Wanted
+ask now x = record x {
+  need = cond (eqb x.give_up 18446744073709551615) Look x.need; is_asked = true; give_up = soon now x; until = later now 75000000
+  ; is_gone = not (eqb x.give_up 18446744073709551615) && x.is_gone
+  ; is_news = x.is_news || is_find x.need || is_find x.asked }
+
+abbrev pub is_at : Option (List ℕ) → List ℕ → Bool
+is_at none _ = false
+is_at (some a) b = eqb (get_or a 0 0) (get_or b 0 0) && eqb (get_or a 1 0) (get_or b 1 0) && eqb (get_or a 2 0) (get_or b 2 0)
+    && eqb (get_or a 3 0) (get_or b 3 0) && eqb (get_or a 4 0) (get_or b 4 0) && eqb (get_or a 5 0) (get_or b 5 0)
+
+-- The station hears of it if it asked, or if the address is new. Then it uses it for a minute, and we look after it for longer.
+abbrev pub is_new : Wanted → List ℕ → Bool
+is_new x mac = x.is_news || x.is_asked || not (is_at x.mac mac)
+
+abbrev pub known : (now : ℕ) → Wanted → List ℕ → (is_stale : Bool) → Wanted
+known now x mac is_stale = record x {
+  mac = some mac; need = cond is_stale Check Nothing; asked = Nothing; is_asked = false; give_up = 18446744073709551615; is_gone = false
+  ; is_news = is_new x mac; until = cond (is_new x mac) (later now 75000000) x.until }
+
+abbrev pub sought : (now : ℕ) → Wanted → Wanted
+sought now x = record x { mac = none; need = Nothing; asked = Find; give_up = soon now x; is_news = x.is_news || x.is_asked || is_some x.mac }
+
+abbrev pub unknown : (now : ℕ) → Wanted → Wanted
+unknown now x = record x { mac = none; need = Find; asked = Nothing; give_up = soon now x; is_news = x.is_news || x.is_asked || is_some x.mac }
+
+abbrev pub gone : Wanted → Wanted
+gone x = record x {
+  mac = none; need = Nothing; asked = Nothing; is_asked = false; give_up = 18446744073709551615; is_gone = true; is_news = true }
+
+abbrev pub without : (now : ℕ) → Wanted → (state : ℕ) → Wanted
+without now x state = cond (eqb state 1) (sought now x) (cond (is_finding x) (gone x) (unknown now x))
+
+abbrev pub heard : (now : ℕ) → Wanted → (state : ℕ) → Option (List ℕ) → Wanted
+heard now x state none = without now x state
+heard now x state (some mac) = cond (is_usable state && is_station mac) (known now x mac (eqb state 4)) (without now x state)
+
+abbrev pub refused_by : (asked : Need) → (now : ℕ) → Wanted → Wanted
+refused_by Nothing now x = x
+refused_by Look now x = unknown now x
+refused_by Find now x = gone x
+refused_by Check now x = record x { need = Look; asked = Nothing }
+
+abbrev pub refused : (now : ℕ) → Wanted → Wanted
+refused now x = refused_by x.asked now x
+
+abbrev pub lost : (now : ℕ) → Wanted → Wanted
+lost now x = record x { need = Look; asked = Nothing; give_up = soon now x }
+
+abbrev pub nobody : Wanted
+nobody = record {
+  is_used = false; hop = record { is_v6 = false; address = 0 }; mac = none; need = Nothing; ask_at = 0; asked = Nothing; seq = 0; is_asked = false
+  ; give_up = 18446744073709551615; until = 0; is_gone = false; is_news = false }
+
+abbrev pub late : (now : ℕ) → Wanted → Wanted
+late now x = cond (leb x.until now) nobody
+    (cond (leb x.give_up now && not (eqb x.give_up 18446744073709551615)) (gone x) x)
+
+abbrev pub sent : (now : ℕ) → Wanted → (seq : ℕ) → Wanted
+sent now x seq = record x { need = Nothing; ask_at = later now 1000000; asked = x.need; seq = seq }
+
+abbrev pub is_time : Need → (now ask_at : ℕ) → Bool
+is_time Nothing now ask_at = false
+is_time Check now ask_at = leb ask_at now
+is_time Look now ask_at = true
+is_time Find now ask_at = true
+
+abbrev pub is_due : (now : ℕ) → Wanted → Bool
+is_due now x = x.is_used && is_time x.need now x.ask_at
+
+-- ---- Which one
+
+pub record IsAt (all : List Wanted) (i : ℕ) (hop : Hop) (x : Wanted) : Type 0 where
+  pub at : get_elem? all i ≡ some x
+  pub used : x.is_used ≡ true
+  pub hop_is : x.hop ≡ hop
+
+abbrev pub Finds : List Wanted → Hop → Option ℕ → Type 0
+Finds all hop none = (i : ℕ) (x : Wanted) → ¬ IsAt all i hop x
+Finds all hop (some i) = (i < length all) × (x : Wanted) × IsAt all i hop x
+
+abbrev pub worth : Wanted → ℕ
+worth x = cond (is_some x.mac) (18446744073709551616 + x.until) x.until
+
+abbrev pub IsPlace : List Wanted → ℕ → Type 0
+IsPlace all i = (0 < length all → i < length all)
+    × ((j : ℕ) (x y : Wanted) → get_elem? all i ≡ some x → get_elem? all j ≡ some y → worth x ≤ worth y)
+
+-- One entry changes, and no other.
+abbrev pub Changes : (old new : List Wanted) (i : ℕ) (x x' : Wanted) → Type 0
+Changes old new i x x' = (get_elem? old i ≡ some x) × (new ≡ set old i x')
+
+abbrev pub Wants : (old new : List Wanted) (now : ℕ) → Hop → Type 0
+Wants old new now hop =
+    ((i : ℕ) × (x : Wanted) × IsAt old i hop x × Changes old new i x (ask now x))
+    ⊎ (Finds old hop none
+      × (((length old ≡ 0) × (new ≡ old))
+        ⊎ ((i : ℕ) × (x : Wanted) × IsPlace old i × Changes old new i x (ask now (record nobody { is_used = true; hop = hop })))))
+
+abbrev pub Hears : (old new : List Wanted) (now : ℕ) → Hop → (state : ℕ) → Option (List ℕ) → Type 0
+Hears old new now hop state mac =
+    ((i : ℕ) × (x : Wanted) × IsAt old i hop x × Changes old new i x (heard now x state mac))
+    ⊎ (Finds old hop none × (new ≡ old))
+
+pub record Each (f : Wanted → Wanted) (old new : List Wanted) : Type 0 where
+  pub size : length new ≡ length old
+  pub each : (i : ℕ) (x : Wanted) → get_elem? old i ≡ some x → get_elem? new i ≡ some (f x)
+
+abbrev pub refuse : (now seq : ℕ) → Wanted → Wanted
+refuse now seq x = cond (x.is_used && eqb x.seq seq) (refused now x) x
+
+abbrev pub lose : (now : ℕ) → Wanted → Wanted
+lose now x = cond x.is_used (lost now x) x
+
+abbrev pub pass : (now : ℕ) → Wanted → Wanted
+pass now x = cond x.is_used (late now x) x
+
+abbrev pub Asks : (old new : List Wanted) (now seq : ℕ) → Option (Need × Hop) → Type 0
+Asks old new now seq none = (new ≡ old) × ((i : ℕ) (x : Wanted) → get_elem? old i ≡ some x → is_due now x ≡ false)
+Asks old new now seq (some (need, hop)) = (i : ℕ) × (x : Wanted) × (is_due now x ≡ true) × (need ≡ x.need) × (hop ≡ x.hop)
+    × Changes old new i x (sent now x seq)
+
+abbrev pub Tells : (old new : List Wanted) → Option (Hop × Option (List ℕ)) → Type 0
+Tells old new none = (new ≡ old) × ((i : ℕ) (x : Wanted) → get_elem? old i ≡ some x → x.is_used ≡ true → x.is_news ≡ false)
+Tells old new (some (hop, mac)) = (i : ℕ) × (x : Wanted) × IsAt old i hop x × (x.is_news ≡ true) × (mac ≡ x.mac)
+    × Changes old new i x (record x { is_news = false })
+
+abbrev pub IsGone : List Wanted → Hop → Bool → Type 0
+IsGone all hop true = (i : ℕ) × (x : Wanted) × IsAt all i hop x × (x.is_gone ≡ true)
+IsGone all hop false = Finds all hop none ⊎ ((i : ℕ) × (x : Wanted) × IsAt all i hop x × (x.is_gone ≡ false))

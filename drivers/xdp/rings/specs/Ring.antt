@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: MIT
+
+-- One of the four rings, and the chunks of the buffer that pass through it.
+--
+-- The kernel and this program are the two sides of each ring. One side writes an entry and passes it on
+-- through its index. With it goes the chunk that the entry names. The other side passes the empty slot
+-- back through the other index. So nobody has a chunk or a slot that the other side has.
+mod Ring {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.core.specs.Unsafe.Memory use element, room_at, value_at
+from Rattle.core.specs.Threads.Atomic use shared_by
+from Rattle.core.specs.Threads.AtomicWord use a_u32, u32_kind
+use Rattle.core.types {𝓁} as core_types
+from Rattle.rings.specs.Data use
+    Chunk, IsValid, Packet, Setup, State, bytes_of, chunk_bytes, chunk_of, index_in, is_wide, lead, reach,
+    state_of, width
+from Rattle.rings.specs.Index {𝓁} use has_read, has_written, passing_on
+from RattleLanguage.Syntax use Ty, u32, u64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Builtin {𝓁} use Scalar
+from RattleOwnership.Formula {𝓁} use Definition, Formula, feither, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use ffalse
+from RattleOwnership.Model use Model, number
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.References use HasBlock, pointer_model
+from RattleOwnership.Slice {𝓁} use Array, U8
+from RattleOwnership.Values use IsPlace
+from RattleTriples.Locations use offset_by
+from native.List use length
+from std.Bool use Bool, cond, not
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- Where the memory is, and the ghost names of the two indices.
+pub record Parts : Type 0 where
+  pub index : Pointer
+  pub other : Pointer
+  pub entries : Pointer
+  pub base : Pointer
+  pub writer : ℕ
+  pub reader : ℕ
+  pub other_writer : ℕ
+  pub other_reader : ℕ
+
+abbrev pub word : Name
+word = Scalar (Ty.int u64)
+
+abbrev pub block : Name
+block = Array U8 chunk_bytes
+
+mod _ ⦃D : Declarations⦄ where
+  -- ---- One chunk
+
+  abbrev pub place_of : (base : Pointer) (index : ℕ) → Pointer
+  place_of base index = offset_by base (index * chunk_bytes)
+
+  abbrev pub chunk_at : (base : Pointer) (index : ℕ) → List ℕ → Formula
+  chunk_at base index bytes =
+      fsome ((m : Model) × (bytes_of m ≡ bytes)) λ z. value_at block (place_of base index) z.0
+
+  abbrev pub chunk_fields : (self : Concrete) (base : Pointer) (index : ℕ) → Value
+  chunk_fields self base index = aggregate self 0 (to_values [ ptr (place_of base index), a_u32 index ])
+
+  abbrev pub chunk_definition : (self : Concrete) → Definition
+  chunk_definition self = record {
+    owned = λ m v.
+        let c = chunk_of m in
+        fsome ((base : Pointer) × (chunk_fields self base c.index ≡ v) × (pointer_model base ≡ c.home))
+          λ z. chunk_at z.0 c.index c.bytes;
+    lent = λ _ _ _. ffalse;
+    pinned = none;
+  }
+
+  -- ---- One entry
+
+  mod _ (r : Setup) (z : Parts) where
+    abbrev pub word_in : (slot part : ℕ) → Pointer
+    word_in slot part = element word z.entries (slot * width r.kind + part)
+
+    -- Entry i lies in this slot. The numbers go on for ever, and the slots are used in turn.
+    abbrev pub slot_of : ℕ → ℕ
+    slot_of i = i % r.slots
+
+    abbrev pub is_empty : (slot : ℕ) → Formula
+    is_empty slot =
+        room_at word (word_in slot 0) ⋆ cond (is_wide r.kind) (room_at word (word_in slot 1)) ftrue
+
+    abbrev pub is_free : ℕ → Formula
+    is_free i = is_empty (slot_of i)
+
+    abbrev pub is_written : (i address rest : ℕ) → Formula
+    is_written i address rest =
+        value_at word (word_in (slot_of i) 0) (number address)
+        ⋆ cond (is_wide r.kind) (value_at word (word_in (slot_of i) 1) (number rest)) ftrue
+
+    -- With an entry goes the chunk that it names, if it names one.
+    abbrev pub holds : ℕ → Packet → Formula
+    holds i x =
+        is_written i x.address x.rest
+        ⋆ feither (ftruth (r.chunks ≤ index_in x)) (chunk_at z.base (index_in x) x.bytes)
+
+    abbrev pub is_given : ℕ → Formula
+    is_given i = fsome ((x : Packet) × IsValid r x) λ x. holds i x.0
+
+    -- What one side passes on: entries, or empty slots.
+    abbrev pub passes : (produces : Bool) → ℕ → Formula
+    passes produces = cond produces is_given is_free
+
+    abbrev pub stands : (produces : Bool) → ℕ → Packet → Formula
+    stands produces i x = cond produces (fgiven (IsValid r x) (holds i x)) (is_free i)
+
+    abbrev pub run : (produces : Bool) → ℕ → List Packet → Formula
+    run produces i [] = ftrue
+    run produces i (x ∷ rest) = stands produces i x ⋆ run produces (suc i) rest
+
+    -- ---- One side of a ring
+
+    abbrev pub is_index : Pointer → (produces : Bool) (writer reader : ℕ) → Formula
+    is_index p produces writer reader =
+        fgiven (IsPlace (concrete_of (core_types.sync-atomic-plain-Atomic-name (Scalar (Ty.int u32)))) p)
+          (shared_by (passing_on (passes produces) writer reader p) [] p)
+
+  pub record Sound (s : State) : Type 0 where
+    pub some_slots : 0 < s.setup.slots
+    pub few_slots : s.setup.slots ≤ 2147483648
+    pub within : length s.prepared + length s.waiting ≤ s.setup.slots
+    pub leads : lead s.setup ≤ reach s
+
+  abbrev pub ring_fields : (self : Concrete) → Parts → (chunks : ℕ) → Value
+  ring_fields self z chunks =
+      aggregate self 0
+        (to_values [ ptr z.index, ptr z.other, ptr z.entries, ptr z.base, a_u32 chunks ])
+
+  abbrev pub side : (z : Parts) → State → Formula
+  side z s =
+      let r = s.setup in
+      is_index r z z.index r.produces z.writer z.reader
+      ⋆ is_index r z z.other (not r.produces) z.other_writer z.other_reader
+      ⋆ has_written z.writer s.done
+      ⋆ has_read z.other_reader (reach s - lead r) s.looks
+      ⋆ run r z r.produces s.done s.prepared
+      ⋆ run r z (not r.produces) (s.done + length s.prepared) s.waiting
+
+  abbrev pub owned_side : (self : Concrete) → Value → State → Formula
+  owned_side self v s =
+      fsome
+        ((z : Parts) × (ring_fields self z s.setup.chunks ≡ v)
+          × (pointer_model z.base ≡ s.setup.home) × HasBlock z.base × Sound s)
+        λ z. side z.0 s
+
+  abbrev pub ring_definition : (self : Concrete) → Definition
+  ring_definition self = record {
+    owned = λ m v. owned_side self v (state_of m);
+    lent = λ _ _ _. ffalse;
+    pinned = none;
+  }

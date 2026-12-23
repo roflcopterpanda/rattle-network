@@ -1,0 +1,537 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Port ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.rings.crate.needs use
+    port-impl-Port-blank-returns-clause-done-goal, port-impl-Port-blank-returns-clause-ours-goal, port-impl-Port-blank-returns-clause-sound-goal,
+    port-impl-Port-receive-returns-clause-sound-goal, port-impl-Port-reclaim-loop-i-init-goal, port-impl-Port-start-loop-i-preserved-goal,
+    port-impl-Port-start-new-requires-clause-is_new-goal, port-impl-Port-start-returns-clause-sound-goal,
+    port-impl-Port-reclaim-loop-i-preserved-goal, port-impl-Port-reclaim-returns-clause-done-goal,
+    port-impl-Port-refill-give-requires-clause-in_buffer-goal, port-impl-Port-refill-give-requires-clause-is_ours-goal,
+    port-impl-Port-refill-loop-self-init-goal, port-impl-Port-refill-loop-self-preserved-goal,
+    port-impl-Port-release-returns-clause-sound-goal
+from Rattle.rings.specs.Data use Chunk, Kind, Packet, Setup, State, index_in, later_of, next_of, prepares
+from Rattle.rings.specs.Data use blanks, lead, setup_at, unused
+from Rattle.rings.specs.Data use Kind
+from Rattle.rings.specs.Port use InTurn, Making
+from Rattle.rings.specs.Port use AreOurs, Is, IsOurs, Lends, Port, Reclaiming, Sound, chunks_in
+from Rattle.rings.specs.Queue use Sound as Queue-is-sound
+from Rattle.rings.specs.Queue use Entry, Queue, Renews, Says, named
+from RattleGenerated.Prelude use inl, inr
+from RattleOwnership.Model use Model
+from native.Decide use dec_lt
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, length-append, length-take_of_le, take
+from std.Bool use Bool, false, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+pub all_ours : (h : Model) (n : ℕ) (xs ys : List Chunk) → AreOurs h n xs → AreOurs h n ys → AreOurs h n (xs ++ ys)
+all_ours _ _ [] _ _ those = those
+all_ours h n (_ ∷ rest) ys (this, these) those = (this, all_ours h n rest ys these those)
+
+pub first_ours : (h : Model) (n count : ℕ) (xs : List Chunk) → AreOurs h n xs → AreOurs h n (take count xs)
+first_ours _ _ zero _ _ = tt
+first_ours _ _ (suc _) [] _ = tt
+first_ours h n (suc count) (_ ∷ rest) (this, these) = (this, first_ours h n count rest these)
+
+pub one_ours : (h : Model) (n i : ℕ) (xs : List Chunk) (c : Chunk) → AreOurs h n xs → get_elem? xs i ≡ some c → IsOurs h n c
+one_ours _ _ _ [] _ _ at = absurd (none-ne-some _ at)
+one_ours h n zero (_ ∷ _) _ (this, _) at = subst (IsOurs h n) (some-injective _ _ at) this
+one_ours h n (suc i) (_ ∷ rest) c (_, these) at = one_ours h n i rest c these at
+
+positive : (xs : List Chunk) {b : Bool} → b ≡ eqb (length xs) 0 → b ≡ false → 0 < length xs
+positive [] is differs = absurd (true≢false (sym is ∙ differs))
+positive (_ ∷ _) _ _ = omega
+
+nothing_after : {A : Type 0} (xs : List A) → xs ≡ xs ++ []
+nothing_after [] = refl
+nothing_after (x ∷ rest) = ap (λ xs. x ∷ xs) (nothing_after rest)
+
+joined : {A : Type 0} (xs ys zs : List A) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+joined [] _ _ = refl
+joined (x ∷ rest) ys zs = ap (λ xs. x ∷ xs) (joined rest ys zs)
+
+no_items : (xs : List Chunk) → length xs ≡ 0 → xs ≡ []
+no_items [] _ = refl
+no_items (_ ∷ _) none_left = absurd omega
+
+take_none : (n : ℕ) → take {A = Chunk} n [] ≡ []
+take_none zero = refl
+take_none (suc _) = refl
+
+last_at : (n : ℕ) (xs : List Chunk) (c : Chunk) → length xs ≡ suc n → get_elem? xs n ≡ some c → xs ≡ take n xs ++ [ c ]
+last_at _ [] _ long _ = absurd omega
+last_at zero (x ∷ []) _ _ at = λ i. [ some-injective _ _ at i ]
+last_at zero (_ ∷ _ ∷ _) _ long _ = absurd omega
+last_at (suc n) (x ∷ rest) c long at = ap (λ xs. x ∷ xs) (last_at n rest c omega at)
+
+pub last_of : (xs : List Chunk) (c : Chunk) → get_elem? xs (length xs - 1) ≡ some c → xs ≡ take (length xs - 1) xs ++ [ c ]
+last_of [] c at = absurd (none-ne-some _ at)
+last_of (x ∷ rest) c at = last_at (length (x ∷ rest) - 1) (x ∷ rest) c omega at
+
+mod _ (r : Setup) where
+  chunks_joined : (xs ys : List Packet) → chunks_in r (xs ++ ys) ≡ chunks_in r xs ++ chunks_in r ys
+  chunks_joined [] _ = refl
+  chunks_joined (x ∷ rest) ys = grind (chunks_joined rest ys)
+
+take_all : (xs : List Chunk) → take (length xs) xs ≡ xs
+take_all [] = refl
+take_all (x ∷ rest) = ap (λ xs. x ∷ xs) (take_all rest)
+
+take_take : (m n : ℕ) (xs : List Chunk) → m ≤ n → take m (take n xs) ≡ take m xs
+take_take zero _ _ _ = refl
+take_take (suc _) zero _ less = absurd omega
+take_take (suc _) (suc _) [] _ = refl
+take_take (suc m) (suc n) (x ∷ rest) less = ap (λ xs. x ∷ xs) (take_take m n rest omega)
+
+take_one_more : (i : ℕ) (xs : List Packet) → i < length xs → take (suc i) xs ≡ take i xs ++ [ next_of (drop i xs) ]
+take_one_more _ [] never = absurd omega
+take_one_more zero (_ ∷ _) _ = refl
+take_one_more (suc i) (x ∷ rest) inside = ap (λ xs. x ∷ xs) (take_one_more i rest omega)
+
+drop_one_more : (i : ℕ) (xs : List Packet) → i < length xs → drop (suc i) xs ≡ later_of (drop i xs)
+drop_one_more _ [] never = absurd omega
+drop_one_more zero (_ ∷ _) _ = refl
+drop_one_more (suc i) (_ ∷ rest) inside = drop_one_more i rest omega
+
+-- ---- What a new look leaves as it was
+
+pub record Follows (old new : State) : Type 0 where
+  pub setup : new.setup ≡ old.setup
+  pub total : new.done + length new.prepared ≡ old.done + length old.prepared
+  pub looks : old.looks ≤ new.looks
+  pub if_none : length new.waiting ≡ 0 → old.looks < new.looks
+
+pub follows : (old new : State) → Renews old new → Follows old new
+follows old new renews = by_count (length old.waiting) refl
+  where
+    by_count : (n : ℕ) → length old.waiting ≡ n → Follows old new
+    by_count (suc n) some_left =
+        let same = renews.unless_empty omega in
+        record {
+          setup = ap (λ s. s.setup) same;
+          total = ap (λ s. s.done + length s.prepared) same;
+          looks = grind only (same);
+          if_none = λ none. absurd (let e = ap (λ s. length s.waiting) same in omega);
+        }
+    by_count zero none_left =
+        let looked = (renews.if_empty none_left).1.1 in
+        record {
+          setup = ap (λ s. s.setup) looked;
+          total = ap (λ s. s.done + length s.prepared) looked ∙ omega;
+          looks = let e = ap (λ s. s.looks) looked in omega;
+          if_none = λ _. let e = ap (λ s. s.looks) looked in omega;
+        }
+
+pub record Names (s : State) (c : Chunk) : Type 0 where
+  pub inside : index_in (next_of s.waiting) < s.setup.chunks
+  pub is : c ≡ named s.setup (next_of s.waiting)
+
+pub says_which : (s : State) (e : Entry) (c : Chunk) → Says s e → e.chunk ≡ some c → Names s c
+says_which s e c says is = elim (dec_lt (index_in (next_of s.waiting)) s.setup.chunks) [
+  | yes inside ↦ record { inside = inside; is = some-injective _ _ (sym is ∙ says.names inside) }
+  | no outside ↦ absurd (none-ne-some _ (sym (says.names_none omega) ∙ is))
+]
+
+pub names_nothing : (s : State) (e : Entry) → Says s e → e.chunk ≡ none → s.setup.chunks ≤ index_in (next_of s.waiting)
+names_nothing s e says is = elim (dec_lt (index_in (next_of s.waiting)) s.setup.chunks) [
+  | yes inside ↦ absurd (none-ne-some _ (sym is ∙ says.names inside))
+  | no outside ↦ omega
+]
+
+pub named_ours : (s : State) (c : Chunk) (r : Setup)
+    → s.setup.home ≡ r.home → s.setup.chunks ≡ r.chunks
+    → Names s c → IsOurs r.home r.chunks c
+named_ours s c r same_home same_chunks names = record {
+  home = ap (λ c. c.home) names.is ∙ same_home;
+  index = subst (λ n. n < r.chunks) (sym (ap (λ c. c.index) names.is)) (subst (λ n. index_in (next_of s.waiting) < n) same_chunks names.inside);
+}
+
+pub is_still : {q new : Queue} {k : Kind} {gives : Bool} {r : Setup}
+    → Is q k gives r → Queue-is-sound new → new.ring.setup ≡ q.ring.setup → Is new k gives r
+is_still is sound same = record {
+  sound = sound;
+  kind = ap (λ r. r.kind) same ∙ is.kind;
+  produces = ap (λ r. r.produces) same ∙ is.produces;
+  home = ap (λ r. r.home) same ∙ is.home;
+  chunks = ap (λ r. r.chunks) same ∙ is.chunks;
+}
+
+-- ---- The free chunks
+
+pub with_other_free : (p : Port) (free : List Chunk)
+    → Sound p
+    → AreOurs p.fill.ring.setup.home p.fill.ring.setup.chunks free
+    → Sound (record p { free = free })
+with_other_free p free sound ours = record {
+  fill = sound.fill; received = sound.received; sending = sound.sending; completed = sound.completed; free = ours;
+}
+
+put_free : (old new : Port) (free : List Chunk) → new ≡ record old { free = free } → new ≡ record old { free = new.free }
+put_free old _ _ same = same ∙ λ i. record old { free = sym (ap (λ p. p.free) same) i }
+
+refilled : (p : Port) (fill : Queue) (free : List Chunk)
+    → Sound p
+    → Queue-is-sound fill
+    → fill.ring.setup ≡ p.fill.ring.setup
+    → AreOurs p.fill.ring.setup.home p.fill.ring.setup.chunks free
+    → Sound (record p { fill = fill; free = free })
+refilled p fill free sound is_sound same ours = record {
+  fill = subst (Is fill _ _) (sym same) (is_still sound.fill is_sound same);
+  received = subst (Is p.received _ _) (sym same) sound.received;
+  sending = subst (Is p.sending _ _) (sym same) sound.sending;
+  completed = subst (Is p.completed _ _) (sym same) sound.completed;
+  free = subst (λ r. AreOurs r.home r.chunks free) (sym same) ours;
+}
+
+pub port-impl-Port-blank-returns-clause-sound {𝓁} : port-impl-Port-blank-returns-clause-sound-goal {𝓁}
+port-impl-Port-blank-returns-clause-sound known =
+    let p = known.args.self.old in
+    let r = p.fill.ring.setup in
+    let sound = known.requires.sound in
+    subst Sound (sym known.end-self) (
+      with_other_free p _ sound
+        (subst (AreOurs r.home r.chunks) (sym known.pop.ensures.rest)
+          (first_ours r.home r.chunks _ p.free sound.free)))
+
+pub port-impl-Port-blank-returns-clause-done {𝓁} : port-impl-Port-blank-returns-clause-done-goal {𝓁}
+port-impl-Port-blank-returns-clause-done known =
+    let p = known.args.self.old in
+    by_result known.pop.result refl
+  where
+    by_result : (result : Option Chunk) → known.pop.result ≡ result → Lends known.args.self.old known.args.self.new known.pop.result
+    by_result none is =
+        let empty = no_items known.args.self.old.free (known.pop.ensures.some is) in
+        subst (Lends known.args.self.old known.args.self.new) (sym is)
+          (empty, known.end-self ∙ λ i. record known.args.self.old {
+            free = (known.pop.ensures.rest ∙ ap (take (length known.args.self.old.free - 1)) empty ∙ take_none _ ∙ sym empty) i;
+          })
+    by_result (some c) is =
+        subst (Lends known.args.self.old known.args.self.new) (sym is)
+          (last_of known.args.self.old.free c (sym known.pop.ensures.last ∙ is)
+              ∙ ap (λ xs. xs ++ [ c ]) (sym known.pop.ensures.rest ∙ sym (ap (λ p. p.free) known.end-self)),
+            put_free known.args.self.old known.args.self.new _ known.end-self)
+
+pub port-impl-Port-blank-returns-clause-ours {𝓁} : port-impl-Port-blank-returns-clause-ours-goal {𝓁}
+port-impl-Port-blank-returns-clause-ours known c is =
+    let p = known.args.self.old in
+    subst (λ (p : Port). IsOurs p.fill.ring.setup.home p.fill.ring.setup.chunks c) (sym known.end-self)
+      (one_ours _ _ _ p.free c known.requires.sound.free (sym known.pop.ensures.last ∙ is))
+
+pub port-impl-Port-release-returns-clause-sound {𝓁} : port-impl-Port-release-returns-clause-sound-goal {𝓁}
+port-impl-Port-release-returns-clause-sound known =
+    let p = known.args.self.old in
+    let r = p.fill.ring.setup in
+    let sound = known.requires.sound in
+    subst Sound (sym known.end-self) (
+      with_other_free p _ sound
+        (subst (AreOurs r.home r.chunks) (sym known.push.ensures.value)
+          (all_ours r.home r.chunks p.free _ sound.free (known.requires.ours, tt))))
+
+pub port-impl-Port-receive-returns-clause-sound {𝓁} : port-impl-Port-receive-returns-clause-sound-goal {𝓁}
+port-impl-Port-receive-returns-clause-sound known =
+    let p = known.args.self.old in
+    let r = p.fill.ring.setup in
+    let sound = known.requires.sound in
+    let names =
+        says_which known.borrow-available.new.ring known.next-entry.result known.in-Some.field-0
+          known.next-entry.ensures.says known.in-Some.is in
+    let q = sound.received in
+    let kept = follows p.received.ring known.borrow-available.new.ring known.available.ensures.renews in
+    let same_setup : known.borrow-next.new.ring.setup ≡ p.received.ring.setup =
+        ap (λ s. s.setup) known.next-entry.ensures.ring ∙ kept.setup in
+    let c = known.in-Some.field-0 in
+    let ours = named_ours known.borrow-available.new.ring c r
+        (ap (λ s. s.home) kept.setup ∙ q.home) (ap (λ s. s.chunks) kept.setup ∙ q.chunks) names in
+    let free : AreOurs r.home r.chunks known.if-rest.self-free = elim known.if-rest.branch [
+      | inl way ↦ subst (AreOurs r.home r.chunks) (sym way.self-free-is) sound.free
+      | inr way ↦
+        subst (AreOurs r.home r.chunks) (sym (way.self-free-is ∙ way.push.ensures.value))
+          (all_ours r.home r.chunks p.free [ c ] sound.free (ours, tt))
+    ] in
+    subst Sound (sym known.end-self) (record {
+      fill = sound.fill; sending = sound.sending; completed = sound.completed; free = free;
+      received = is_still q known.next-entry.ensures.sound same_setup;
+    })
+
+pub port-impl-Port-refill-loop-self-init {𝓁} : port-impl-Port-refill-loop-self-init-goal {𝓁}
+port-impl-Port-refill-loop-self-init known = record {
+  sound = known.requires.sound; others = refl; setup = refl; count = refl;
+  free = sym (take_all _);
+  looks = omega;
+  kept = inl refl;
+}
+
+pub port-impl-Port-refill-loop-self-preserved {𝓁} : port-impl-Port-refill-loop-self-preserved-goal {𝓁}
+port-impl-Port-refill-loop-self-preserved known =
+    let start = known.args.self.old in
+    let inv = known.loop-self.invariant in
+    let fill = known.loop-self.self-fill in
+    let free = known.loop-self.self-free in
+    let seen = known.borrow-available.new.ring in
+    let given = known.borrow-give.new in
+    let kept = follows fill.ring seen known.available.ensures.renews in
+    let same : given.ring.setup ≡ fill.ring.setup = ap (λ s. s.setup) known.give.ensures.ring ∙ kept.setup in
+    let some_free : known.args.reserve < length free = omega (known.loop-self-test.is, known.len.ensures.value) in
+    let left : length known.borrow-pop.new ≡ length free - 1 =
+        ap length known.pop-chunk.ensures.rest ∙ length-take_of_le _ _ omega in
+    let more : length given.ring.prepared ≡ length seen.prepared + 1 =
+        ap (λ s. length s.prepared) known.give.ensures.ring ∙ length-append seen.prepared _ in
+    let done : given.ring.done ≡ seen.done = ap (λ s. s.done) known.give.ensures.ring in
+    let looks : given.ring.looks ≡ seen.looks = ap (λ s. s.looks) known.give.ensures.ring in
+    let whole : free ≡ take (length free) start.free = inv.free in
+    record {
+      sound =
+        refilled (record start { fill = fill; free = free }) given known.borrow-pop.new inv.sound
+          known.give.ensures.sound same
+          (subst (AreOurs fill.ring.setup.home fill.ring.setup.chunks) (sym known.pop-chunk.ensures.rest)
+            (first_ours _ _ _ free inv.sound.free));
+      others = refl;
+      setup = same ∙ inv.setup;
+      count = let before = inv.count in let total = kept.total in omega;
+      free =
+        known.pop-chunk.ensures.rest
+        ∙ ap (take (length free - 1)) whole
+        ∙ take_take (length free - 1) (length free) start.free omega
+        ∙ ap (λ n. take n start.free) (sym left);
+      looks = let before = inv.looks in let after = kept.looks in omega;
+      kept = inr omega;
+    }
+
+in_hand : (fill : Queue) (seen : State) (free : List Chunk) (c : Chunk) (i : ℕ)
+    → Follows fill.ring seen
+    → AreOurs fill.ring.setup.home fill.ring.setup.chunks free
+    → get_elem? free i ≡ some c
+    → IsOurs seen.setup.home seen.setup.chunks c
+in_hand fill seen free c i kept ours at =
+    subst (λ r. IsOurs r.home r.chunks c) (sym kept.setup) (one_ours _ _ i free c ours at)
+
+pub port-impl-Port-refill-give-requires-clause-is_ours {𝓁} : port-impl-Port-refill-give-requires-clause-is_ours-goal {𝓁}
+port-impl-Port-refill-give-requires-clause-is_ours known =
+    let kept = follows known.loop-self.self-fill.ring known.borrow-available.new.ring known.available.ensures.renews in
+    (in_hand known.loop-self.self-fill _ known.loop-self.self-free _ _ kept known.loop-self.invariant.sound.free
+      (sym known.pop-chunk.ensures.last ∙ known.in-Some.is)).home
+
+pub port-impl-Port-refill-give-requires-clause-in_buffer {𝓁} : port-impl-Port-refill-give-requires-clause-in_buffer-goal {𝓁}
+port-impl-Port-refill-give-requires-clause-in_buffer known =
+    let kept = follows known.loop-self.self-fill.ring known.borrow-available.new.ring known.available.ensures.renews in
+    (in_hand known.loop-self.self-fill _ known.loop-self.self-free _ _ kept known.loop-self.invariant.sound.free
+      (sym known.pop-chunk.ensures.last ∙ known.in-Some.is)).index
+
+-- ---- What came back
+
+completes : (p : Port) (completed : Queue) (free : List Chunk)
+    → Sound p
+    → Queue-is-sound completed
+    → completed.ring.setup ≡ p.completed.ring.setup
+    → AreOurs p.fill.ring.setup.home p.fill.ring.setup.chunks free
+    → Sound (record p { completed = completed; free = free })
+completes p completed free sound is_sound same ours = record {
+  fill = sound.fill; received = sound.received; sending = sound.sending;
+  completed = is_still sound.completed is_sound same;
+  free = ours;
+}
+
+drop_all : (xs : List Packet) → drop (length xs) xs ≡ []
+drop_all [] = refl
+drop_all (_ ∷ rest) = drop_all rest
+
+take_whole : (xs : List Packet) → take (length xs) xs ≡ xs
+take_whole [] = refl
+take_whole (x ∷ rest) = ap (λ xs. x ∷ xs) (take_whole rest)
+
+one_named : (r : Setup) (x : Packet) → index_in x < r.chunks → chunks_in r [ x ] ≡ [ named r x ]
+one_named r x inside = grind only (inside)
+
+none_named : (r : Setup) (x : Packet) → r.chunks ≤ index_in x → chunks_in r [ x ] ≡ []
+none_named r x outside = grind only (outside)
+
+pub port-impl-Port-reclaim-loop-i-init {𝓁} : port-impl-Port-reclaim-loop-i-init-goal {𝓁}
+port-impl-Port-reclaim-loop-i-init known =
+    let p = known.args.self.old in
+    let seen = known.borrow-available.new.ring in
+    let kept = follows p.completed.ring seen known.available-count.ensures.renews in
+    record {
+      sound = completes p known.borrow-available.new p.free known.requires.sound known.available-count.ensures.sound kept.setup known.requires.sound.free;
+      others = refl; seen = seen; renews = known.available-count.ensures.renews;
+      count = sym known.available-count.ensures.count;
+      ring = λ i. record seen { prepared = nothing_after seen.prepared i; };
+      free = nothing_after p.free;
+    }
+
+pub port-impl-Port-reclaim-loop-i-preserved {𝓁} : port-impl-Port-reclaim-loop-i-preserved-goal {𝓁}
+port-impl-Port-reclaim-loop-i-preserved known =
+    let start = known.args.self.old in
+    let inv = known.loop-i.invariant in
+    let seen = inv.seen in
+    let i = known.loop-i.i in
+    let ring = known.loop-i.self-completed.ring in
+    let entry = known.next.result in
+    let w = seen.waiting in
+    let x = next_of (drop i w) in
+    let inside : i < length w = let count = inv.count in let test = known.loop-i-test.is in omega in
+    let next_i : (i + 1) % 4294967296 ≡ suc i =
+        let test = known.loop-i-test.is in let range = known.available-count.range in omega in
+    let is_x : next_of ring.waiting ≡ x = ap (λ s. next_of s.waiting) inv.ring in
+    let same_setup : ring.setup ≡ seen.setup = ap (λ s. s.setup) inv.ring in
+    let after : known.borrow-next.new.ring
+          ≡ record seen { prepared = seen.prepared ++ take (suc i) w; waiting = drop (suc i) w } =
+        known.next.ensures.ring
+        ∙ (λ j. prepares (inv.ring j) (is_x j))
+        ∙ λ j. record seen {
+          prepared = (joined seen.prepared (take i w) [ x ] ∙ ap (λ xs. seen.prepared ++ xs) (sym (take_one_more i w inside))) j;
+          waiting = sym (drop_one_more i w inside) j;
+        } in
+    let r = start.fill.ring.setup in
+    let now = record start { completed = known.loop-i.self-completed; free = known.loop-i.self-free } in
+    let more : (known.after-match-chunk.self-free ≡ known.loop-i.self-free ++ chunks_in seen.setup [ x ])
+          × AreOurs r.home r.chunks known.after-match-chunk.self-free =
+        elim known.after-match-chunk.branch [
+          | inl way ↦
+            let c = way.in-Some.field-0 in
+            let names = says_which ring entry c known.next.ensures.says way.in-Some.is in
+            let is_named : c ≡ named seen.setup x = names.is ∙ λ j. named (same_setup j) (is_x j) in
+            let is_inside : index_in x < seen.setup.chunks =
+                subst (λ (z : Packet × ℕ). index_in z.0 < z.1) (λ j. (is_x j, (same_setup j).chunks)) names.inside in
+            let is = inv.sound.completed in
+            let grown = way.self-free-is ∙ way.push.ensures.value in
+            (grown ∙ (λ j. known.loop-i.self-free ++ [ is_named j ])
+                ∙ ap (λ xs. known.loop-i.self-free ++ xs) (sym (one_named seen.setup x is_inside)),
+              subst (AreOurs r.home r.chunks) (sym grown)
+                (all_ours r.home r.chunks known.loop-i.self-free [ c ] inv.sound.free
+                  (named_ours ring c r is.home is.chunks names, tt)))
+          | inr way ↦
+            let outside : seen.setup.chunks ≤ index_in x =
+                subst (λ (z : Packet × ℕ). z.1 ≤ index_in z.0) (λ j. (is_x j, (same_setup j).chunks))
+                  (names_nothing ring entry known.next.ensures.says way.in-None.is) in
+            (way.self-free-is ∙ nothing_after _
+                ∙ ap (λ xs. known.loop-i.self-free ++ xs) (sym (none_named seen.setup x outside)),
+              subst (AreOurs r.home r.chunks) (sym way.self-free-is) inv.sound.free)
+        ] in
+    subst (Reclaiming start _ _) (sym next_i) (record {
+      sound =
+        completes now known.borrow-next.new _ inv.sound known.next.ensures.sound
+          (ap (λ s. s.setup) known.next.ensures.ring) more.1;
+      others = refl; seen = seen; renews = inv.renews; count = inv.count;
+      ring = after;
+      free =
+        more.0
+        ∙ ap (λ xs. xs ++ chunks_in seen.setup [ x ]) inv.free
+        ∙ joined start.free _ _
+        ∙ ap (λ xs. start.free ++ xs) (
+          sym (chunks_joined seen.setup (take i w) [ x ]) ∙ ap (chunks_in seen.setup) (sym (take_one_more i w inside)));
+    })
+
+pub port-impl-Port-reclaim-returns-clause-done {𝓁} : port-impl-Port-reclaim-returns-clause-done-goal {𝓁}
+port-impl-Port-reclaim-returns-clause-done known =
+    let old = known.args.self.old in
+    let inv = known.loop-i.invariant in
+    let seen = inv.seen in
+    let all : known.loop-i.i ≡ length seen.waiting =
+        let count = inv.count in let between = known.loop-i.is-between in let end = known.loop-i-test.is in omega in
+    let front : take known.loop-i.i seen.waiting ≡ seen.waiting = ap (λ n. take n seen.waiting) all ∙ take_whole seen.waiting in
+    let back : drop known.loop-i.i seen.waiting ≡ [] = ap (λ n. drop n seen.waiting) all ∙ drop_all seen.waiting in
+    let same = known.end-self in
+    record {
+      others = same ∙ λ i. record old { completed = sym (ap (λ p. p.completed) same) i; free = sym (ap (λ p. p.free) same) i };
+      seen = seen; renews = inv.renews;
+      ring = ap (λ p. p.completed.ring) same ∙ inv.ring ∙ λ i. record seen { prepared = seen.prepared ++ front i; waiting = back i };
+      free = ap (λ p. p.free) same ∙ inv.free ∙ ap (λ xs. old.free ++ chunks_in seen.setup xs) front;
+    }
+
+-- ---- At the start
+
+one_later : (owner : Model) (first : ℕ) (xs : List Chunk) (c : Chunk)
+    → InTurn owner first xs
+    → c.home ≡ owner
+    → c.index ≡ first + length xs
+    → InTurn owner first (xs ++ [ c ])
+one_later owner first [] c _ is_home is_index = (is_home, (let i = is_index in omega), tt)
+one_later owner first (x ∷ rest) c (home, index, more) is_home is_index =
+    (home, index, one_later owner (suc first) rest c more is_home (let i = is_index in omega))
+
+in_turn_ours : (owner : Model) (chunks first : ℕ) (xs : List Chunk)
+    → InTurn owner first xs
+    → first + length xs ≤ chunks
+    → AreOurs owner chunks xs
+in_turn_ours _ _ _ [] _ _ = tt
+in_turn_ours owner chunks first (x ∷ rest) (home, index, more) fits =
+    (record { home = home; index = let i = index in let f = fits in omega },
+      in_turn_ours owner chunks (suc first) rest more (let f = fits in omega))
+
+blanks_length : (n : ℕ) → length (blanks n) ≡ n
+blanks_length zero = refl
+blanks_length (suc n) = ap suc (blanks_length n)
+
+is_one : {q : Queue} {home : Model} {chunks slots : ℕ} {k : Kind} {gives : Bool} {r : Setup}
+    → Queue-is-sound q
+    → q.ring ≡ unused (setup_at home chunks slots k gives)
+    → home ≡ r.home
+    → chunks ≡ r.chunks
+    → Is q k gives r
+is_one sound is is_home is_chunks = record {
+  sound = sound;
+  kind = ap (λ s. s.setup.kind) is;
+  produces = ap (λ s. s.setup.produces) is;
+  home = ap (λ s. s.setup.home) is ∙ is_home;
+  chunks = ap (λ s. s.setup.chunks) is ∙ is_chunks;
+}
+
+pub port-impl-Port-start-loop-i-preserved {𝓁} : port-impl-Port-start-loop-i-preserved-goal {𝓁}
+port-impl-Port-start-loop-i-preserved known =
+    let h = known.args.handed in
+    let i = known.loop-i.i in
+    let inv = known.loop-i.invariant in
+    let fresh = known.loop-i.fresh in
+    let free = known.loop-i.free in
+    let c = known.next.result in
+    let inside = known.loop-i-test.is in
+    let few = known.ranges.chunks in
+    let next_i : (i + 1) % 4294967296 ≡ i + 1 = omega in
+    let grown : known.borrow-push.new ≡ free ++ [ c ] = known.push.ensures.value in
+    let at : fresh.next ≡ i = ap (λ f. f.next) inv.fresh in
+    subst (Making h _ _) (sym next_i) (record {
+      fresh = known.next.ensures.moved ∙ λ j. record {
+        home = (inv.fresh j).home; next = (inv.fresh j).next + 1; chunks = (inv.fresh j).chunks;
+      };
+      count = ap length grown ∙ length-append free [ c ] ∙ ap (λ n. n + 1) inv.count;
+      all =
+        subst (InTurn h.home 0) (sym grown)
+          (one_later h.home 0 free c inv.all (known.next.ensures.home ∙ ap (λ f. f.home) inv.fresh)
+            (let count = inv.count in let index = known.next.ensures.index in omega));
+    })
+
+pub port-impl-Port-start-new-requires-clause-is_new {𝓁} : port-impl-Port-start-new-requires-clause-is_new-goal {𝓁}
+port-impl-Port-start-new-requires-clause-is_new known =
+    let is = known.split-fill.ensures.fill in
+    record {
+      done = ap (λ s. s.done) is;
+      prepared = ap (λ s. s.prepared) is;
+      waiting = ap (λ s. length s.waiting) is ∙ blanks_length known.args.handed.slots ∙ sym (ap (λ s. lead s.setup) is);
+    }
+
+pub port-impl-Port-start-returns-clause-sound {𝓁} : port-impl-Port-start-returns-clause-sound-goal {𝓁}
+port-impl-Port-start-returns-clause-sound known =
+    let h = known.args.handed in
+    let inv = known.loop-i.invariant in
+    let a = known.new.ensures.ring ∙ known.split-fill.ensures.fill in
+    let b = known.new-2.ensures.ring ∙ known.split-fill.ensures.received in
+    let c = known.new-3.ensures.ring ∙ known.split-fill.ensures.sending in
+    let d = known.new-4.ensures.ring ∙ known.split-fill.ensures.completed in
+    let r = known.new.result.ring.setup in
+    record {
+      fill = is_one known.new.ensures.sound a (ap (λ s. s.setup.home) (sym a)) (ap (λ s. s.setup.chunks) (sym a));
+      received = is_one known.new-2.ensures.sound b (ap (λ s. s.setup.home) (sym a)) (ap (λ s. s.setup.chunks) (sym a));
+      sending = is_one known.new-3.ensures.sound c (ap (λ s. s.setup.home) (sym a)) (ap (λ s. s.setup.chunks) (sym a));
+      completed = is_one known.new-4.ensures.sound d (ap (λ s. s.setup.home) (sym a)) (ap (λ s. s.setup.chunks) (sym a));
+      free =
+        subst (λ (z : Model × ℕ). AreOurs z.0 z.1 known.loop-i.free) (sym (ap (λ (s : State). (s.setup.home, s.setup.chunks)) a))
+          (in_turn_ours h.home h.chunks 0 known.loop-i.free inv.all
+            (let count = inv.count in let of_chunks = known.requires.of_chunks in let between = known.loop-i.is-between in omega));
+    }

@@ -1,0 +1,185 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the program that started us is told, and what becomes of its answers.
+mod Filter where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.slice use between
+from Rattle.line.types use filter-Filter as Filter, filter-Told as Told
+from Rattle.multicast.specs.Filter use IsWanted
+from Rattle.multicast.types use filter-Wanted as Wanted, station-Station as Station
+from Rattle.std.specs.System.Linux use Made, request
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.wire.types use pseudo-Address as Address
+from Rattle.wire.types.pseudo-Address use V4, V6
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from RattleIntegers.Integer use pos, ℤ
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub nobody : Told
+nobody = record { group = none; error = 0 }
+
+abbrev pub new : (socket : ℕ) → Filter
+new socket = record { socket = socket; told = []; changes = 0; number = 0; oldest = 0; waiting = 0; ports_refused = 0; groups_refused = 0; last_error = 0; known = 0 }
+
+-- ---- The messages
+
+abbrev pub bytes : Address → List ℕ
+bytes (V4 it) = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 ] ++ big_endian 4 it
+bytes (V6 it) = it
+
+abbrev pub message : (what : ℕ) (is_on : Bool) (protocol port number : ℕ) → Address → List ℕ
+message what is_on protocol port number address =
+    [ what, cond is_on 1 0, protocol, 0 ] ++ (big_endian 2 port ++ (big_endian 2 number ++ bytes address))
+
+abbrev pub is_all : ℤ → Bool
+is_all (pos n) = eqb n 24
+is_all _ = false
+
+-- A message goes out, with a number of its own, unless 64 wait for their answer or Linux doesn't take it.
+abbrev pub Says : (old new : Filter) (what : ℕ) (is_on : Bool) (protocol port : ℕ) → Address → (result : Bool) → Type 0
+Says old new what is_on protocol port address true = (old.waiting < 64)
+    × Made (request "write" [ old.socket, 24 ] [ message what is_on protocol port old.number address ]) [] (pos 24)
+    × (new ≡ record old { waiting = old.waiting + 1; number = (old.number + 1) % 65536 })
+Says old new what is_on protocol port address false = (new ≡ old) × ((64 ≤ old.waiting)
+    ⊎ ((answer : ℤ) × Made (request "write" [ old.socket, 24 ] [ message what is_on protocol port old.number address ]) [] answer × (answer ≢ pos 24)))
+
+-- ---- The answers
+
+abbrev pub IsAbout : Option Address → (address : List ℕ) → Type 0
+IsAbout none address = ⊥
+IsAbout (some it) address = bytes it ≡ address
+
+-- What a slot says of its group after an answer.
+abbrev pub Judges1 : (address : List ℕ) (error : ℕ) → (x y : Told) → Type 0
+Judges1 address error x y = (IsAbout x.group address × (y ≡ record { group = x.group; error = error })) ⊎ ((¬ IsAbout x.group address) × (y ≡ x))
+
+pub record Judges (address : List ℕ) (error : ℕ) (old new : List Told) : Type 0 where
+  pub size : length new ≡ length old
+  pub each : (i : ℕ) (x y : Told) → get_elem? old i ≡ some x → get_elem? new i ≡ some y → Judges1 address error x y
+
+-- It is to the oldest message that waits.
+abbrev pub IsNext : Filter → (answer : List ℕ) → Type 0
+IsNext f a = (f.waiting ≢ 0) × (u8_at a 6 * 256 + u8_at a 7 ≡ f.oldest)
+
+abbrev pub next : ℕ → ℕ
+next n = (n + 1) % 4294967296
+
+abbrev pub counted : Filter → (what error : ℕ) → Filter
+counted f what error = cond (eqb error 0) f (cond (eqb what 1)
+    (record f { last_error = error; ports_refused = next f.ports_refused })
+    (record f { last_error = error; groups_refused = next f.groups_refused }))
+
+-- The first refusal and each answer after it is looked at: a group can be asked for again.
+abbrev pub Matters : Filter → (answer : List ℕ) → Type 0
+Matters f a = (u8_at a 0 ≡ 2) × (u8_at a 1 ≡ 1) × (f.groups_refused ≢ 0)
+
+pub record Heeds (old new : Filter) (a : List ℕ) : Type 0 where
+  pub same : new ≡ record (counted (record old { waiting = old.waiting - 1; oldest = (old.oldest + 1) % 65536 }) (u8_at a 0) (u8_at a 3)) { told = new.told }
+  pub notes : (Matters new a × Judges (between a 8 24) (u8_at a 3) old.told new.told) ⊎ ((¬ Matters new a) × (new.told ≡ old.told))
+
+abbrev pub Answers : (old new : Filter) (answer : List ℕ) → Type 0
+Answers old new a = (IsNext old a × Heeds old new a) ⊎ ((¬ IsNext old a) × (new ≡ old))
+
+pub record Hears (old new : Filter) (result : Bool) : Type 0 where
+  pub a : List ℕ
+  pub size : ℤ
+  pub made : Made (request "read" [ old.socket, 24 ] []) [ ([ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ], a) ] size
+  pub is : ((size ≡ pos 24) × Answers old new a × (result ≡ true)) ⊎ ((size ≢ pos 24) × (new ≡ old) × (result ≡ false))
+
+abbrev pub HearsSo : (count : ℕ) (old new : Filter) → Type 0
+HearsSo zero old new = new ≡ old
+HearsSo (suc n) old new = (mid : Filter) × HearsSo n old mid × Hears mid new true
+
+-- It ends only when nothing waits or nothing has come, or after 64.
+abbrev pub Listens : (old new : Filter) → Type 0
+Listens old new = (count : ℕ) × (mid : Filter) × HearsSo count old mid
+    × (((new ≡ mid) × ((count ≡ 64) ⊎ (mid.waiting ≡ 0))) ⊎ Hears mid new false)
+
+abbrev pub ListensSo : (count : ℕ) (old new : Filter) → Type 0
+ListensSo zero old new = Listens old new
+ListensSo (suc n) old new = (mid : Filter) × ListensSo n old mid × Listens mid new
+
+abbrev pub Waits : (old new : Filter) (most : ℕ) (result : Bool) → Type 0
+Waits old new most result = (count : ℕ) × ListensSo count old new × (result ≡ true → new.waiting ≤ most) × (result ≡ false → (most < new.waiting) × (1000 ≤ count))
+
+-- ---- Ports
+
+abbrev pub SetsPort : (old new : Filter) (is_on is_tcp : Bool) → Address → (port : ℕ) (result : Bool) → Type 0
+SetsPort old new is_on is_tcp address port result = (mid : Filter) × (is_ready : Bool) × Waits old mid 63 is_ready
+    × (((is_ready ≡ true) × Says mid new 1 is_on (cond is_tcp 6 17) port address result) ⊎ ((is_ready ≡ false) × (new ≡ mid) × (result ≡ false)))
+
+pub record Settles (old new : Filter) (result : Bool) : Type 0 where
+  pub mid : Filter
+  pub is_all : Bool
+  pub waits : Waits old mid 0 is_all
+  pub same : new ≡ record mid { known = mid.ports_refused }
+  pub yes : result ≡ true → (is_all ≡ true) × (mid.ports_refused ≡ mid.known)
+  pub no : result ≡ false → (is_all ≡ false) ⊎ (mid.ports_refused ≢ mid.known)
+
+-- ---- Groups
+
+abbrev pub HasGroup : Station → (slot : ℕ) → Option Address → Type 0
+HasGroup s slot none = IsWanted s.groups slot none
+HasGroup s slot (some group) = (it : Wanted) × IsWanted s.groups slot (some it) × (group ≡ it.group)
+
+abbrev pub HasError : List Told → (slot : ℕ) → Type 0
+HasError all i = (x : Told) × (get_elem? all i ≡ some x) × (x.error ≢ 0)
+
+abbrev pub FirstRefused : List Told → Option ℕ → Type 0
+FirstRefused all none = (i : ℕ) (x : Told) → get_elem? all i ≡ some x → x.error ≡ 0
+FirstRefused all (some i) = (i < length all) × HasError all i
+
+abbrev pub with_told : Filter → (slot : ℕ) → Option Address → Filter
+with_told f slot group = record f { told = set f.told slot (record { group = group; error = 0 }) }
+
+abbrev pub GivesRefused : (old new : Filter) → Option (Address × ℕ) → Type 0
+GivesRefused old new none = ((new ≡ old) × FirstRefused old.told none)
+    ⊎ ((slot : ℕ) × (x : Told) × (get_elem? old.told slot ≡ some x) × (x.group ≡ none) × (new ≡ with_told old slot none))
+GivesRefused old new (some (group, error)) = (error ≢ 0) × (slot : ℕ)
+    × (get_elem? old.told slot ≡ some (record { group = some group; error = error })) × (new ≡ with_told old slot (some group))
+
+abbrev pub no_groups : ℕ → List Told
+no_groups zero = []
+no_groups (suc n) = no_groups n ++ [ nobody ]
+
+abbrev pub Grows : (old new : Filter) (count : ℕ) → Type 0
+Grows old new count = (more : ℕ) × (new ≡ record old { told = old.told ++ no_groups more }) × (count ≤ length new.told)
+    × ((more ≡ 0) ⊎ (length new.told ≡ count))
+
+abbrev pub Changes : (old new : Filter) (slot : ℕ) (is_on : Bool) → Option Address → (result : Bool) → Type 0
+Changes old new slot is_on none result = (new ≡ with_told old slot none) × (result ≡ true)
+Changes old new slot is_on (some group) true =
+    (mid : Filter) × Says old mid 2 is_on 17 0 group true × (new ≡ with_told mid slot (cond is_on (some group) none))
+Changes old new slot is_on (some group) false = Says old new 2 is_on 17 0 group false
+
+-- One slot. What was told of it and isn't wanted any more is left, and in the second round what is wanted is taken.
+abbrev pub Turns : (old new : Filter) → Station → (slot : ℕ) (is_on result : Bool) → Type 0
+Turns old new s slot is_on result = (was : Told) × (now : Option Address) × (get_elem? old.told slot ≡ some was) × HasGroup s slot now
+    × (((was.group ≡ now) × (new ≡ old) × (result ≡ true))
+      ⊎ ((¬ (was.group ≡ now)) × Changes old new slot is_on (cond is_on now was.group) result))
+
+abbrev pub PassesSo : (slot : ℕ) (old new : Filter) → Station → (is_on : Bool) → Type 0
+PassesSo zero old new s is_on = new ≡ old
+PassesSo (suc n) old new s is_on = (mid : Filter) × PassesSo n old mid s is_on × Turns mid new s n is_on true
+
+-- All slots, or those before one that has to wait.
+abbrev pub Passes : (old new : Filter) → Station → (is_on result : Bool) → Type 0
+Passes old new s is_on true = PassesSo (length s.groups.interface.groups) old new s is_on
+Passes old new s is_on false = (slot : ℕ) × (mid : Filter) × (slot < length s.groups.interface.groups) × PassesSo slot old mid s is_on
+    × Turns mid new s slot is_on false
+
+-- If it gives true, all changes of the station's groups were told: either there was none since the last time, or both rounds are
+-- done.
+abbrev pub Follows : (old new : Filter) → Station → (result : Bool) → Type 0
+Follows old new s result = ((old.socket ≡ 4294967295) × (new ≡ old) × (result ≡ true))
+    ⊎ ((mid : Filter) × Listens old mid × (((s.groups.changes ≡ mid.changes) × (new ≡ mid) × (result ≡ true))
+      ⊎ ((s.groups.changes ≢ mid.changes) × (big left : Filter) × Grows mid big (length s.groups.interface.groups)
+        × ((Passes big new s false false × (result ≡ false))
+          ⊎ (Passes big left s false true × ((Passes left new s true false × (result ≡ false))
+            ⊎ ((last : Filter) × Passes left last s true true × (new ≡ record last { changes = s.groups.changes }) × (result ≡ true))))))))

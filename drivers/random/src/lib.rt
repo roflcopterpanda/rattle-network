@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT
+
+//! Random numbers from Linux. If it can't give any, the program ends here: with zeros, all would go on as before, and
+//! anybody could guess our sequence numbers.
+
+#![targets("x86_64-linux")]
+
+use std::os::linux;
+
+const POOL: usize = 4096;
+const EINTR: isize = -4;
+
+/// Random bytes that were read ahead. A system call for each frame would cost too much.
+#[derive(Drop)]
+pub struct Pool {
+    bytes: Vec<u8>,
+    used: usize,
+}
+
+impl Pool {
+    pub fn new() -> Pool {
+        Pool { bytes: vec![0; POOL], used: POOL }
+    }
+
+    /// Eight bytes that were never given before.
+    #[unconfined]
+    pub fn next(&mut self) -> u64 {
+        if self.used >= POOL {
+            fill(&mut self.bytes);
+            self.used = 0;
+        }
+        let mut random: [u8; 8] = [0; 8];
+        if let Some(next) = self.bytes.get(self.used..self.used.saturating_add(8)) {
+            random.copy_from_slice(next);
+        } else {
+            fill(&mut random);
+        }
+        self.used = self.used.saturating_add(8);
+        u64::from_le_bytes(random)
+    }
+}
+
+/// Fills all of `bytes` with random ones. Linux may give fewer than were asked for, or none if a signal comes.
+#[unconfined]
+fn fill(bytes: &mut [u8]) {
+    let mut done = 0;
+    while let Some(rest) = bytes.get_mut(done..) && !rest.is_empty() {
+        let got = linux::getrandom(rest, 0);
+        if got > 0 {
+            done = done.saturating_add(got as usize);
+        } else if got != EINTR {
+            eprintln!("Linux gives no random bytes: getrandom returned {got}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Bits that nobody can guess, for the first sequence number and the port of a connection.
+#[unconfined]
+pub fn random() -> u64 {
+    let mut bytes: [u8; 8] = [0; 8];
+    fill(&mut bytes);
+    u64::from_le_bytes(bytes)
+}

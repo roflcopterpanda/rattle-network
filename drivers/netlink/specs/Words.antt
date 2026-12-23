@@ -1,0 +1,177 @@
+-- SPDX-License-Identifier: MIT
+
+-- What each message says, by the structures and numbers in Linux's include/uapi/linux/{if_link,if_addr,fib_rules,rtnetlink,neighbour}.h.
+-- `none` stands for one that isn't well-formed, or not about IP.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.link.types use neighbors-Hop as Hop
+from Rattle.net.types use routes-Net as Net
+from Rattle.netlink.specs.Message use find, has_only, le16, le32
+from Rattle.netlink.types use words-Found as Found, words-Interface as Interface, words-Neighbor as Neighbor, words-Refusal as Refusal, words-Told as Told
+from Rattle.netlink.types.words-Refusal use Forbidden, OtherInterface, ThisMachine, Unsupported
+from Rattle.netlink.types.words-Told use Four, Other, Six
+from Rattle.wire.specs.Ipv4 use u32_at, u8_at
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub then : {A B : Type 0} → Option A → (A → Option B) → Option B
+then none next = none
+then (some a) next = next a
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some none = false
+is_some (some _) = true
+
+abbrev pub or : {A : Type 0} → Option A → A → A
+or none other = other
+or (some a) _ = a
+
+-- What is behind the first `front` bytes, which have to be there.
+abbrev pub behind : {A : Type 0} → (front : ℕ) → List ℕ → (List ℕ → Option A) → Option A
+behind front body next = cond (leb front (length body)) (next (drop front body)) none
+
+-- AF_INET is 2, and AF_INET6 is 10.
+abbrev pub family : ℕ → Option Bool
+family n = cond (eqb n 2) (some false) (cond (eqb n 10) (some true) none)
+
+abbrev pub number : (is_v6 : Bool) → List ℕ → Option ℕ
+number true bytes = cond (eqb (length bytes) 16) (some (of_big_endian bytes)) none
+number false bytes = cond (eqb (length bytes) 4) (some (u32_at bytes 0)) none
+
+abbrev pub mac : Option (List ℕ) → Option (List ℕ)
+mac none = none
+mac (some bytes) = cond (eqb (length bytes) 6) (some bytes) none
+
+abbrev pub word_of : (other : ℕ) → Option (List ℕ) → Option ℕ
+word_of other none = some other
+word_of other (some bytes) = cond (eqb (length bytes) 4) (some (le32 bytes 0)) none
+
+abbrev pub word : List ℕ → (kind other : ℕ) → Option ℕ
+word rest kind other = then (find kind rest) (word_of other)
+
+abbrev pub interface : List ℕ → Option Interface
+interface body = behind 16 body λ rest. then (find 1 rest) λ address. then (word rest 10 0) λ master.
+    some record { index = le32 body 4; mac = mac address; has_master = not (eqb master 0) }
+
+-- IFA_LOCAL is this machine's address, and IFA_ADDRESS is the same if there is no other end. IFA_F_DADFAILED is 8 and
+-- IFA_F_TENTATIVE is 64. IFA_FLAGS has all flags, and the header only the first eight.
+abbrev pub is_held : (flags : ℕ) → Bool
+is_held flags = not (eqb (flags / 8 % 2) 1 || eqb (flags / 64 % 2) 1)
+
+abbrev pub own_bytes : List ℕ → Option (List ℕ) → Option (List ℕ)
+own_bytes rest (some own) = some own
+own_bytes rest none = then (find 1 rest) λ it. it
+
+abbrev pub hop_of : (is_v6 : Bool) → Option ℕ → Option Hop
+hop_of is_v6 none = none
+hop_of is_v6 (some address) = some record { is_v6 = is_v6; address = address }
+
+abbrev pub address : List ℕ → Option Hop
+address body = behind 8 body λ rest. then (family (u8_at body 0)) λ is_v6. then (word rest 8 (u8_at body 2)) λ flags.
+    cond (is_held flags) (then (find 2 rest) λ own. then (own_bytes rest own) λ bytes. hop_of is_v6 (number is_v6 bytes)) none
+
+-- ---- Rules
+
+abbrev pub is_word : Option ℕ → ℕ → Bool
+is_word none n = false
+is_word (some a) n = eqb a n
+
+-- One for all packets that names a table (FR_ACT_TO_TBL is 1), and no flag but the lowest, FIB_RULE_PERMANENT. Nothing else may be there
+-- but FRA_PRIORITY (6), FRA_SUPPRESS_PREFIXLEN (14) that is off, FRA_TABLE (15), padding (18) and FRA_PROTOCOL (21).
+abbrev pub is_for_all : (body rest : List ℕ) → Bool
+is_for_all body rest = eqb (u8_at body 1) 0 && eqb (u8_at body 2) 0 && eqb (u8_at body 3) 0 && eqb (u8_at body 7) 1
+    && eqb (le32 body 8 / 2) 0 && has_only [ 6, 14, 15, 18, 21 ] rest && is_word (word rest 14 4294967295) 4294967295
+
+abbrev pub leads : (rest : List ℕ) → (table priority to : ℕ) → Bool
+leads rest table priority to = is_word (word rest 6 0) priority && is_word (word rest 15 table) to
+
+abbrev pub is_usual_rule : List ℕ → Bool
+is_usual_rule body = leb 12 (length body) && is_for_all body (drop 12 body)
+    && (leads (drop 12 body) (u8_at body 4) 0 255 || leads (drop 12 body) (u8_at body 4) 32766 254
+      || leads (drop 12 body) (u8_at body 4) 32767 253)
+
+-- Of another family than those of IP, or a usual one. RTNL_FAMILY_IPMR is 128, and RTNL_FAMILY_IP6MR is 129.
+abbrev pub allows : List ℕ → Bool
+allows body = (leb 12 (length body) && not (is_some (family (u8_at body 0)))) || is_usual_rule body
+
+-- For a change: of no family (AF_UNSPEC, for interfaces and next hops), or of one of IP. An empty message counts, to be safe.
+abbrev pub is_ours : List ℕ → Bool
+is_ours body = eqb (length body) 0 || eqb (u8_at body 0) 0 || is_some (family (u8_at body 0))
+
+-- ---- Routes
+
+-- RTA_MULTIPATH, RTA_VIA and RTA_ENCAP.
+abbrev pub is_odd : List ℕ → Option Bool
+is_odd rest = then (find 9 rest) λ a. cond (is_some a) (some true)
+    (then (find 18 rest) λ b. cond (is_some b) (some true) (then (find 22 rest) λ c. some (is_some c)))
+
+abbrev pub gateway : (is_v6 : Bool) → Option (List ℕ) → Option (Result (Option ℕ) Refusal)
+gateway is_v6 none = some (Ok none)
+gateway is_v6 (some bytes) = then (number is_v6 bytes) λ to. some (Ok (some to))
+
+abbrev pub refused : Refusal → Option (Result (Option ℕ) Refusal)
+refused why = some (Err why)
+
+-- RTN_UNICAST is 1. A route that doesn't name its interface (RTA_OIF) is by an object of its own ("nexthop").
+abbrev pub leads_to : (is_v6 : Bool) → (rest : List ℕ) → (interface out : ℕ) → Option (Result (Option ℕ) Refusal)
+leads_to is_v6 rest interface out = cond (eqb out 0) (refused Unsupported)
+    (cond (eqb out interface) (then (find 5 rest) (gateway is_v6)) (refused OtherInterface))
+
+abbrev pub way : (is_v6 : Bool) (kind : ℕ) (has_source : Bool) (rest : List ℕ) (interface : ℕ) → Option (Result (Option ℕ) Refusal)
+way is_v6 kind has_source rest interface = cond (not (eqb kind 1)) (refused Forbidden)
+    (cond has_source (refused Unsupported)
+      (then (is_odd rest) λ odd. cond odd (refused Unsupported) (then (word rest 4 0) (leads_to is_v6 rest interface))))
+
+abbrev pub bits : (is_v6 : Bool) → ℕ
+bits is_v6 = cond is_v6 128 32
+
+-- All addresses that begin as this one does.
+abbrev pub net_of : (bits address len : ℕ) → Net
+net_of bits address len = record {
+  first = address - address % 2 ^ (bits - len); last = address - address % 2 ^ (bits - len) + (2 ^ (bits - len) - 1); len = len }
+
+abbrev pub to_net : (is_v6 : Bool) (len : ℕ) → Option ℕ → Option Net
+to_net is_v6 len none = none
+to_net is_v6 len (some address) = cond (leb len (bits is_v6)) (some (net_of (bits is_v6) address len)) none
+
+abbrev pub to_address : (is_v6 : Bool) (len : ℕ) → Option (List ℕ) → Option ℕ
+to_address is_v6 len none = cond (eqb len 0) (some 0) none
+to_address is_v6 len (some bytes) = number is_v6 bytes
+
+abbrev pub net : (is_v6 : Bool) (len : ℕ) (rest : List ℕ) → Option Net
+net is_v6 len rest = to_net is_v6 len (then (find 1 rest) (to_address is_v6 len))
+
+-- RT_TABLE_MAIN is 254 and RT_TABLE_LOCAL 255. RTN_LOCAL is 2 and RTN_MULTICAST 5. RTNH_F_DEAD is 1 and RTM_F_CLONED 512.
+abbrev pub counts : (body : List ℕ) (table : ℕ) → Bool
+counts body table = not (eqb (le16 body 8 % 2) 1) && not (eqb (le16 body 8 / 512 % 2) 1) && eqb (u8_at body 3) 0
+    && ((eqb table 254 && not (eqb (u8_at body 7) 5)) || (eqb table 255 && eqb (u8_at body 7) 2))
+
+abbrev pub told : (is_v6 : Bool) → Found → Told
+told true it = Six it
+told false it = Four it
+
+abbrev pub found : (is_v6 : Bool) (table : ℕ) (body rest : List ℕ) (interface : ℕ) → Option Told
+found is_v6 table body rest interface = then (net is_v6 (u8_at body 1) rest) λ n. then (word rest 6 0) λ metric.
+    then (cond (eqb table 255) (refused ThisMachine) (way is_v6 (u8_at body 7) (not (eqb (u8_at body 2) 0)) rest interface)) λ to.
+      some (told is_v6 record { net = n; metric = metric; way = to })
+
+abbrev pub route_of : (body rest : List ℕ) (interface : ℕ) → Option Bool → Option Told
+route_of body rest interface none = some Other
+route_of body rest interface (some is_v6) = then (word rest 15 (u8_at body 4)) λ table.
+    cond (counts body table) (found is_v6 table body rest interface) (some Other)
+
+abbrev pub route : (body : List ℕ) (interface : ℕ) → Option Told
+route body interface = behind 12 body λ rest. route_of body rest interface (family (u8_at body 0))
+
+-- ---- Neighbors
+
+-- NTF_PROXY is 8.
+abbrev pub neighbor : List ℕ → Option Neighbor
+neighbor body = behind 12 body λ rest. then (family (u8_at body 0)) λ is_v6. cond (eqb (u8_at body 10 / 8 % 2) 1) none
+    (then (find 1 rest) λ to. then to λ bytes. then (number is_v6 bytes) λ address. then (find 2 rest) λ at.
+      some record { interface = le32 body 4; state = le16 body 8; hop = record { is_v6 = is_v6; address = address }; mac = mac at })

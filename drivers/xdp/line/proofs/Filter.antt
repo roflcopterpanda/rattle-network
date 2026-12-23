@@ -1,0 +1,72 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Filter ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌+◌
+use Rattle.line.crate.needs as needs
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.line.specs.Filter use Judges1, no_groups, nobody
+from Rattle.line.specs.Lemmas.Basics use until-more
+from native.List use get_elem?, length, length-append, set
+from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub filter-same_bytes-returns {𝓁} : needs.filter-same_bytes-returns-goal {𝓁}
+filter-same_bytes-returns known = rw known.eq.ensures.value (same_bytes known.args.a.now known.args.b.now)
+
+pub filter-impl-Filter-listen_once-returns-then-read-ne24 {𝓁} : needs.filter-impl-Filter-listen_once-returns-then-read-ne24-goal {𝓁}
+unfolding native.List.replicate
+filter-impl-Filter-listen_once-returns-then-read-ne24 known = record {
+  a = known.borrow-read.new; size = known.read.result; made = known.read.ensures.value;
+  is = inr (known.if-read-ne24.is, known.end-self, refl) }
+
+pub filter-impl-Filter-listen_once-returns {𝓁} : needs.filter-impl-Filter-listen_once-returns-goal {𝓁}
+unfolding native.List.replicate
+filter-impl-Filter-listen_once-returns known = record {
+  a = known.borrow-read.new; size = known.read.result; made = known.read.ensures.value;
+  is = inl (known.if-read-ne24.is, known.answered.ensures.value, refl) }
+
+pub filter-impl-Filter-follow-returns {𝓁} : needs.filter-impl-Filter-follow-returns-goal {𝓁}
+filter-impl-Filter-follow-returns known =
+    let first = rw known.if-not-pass.is at known.pass.ensures.done in
+    let second = rw known.if-not-pass-else-not-pass.is at known.pass-else-not-pass.ensures.done in
+    inr (known.borrow-listen.new, known.listen.ensures.value, inr (known.if-changes-changes.is, known.borrow-grow.new, known.borrow-pass.new,
+      grind_qf only (known.grow.ensures.value, known.slots.ensures.value),
+      inr (first, inr (known.borrow-pass-else-not-pass.new, second, known.end-self, refl))))
+
+pub filter-impl-Filter-grow-loop-self-init {𝓁} : needs.filter-impl-Filter-grow-loop-self-init-goal {𝓁}
+filter-impl-Filter-grow-loop-self-init known = (0, ap (λ told. record known.args.self.old { told = told }) (sym (append-nil known.args.self.old.told)), inl refl)
+
+pub filter-impl-Filter-grow-loop-self-preserved {𝓁} : needs.filter-impl-Filter-grow-loop-self-preserved-goal {𝓁}
+filter-impl-Filter-grow-loop-self-preserved known =
+    let (more, is, _) = known.loop-self.invariant in
+    let told = known.args.self.old.told in
+    let was : known.loop-self.self-told ≡ told ++ no_groups more = ap (λ f. f.told) is in
+    let now : known.borrow-push.new ≡ told ++ no_groups (suc more) =
+      known.push.ensures.value ∙ ap (λ l. l ++ [ nobody ]) was ∙ append_assoc told (no_groups more) [ nobody ] in
+    let long : length known.borrow-push.new ≡ length known.loop-self.self-told + 1 = rw known.push.ensures.value (length-append known.loop-self.self-told [ nobody ]) in
+    (suc more, ap (λ l. record known.args.self.old { told = l }) now, inr (omega (long, known.len.ensures.value, known.loop-self-test.is)))
+
+pub filter-judge_all-loop-i-preserved {𝓁} : needs.filter-judge_all-loop-i-preserved-goal {𝓁}
+filter-judge_all-loop-i-preserved known =
+    let it = known.element-value.value in
+    let at : get_elem? known.loop-i.all known.loop-i.i ≡ some it = grind_qf only (known.deref.ensures.value, known.element-value.is) in
+    let now : known.borrow-deref_mut.new ≡ set known.loop-i.all known.loop-i.i known.judge-it.result =
+      grind_qf only (known.deref_mut.ensures, known.end-value) in
+    rw (now, known.i.is) (until-more (Judges1 known.args.address.now known.args.error) known.args.all.old known.loop-i.all known.loop-i.i it known.judge-it.result
+      known.loop-i.invariant at known.judge-it.ensures.value)
+
+pub filter-judge_all-returns {𝓁} : needs.filter-judge_all-returns-goal {𝓁}
+filter-judge_all-returns known =
+    let u = known.loop-i.invariant in
+    rw known.end-all (record {
+      size = u.size;
+      each = λ i x y was now. u.done i x y (omega (at_bound known.args.all.old i {x = x} was, u.size, known.loop-i-test.is, known.len.ensures.value)) was now;
+    })
+
+pub filter-first_refused-returns {𝓁} : needs.filter-first_refused-returns-goal {𝓁}
+filter-first_refused-returns known = λ i x is.
+    known.loop-i.invariant i x (omega (at_bound known.args.all.now i {x = x} is, known.loop-i-test.is, known.len.ensures.value)) is

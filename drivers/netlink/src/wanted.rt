@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: MIT
+
+//! The neighbors that the station needs, and what Linux says of them. Linux finds them, and we say when it should.
+//!
+//! Linux never sees that we use an entry, so it calls it stale after 15 to 45 seconds, and tells us. While the station
+//! needs it, we then have Linux ask the neighbor at once whether it is still there (`Need::Check`). So a neighbor that goes
+//! away without a word is noticed after a minute at most, and one that tells of its new address at once.
+//!
+//! Some of what Linux tells may be lost, and two of its messages may come in the wrong order. So every question of the
+//! station's makes us ask again what Linux knows (`Need::Look`), and it asks after 45 seconds at the latest.
+
+use crate::ask::Need;
+use link::neighbors::{self, Hop, NEVER, is_station, later};
+
+ghost { use Rattle.netlink.specs.Wanted as spec };
+
+/// The station uses an address for a minute after it was told, so nobody that it needs is forgotten before.
+pub const LIFETIME: u64 = neighbors::LIFETIME + 15_000_000;
+/// Linux gives up after three questions, a second apart. If we hear nothing at all, it is over after this.
+pub const PATIENCE: u64 = 4_000_000;
+/// An entry isn't checked again sooner than this.
+pub const PAUSE: u64 = 1_000_000;
+
+/// NUD_*.
+const INCOMPLETE: u16 = 1;
+const STALE: u16 = 4;
+
+#[derive(Clone, Copy)]
+pub struct Wanted {
+    pub is_used: bool,
+    pub hop: Hop,
+    /// Where it is, if Linux knows.
+    pub mac: Option<[u8; 6]>,
+    /// What we have to ask Linux, and before which time it isn't checked again.
+    pub need: Need,
+    pub ask_at: u64,
+    /// What we asked last, and the number of that request.
+    pub asked: Need,
+    pub seq: u32,
+    /// The station waits for an answer, until `give_up`.
+    pub is_asked: bool,
+    pub give_up: u64,
+    /// Nobody needs it after this.
+    pub until: u64,
+    /// Linux didn't find it when it last looked.
+    pub is_gone: bool,
+    /// The station has to be told of `mac`.
+    pub is_news: bool,
+}
+
+pub const NOBODY: Wanted = Wanted {
+    is_used: false, hop: Hop { is_v6: false, address: 0 }, mac: None, need: Need::Nothing, ask_at: 0, asked: Need::Nothing, seq: 0, is_asked: false,
+    give_up: NEVER, until: 0, is_gone: false, is_news: false,
+};
+
+/// Linux would send to it: NUD_REACHABLE, NUD_STALE, NUD_DELAY, NUD_PROBE, NUD_NOARP or NUD_PERMANENT.
+pub fn is_usable(state: u16) -> bool
+    ensures { result ≡ spec.is_usable state }
+{
+    match state {
+        2 | 4 | 8 | 16 | 64 | 128 => true,
+        _ => false,
+    }
+}
+
+fn is_find(need: Need) -> bool
+    ensures { result ≡ spec.is_find need }
+{
+    match need {
+        Need::Find => true,
+        _ => false,
+    }
+}
+
+fn is_finding(it: &Wanted) -> bool
+    ensures { result ≡ spec.is_finding it.now }
+{
+    is_find(it.asked)
+}
+
+fn soon(now: u64, it: &Wanted) -> u64
+    ensures { result ≡ spec.soon now it.now }
+{
+    if it.give_up == NEVER { later(now, PATIENCE) } else { it.give_up }
+}
+
+/// The station asks for it. If it wasn't found, that was before. If Linux looks for it, the station hears that at once.
+pub fn ask(now: u64, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.ask now it.now }
+{
+    let is_new = it.give_up == NEVER;
+    Wanted {
+        need: if is_new { Need::Look } else { it.need }, is_asked: true, give_up: soon(now, it), until: later(now, LIFETIME),
+        is_gone: !is_new && it.is_gone, is_news: it.is_news || is_find(it.need) || is_find(it.asked), ..*it
+    }
+}
+
+fn is_at(old: Option<[u8; 6]>, mac: &[u8; 6]) -> bool
+    ensures { result ≡ spec.is_at old mac.now }
+{
+    match old {
+        Some(it) => it[0] == mac[0] && it[1] == mac[1] && it[2] == mac[2] && it[3] == mac[3] && it[4] == mac[4] && it[5] == mac[5],
+        None => false,
+    }
+}
+
+/// Linux says where it is.
+fn known(now: u64, it: &Wanted, mac: &[u8; 6], is_stale: bool) -> Wanted
+    ensures { result ≡ spec.known now it.now mac.now is_stale }
+{
+    let is_news = it.is_news || it.is_asked || !is_at(it.mac, mac);
+    Wanted {
+        mac: Some(*mac), need: if is_stale { Need::Check } else { Need::Nothing }, asked: Need::Nothing, is_asked: false, give_up: NEVER,
+        is_gone: false, is_news, until: if is_news { later(now, LIFETIME) } else { it.until }, ..*it
+    }
+}
+
+/// Linux looks for it already. The station hears that nothing is known yet, so that a stranger's slot is free for others.
+fn sought(now: u64, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.sought now it.now }
+{
+    Wanted { mac: None, need: Need::Nothing, asked: Need::Find, give_up: soon(now, it), is_news: it.is_news || it.is_asked || it.mac.is_some(), ..*it }
+}
+
+/// Linux doesn't know it, and should look.
+fn unknown(now: u64, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.unknown now it.now }
+{
+    Wanted { mac: None, need: Need::Find, asked: Need::Nothing, give_up: soon(now, it), is_news: it.is_news || it.is_asked || it.mac.is_some(), ..*it }
+}
+
+/// It can't be found.
+fn gone(it: &Wanted) -> Wanted
+    ensures { result ≡ spec.gone it.now }
+{
+    Wanted { mac: None, need: Need::Nothing, asked: Need::Nothing, is_asked: false, give_up: NEVER, is_gone: true, is_news: true, ..*it }
+}
+
+/// What Linux says of it, asked or not. If the entry was removed, `state` is 0.
+pub fn heard(now: u64, it: &Wanted, state: u16, mac: Option<[u8; 6]>) -> Wanted
+    ensures { result ≡ spec.heard now it.now state mac }
+{
+    if is_usable(state) && let Some(mac) = mac && is_station(&mac) {
+        return known(now, it, &mac, state == STALE);
+    }
+    if state == INCOMPLETE {
+        return sought(now, it);
+    }
+    if is_finding(it) { gone(it) } else { unknown(now, it) }
+}
+
+/// Linux refuses what we asked.
+pub fn refused(now: u64, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.refused now it.now }
+{
+    match it.asked {
+        Need::Nothing => *it,
+        Need::Look => unknown(now, it),
+        Need::Find => gone(it),
+        // The entry has changed since.
+        Need::Check => Wanted { need: Need::Look, asked: Need::Nothing, ..*it },
+    }
+}
+
+/// Something that Linux told us was lost.
+pub fn lost(now: u64, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.lost now it.now }
+{
+    Wanted { need: Need::Look, asked: Need::Nothing, give_up: soon(now, it), ..*it }
+}
+
+/// Time has passed.
+pub fn late(now: u64, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.late now it.now }
+{
+    if it.until <= now {
+        return NOBODY;
+    }
+    if it.give_up <= now && it.give_up != NEVER {
+        return gone(it);
+    }
+    *it
+}
+
+/// What it needs is being asked by the request `seq`.
+pub fn sent(now: u64, it: &Wanted, seq: u32) -> Wanted
+    ensures { result ≡ spec.sent now it.now seq }
+{
+    Wanted { need: Need::Nothing, ask_at: later(now, PAUSE), asked: it.need, seq, ..*it }
+}
+
+fn is_due(now: u64, it: &Wanted) -> bool
+    ensures { result ≡ spec.is_due now it.now }
+{
+    it.is_used && match it.need {
+        Need::Nothing => false,
+        Need::Check => it.ask_at <= now,
+        Need::Look | Need::Find => true,
+    }
+}
+
+// ---- All of them
+
+fn find(all: &Vec<Wanted>, hop: &Hop) -> Option<usize>
+    ensures { spec.Finds all.now hop.now result }
+{
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].is_used && all[i].hop.is(hop) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// One whose address isn't known loses its place first, as strangers can make us look for any number of them.
+fn is_less(a: &Wanted, b: &Wanted) -> bool
+    ensures { result ≡ true ↔ spec.worth a.now < spec.worth b.now }
+{
+    if a.mac.is_some() == b.mac.is_some() { a.until < b.until } else { b.mac.is_some() }
+}
+
+/// The place that is free first, or was needed last the longest time ago.
+fn place(all: &Vec<Wanted>) -> usize
+    ensures { spec.IsPlace all.now result }
+{
+    let mut best = 0;
+    let mut i = 0;
+    while i < all.len() {
+        if is_less(&all[i], &all[best]) {
+            best = i;
+        }
+        i += 1;
+    }
+    best
+}
+
+/// The station asks for `hop`.
+pub fn want(all: &mut Vec<Wanted>, now: u64, hop: &Hop)
+    ensures { spec.Wants all.old all.new now hop.now }
+{
+    if let Some(i) = find(all, hop) {
+        let it = ask(now, &all[i]);
+        all[i] = it;
+        return;
+    }
+    let i = place(all);
+    if i < all.len() {
+        all[i] = ask(now, &Wanted { is_used: true, hop: *hop, ..NOBODY });
+    }
+}
+
+/// Linux says something of `hop`.
+pub fn hear(all: &mut Vec<Wanted>, now: u64, hop: &Hop, state: u16, mac: Option<[u8; 6]>)
+    ensures { spec.Hears all.old all.new now hop.now state mac }
+{
+    if let Some(i) = find(all, hop) {
+        let it = heard(now, &all[i], state, mac);
+        all[i] = it;
+    }
+}
+
+fn refuse_one(now: u64, seq: u32, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.refuse now seq it.now }
+{
+    if it.is_used && it.seq == seq { refused(now, it) } else { *it }
+}
+
+/// Linux refuses the request `seq`.
+pub fn refuse(all: &mut Vec<Wanted>, now: u64, seq: u32)
+    ensures { spec.Each (spec.refuse now seq) all.old all.new }
+{
+    let mut i = 0;
+    while i < all.len() {
+        let it = refuse_one(now, seq, &all[i]);
+        all[i] = it;
+        i += 1;
+    }
+}
+
+fn lose_one(now: u64, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.lose now it.now }
+{
+    if it.is_used { lost(now, it) } else { *it }
+}
+
+pub fn lose(all: &mut Vec<Wanted>, now: u64)
+    ensures { spec.Each (spec.lose now) all.old all.new }
+{
+    let mut i = 0;
+    while i < all.len() {
+        let it = lose_one(now, &all[i]);
+        all[i] = it;
+        i += 1;
+    }
+}
+
+fn pass_one(now: u64, it: &Wanted) -> Wanted
+    ensures { result ≡ spec.pass now it.now }
+{
+    if it.is_used { late(now, it) } else { *it }
+}
+
+pub fn pass(all: &mut Vec<Wanted>, now: u64)
+    ensures { spec.Each (spec.pass now) all.old all.new }
+{
+    let mut i = 0;
+    while i < all.len() {
+        let it = pass_one(now, &all[i]);
+        all[i] = it;
+        i += 1;
+    }
+}
+
+/// What to ask Linux next. It counts as asked by the request `seq`.
+pub fn next(all: &mut Vec<Wanted>, now: u64, seq: u32) -> Option<(Need, Hop)>
+    ensures { spec.Asks all.old all.new now seq result }
+{
+    let mut i = 0;
+    while i < all.len() {
+        let it = all[i];
+        if is_due(now, &it) {
+            all[i] = sent(now, &it, seq);
+            return Some((it.need, it.hop));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// What the station doesn't know yet: where somebody is, or that it isn't where it was.
+pub fn news(all: &mut Vec<Wanted>) -> Option<(Hop, Option<[u8; 6]>)>
+    ensures { spec.Tells all.old all.new result }
+{
+    let mut i = 0;
+    while i < all.len() {
+        let it = all[i];
+        if it.is_used && it.is_news {
+            all[i] = Wanted { is_news: false, ..it };
+            return Some((it.hop, it.mac));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether Linux didn't find it.
+pub fn is_unreachable(all: &Vec<Wanted>, hop: &Hop) -> bool
+    ensures { spec.IsGone all.now hop.now result }
+{
+    match find(all, hop) {
+        Some(i) => all[i].is_gone,
+        None => false,
+    }
+}

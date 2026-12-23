@@ -1,0 +1,106 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Line ⦃this_target : ThisTarget⦄ where
+
+from Rattle.line.crate.needs use
+    line-entries-returns-clause-fresh-goal, line-impl-Line-is_behind-returns-clause-done-goal, line-impl-Line-sleep-io-returns-goal,
+    line-impl-Line-wait-io-returns-goal, line-impl-Line-wait-io-returns-else-nap-goal
+from Rattle.line.specs.Line use IsBehind
+from Rattle.rings.specs.Port use Port, Starves
+from RattleGenerated.Prelude use inl, inr
+from RattleSpecs.SystemCalls use next_entry, no_entries
+from std.Bool use true≢false
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub line-entries-returns-clause-fresh {𝓁} : line-entries-returns-clause-fresh-goal {𝓁}
+line-entries-returns-clause-fresh known = next_entry (next_entry (next_entry (next_entry (next_entry (next_entry no_entries)))))
+
+pub line-impl-Line-sleep-io-returns {𝓁} : line-impl-Line-sleep-io-returns-goal {𝓁}
+line-impl-Line-sleep-io-returns known = let (it, gave) = known.ppoll-ready.ensures.io in record {
+  plain = grind_qf;
+  io = (record { call = it.call; is_call = grind_qf; is_next = it.is_next }, gave.0);
+}
+
+pub line-impl-Line-wait-io-returns-else-nap {𝓁} : line-impl-Line-wait-io-returns-else-nap-goal {𝓁}
+line-impl-Line-wait-io-returns-else-nap known = record {
+  plain = grind_qf;
+  io = record {
+    is_behind = known.is_behind-is_behind.result;
+    between = known.borrow-is_behind.new;
+    looks = known.is_behind-is_behind.ensures.done;
+    now = known.now-now.result;
+    read = known.now-now.io;
+    reads = known.now-now.ensures.io;
+    until = known.deadline.result;
+    due = known.deadline.ensures.value;
+    time = none;
+    naps = grind_qf only (known.nap-micros.ensures.value, known.in-None.is);
+    sleeps = (refl, known.end-self);
+  };
+}
+
+pub line-impl-Line-wait-io-returns {𝓁} : line-impl-Line-wait-io-returns-goal {𝓁}
+line-impl-Line-wait-io-returns known = record {
+  plain = grind_qf;
+  io = record {
+    is_behind = known.is_behind-is_behind.result;
+    between = known.borrow-is_behind.new;
+    looks = known.is_behind-is_behind.ensures.done;
+    now = known.now-now.result;
+    read = known.now-now.io;
+    reads = known.now-now.ensures.io;
+    until = known.deadline.result;
+    due = known.deadline.ensures.value;
+    time = some known.in-Some.field-0;
+    naps = grind_qf only (known.nap-micros.ensures.value, known.in-Some.is);
+    sleeps = record {
+      micros = known.after-if-is_busy.micros;
+      short = elim known.after-if-is_busy.branch [
+        | inl way ↦ inr (way.micros-is, omega only (way.micros-is, way.if-micros.is))
+        | inr way ↦ inl way.micros-is
+      ];
+      slept = known.sleep-ready.io;
+      ready = known.sleep-ready.result;
+      polls = known.sleep-ready.ensures.io;
+      then = known.borrow-sleep.new;
+      same = known.sleep-ready.ensures.plain.done;
+      again = elim known.if-asks_again.branch [
+        | inl way ↦
+            let why = known.asks_again.ensures.yes way.if-asks_again.is in
+            inl (why, grind_qf only (known.end-self, way.self-woken-is, way.self-ask_at-is), grind_qf only (known.end-self, way.self-woken-is, way.io-is, way.wake-woken.ensures.io))
+        | inr way ↦
+            let (none_yet, early) = known.asks_again.ensures.no way.if-asks_again.is in
+            inr (none_yet, early, way.io-is, grind_qf only (known.end-self, way.self-woken-is, way.self-ask_at-is))
+      ];
+    };
+  };
+}
+
+pub line-impl-Line-is_behind-returns-clause-done {𝓁} : line-impl-Line-is_behind-returns-clause-done-goal {𝓁}
+line-impl-Line-is_behind-returns-clause-done known = record {
+  between = known.borrow-unsent.new;
+  unsent = known.unsent-unsent.result;
+  is_starved = known.is_starved-is_starved.result;
+  looks = known.unsent-unsent.ensures.done;
+  looks_too =
+    subst (λ (p : Port). Starves known.borrow-unsent.new p known.is_starved-is_starved.result) (sym (ap (λ l. l.port) known.end-self))
+      known.is_starved-is_starved.ensures.done;
+  same = known.end-self ∙ λ i. record known.args.self.old { port = sym (ap (λ l. l.port) known.end-self) i };
+  is = λ yes. elim known.after-if-is_stuck.branch [
+    | inl way ↦ elim way.after-if-is_stuck-2.branch [
+      | inl way ↦ elim way.after-if-is_stuck-3.branch [
+        | inl way ↦ inl way.if-is_stuck.is
+        | inr way ↦ inr (inl omega)
+      ]
+      | inr way ↦ inr (inr way.if-is_starved.is)
+    ]
+    | inr way ↦ absurd (true≢false (sym yes ∙ way.value-is))
+  ];
+  is_not = λ no. elim known.after-if-is_stuck.branch [
+    | inl way ↦ absurd (true≢false (sym way.value-is ∙ no))
+    | inr way ↦ (way.if-is_stuck.is, way.if-unsent-ne0.is, way.if-is_starved.is)
+  ];
+}
+

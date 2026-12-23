@@ -1,0 +1,48 @@
+-- SPDX-License-Identifier: MIT
+
+-- What messages of other families than those of IP do: nothing. The rule is one that Ubuntu's kernels send, byte for byte.
+
+from Prim.Native.Nat use ℕ
+from Rattle.netlink.specs.Words use address, allows, is_ours, is_some, neighbor, route
+from Rattle.netlink.types.words-Told use Other
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- For all packets, with priority 32767, to table 254. No rule of IP's that Linux starts with is so.
+abbrev pub rule_of : (family : ℕ) → List ℕ
+rule_of family = family ∷ [ 0, 0, 0, 254, 0, 0, 1, 0, 0, 0, 0, 8, 0, 15, 0, 254, 0, 0, 0, 8, 0, 14, 0, 255, 255, 255, 255, 5, 0, 21, 0, 2, 0, 0, 0, 8, 0, 6, 0, 255, 127, 0, 0 ]
+
+pub multicast-routing-allows : allows (rule_of 129) ≡ true
+multicast-routing-allows = refl
+
+pub multicast-routing-allows-4 : allows (rule_of 128) ≡ true
+multicast-routing-allows-4 = refl
+
+pub multicast-routing-no-change : is_ours (rule_of 129) ≡ false
+multicast-routing-no-change = refl
+
+-- The same for IP's own families is policy routing.
+pub same-of-4 : allows (rule_of 2) ≡ false
+same-of-4 = refl
+
+pub same-of-6 : allows (rule_of 10) ≡ false
+same-of-6 = refl
+
+-- A bridge's entry has the family 7: `struct ndmsg`, and then NDA_LLADDR and what would be an address of IP.
+abbrev pub entry_of : (family : ℕ) → List ℕ
+entry_of family = family ∷ [ 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 10, 0, 2, 0, 2, 0, 0, 0, 0, 1, 0, 0, 8, 0, 1, 0, 10, 7, 0, 1 ]
+
+pub bridge-no-neighbor : neighbor (entry_of 7) ≡ none
+bridge-no-neighbor = refl
+
+pub same-is-neighbor : is_some (neighbor (entry_of 2)) ≡ true
+same-is-neighbor = refl
+
+-- MPLS is 28.
+pub mpls-no-route : route [ 28, 20, 0, 0, 254, 4, 0, 1, 0, 0, 0, 0, 8, 0, 4, 0, 2, 0, 0, 0 ] 2 ≡ some Other
+mpls-no-route = refl
+
+pub mpls-no-address : address [ 28, 24, 0, 0, 2, 0, 0, 0, 8, 0, 2, 0, 10, 7, 0, 2 ] ≡ none
+mpls-no-address = refl

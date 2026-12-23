@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.netlink.crate.given use follow-impl-Tables-has-given, follow-impl-Follow-hear-given, follow-impl-Follow-is_busy-given,
+    wanted-find-given, wanted-place-given, wanted-refuse-given, wanted-lose-given, wanted-pass-given, wanted-next-given, wanted-news-given,
+    choice-add-given, choice-best-given, choice-routes-given, message-find-given, message-has_only-given, message-is_one_of-given
+from Rattle.netlink.specs.Lemmas.Message use finds, only
+from Rattle.netlink.specs.Message use find, has_only, is_one_of
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.netlink.specs.Choice use best, best_of, routes
+from Rattle.netlink.types use wanted-Wanted as Wanted, words-Found as Found
+from Rattle.netlink.specs.Follow use HasHeard, Sound, Waits, has
+from Rattle.netlink.specs.Lemmas.Wanted use Until
+from Rattle.netlink.specs.Wanted use IsAt, is_due, lose, pass, refuse, worth
+from native.List use get_elem?, length
+from std.List use ◌++◌
+from std.Option use map, some
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+abbrev pub message-find {𝓁} : message-find-given {𝓁, _}
+message-find = record {
+  rest = λ now. finds now.kind now.rest.now (map (λ r. r.now) now.found) ≡ find now.kind now.bytes.now;
+  rest-measure = λ now. length now.rest;
+}
+
+abbrev pub message-is_one_of {𝓁} : message-is_one_of-given {𝓁, _}
+message-is_one_of = record { loop-kind = λ now. is_one_of now.it now.kind-iterator ≡ is_one_of now.it now.kinds.now }
+
+abbrev pub message-has_only {𝓁} : message-has_only-given {𝓁, _}
+message-has_only = record {
+  rest = λ now. only now.kinds.now now.rest.now ≡ has_only now.kinds.now now.bytes.now;
+  rest-measure = λ now. length now.rest;
+}
+
+abbrev pub choice-add {𝓁} : choice-add-given {𝓁, _}
+choice-add = record {
+  loop-i = λ now. (j : ℕ) (f : Found) → j < now.i → get_elem? now.all.old j ≡ some f → ¬ (f.net ≡ now.it.net);
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub choice-best {𝓁} : choice-best-given {𝓁, _}
+choice-best = record { loop-it = λ now. best_of now.it-iterator now.to now.best ≡ best now.all.now now.to }
+
+abbrev pub choice-routes {𝓁} : choice-routes-given {𝓁, _}
+choice-routes = record { loop-it = λ now. now.out ++ routes now.it-iterator ≡ routes now.all.now }
+
+abbrev pub wanted-find {𝓁} : wanted-find-given {𝓁, _}
+wanted-find = record {
+  loop-i = λ now. (j : ℕ) (x : Wanted) → j < now.i → ¬ IsAt now.all.now j now.hop.now x;
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub wanted-place {𝓁} : wanted-place-given {𝓁, _}
+wanted-place = record {
+  loop-i = λ now. (now.best ≤ now.i) × (0 < length now.all.now → now.best < length now.all.now)
+    × ((j : ℕ) (x y : Wanted) → j < now.i → get_elem? now.all.now now.best ≡ some x → get_elem? now.all.now j ≡ some y → worth x ≤ worth y);
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub wanted-refuse {𝓁} : wanted-refuse-given {𝓁, _}
+wanted-refuse = record {
+  loop-i = λ now. Until (refuse now.now now.seq) now.args.all.old now.all.old now.i;
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub wanted-lose {𝓁} : wanted-lose-given {𝓁, _}
+wanted-lose = record {
+  loop-i = λ now. Until (lose now.now) now.args.all.old now.all.old now.i;
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub wanted-pass {𝓁} : wanted-pass-given {𝓁, _}
+wanted-pass = record {
+  loop-i = λ now. Until (pass now.now) now.args.all.old now.all.old now.i;
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub wanted-next {𝓁} : wanted-next-given {𝓁, _}
+wanted-next = record {
+  loop-i = λ now. (j : ℕ) (x : Wanted) → j < now.i → get_elem? now.all.old j ≡ some x → is_due now.now x ≡ false;
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub wanted-news {𝓁} : wanted-news-given {𝓁, _}
+wanted-news = record {
+  loop-i = λ now. (j : ℕ) (x : Wanted) → j < now.i → get_elem? now.all.old j ≡ some x → x.is_used ≡ true → x.is_news ≡ false;
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub follow-impl-Tables-has {𝓁} : follow-impl-Tables-has-given {𝓁, _}
+follow-impl-Tables-has = record { loop-it = λ now. has now.it-iterator now.own.now ≡ has now.self.now.own now.own.now }
+
+abbrev pub follow-impl-Follow-hear {𝓁} : follow-impl-Follow-hear-given {𝓁, _}
+follow-impl-Follow-hear = record {
+  rest = λ now. Sound now.self.old × Waits now.args.self.old now.self.old × HasHeard now.args.self.old now.now now.bytes.now now.self.old now.rest.now;
+  rest-measure = λ now. length now.rest;
+}
+
+abbrev pub follow-impl-Follow-is_busy {𝓁} : follow-impl-Follow-is_busy-given {𝓁, _}
+follow-impl-Follow-is_busy = record { loop-it = λ now. ⊤ }

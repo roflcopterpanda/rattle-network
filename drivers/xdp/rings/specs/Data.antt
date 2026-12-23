@@ -1,0 +1,201 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a contract sees of a ring and of a chunk.
+mod Data where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌%◌, ◌/◌
+from RattleOwnership.Model use Model, left_of, number_of, right_of, unlisted
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+pub data Kind : Type 0 where
+  fill received sending completed : Kind
+
+-- An entry, and what is in the chunk that it names. `rest` is what a descriptor has beside its address:
+-- the length in the lower half, and the options in the upper. The other two rings have none.
+pub record Packet : Type 0 where
+  pub address : ℕ
+  pub rest : ℕ
+  pub bytes : List ℕ
+
+pub record Setup : Type 0 where
+  -- Where the buffer starts, and how many chunks it has.
+  pub home : Model
+  pub chunks : ℕ
+  pub kind : Kind
+  pub slots : ℕ
+  -- Whether this side writes the entries. The other reads them.
+  pub produces : Bool
+
+pub record State : Type 0 where
+  pub setup : Setup
+  -- How many entries this side has passed on since the start. This never wraps.
+  pub done : ℕ
+  -- The entries that it has written or read since then, and will pass on next.
+  pub prepared : List Packet
+  -- What it may write or read after those. A writer has empty slots here.
+  pub waiting : List Packet
+  -- How often it has read the other side's index.
+  pub looks : ℕ
+
+pub record Chunk : Type 0 where
+  pub home : Model
+  pub index : ℕ
+  pub bytes : List ℕ
+
+-- ---- As trees of numbers
+
+abbrev pub bytes_of : Model → List ℕ
+bytes_of m = map number_of (unlisted m)
+
+abbrev pub chunk_of : Model → Chunk
+chunk_of m = record {
+  home = left_of m;
+  index = number_of (left_of (right_of m));
+  bytes = bytes_of (right_of (right_of m));
+}
+
+abbrev pub packet_of : Model → Packet
+packet_of m = record {
+  address = number_of (left_of m);
+  rest = number_of (left_of (right_of m));
+  bytes = bytes_of (right_of (right_of m));
+}
+
+abbrev pub kind_of : ℕ → Kind
+kind_of zero = fill
+kind_of (suc zero) = received
+kind_of (suc (suc zero)) = sending
+kind_of _ = completed
+
+abbrev pub flag_of : ℕ → Bool
+flag_of zero = false
+flag_of _ = true
+
+abbrev pub setup_of : Model → Setup
+setup_of m = record {
+  home = left_of m;
+  chunks = number_of (left_of (right_of m));
+  kind = kind_of (number_of (left_of (right_of (right_of m))));
+  slots = number_of (left_of (right_of (right_of (right_of m))));
+  produces = flag_of (number_of (right_of (right_of (right_of (right_of m)))));
+}
+
+abbrev pub state_of : Model → State
+state_of m = record {
+  setup = setup_of (left_of m);
+  done = number_of (left_of (right_of m));
+  prepared = map packet_of (unlisted (left_of (right_of (right_of m))));
+  waiting = map packet_of (unlisted (left_of (right_of (right_of (right_of m)))));
+  looks = number_of (right_of (right_of (right_of (right_of m))));
+}
+
+-- ---- What passes through a ring
+
+abbrev pub chunk_bytes : ℕ
+chunk_bytes = 2048
+
+abbrev pub is_wide : Kind → Bool
+is_wide fill = false
+is_wide completed = false
+is_wide _ = true
+
+-- How many 64-bit words an entry has.
+abbrev pub width : Kind → ℕ
+width kind = cond (is_wide kind) 2 1
+
+abbrev pub index_in : Packet → ℕ
+index_in x = x.address / chunk_bytes
+
+-- What a writer promises of an entry. The first two kinds are ours to write. The kernel promises nothing
+-- of an entry beyond the chunk that it owns.
+abbrev pub IsValid : Setup → Packet → Type 0
+IsValid r x = by_kind r.kind
+  where
+    by_kind : Kind → Type 0
+    by_kind fill = index_in x < r.chunks
+    by_kind sending =
+        index_in x < r.chunks × 0 < x.rest × x.address % chunk_bytes + x.rest ≤ chunk_bytes
+    by_kind _ = Unit
+
+-- A reader's index gives entry i's slot back for entry i + slots.
+abbrev pub lead : Setup → ℕ
+lead r = cond r.produces r.slots 0
+
+abbrev pub reach : State → ℕ
+reach s = s.done + length s.prepared + length s.waiting
+
+abbrev pub blank : Packet
+blank = record { address = 0; rest = 0; bytes = [] }
+
+abbrev pub next_of : List Packet → Packet
+next_of [] = blank
+next_of (x ∷ _) = x
+
+abbrev pub later_of : List Packet → List Packet
+later_of [] = []
+later_of (_ ∷ rest) = rest
+
+-- The slot that comes next, as a number of words from the first.
+abbrev pub next_word : State → ℕ
+next_word s = (s.done + length s.prepared) % s.setup.slots * width s.setup.kind
+
+-- ---- A new ring
+
+abbrev pub blanks : ℕ → List Packet
+blanks zero = []
+blanks (suc n) = blank ∷ blanks n
+
+-- Nothing went through it. Its slots are the writer's.
+abbrev pub unused : Setup → State
+unused r = record { setup = r; done = 0; prepared = []; waiting = cond r.produces (blanks r.slots) []; looks = 0 }
+
+abbrev pub setup_at : (home : Model) (chunks slots : ℕ) → Kind → (produces : Bool) → Setup
+setup_at home chunks slots kind produces =
+    record { home = home; chunks = chunks; kind = kind; slots = slots; produces = produces }
+
+-- ---- What one side does
+
+-- x is what this side made of the next slot, or found there.
+abbrev pub prepares : State → Packet → State
+prepares s x = record s { prepared = s.prepared ++ [ x ]; waiting = later_of s.waiting }
+
+-- The other side's index was read. What it has passed on meanwhile is now this side's.
+abbrev pub Looked : (old new : State) (result : ℕ) → Type 0
+Looked old new result =
+    (more : List Packet)
+    × (new ≡ record old { waiting = old.waiting ++ more; looks = old.looks + 1 })
+    × length new.prepared + length new.waiting ≤ old.setup.slots
+    × lead old.setup ≤ reach new
+    × (result ≡ (reach new - lead old.setup) % 4294967296)
+
+-- ---- What the C function returns
+
+pub record Hand : Type 0 where
+  pub home : Model
+  pub chunks : ℕ
+  pub slots : ℕ
+  -- Whether it succeeded.
+  pub is_open : Bool
+
+abbrev pub hand_of : Model → Hand
+hand_of m = record {
+  home = left_of m;
+  chunks = number_of (left_of (right_of m));
+  slots = number_of (left_of (right_of (right_of m)));
+  is_open = flag_of (number_of (right_of (right_of (right_of m))));
+}
+
+-- The chunks from `next` on, which nobody has taken yet.
+pub record Fresh : Type 0 where
+  pub home : Model
+  pub next : ℕ
+  pub chunks : ℕ
+
+abbrev pub fresh_of : Model → Fresh
+fresh_of m = record {
+  home = left_of m;
+  next = number_of (left_of (right_of m));
+  chunks = number_of (right_of (right_of m));
+}

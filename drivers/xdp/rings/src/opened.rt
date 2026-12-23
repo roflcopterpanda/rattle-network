@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+
+//! What `xdp_open` hands over, taken apart into rings and chunks.
+
+ghost { from std.Bool use false, true };
+
+use crate::{Chunk, Ring};
+use core::marker::Owns;
+use core::sync::atomic::AtomicU32;
+
+/// Where one ring is.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rows {
+    pub producer: *const AtomicU32,
+    pub consumer: *const AtomicU32,
+    pub entries: *mut u64,
+}
+
+/// What the C function returns. The kernel's side of it is in `specs/Kernel.antt`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Opened {
+    /// 0, or an error number.
+    pub status: u32,
+    pub socket: u32,
+    pub buffers: *mut u8,
+    pub fill: Rows,
+    pub received: Rows,
+    pub sending: Rows,
+    pub completed: Rows,
+}
+
+/// The same, with all that comes with it. It can't be dropped, so it has to be taken apart.
+pub struct Handed {
+    opened: Opened,
+    chunks: u32,
+    slots: u32,
+    status: u32,
+}
+
+unsafe impl Owns for Handed {
+    ghost Value = { specs.Hand };
+    ghost decode = { λ _ model. specs.hand_of model };
+    ghost definition = { specs.handed_definition Self-mir };
+}
+
+/// All chunks that nobody took yet.
+pub struct Fresh {
+    base: *mut u8,
+    next: u32,
+    chunks: u32,
+}
+
+unsafe impl Owns for Fresh {
+    ghost Value = { specs.Fresh };
+    ghost decode = { λ _ model. specs.fresh_of model };
+    ghost definition = { specs.fresh_definition Self-mir };
+}
+
+pub struct Sides {
+    pub fill: Ring,
+    pub received: Ring,
+    pub sending: Ring,
+    pub completed: Ring,
+    pub fresh: Fresh,
+    pub socket: u32,
+}
+
+/// Takes what the contract of the C function gives.
+pub unsafe fn hand(opened: Opened, chunks: u32, slots: u32) -> Handed
+    requires* { specs.Opens chunks slots opened-mir }
+    ensures of_chunks { result.chunks ≡ chunks }
+    ensures of_slots { result.slots ≡ slots }
+{
+    Handed { opened, chunks, slots, status: opened.status }
+}
+
+impl Handed {
+    pub fn status(&mut self) -> u32
+        ensures is_same { self.new ≡ self.old }
+        ensures if_open { self.old.is_open ≡ true → result ≡ 0 }
+        ensures if_failed { self.old.is_open ≡ false → ¬ (result ≡ 0) }
+    {
+        self.status
+    }
+
+    /// Nothing was handed over, so nothing is lost.
+    pub fn give_up(self)
+        requires failed { self.is_open ≡ false }
+    {
+        let Handed { opened: _opened, chunks: _chunks, slots: _slots, status: _status } = self;
+    }
+
+    pub fn split(self) -> Sides
+        requires is_open { self.is_open ≡ true }
+        requires some_slots { 0 < self.slots }
+        requires few_slots { self.slots ≤ 2147483648 }
+        ensures fill { result.fill ≡ specs.unused (specs.setup_at self.home self.chunks self.slots specs.fill true) }
+        ensures received {
+            result.received ≡ specs.unused (specs.setup_at self.home self.chunks self.slots specs.received false)
+        }
+        ensures sending {
+            result.sending ≡ specs.unused (specs.setup_at self.home self.chunks self.slots specs.sending true)
+        }
+        ensures completed {
+            result.completed ≡ specs.unused (specs.setup_at self.home self.chunks self.slots specs.completed false)
+        }
+        ensures fresh { result.fresh ≡ record { home = self.home; next = 0; chunks = self.chunks } }
+    {
+        let Handed { opened, chunks, slots: _slots, status: _status } = self;
+        let Opened { status: _, socket, buffers: base, fill, received, sending, completed } = opened;
+        let Rows { producer, consumer, entries } = fill;
+        let fill = Ring { index: producer, other: consumer, entries, base, chunks };
+        let Rows { producer, consumer, entries } = received;
+        let received = Ring { index: consumer, other: producer, entries, base, chunks };
+        let Rows { producer, consumer, entries } = sending;
+        let sending = Ring { index: producer, other: consumer, entries, base, chunks };
+        let Rows { producer, consumer, entries } = completed;
+        let completed = Ring { index: consumer, other: producer, entries, base, chunks };
+        let fresh = Fresh { base, next: 0, chunks };
+        Sides { fill, received, sending, completed, fresh, socket }
+    }
+}
+
+impl Fresh {
+    /// The next chunk. `after` and `offset` are one more, and where it is.
+    pub fn next(&mut self, after: u32, offset: usize) -> Chunk
+        requires is_left { self.old.next < self.old.chunks }
+        requires is_after { after ≡ self.old.next + 1 }
+        requires is_offset { offset ≡ self.old.next * specs.chunk_bytes }
+        ensures moved { self.new ≡ record self.old { next = self.old.next + 1 } }
+        ensures home { result.home ≡ self.old.home }
+        ensures index { result.index ≡ self.old.next }
+    {
+        let chunk = Chunk { place: unsafe { self.base.add(offset) }, index: self.next };
+        self.next = after;
+        chunk
+    }
+
+    /// All were taken.
+    pub fn end(self)
+        requires is_empty { self.next ≡ self.chunks }
+    {
+        let Fresh { base: _base, next: _next, chunks: _chunks } = self;
+    }
+}

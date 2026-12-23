@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT
+
+//! All that a program has of a socket: its side of the four rings, and the chunks that are free.
+
+use crate::{CHUNK, Chunk};
+use crate::opened::{Handed, Sides};
+use crate::queue::Queue;
+
+ghost { from native.List use length };
+ghost { from std.Bool use true };
+ghost { use Rattle.rings.specs.Port as spec };
+
+pub struct Port {
+    /// Chunks that we give to be filled, and those that came back with a frame.
+    pub fill: Queue,
+    pub received: Queue,
+    /// Chunks that we give to be sent, and those that came back.
+    pub sending: Queue,
+    pub completed: Queue,
+    pub free: Vec<Chunk>,
+    /// The socket's file descriptor.
+    socket: u32,
+}
+
+/// `len` bytes from `start` on.
+pub struct Frame {
+    pub chunk: Chunk,
+    pub start: u32,
+    pub len: u32,
+}
+
+pub enum Arrival {
+    Nothing,
+    Frame(Frame),
+    /// The entry made no sense, and it is dropped. If it named a chunk, that is free.
+    Bad,
+}
+
+impl Port {
+    /// Everything that the C function gave. All chunks are free, and nothing went through the rings.
+    pub fn start(handed: Handed, chunks: u32, slots: u32) -> Port
+        requires is_open { handed.is_open ≡ true }
+        requires of_chunks { handed.chunks ≡ chunks }
+        requires of_slots { handed.slots ≡ slots }
+        requires some_slots { 0 < slots }
+        requires few_slots { slots ≤ 2147483648 }
+        requires in_turn { 4294967296 % slots ≡ 0 }
+        ensures sound { spec.Sound result }
+        ensures done { spec.Starts handed result }
+    {
+        let Sides { fill, received, sending, completed, mut fresh, socket } = handed.split();
+        let mut free = Vec::new();
+        for i in 0..chunks {
+            free.push(fresh.next(i + 1, i as usize * CHUNK));
+        }
+        fresh.end();
+        Port {
+            fill: Queue::new(fill, slots, chunks, true, false),
+            received: Queue::new(received, slots, chunks, false, true),
+            sending: Queue::new(sending, slots, chunks, true, true),
+            completed: Queue::new(completed, slots, chunks, false, false),
+            free,
+            socket,
+        }
+    }
+
+    /// The socket's file descriptor, to call the kernel or to wait. Nobody may close it or put something else in its place.
+    pub fn socket(&self) -> u32
+        ensures { result ≡ self.now.socket }
+    {
+        self.socket
+    }
+
+    /// Something to write a frame into.
+    pub fn blank(&mut self) -> Option<Chunk>
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Lends self.old self.new result }
+        ensures ours { (c : _) → result ≡ Some c → spec.Ours self.new c }
+    {
+        self.free.pop()
+    }
+
+    /// Takes a chunk back that the caller is done with.
+    pub fn release(&mut self, chunk: Chunk)
+        requires sound { spec.Sound self.old }
+        requires ours { spec.Ours self.old chunk }
+        ensures sound { spec.Sound self.new }
+        ensures done { self.new ≡ spec.with_free self.old [ chunk ] }
+    {
+        self.free.push(chunk);
+    }
+
+    /// Gives free chunks to the kernel, for frames to come, as many as it has room for, but keeps `reserve` of them. If
+    /// there are no more chunks than slots, it would otherwise take them all, and we could never send anything of our own.
+    pub fn refill(&mut self, reserve: usize)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Refills self.old self.new reserve }
+    {
+        while self.free.len() > reserve {
+            if self.fill.available() == 0 {
+                break;
+            }
+            let Some(chunk) = self.free.pop() else { break };
+            self.fill.give(chunk);
+        }
+        self.fill.flush();
+    }
+
+    /// The next frame that came. Its numbers were checked, and nothing is known about its bytes.
+    pub fn receive(&mut self) -> Arrival
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Receives self.old self.new result }
+        ensures ours { spec.Brings self.new result }
+    {
+        if self.received.available() == 0 {
+            return Arrival::Nothing;
+        }
+        let entry = self.received.next();
+        let Some(chunk) = entry.chunk else { return Arrival::Bad };
+        let start = entry.address % CHUNK as u64;
+        if entry.rest <= CHUNK as u64 - start {
+            Arrival::Frame(Frame { chunk, start: start as u32, len: entry.rest as u32 })
+        } else {
+            self.free.push(chunk);
+            Arrival::Bad
+        }
+    }
+
+    /// Whether `send` has room for a frame now. Who asks this before he writes one never has to throw it away.
+    pub fn has_room(&mut self) -> bool
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.MakesRoom self.old self.new result }
+    {
+        self.sending.available() != 0
+    }
+
+    /// Tells the kernel of all that was put into `sending`, and asks how much of it it hasn't taken yet.
+    pub fn unsent(&mut self) -> u32
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Unsent self.old self.new result }
+    {
+        self.sending.behind()
+    }
+
+    /// Whether the kernel has no chunk left to put a frame into. Then nothing can come.
+    pub fn is_starved(&mut self) -> bool
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Starves self.old self.new result }
+    {
+        self.fill.behind() == 0
+    }
+
+    /// Sends `len` bytes of a chunk from `start` on, once `flush` was called. If there is no room, the chunk comes back.
+    pub fn send(&mut self, chunk: Chunk, start: u32, len: u32) -> Option<Chunk>
+        requires sound { spec.Sound self.old }
+        requires ours { spec.Ours self.old chunk }
+        requires { 0 < len }
+        requires { start + len ≤ 2048 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Sends self.old self.new chunk start len result }
+    {
+        if self.sending.available() == 0 {
+            return Some(chunk);
+        }
+        self.sending.send(chunk, start, len);
+        None
+    }
+
+    /// Tells the kernel of all that was put into `sending`.
+    pub fn flush(&mut self)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Flushes self.old self.new }
+    {
+        self.sending.flush();
+    }
+
+    /// Frees all chunks that were sent.
+    pub fn reclaim(&mut self)
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Reclaims self.old self.new }
+    {
+        let count = self.completed.available();
+        for i in 0..count {
+            if let Some(chunk) = self.completed.next().chunk {
+                self.free.push(chunk);
+            }
+        }
+    }
+}

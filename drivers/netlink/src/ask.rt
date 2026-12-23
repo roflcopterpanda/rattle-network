@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT
+
+//! What we ask Linux. Each request is one message with its header.
+
+use link::neighbors::Hop;
+
+ghost { from native.List use length };
+ghost { use Rattle.netlink.specs.Ask as spec };
+
+pub const GET_LINK: u16 = 18;
+pub const GET_ADDRESSES: u16 = 22;
+pub const GET_ROUTES: u16 = 26;
+pub const NEW_NEIGHBOR: u16 = 28;
+pub const GET_NEIGHBOR: u16 = 30;
+pub const GET_RULES: u16 = 34;
+
+/// What to do about a neighbor.
+#[derive(Clone, Copy)]
+pub enum Need {
+    Nothing,
+    /// Only to say what Linux knows.
+    Look,
+    /// To find it, as if there were a packet for it. Linux asks three times, a second apart, unless its settings say otherwise.
+    Find,
+    /// To ask it at once whether it is still there. While it does, Linux keeps the address. This is for an entry that has one.
+    Check,
+}
+
+fn small(n: u16) -> [u8; 2]
+    ensures { result ≡ spec.small n }
+{
+    [(n % 256) as u8, (n / 256) as u8]
+}
+
+fn large(n: u32) -> [u8; 4]
+    ensures { result ≡ spec.large n }
+{
+    [(n % 256) as u8, (n / 256 % 256) as u8, (n / 65536 % 256) as u8, (n / 16777216) as u8]
+}
+
+/// Asks for all of a kind, of IPv4 and IPv6: NLM_F_REQUEST and NLM_F_DUMP.
+pub fn all(kind: u16, seq: u32) -> [u8; 28]
+    ensures { result ≡ spec.all kind seq }
+{
+    let [k0, k1] = small(kind);
+    let [s0, s1, s2, s3] = large(seq);
+    [28, 0, 0, 0, k0, k1, 1, 3, s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Asks for one interface.
+pub fn interface(index: u32, seq: u32) -> [u8; 32]
+    ensures { result ≡ spec.interface index seq }
+{
+    let [s0, s1, s2, s3] = large(seq);
+    let [i0, i1, i2, i3] = large(index);
+    [
+        32, 0, 0, 0, 18, 0, 1, 0, s0, s1, s2, s3, 0, 0, 0, 0,
+        0, 0, 0, 0, i0, i1, i2, i3, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+/// The request's kind, NLM_F_CREATE or not, the state (NUD_PROBE is 16), and NTF_USE or not.
+fn way(need: Need) -> (u16, u8, u8, u8)
+    ensures { result ≡ spec.way need }
+{
+    match need {
+        Need::Nothing | Need::Look => (GET_NEIGHBOR, 0, 0, 0),
+        Need::Find => (NEW_NEIGHBOR, 4, 0, 1),
+        Need::Check => (NEW_NEIGHBOR, 0, 16, 0),
+    }
+}
+
+/// Asks about a neighbor. This never says where he is: only he does.
+pub fn neighbor(need: Need, index: u32, hop: &Hop, seq: u32) -> Vec<u8>
+    ensures { result ≡ spec.neighbor need index hop.now seq }
+{
+    let (kind, create, state, flags) = way(need);
+    let [k0, k1] = small(kind);
+    let [s0, s1, s2, s3] = large(seq);
+    let [i0, i1, i2, i3] = large(index);
+    let (len, family, size) = if hop.is_v6 { (48, 10, 20) } else { (36, 2, 8) };
+    let front: [u8; 32] = [
+        len, 0, 0, 0, k0, k1, 1, create, s0, s1, s2, s3, 0, 0, 0, 0,
+        family, 0, 0, 0, i0, i1, i2, i3, state, 0, flags, 0, size, 0, 1, 0,
+    ];
+    let mut all = Vec::with_capacity(48);
+    all.extend_from_slice(&front);
+    if hop.is_v6 {
+        all.extend_from_slice(&hop.address.to_be_bytes());
+    } else {
+        all.extend_from_slice(&((hop.address % 4294967296) as u32).to_be_bytes());
+    }
+    all
+}

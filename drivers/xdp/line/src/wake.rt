@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+
+//! The call that has the kernel look at the rings.
+
+use rings::Ring;
+use rings::port::Port;
+use std::cell::Seen;
+use std::os::linux;
+
+ghost { use Rattle.line.specs.Wake as spec };
+
+const MSG_DONTWAIT: u32 = 0x40;
+
+/// Says that the kernel was called when `sending` was as in `ring`. Only `wake` makes one, so whoever has to show one has
+/// to call it.
+#[derive(Drop)]
+pub struct Woken {
+    ring: Seen<Ring>,
+    /// What Linux answered to the call. An error isn't fatal: what is left in the ring stays there.
+    answer: isize,
+}
+
+impl Woken {
+    /// Linux's answer: not negative, or an error number with a minus.
+    pub fn answer(&self) -> isize
+        ensures { result ≡ self.now.answer }
+    {
+        self.answer
+    }
+}
+
+/// In copy mode the kernel sends nothing without this, and at most 32 frames for one call.
+///
+/// The call gets no memory of ours, so it is one of `os::linux`, and nothing is assumed for it here.
+#[unconfined]
+pub fn wake(port: &Port) -> Woken
+    ensures seen { result.ring.1 ≡ port.now.sending.ring }
+    ensures io { spec.Calls port.now.socket io.old io.new result.answer }
+{
+    let ring = Seen::of(&port.sending.ring);
+    Woken { ring, answer: linux::sendto(port.socket(), &[], MSG_DONTWAIT, None, 0) }
+}

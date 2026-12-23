@@ -1,0 +1,97 @@
+-- SPDX-License-Identifier: MIT
+
+-- An index of a ring: a word that one side stores to and the other reads.
+--
+-- The word holds the lowest 32 bits of a total that never wraps. Each store passes on what lies between
+-- the total before it and the new one, and a reader gets all that it has not had yet, however many
+-- stores that takes.
+mod Index {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌
+from Rattle.core.specs.Threads.AtomicWord use History, HoldsContent, u32_kind
+from RattleAssertions.Shares use Piece, half, whole
+from RattleAssertions.Views use ◌⊆◌
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Message, View, join
+from RattleOwnership.Atom {𝓁} use has_cells
+from RattleOwnership.Formula {𝓁} use Formula, fat, fatom, feither, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Model use Model, number, pair
+from RattleOwnership.Word {𝓁} use fseen
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Where one side of an index stands.
+pub record Standing : Type 0 where
+  pub total : ℕ
+  -- Which store it is at: 0 for the word's first value, and otherwise one more than the store's access.
+  pub mark : ℕ
+  -- How often its owner has read the word. Only a real load can raise it.
+  pub looks : ℕ
+  -- What the thread that made that store had seen.
+  pub view : View
+
+abbrev pub cells_of : Standing → ℕ → ℕ → Piece Model
+cells_of s zero _ = some (half whole, pair (number s.total) (pair (number s.mark) (number s.looks)))
+cells_of s (suc _) access = some (half whole, number (cond (s.view access) 1 0))
+
+-- The writer has one half of its name and the word's history the other, and so for the reader.
+abbrev pub stands_at : (name : ℕ) → Standing → Formula
+stands_at name s = fatom (has_cells name (cells_of s))
+
+abbrev pub IsMarked : (mark : ℕ) → Message → (older : List Message) → Type 0
+IsMarked zero _ older = older ≡ []
+IsMarked (suc access) m _ = (m.access ≡ access) × (m.view access ≡ true)
+
+abbrev pub Sees : View → (mark : ℕ) → Type 0
+Sees _ zero = Unit {0}
+Sees V (suc access) = V access ≡ true
+
+-- K of each number from a on, for so many of them.
+abbrev pub each_from : (K : ℕ → Formula) → (a count : ℕ) → Formula
+each_from K a zero = ftrue
+each_from K a (suc count) = K a ⋆ each_from K (suc a) count
+
+abbrev pub wraps_at : ℕ
+wraps_at = 4294967296
+
+-- What an index's writer holds. It has seen its last store, and all that it had seen by then.
+abbrev pub has_written : (name total : ℕ) → Formula
+has_written name total =
+    fsome ((s : Standing) × (s.total ≡ total) × (V : View) × Sees V s.mark × s.view ⊆ V)
+      λ z. fseen z.2 ⋆ stands_at name z.0
+
+abbrev pub has_read : (name total looks : ℕ) → Formula
+has_read name total looks =
+    fsome ((s : Standing) × (s.total ≡ total) × (s.looks ≡ looks) × (V : View) × Sees V s.mark)
+      λ z. fseen z.3 ⋆ stands_at name z.0
+
+mod _ ⦃D : Declarations⦄ (K : ℕ → Formula) (writer reader : ℕ) (p : Pointer) where
+  abbrev pub IsWrite : Standing → Message → (older : List Message) → Type 0
+  IsWrite s m older = HoldsContent p (s.total % wraps_at) m.bytes × IsMarked s.mark m older
+
+  -- Whichever store the reader is at, the later ones still carry what they passed on.
+  abbrev pub unread : (born : View) → Standing → List Message → Formula
+  unread born s [] = ftruth ⊥
+  unread born s (m ∷ older) =
+      fgiven (IsWrite s m older × s.view ⊆ join born m.view) (
+        feither
+          (fsome ((r : Standing) × (r.total ≡ s.total) × (r.mark ≡ s.mark)) λ z. stands_at reader z.0)
+          (fsome ((r : Standing) × (count : ℕ) × (r.total + count ≡ s.total) × r.view ⊆ s.view) λ z.
+            fat s.view (each_from K z.0.total z.1) ⋆ unread born z.0 older))
+
+  abbrev pub passing_on : History {𝓁}
+  passing_on born messages =
+      fsome Standing λ s. stands_at writer s ⋆ unread born s messages
+
+-- What a reader gets with the word that it finds: all that was passed on since it last looked.
+abbrev pub has_looked : (K : ℕ → Formula) (reader total looks : ℕ) → (found : ℕ) → Formula
+has_looked K reader total looks found =
+    fsome ((count : ℕ) × ((total + count) % wraps_at ≡ found))
+      λ z. has_read reader (total + z.0) (suc looks) ⋆ each_from K total z.0
+
+-- Where both sides stand before the first store.
+abbrev pub origin : (total : ℕ) → Standing
+origin total = record { total = total; mark = 0; looks = 0; view = λ _. false }

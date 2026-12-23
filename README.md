@@ -8,7 +8,8 @@ Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP an
 the other wrote. It has selective acknowledgments both ways, and CUBIC. `udp` and `net` have proved UDP sockets and an interface over raw IPv4 and IPv6 packets, which finds
 the socket or connection that each packet is for, and routes. `link` has proved Ethernet, ARP, IPv6 neighbor discovery
 and ICMP echo and errors. `fragments` has proved splitting and joining of what is too long for a link. `drivers/tap`
-connects that to Linux. `multicast` has proved groups with IGMPv3 and MLDv2, also for named sources only. TCP has SACK and CUBIC. DHCP, DNS
+connects that to Linux. `drivers/xdp` does so without a call for each frame, by AF_XDP, and shares Linux's
+address. Its rings and its loop are proved, with one axiom about what Linux does. `multicast` has proved groups with IGMPv3 and MLDv2, also for named sources only. TCP has SACK and CUBIC. DHCP, DNS
 and IPv6 autoconfiguration are left to the host's own kernel. See [PLAN.md](PLAN.md) for what is proved and what isn't.
 
 **Not ready for production, or for networks that you don't trust.** "Proved" means that the code does what our
@@ -52,6 +53,21 @@ tools/compare.sh stack tails              # how long messages take whose last se
 sudo tools/tails.py                       # the same with Linux, as sender and receiver
 ```
 
+## Using it from your own project
+
+The module is `rattle_network`. Each [release](https://github.com/roflcopterpanda/rattle-network/releases) has an archive for
+Bazel, and the unofficial registry [Rattle on Legs](https://rattle.onle.gs), which isn't ours, may list it by name. In your
+`MODULE.bazel`:
+
+```starlark
+bazel_dep(name = "rattle_network", version = "0.1.0")
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "../rattle/rattle")   # with its compiler, see Building
+```
+
+Then depend on what you need, such as `@rattle_network//net` or `@rattle_network//link`. If you don't use a registry that lists
+it, add an `archive_override` with the release's archive. Versions below 1.0 may change any interface.
+
 ## Calling it
 
 The proofs hold for callers that keep to each function's `requires`. A caller in Rattle that is proved itself can't break
@@ -93,6 +109,46 @@ echo hello | nc -u -w 1 10.1.0.2 7        # UDP and TCP echo on port 7
 IPv4 and IPv6. Instead of `serve` it also takes `ping ADDRESS BYTES COUNT`, `get ADDRESS PORT PATH`,
 `send ADDRESS PORT BYTES`, `udp ADDRESS PORT TEXT` and `datagram ADDRESS PORT BYTES`. `sudo tools/interop.sh` runs all of it with checks, over a network with
 loss too, and `sudo tools/interop.sh bulk` times it next to smoltcp.
+
+With AF_XDP, Linux keeps the address, and we take only our ports and groups. `examples/shared` has echo servers on port 7, and joins
+groups as it is told line by line. A starter attaches the XDP program. It needs clang to compile that, root, and Linux 6.6 or later:
+
+```sh
+bazel build //examples/shared
+cc -D_GNU_SOURCE -O2 -o start drivers/xdp/filter/start.c
+clang -O2 -target bpf -I/usr/include/x86_64-linux-gnu -c drivers/xdp/filter/ours.c -o ours.o
+ethtool -K eth0 rxvlan off
+./start native eth0 0 ours.o 4242:4243 tcp:7,udp:5000-5010,udp:7,239.0.0.0/8 bazel-bin/examples/shared/shared \
+    @interface @queue @socket @map @filter @asks4 @asks6 @routes @neighbors 10.0.0.2/24 fe80::2
+```
+
+The starter opens all sockets and hands them over, and only it has power. The program runs as the user `4242:4243`, without a capability, and gets
+only the ports and groups on the list. Take a user that nothing else runs as, since another process of the same one may read its memory
+and take its sockets. Where Linux doesn't let the starter raise the limit for locked memory, as in some containers, the program keeps CAP_IPC_LOCK, and the starter
+says so. Routes and the neighbors' Ethernet addresses come from Linux, which we ask over netlink, and running connections follow
+their changes.
+
+[PLAN.md](PLAN.md) (section 13) says what is trusted and what doesn't work. Know these limits before you use it on a machine with other programs:
+
+- **Your firewall doesn't see our traffic.** What comes to our ports and groups, and all that we send, goes past iptables, nftables, conntrack and the queueing
+  disciplines (`tc`). Rules there neither protect our ports nor limit or count what we send. Whom you want to keep out has to be kept out before this machine, or
+  by the program.
+- **While we are in a group, no other program on this machine gets that group's datagrams from this card,** even if it joined first. They
+  come to us instead of Linux, not to both. So of several programs on one feed, only one can use this.
+- **A program on the same machine can't reach our ports.** Linux sends such packets over `lo`, where our filter isn't, and drops them there. The program waits until its time is
+  over, and gets no "connection refused".
+- **A peer that leaves checksums to its card can't reach us if there is no card in between,** such as a container or virtual machine on this host, over veth or a bridge.
+  Its packets come with checksums that nobody has computed, and we drop them. `counts` in `examples/shared`, `Counts::broken` in the driver, says how many. Turn it off there:
+  `ethtool -K DEVICE tx off`. In a virtual machine with virtio_net this is so in generic mode, for TCP and UDP from other machines on the same host, whose default it is. In native mode
+  they can reach us.
+- **On virtio_net in native mode, look at two settings first. If they are wrong, traffic is missing and nothing says so.** If the card has more queues than are in
+  use, Linux turns some of them on when we start, and we get only what comes to ours, even after `ethtool -L DEVICE combined 1`: in one test 4 to 9 of 16 connections.
+  Give the virtual machine a card with one queue. And with the card's option `mrg_rxbuf=off` while `guest_tso4` or `guest_tso6` is on, we get no frame at all.
+- **Policy routing, multipath routes, VRFs and more than one interface don't work.** What we can't follow is refused with a reason, but for what PLAN.md lists.
+
+`sudo tools/xdp/check.sh` checks on a veth pair that the kernel does what `drivers/xdp` assumes, and `sudo tools/xdp/shared.py` tests
+`examples/shared` with another Linux, and with Linux's own traffic on the same address. `sudo tools/xdp/routes.py` changes routes and
+neighbors under running connections, and `sudo tools/xdp/timing.py` times all.
 
 `examples/groups` joins, leaves and sends to groups as it is told line by line. `sudo tools/multicast.py` tests it with Linux, and with a
 switch that cuts off a group that isn't reported in time. If you use `multicast`, know that

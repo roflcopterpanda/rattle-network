@@ -1,0 +1,42 @@
+-- SPDX-License-Identifier: MIT
+
+-- Each request byte by byte. A header is `len`, `kind`, `flags`, `seq` and `port`, which stays 0.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.link.types use neighbors-Hop as Hop
+from Rattle.netlink.types use ask-Need as Need
+from Rattle.netlink.types.ask-Need use Check, Find, Look, Nothing
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub small : ℕ → List ℕ
+small n = [ n % 256, n / 256 ]
+
+abbrev pub large : ℕ → List ℕ
+large n = [ n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 ]
+
+abbrev pub all : (kind seq : ℕ) → List ℕ
+all kind seq = [ 28, 0, 0, 0 ] ++ (small kind ++ ([ 1, 3 ] ++ (large seq ++ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ])))
+
+abbrev pub interface : (index seq : ℕ) → List ℕ
+interface index seq = [ 32, 0, 0, 0, 18, 0, 1, 0 ] ++ (large seq ++ ([ 0, 0, 0, 0, 0, 0, 0, 0 ] ++ (large index ++ [ 0, 0, 0, 0, 0, 0, 0, 0 ])))
+
+-- RTM_GETNEIGH is 30 and RTM_NEWNEIGH 28. The second number is the higher byte of the flags, where NLM_F_CREATE is 4. Then come
+-- `ndm_state` and `ndm_flags`.
+abbrev pub way : Need → ℕ × ℕ × ℕ × ℕ
+way Nothing = (30, 0, 0, 0)
+way Look = (30, 0, 0, 0)
+way Find = (28, 4, 0, 1)
+way Check = (28, 0, 16, 0)
+
+abbrev pub front : (way : ℕ × ℕ × ℕ × ℕ) (len family size index seq : ℕ) → List ℕ
+front (kind, create, state, flags) len family size index seq =
+    [ len, 0, 0, 0 ] ++ (small kind ++ ([ 1, create ] ++ (large seq ++ ([ 0, 0, 0, 0, family, 0, 0, 0 ] ++ (large index
+      ++ [ state, 0, flags, 0, size, 0, 1, 0 ])))))
+
+-- The only attribute is NDA_DST (1). There is no NDA_LLADDR, so nobody's Ethernet address changes by what we say.
+abbrev pub neighbor : (need : Need) (index : ℕ) → Hop → (seq : ℕ) → List ℕ
+neighbor need index hop seq = cond hop.is_v6
+    (front (way need) 48 10 20 index seq ++ big_endian 16 hop.address)
+    (front (way need) 36 2 8 index seq ++ big_endian 4 (hop.address % 4294967296))

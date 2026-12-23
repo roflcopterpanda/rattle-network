@@ -1,0 +1,73 @@
+-- SPDX-License-Identifier: MIT
+
+-- Which route counts. `Lemmas.Choice` has what follows from this for all that Linux named: no other route for an address has a longer
+-- prefix, and none with one as long has a lower metric.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.net.specs.Routes use Fits, IsNet, contains
+from Rattle.net.types use routes-Next as Next, routes-Route as Route
+from Rattle.net.types.routes-Next use Direct, Nowhere, Via
+from Rattle.netlink.types use words-Found as Found, words-Refusal as Refusal, words-Told as Told
+from Rattle.netlink.types.words-Told use Four, Six
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌⊎◌
+from native.Bool use ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What a route says
+
+abbrev pub next : Result (Option ℕ) Refusal → Next
+next (Ok (some gateway)) = Via gateway
+next (Ok none) = Direct
+next (Err _) = Nowhere
+
+pub record IsFound (bits : ℕ) (f : Found) : Type 0 where
+  pub net : IsNet bits f.net
+  pub fits : Fits bits (next f.way)
+
+abbrev pub IsTold : Option Told → Type 0
+IsTold (some (Four it)) = IsFound 32 it
+IsTold (some (Six it)) = IsFound 128 it
+IsTold _ = ⊤
+
+abbrev pub AreFound : (bits : ℕ) → List Found → Type 0
+AreFound bits all = (i : ℕ) (f : Found) → get_elem? all i ≡ some f → IsFound bits f
+
+-- ---- The table
+
+-- No two are for one net.
+abbrev pub Differ : List Found → Type 0
+Differ all = (i j : ℕ) (f g : Found) → get_elem? all i ≡ some f → get_elem? all j ≡ some g → f.net ≡ g.net → i ≡ j
+
+-- The table has one for this net already, and the one with the lower metric stays. Of two with the same, the first does. Or it has
+-- none. Then the new one is added, unless the table is full.
+abbrev pub Adds : (old new : List Found) → Found → Bool → Type 0
+Adds old new it true =
+    ((i : ℕ) × (f : Found) × (get_elem? old i ≡ some f) × (f.net ≡ it.net)
+      × (new ≡ cond (ltb it.metric f.metric) (set old i it) old))
+    ⊎ (((i : ℕ) (f : Found) → get_elem? old i ≡ some f → ¬ (f.net ≡ it.net)) × (new ≡ old ++ [ it ]))
+Adds old new it false = (new ≡ old) × (256 ≤ length old)
+
+-- ---- The choice
+
+abbrev pub longer : Found → Option Found → Option Found
+longer it none = some it
+longer it (some old) = cond (ltb old.net.len it.net.len) (some it) (some old)
+
+abbrev pub best_of : List Found → (to : ℕ) → Option Found → Option Found
+best_of [] to best = best
+best_of (it ∷ rest) to best = best_of rest to (cond (contains it.net to) (longer it best) best)
+
+abbrev pub best : List Found → (to : ℕ) → Option Found
+best all to = best_of all to none
+
+-- The table for `net::routes`.
+abbrev pub route : Found → Option Route
+route it = some record { net = it.net; next = next it.way }
+
+abbrev pub routes : List Found → List (Option Route)
+routes [] = []
+routes (it ∷ rest) = route it ∷ routes rest

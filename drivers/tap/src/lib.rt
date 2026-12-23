@@ -11,6 +11,8 @@
 #![targets("x86_64-linux")]
 
 use link::station::{Got, Station};
+pub use random::random;
+use random::Pool;
 use std::os::linux;
 use std::time::Instant;
 
@@ -22,7 +24,6 @@ ghost { use Rattle.tcp.specs.Timer as timer_spec };
 const BATCH: usize = 64;
 /// It sleeps no longer than this, in microseconds.
 const LONGEST: u64 = 1_000_000;
-const POOL: usize = 4096;
 const EINTR: isize = -4;
 const EAGAIN: isize = -11;
 
@@ -35,16 +36,14 @@ pub struct Tap {
     pub refused: usize,
     /// The device is gone, so nothing more will come.
     pub is_over: bool,
-    /// Random bytes, and how many of them are used up. A system call for each frame would cost too much.
-    pool: Vec<u8>,
-    used: usize,
+    pool: Pool,
 }
 
 impl Tap {
     /// `device` is the open descriptor, and `mtu` the longest IP packet.
     #[unconfined]
     pub fn new(device: u32, mtu: usize) -> Tap {
-        Tap { device, buffer: vec![0; mtu.saturating_add(14).max(1514)], start: Instant::now(), refused: 0, is_over: false, pool: vec![0; POOL], used: POOL }
+        Tap { device, buffer: vec![0; mtu.saturating_add(14).max(1514)], start: Instant::now(), refused: 0, is_over: false, pool: Pool::new() }
     }
 
     /// Microseconds since `new`.
@@ -71,18 +70,7 @@ impl Tap {
         let Some(frame) = self.buffer.get(..len as usize) else {
             return None;
         };
-        let mut random: [u8; 8] = [0; 8];
-        if self.used >= POOL {
-            fill(&mut self.pool);
-            self.used = 0;
-        }
-        if let Some(next) = self.pool.get(self.used..self.used.saturating_add(8)) {
-            random.copy_from_slice(next);
-        } else {
-            fill(&mut random);
-        }
-        self.used = self.used.saturating_add(8);
-        Some(station.receive(now, u64::from_le_bytes(random), frame))
+        Some(station.receive(now, self.pool.next(), frame))
     }
 
     /// The bytes of the last frame that came, until something is sent.
@@ -136,28 +124,4 @@ impl Tap {
             self.is_over = true;
         }
     }
-}
-
-/// Fills all of `bytes` with random ones. Linux may give fewer than were asked for, or none if a signal comes. If it can't
-/// give any, the program ends here: with zeros, all would go on as before, and anybody could guess our sequence numbers.
-#[unconfined]
-fn fill(bytes: &mut [u8]) {
-    let mut done = 0;
-    while let Some(rest) = bytes.get_mut(done..) && !rest.is_empty() {
-        let got = linux::getrandom(rest, 0);
-        if got > 0 {
-            done = done.saturating_add(got as usize);
-        } else if got != EINTR {
-            eprintln!("Linux gives no random bytes: getrandom returned {got}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Bits that nobody can guess, for the first sequence number and the port of a connection.
-#[unconfined]
-pub fn random() -> u64 {
-    let mut bytes: [u8; 8] = [0; 8];
-    fill(&mut bytes);
-    u64::from_le_bytes(bytes)
 }
