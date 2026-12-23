@@ -7,7 +7,8 @@ from Rattle.core.specs.Lemmas.Unsafe.Allocator.Safety {𝓁} use bytes_exclusive
 from Rattle.core.specs.Unsafe.Memory use bytes_at, size_of
 from Rattle.rings.crate.proofs.Index {𝓁} use each, each_join, each_split
 from Rattle.rings.specs.Data use
-    IsValid, Packet, Setup, State, bytes_of, is_wide, lead, packet_of, reach, state_of, width
+    IsValid, Packet, Setup, State, bytes_of, is_wide, lead, later_of, next_of, packet_of, setup_of,
+    state_of
 from Rattle.rings.specs.Index {𝓁} use each_from
 from Rattle.rings.specs.Ring {𝓁} use
     Parts, Sound, holds, is_empty, is_free, is_given, passes, run, slot_of, stands, word,
@@ -28,7 +29,7 @@ from RattleSep.Places.Laws {𝓁} use points_room, room_raw
 from RattleSep.Script {𝓁} use refute
 from RattleSpecs.Contract {𝓁} use the_logic
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
-    add_emp, along, assoc, assoc', drop_emp, first, forget, itself, mono, second, ◌⨾◌
+    add_emp, alone, along, assoc, assoc', drop_emp, first, forget, itself, mono, second, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give
 from RattleSpecs.Proofs.SepScript {𝓁} use by, exact, from, have, ◌>>=◌, ◌>>◌
@@ -47,7 +48,7 @@ in_turn i n = grind
 model_of_packet : Packet → Model
 model_of_packet x = pair (number x.address) (pair (number x.rest) (listed (map number x.bytes)))
 
-numbers_kept : (ns : List ℕ) → bytes_of (listed (map number ns)) ≡ ns
+pub numbers_kept : (ns : List ℕ) → bytes_of (listed (map number ns)) ≡ ns
 numbers_kept [] = refl
 numbers_kept (n ∷ rest) = λ i. n ∷ numbers_kept rest i
 
@@ -63,6 +64,23 @@ unfolding models_of
 packets_kept [] = refl
 packets_kept (x ∷ rest) = λ i. packet_kept x i ∷ packets_kept rest i
 
+-- The model of a ring in any state, given its setup's.
+pub model_of : (setup : Model) → State → Model
+model_of setup s =
+    pair setup (
+      pair (number s.done) (
+        pair (listed (models_of s.prepared)) (pair (listed (models_of s.waiting)) (number s.looks))))
+
+pub state_kept : (setup : Model) (s : State) → setup_of setup ≡ s.setup → state_of (model_of setup s) ≡ s
+unfolding model_of
+state_kept setup s is_setup = λ i. record {
+  setup = is_setup i;
+  done = s.done;
+  prepared = (ap (map packet_of) (unlisted_listed (models_of s.prepared)) ∙ packets_kept s.prepared) i;
+  waiting = (ap (map packet_of) (unlisted_listed (models_of s.waiting)) ∙ packets_kept s.waiting) i;
+  looks = s.looks;
+}
+
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (r : Setup) (z : Parts) where
   abbrev pub runs : (produces : Bool) → ℕ → List Packet → Assertion
   runs produces i xs = mean (run r z produces i xs)
@@ -76,6 +94,17 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (r : Setup) (z : Parts) where
           mono itself (
             along {x = i + suc (length rest)} {y = suc i + length rest} (λ n. runs produces n ys) omega)
           ⨾ run_join produces (suc i) rest ys)
+
+  pub run_next : (produces : Bool) (i : ℕ) (xs : List Packet)
+      → 0 < length xs
+      → runs produces i xs
+        ⊢ mean (stands r z produces i (next_of xs)) ∗ runs produces (suc i) (later_of xs)
+  run_next _ _ [] none = absurd omega
+  run_next _ _ (_ ∷ _) _ = itself
+
+  pub run_after : (produces : Bool) (i : ℕ) (xs : List Packet) (x : Packet)
+      → runs produces i xs ∗ mean (stands r z produces (i + length xs) x) ⊢ runs produces i (xs ++ [ x ])
+  run_after produces i xs x = mono itself alone ⨾ run_join produces i xs [ x ]
 
   -- What was passed on is a run of some packets.
   pub passes_run : (produces : Bool) (i count : ℕ)

@@ -9,8 +9,9 @@ from Rattle.core.specs.Threads.AtomicWord use a_u32, as_number, is_unsigned, u32
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
 from RattleAssertions.Quantifiers use given
 from RattleDescriptions.Use {𝓁} use Basics
+from RattleIntegers.Integer use pos
 from RattleLanguage.Types use Concrete, Declarations, scalar
-from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Syntax use Ty, u32, u64
 from RattleLanguage.Value use Value
 from RattleOwnership.Builtin {𝓁} use Scalar
 from RattleOwnership.Meaning {𝓁} use own
@@ -32,7 +33,7 @@ from std.List use ◌∷◌
 from std.Option use Option, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-abbrev int_u32 : Concrete
+abbrev pub int_u32 : Concrete
 int_u32 = scalar (Ty.int u32)
 
 pub u32_by_model : ⦃D : Declarations⦄ {v : Value} (m : Model)
@@ -43,6 +44,21 @@ u32_by_model {v} m typed is_model =
     let e = value_of_content (is_unsigned u32 refl) typed in
     let n : number_of m ≡ as_number v = ap number_of (sym is_model ∙ ap scalar_model e) in
     e ∙ ap a_u32 (sym n)
+
+abbrev pub an_u64 : ℕ → Value
+an_u64 n = Value.int u64 (pos n)
+
+abbrev pub int_u64 : Concrete
+int_u64 = scalar (Ty.int u64)
+
+pub u64_by_model : ⦃D : Declarations⦄ {v : Value} (m : Model)
+    → HasType int_u64 v
+    → scalar_model v ≡ m
+    → v ≡ an_u64 (number_of m)
+u64_by_model {v} m typed is_model =
+    let e = value_of_content (is_unsigned u64 refl) typed in
+    let n : number_of m ≡ as_number v = ap number_of (sym is_model ∙ ap scalar_model e) in
+    e ∙ ap an_u64 (sym n)
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   mod _ {X : Activation} {Γ : Hypotheses} {A : Assigned} {position : Position} where
@@ -66,4 +82,26 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           ⨾ same (given (scalar_model v ≡ m) Rest))
       typed ← typing x λ i. (e i).0
       rewriting x (λ i. (e i).0) (u32_by_model m typed is_model)
+      go_on tt
+
+    -- The argument in local x is a `u64`, and its model says which.
+    pub naming_u64 :
+        {v : Value} {Rest : Assertion} (m : Model) (G : Basics) (x : ℕ) (name : String)
+        → ◌≡◌ {A = Option (Concrete × Value) × Assertion}
+            (local_value A x, hypothesis name Γ)
+            (some (int_u64, v), own (Scalar (Ty.int u64)) m v ∗ Rest)
+        → (Unit {0}
+            → Proof
+                (executing X)
+                ((name, Rest) ∷ remove name Γ)
+                ((x, (int_u64, an_u64 (number_of m))) ∷ A, position))
+        → Proof (executing X) Γ (A, position)
+    naming_u64 {v} {Rest} m G x name e go_on = do
+      is_model ← obtain name (
+          along (λ (z : Option (Concrete × Value) × Assertion). z.1) e
+          ⨾ mono (scalar_out ⦃B = G.runtime.builtins⦄ (Ty.int u64) m v) itself
+          ⨾ (for_each_beside _ _ λ h. drop_emp ⨾ give h)
+          ⨾ same (given (scalar_model v ≡ m) Rest))
+      typed ← typing x λ i. (e i).0
+      rewriting x (λ i. (e i).0) (u64_by_model m typed is_model)
       go_on tt

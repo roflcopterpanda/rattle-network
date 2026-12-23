@@ -2,11 +2,11 @@
 
 -- What a contract sees of a ring and of a chunk.
 mod Data where
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌, ◌/◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌%◌, ◌/◌
 from RattleOwnership.Model use Model, left_of, number_of, right_of, unlisted
 from native.List use length
 from std.Bool use Bool, cond, false, true
-from std.List use List, map, ◌++◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
 
 pub data Kind : Type 0 where
@@ -125,6 +125,25 @@ lead r = cond r.produces r.slots 0
 
 abbrev pub reach : State → ℕ
 reach s = s.done + length s.prepared + length s.waiting
+
+abbrev pub blank : Packet
+blank = record { address = 0; rest = 0; bytes = [] }
+
+abbrev pub next_of : List Packet → Packet
+next_of [] = blank
+next_of (x ∷ _) = x
+
+abbrev pub later_of : List Packet → List Packet
+later_of [] = []
+later_of (_ ∷ rest) = rest
+
+-- The slot that comes next, as a number of words from the first.
+abbrev pub next_word : State → ℕ
+next_word s = (s.done + length s.prepared) % s.setup.slots * width s.setup.kind
+
+-- x is what this side made of the next slot, or found there.
+abbrev pub prepares : State → Packet → State
+prepares s x = record s { prepared = s.prepared ++ [ x ]; waiting = later_of s.waiting }
 
 -- The other side's index was read. What it has passed on meanwhile is now this side's.
 abbrev pub Looked : (old new : State) (result : ℕ) → Type 0

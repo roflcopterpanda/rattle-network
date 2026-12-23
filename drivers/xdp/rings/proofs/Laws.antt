@@ -7,10 +7,10 @@ from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use Means, owned_in, owned_o
 from Rattle.core.specs.Threads.AtomicWord use a_u32
 from Rattle.rings.crate.proofs.Index {𝓁} use each
 from Rattle.rings.specs.Data use
-    IsValid, Packet, Setup, State, is_wide, lead, packet_of, reach, setup_of, state_of
+    IsValid, Packet, Setup, State, bytes_of, chunk_of, is_wide, lead, packet_of, reach, setup_of, state_of
 from Rattle.rings.specs.Index {𝓁} use each_from
 from Rattle.rings.specs.Ring {𝓁} use
-    Parts, Sound, holds, is_free, is_given, is_written, passes, ring_definition, owned_side, ring_fields, run, side,
+    Parts, Sound, chunk_at, chunk_definition, chunk_fields, holds, is_free, is_given, is_written, passes, ring_definition, owned_side, ring_fields, run, side,
     stands
 use Rattle.rings.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
@@ -46,6 +46,7 @@ from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, �
 from RattleTypes.Alive {𝓁} use alive_join, alive_split
 from RattleTypes.Builtin.Mutable {𝓁} use
     mut_close, mut_drop, mut_in, mut_open, mut_out, mut_shape, opened_mut
+from RattleTypes.Builtin.Pointers {𝓁} use same_pointer
 from RattleTypes.Builtin.Owned {𝓁} use place_in
 from RattleTypes.Slice.Elements {𝓁} use unlisted_listed
 from RattleTypes.Tracking {𝓁} use ended_with, tracks_ends
@@ -53,7 +54,7 @@ from native.List use get_elem?, length, length-map
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], map, ◌∷◌
 from std.Option use some
-from std.Path use ap, refl, sym, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 abbrev pub Ring : Name
 Ring = types.Ring-name
@@ -210,3 +211,37 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   one_field is p z chunks i found =
       points_field whole p is.1 (ptr z.index, (ptr z.other, (ptr z.entries, (ptr z.base, (a_u32 chunks, tt))))) i found
       ⨾ mono itself (picking _ _)
+
+  -- ---- A chunk
+
+  abbrev pub Chunk : Name
+  Chunk = types.Chunk-name
+
+  abbrev pub chunk_type : Concrete
+  chunk_type = concrete_of Chunk
+
+  abbrev pub IsChunk : Type (𝓁 + 1)
+  IsChunk =
+      Means types.Chunk-head.id (type_arguments types.Chunk-head [] [] []) (chunk_definition chunk_type)
+
+  -- The chunk is where the ring's buffer has it, if both have the same home.
+  pub chunk_out : (is : IsChunk) (m : Model) (v : Value) (base : Pointer)
+      → HasBlock base
+      → pointer_model base ≡ (chunk_of m).home
+      → own Chunk m v
+        ⊢ exists λ (_ : v ≡ chunk_fields chunk_type base (chunk_of m).index).
+            mean (chunk_at base (chunk_of m).index (chunk_of m).bytes)
+  chunk_out is m v base has is_home =
+      owned_out is chunk_type m v
+      ⨾ for_each λ z.
+        let same_base = same_pointer base z.0 has (z.2 ∙ sym is_home) in
+        along (λ p. mean (chunk_at p (chunk_of m).index (chunk_of m).bytes)) same_base
+        ⨾ choosing _ (sym z.1 ∙ ap (λ p. chunk_fields chunk_type p (chunk_of m).index) same_base) itself
+
+  pub chunk_in : (is : IsChunk) (base : Pointer) (index : ℕ) (m : Model)
+      → mean (chunk_at base index (bytes_of m))
+        ⊢ own Chunk (pair (pointer_model base) (pair (number index) m)) (chunk_fields chunk_type base index)
+  chunk_in is base index m =
+      choosing _ (base, refl, refl) itself
+      ⨾ owned_in is chunk_type (pair (pointer_model base) (pair (number index) m))
+          (chunk_fields chunk_type base index)

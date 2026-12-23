@@ -4,6 +4,7 @@
 //! The four rings that a socket shares with the kernel.
 
 ghost { from native.List use length };
+ghost { from std.Bool use false, true };
 
 use core::marker::Owns;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -13,7 +14,7 @@ pub const CHUNK: usize = 2048;
 
 /// A chunk of the buffer that this program has to itself. It can't be copied or dropped, so none is lost.
 pub struct Chunk {
-    place: *mut [u8; 2048],
+    place: *mut u8,
     index: u32,
 }
 
@@ -62,5 +63,96 @@ impl Ring {
         ensures { specs.Looked self.old self.new result }
     {
         unsafe { (*self.other).load(Ordering::Acquire) }
+    }
+
+    /// Writes an entry of one word into the next empty slot. The chunk goes with it.
+    #[total]
+    pub fn put_address(&mut self, word: usize, address: u64, chunk: Chunk)
+        requires writes { self.old.setup.produces ≡ true }
+        requires is_narrow { specs.is_wide self.old.setup.kind ≡ false }
+        requires has_room { 0 < length self.old.waiting }
+        requires is_next { word ≡ specs.next_word self.old }
+        requires is_ours { chunk.home ≡ self.old.setup.home }
+        requires in_buffer { chunk.index < self.old.setup.chunks }
+        requires names_it { address ≡ chunk.index * specs.chunk_bytes }
+        ensures { self.new ≡ specs.prepares self.old (record { address = address; rest = 0; bytes = chunk.bytes }) }
+    {
+        let Chunk { place: _place, index: _index } = chunk;
+        unsafe { *self.entries.add(word) = address }
+    }
+
+    /// Writes an entry of two words, an address and a length, into the next empty slot. The chunk goes with it.
+    #[total]
+    pub fn put_packet(&mut self, word: usize, address: u64, rest: u64, chunk: Chunk)
+        requires writes { self.old.setup.produces ≡ true }
+        requires is_two_words { specs.is_wide self.old.setup.kind ≡ true }
+        requires has_room { 0 < length self.old.waiting }
+        requires is_next { word ≡ specs.next_word self.old }
+        requires is_ours { chunk.home ≡ self.old.setup.home }
+        requires in_buffer { chunk.index < self.old.setup.chunks }
+        requires names_it { specs.index_in (record { address = address; rest = rest; bytes = chunk.bytes }) ≡ chunk.index }
+        requires is_valid { specs.IsValid self.old.setup (record { address = address; rest = rest; bytes = chunk.bytes }) }
+        ensures {
+            self.new ≡ specs.prepares self.old (record { address = address; rest = rest; bytes = chunk.bytes })
+        }
+    {
+        let Chunk { place: _place, index: _index } = chunk;
+        unsafe {
+            let first = self.entries.add(word);
+            *first = address;
+            *first.add(1) = rest
+        }
+    }
+
+    /// The first word of the next entry, which stays where it is.
+    #[total]
+    pub fn read_address(&mut self, word: usize) -> u64
+        requires reads { self.old.setup.produces ≡ false }
+        requires has_entry { 0 < length self.old.waiting }
+        requires is_next { word ≡ specs.next_word self.old }
+        ensures is_same { self.new ≡ self.old }
+        ensures is_read { result ≡ (specs.next_of self.old.waiting).address }
+    {
+        unsafe { *self.entries.add(word) }
+    }
+
+    /// The second word of the next entry.
+    #[total]
+    pub fn read_rest(&mut self, word: usize) -> u64
+        requires reads { self.old.setup.produces ≡ false }
+        requires is_two_words { specs.is_wide self.old.setup.kind ≡ true }
+        requires has_entry { 0 < length self.old.waiting }
+        requires is_next { word ≡ specs.next_word self.old }
+        ensures is_same { self.new ≡ self.old }
+        ensures is_read { result ≡ (specs.next_of self.old.waiting).rest }
+    {
+        unsafe { *self.entries.add(word).add(1) }
+    }
+
+    /// Takes the chunk that the next entry names, which leaves an empty slot.
+    #[total]
+    pub fn take(&mut self, index: u32, offset: usize) -> Chunk
+        requires reads { self.old.setup.produces ≡ false }
+        requires has_entry { 0 < length self.old.waiting }
+        requires names_it { index ≡ specs.index_in (specs.next_of self.old.waiting) }
+        requires in_buffer { index < self.old.setup.chunks }
+        requires is_offset { offset ≡ index * specs.chunk_bytes }
+        ensures is_moved { self.new ≡ specs.prepares self.old (specs.next_of self.old.waiting) }
+        ensures is_chunk {
+            result
+                ≡ record { home = self.old.setup.home; index = index; bytes = (specs.next_of self.old.waiting).bytes }
+        }
+    {
+        unsafe { Chunk { place: self.base.add(offset), index } }
+    }
+
+    /// Passes over an entry that names no chunk of the buffer. So no chunk is lost.
+    #[total]
+    pub fn skip(&mut self)
+        requires reads { self.old.setup.produces ≡ false }
+        requires has_entry { 0 < length self.old.waiting }
+        requires names_none { self.old.setup.chunks ≤ specs.index_in (specs.next_of self.old.waiting) }
+        ensures { self.new ≡ specs.prepares self.old (specs.next_of self.old.waiting) }
+    {
     }
 }
