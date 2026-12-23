@@ -3,6 +3,7 @@
 -- Opening and closing one side of a ring through a `&mut`, and what its entries and slots take up.
 mod Laws {𝓁} where
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use end_nest, nest_part, start_nest
 from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use Means, owned_in, owned_out
 from Rattle.core.specs.Threads.AtomicWord use a_u32
 from Rattle.rings.crate.proofs.Index {𝓁} use each
@@ -11,7 +12,7 @@ from Rattle.rings.specs.Data use
 from Rattle.rings.specs.Index {𝓁} use each_from
 from Rattle.rings.specs.Ring {𝓁} use
     Parts, Sound, chunk_at, chunk_definition, chunk_fields, holds, is_free, is_given, is_written, passes, ring_definition, owned_side, ring_fields, run, side,
-    stands
+    block, place_of, stands
 use Rattle.rings.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
 from RattleAssertions.Quantifiers use exists
@@ -28,7 +29,7 @@ from RattleOwnership.Meaning {𝓁} use defining, mean, own, place
 from RattleOwnership.Model use Model, left_of, listed, number, pair, right_of, unlisted
 from RattleOwnership.Name {𝓁} use Name, concrete_of
 from RattleOwnership.Place {𝓁} use points
-from RattleOwnership.References use HasBlock, mut_name, mut_now, pointer_model
+from RattleOwnership.References use HasBlock, mut, mut_name, mut_now, pointer_model
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
@@ -39,17 +40,19 @@ from RattleSep.Places.Fields {𝓁} use get_field, points_field, set_field
 from RattleSep.Typing use field_values
 from RattleSep.Obtaining use learn
 from RattleSpecs.Contract {𝓁} use the_logic
-from RattleSpecs.Proofs.SepAssertion {𝓁} use along, assoc', forget, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, assoc', comm, forget, itself, mono, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give, picking
 from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, ◌>>=◌, ◌>>◌
 from RattleTypes.Alive {𝓁} use alive_join, alive_split
 from RattleTypes.Builtin.Mutable {𝓁} use
-    mut_close, mut_drop, mut_in, mut_open, mut_out, mut_shape, opened_mut
+    mut_close, mut_drop, mut_in, only_part, mut_open, mut_out, mut_shape, opened_mut
 from RattleTypes.Builtin.Pointers {𝓁} use same_pointer
 from RattleTypes.Builtin.Owned {𝓁} use place_in
+from RattleOwnership.Observations.Observing use observed
+from RattleTypes.Lifetime use ⊑_refl
 from RattleTypes.Slice.Elements {𝓁} use unlisted_listed
-from RattleTypes.Tracking {𝓁} use ended_with, tracks_ends
+from RattleTypes.Tracking {𝓁} use ended_with, follows_ends, tracks_ends
 from native.List use get_elem?, length, length-map
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], map, ◌∷◌
@@ -245,3 +248,42 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
       choosing _ (base, refl, refl) itself
       ⨾ owned_in is chunk_type (pair (pointer_model base) (pair (number index) m))
           (chunk_fields chunk_type base index)
+
+  abbrev pub chunk_field_types : List Concrete
+  chunk_field_types = [ raw_pointer_type, scalar (Ty.int u32) ]
+
+  abbrev pub with_bytes : (chunk bytes : Model) → Model
+  with_bytes m w = pair (left_of m) (pair (left_of (right_of m)) w)
+
+  -- The bytes are lent for as long as the chunk was, and what is written to them is then the chunk's.
+  pub lend_bytes : ⦃B : HasBuiltins⦄ {κ : Lifetime} (is : IsChunk) (τ : Token) (γ : ℕ) (self : Value)
+      (m bytes : Model) (v : Value) (base : Pointer)
+      → chunk_fields chunk_type base (chunk_of m).index ≡ v
+      → pointer_model base ≡ (chunk_of m).home
+      → let p = place_of base (chunk_of m).index in
+        opened_mut κ Chunk γ self (halved τ)
+          ∗ points chunk_type whole (pointer_of self) v
+          ∗ place block bytes p
+          ∗ alive (halved τ)
+        ⇛ exists λ ε. own (Mut κ block) (mut ε bytes) (ptr p) ∗ observed (λ π. π γ ≡ with_bytes m (π ε)) ∗ alive τ
+  lend_bytes {κ} is τ γ self m bytes v base is_v is_home = by do
+    let p = place_of base (chunk_of m).index
+    begin [ "nest", "cell", "place", "alive" ]
+    have [ "nest" ] [ "nest" ] (start_nest Chunk γ self (halved τ) (with_bytes m) (⊑_refl {α = κ}))
+    have [ "nest", "cell" ] [ "nest" ] (
+        nest_part κ _ (λ w. place block w p) _ (points chunk_type whole (pointer_of self) v)
+          λ w.
+            comm _ _
+            ⨾ mono itself (
+                choosing _ (w, refl) itself
+                ⨾ choosing _ (base, is_v, is_home) itself
+                ⨾ owned_in is chunk_type (with_bytes m w) v)
+            ⨾ place_in (with_bytes m w) (pointer_of self) v Chunk)
+    update [ "nest", "place" ] [ "all" ] (end_nest emp κ _ γ block bytes p)
+    z ← obtain "all" itself
+    have [ "all" ] [ "result", "outer" ] itself
+    have [ "outer" ] [ "link", "_", "half" ] itself
+    have [ "link" ] [ "link" ]
+        (follows_ends γ [ z.0 ] (λ xs. with_bytes m (only_part xs)) λ π ρ agrees. ap (with_bytes m) (agrees z.0 z.1))
+    finish [ "result", "link", "half", "alive" ]
+        (choosing _ z.0 (mono itself (mono itself (alive_join τ))))
