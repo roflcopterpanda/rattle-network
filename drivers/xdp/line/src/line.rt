@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MIT
+
+//! The loop's three steps: `receive`, `send` and `wait`.
+//!
+//! Between any two of them, all that was put into `sending` was told to the kernel, and the kernel was called since. This
+//! is `Sound`'s last part. All of them keep it and nothing outside can touch the rings, so no caller has to remember it.
+//!
+//! What becomes of a frame:
+//! - One of ours that finds no chunk or no room isn't made yet. The station still has what it is made of, and is asked again.
+//! - One that came is given to the station, which may drop it as it does on any wire.
+//! - If the kernel has no chunk for one that comes, or no room in the ring, it drops it and counts it. That is a loss on
+//!   the wire: TCP sends it again, and nobody promises a datagram.
+
+use crate::filter::{Filter, NONE};
+use crate::hops::{self, Hops};
+use crate::wake::{Woken, wake};
+use multicast::station::Station;
+use random::Pool;
+use rings::CHUNK;
+use rings::port::{Arrival, Port};
+use std::hint::black_box;
+use std::os::linux;
+use std::time::Instant;
+
+ghost { from native.List use length };
+ghost { use Rattle.line.specs.Line as spec };
+ghost { use Rattle.multicast.specs.Station as station_spec };
+ghost { use Rattle.rings.specs.Port as port_spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+/// How many frames go in one direction before the other direction and the application have their turn.
+const BATCH: u32 = 64;
+/// It sleeps no longer than this, in microseconds.
+pub const LONGEST: u64 = 1_000_000;
+/// The same if the kernel is behind, since nothing wakes us when it isn't any more.
+pub const SOON: u64 = 100;
+/// How often the kernel is called in a row while it is behind. One call takes at most 32 frames.
+const CALLS: u32 = 8;
+/// How often the packet socket is read at least, in microseconds. Routers wait for an answer at least a tenth of a second.
+const HEARING: u64 = 10_000;
+const EINTR: isize = -4;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Counts {
+    pub received: u64,
+    pub sent: u64,
+    /// Entries of the kernel's that made no sense.
+    pub bad: u64,
+    /// Frames of the station's that no chunk can hold.
+    pub lost: u64,
+    /// Our questions for neighbors that nobody knows. The packets for them are lost after a while.
+    pub unanswered: u64,
+}
+
+/// A socket's rings, and all else that a station needs of its driver. It can't be dropped, since the port can't.
+pub struct Line {
+    port: Port,
+    woken: Woken,
+    /// Whether something was put into `sending` since then.
+    is_due: bool,
+    /// The last frame found no chunk or no room.
+    is_stuck: bool,
+    start: Instant,
+    pool: Pool,
+    pub hops: Hops,
+    pub filter: Filter,
+    /// Packet sockets that see the routers' questions about groups, which Linux gets, for each IP version, or `NONE`.
+    questions: [u32; 2],
+    buffer: Vec<u8>,
+    /// When to read them next.
+    heard: u64,
+    pub counts: Counts,
+}
+
+enum Step {
+    Done,
+    /// The station has nothing to send now.
+    Nothing,
+    /// There is no chunk or no room. The station wasn't asked.
+    Stuck,
+}
+
+/// How long to sleep, if at all.
+fn nap(now: u64, until: u64, is_behind: bool) -> Option<u64>
+    ensures { spec.Naps now until is_behind result }
+{
+    if is_behind {
+        return Some(SOON);
+    }
+    if until <= now {
+        return None;
+    }
+    Some(if until - now < LONGEST { until - now } else { LONGEST })
+}
+
+impl Line {
+    #[unconfined]
+    pub fn new(port: Port, hops: Hops, filter: Filter, questions: [u32; 2]) -> Line
+        requires { port_spec.Sound port }
+        ensures { spec.Sound result }
+    {
+        let mut port = port;
+        port.refill();
+        port.flush();
+        let woken = wake(&port);
+        Line {
+            port, woken, is_due: false, is_stuck: false, start: Instant::now(), pool: Pool::new(), hops, filter, questions,
+            buffer: vec![0; CHUNK], heard: 0, counts: Counts { received: 0, sent: 0, bad: 0, lost: 0, unanswered: 0 },
+        }
+    }
+
+    /// Microseconds since `new`.
+    #[unconfined]
+    pub fn now(&self) -> u64
+        ensures { result < timer_spec.latest }
+    {
+        (self.start.elapsed().as_micros() % (1 << 62)) as u64
+    }
+
+    /// Gives the station a batch of the frames that have come, and says how many.
+    #[unconfined]
+    pub fn receive(&mut self, station: &mut Station) -> u32
+        requires sound { spec.Sound self.old }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+    {
+        let now = self.now();
+        self.port.reclaim();
+        self.port.refill();
+        self.hear(now, station);
+        let mut count = 0;
+        while count < BATCH {
+            match self.port.receive() {
+                Arrival::Nothing => break,
+                Arrival::Bad => self.counts.bad = self.counts.bad.wrapping_add(1),
+                Arrival::Frame(frame) => {
+                    let mut chunk = frame.chunk;
+                    let bytes = chunk.bytes_mut();
+                    let (start, end) = (frame.start as usize, frame.start as usize + frame.len as usize);
+                    black_box(station.receive(now, now, self.pool.next(), &bytes[start..end]));
+                    self.counts.received = self.counts.received.wrapping_add(1);
+                    self.port.release(chunk);
+                }
+            }
+            count += 1;
+        }
+        self.port.refill();
+        count
+    }
+
+    /// Gives the station the routers' questions, which Linux gets too.
+    #[unconfined]
+    fn hear(&mut self, now: u64, station: &mut Station)
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+    {
+        if now < self.heard {
+            return;
+        }
+        self.heard = now + HEARING;
+        for socket in self.questions {
+            if socket == NONE {
+                continue;
+            }
+            for _ in 0..BATCH {
+                let len = linux::read(socket, &mut self.buffer);
+                if len <= 0 {
+                    break;
+                }
+                if let Some(frame) = self.buffer.get(..len as usize) {
+                    black_box(station.receive(now, now, self.pool.next(), frame));
+                }
+            }
+        }
+    }
+
+    /// Lets the station write a batch of frames into chunks, and has the kernel send them. The filter learns first of
+    /// groups that were joined or left, so that it is ready when a report goes out.
+    #[unconfined]
+    pub fn send(&mut self, station: &mut Station)
+        requires sound { spec.Sound self.old }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+    {
+        let now = self.now();
+        let is_told = self.filter.follow(station);
+        self.port.reclaim();
+        self.is_stuck = !is_told;
+        let mut count = 0;
+        while count < BATCH {
+            match self.write(now, station) {
+                Step::Done => {}
+                Step::Nothing => break,
+                Step::Stuck => {
+                    self.is_stuck = true;
+                    break;
+                }
+            }
+            count += 1;
+        }
+        self.push();
+    }
+
+    /// Has the station write its next frame into a chunk.
+    #[unconfined]
+    fn write(&mut self, now: u64, station: &mut Station) -> Step
+        requires loose { spec.Loose self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures loose { spec.Loose self.new }
+        ensures kept { spec.Keeps self.old self.new station.old station.new now result }
+        ensures station { station_spec.Sound station.new }
+    {
+        if station.link.host.ip.mtu > CHUNK - 14 || station.groups.mtu > CHUNK - 14 {
+            // No chunk will ever do.
+            self.counts.lost = self.counts.lost.wrapping_add(1);
+            return Step::Nothing;
+        }
+        if !self.port.has_room() {
+            return Step::Stuck;
+        }
+        let Some(chunk) = self.port.blank() else {
+            return Step::Stuck;
+        };
+        let mut chunk = chunk;
+        let random = self.pool.next();
+        let bytes = chunk.bytes_mut();
+        let Some(len) = station.transmit(now, random, &mut bytes[..]) else {
+            self.port.release(chunk);
+            return Step::Nothing;
+        };
+        if len == 0 || len > CHUNK {
+            self.counts.lost = self.counts.lost.wrapping_add(1);
+            self.port.release(chunk);
+            return Step::Done;
+        }
+        let frame = &bytes[..len];
+        if hops::is_talk(frame) {
+            let question = hops::question(frame);
+            self.port.release(chunk);
+            if let Some(it) = question {
+                match self.hops.find(&it.hop) {
+                    Some(mac) => hops::answer(station, now, self.pool.next(), &it, &mac),
+                    None => self.counts.unanswered = self.counts.unanswered.wrapping_add(1),
+                }
+            }
+            return Step::Done;
+        }
+        self.is_due = true;
+        if let Some(chunk) = self.port.send(chunk, 0, len as u32) {
+            // This never happens, as `has_room` said that there is some.
+            self.counts.lost = self.counts.lost.wrapping_add(1);
+            self.port.release(chunk);
+            return Step::Done;
+        }
+        self.counts.sent = self.counts.sent.wrapping_add(1);
+        Step::Done
+    }
+
+    /// Tells the kernel of all frames, and calls it until it has them all or is called often enough. `wait` does the rest.
+    #[unconfined]
+    fn push(&mut self)
+        requires { spec.Loose self.old }
+        ensures { spec.Sound self.new }
+    {
+        if self.is_due {
+            self.port.flush();
+            self.woken = wake(&self.port);
+            self.is_due = false;
+        }
+        for _ in 0..CALLS {
+            if self.port.unsent() == 0 {
+                return;
+            }
+            // It takes no frame if it has no room to give chunks back.
+            self.port.reclaim();
+            self.woken = wake(&self.port);
+        }
+    }
+
+    /// Whether the kernel has still something to do that it won't tell us of.
+    fn is_behind(&mut self) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.IsBehind self.old self.new result }
+    {
+        let unsent = self.port.unsent();
+        let is_starved = self.port.is_starved();
+        self.is_stuck || unsent != 0 || is_starved
+    }
+
+    /// Sleeps until a frame comes, the station has something to do, or one of the descriptors in `others` can be read. While
+    /// the kernel is behind, it sleeps only a little.
+    #[unconfined]
+    pub fn wait(&mut self, station: &Station, others: &[u32; 2])
+        requires sound { spec.Sound self.old }
+        requires station { station_spec.Sound station.now }
+        ensures sound { spec.Sound self.new }
+    {
+        let is_behind = self.is_behind();
+        let Some(micros) = nap(self.now(), station.deadline(), is_behind) else {
+            return;
+        };
+        // Five of `struct pollfd`, which wait for POLLIN, and a `struct timespec`. Linux passes over descriptor -1.
+        let a = self.questions[0].to_le_bytes();
+        let b = self.questions[1].to_le_bytes();
+        let c = self.port.socket.to_le_bytes();
+        let d = others[0].to_le_bytes();
+        let e = others[1].to_le_bytes();
+        let mut entries = [
+            a[0], a[1], a[2], a[3], 1, 0, 0, 0, b[0], b[1], b[2], b[3], 1, 0, 0, 0, c[0], c[1], c[2], c[3], 1, 0, 0, 0,
+            d[0], d[1], d[2], d[3], 1, 0, 0, 0, e[0], e[1], e[2], e[3], 1, 0, 0, 0,
+        ];
+        let mut time: [u8; 16] = [0; 16];
+        time[..8].copy_from_slice(&(micros / 1_000_000).to_le_bytes());
+        time[8..].copy_from_slice(&(micros % 1_000_000 * 1000).to_le_bytes());
+        let ready = linux::ppoll(&mut entries, 5, Some(&mut time), 0);
+        if ready < 0 && ready != EINTR {
+            eprintln!("ppoll gave {ready}");
+            std::process::exit(1);
+        }
+        if entries[6] != 0 || entries[14] != 0 {
+            self.heard = 0;
+        }
+    }
+}

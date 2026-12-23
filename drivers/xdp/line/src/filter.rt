@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+
+//! Tells the program that started us which ports and groups are ours, so that the XDP program sends us their frames.
+//!
+//! `drivers/xdp/filter` has the other end. A message has 24 bytes: what it is about, whether to take or to leave it, the
+//! protocol, a place for the answer's error number, the port in two of four bytes, and the address as one of IPv6. Each
+//! message is answered by the same one.
+
+use multicast::station::Station;
+use std::os::linux;
+use wire::pseudo::Address;
+
+ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Station as station_spec };
+
+/// Stands for no descriptor.
+pub const NONE: u32 = u32::MAX;
+const PORT: u8 = 1;
+const GROUP: u8 = 2;
+
+#[derive(Drop)]
+pub struct Filter {
+    /// A SOCK_SEQPACKET socket that doesn't block, or `NONE`.
+    socket: u32,
+    /// The group that each slot of the station's has in the filter.
+    told: Vec<Option<Address>>,
+    /// `Groups::changes` when all was told.
+    changes: u64,
+    /// How many messages aren't answered yet.
+    waiting: u32,
+    /// How many were answered by an error.
+    pub failed: u32,
+    pub last_error: u8,
+}
+
+fn same(a: &Option<Address>, b: &Option<Address>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(Address::V4(a)), Some(Address::V4(b))) => *a == *b,
+        (Some(Address::V6(a)), Some(Address::V6(b))) => *a == *b,
+        _ => false,
+    }
+}
+
+impl Filter {
+    pub fn new(socket: u32) -> Filter {
+        Filter { socket, told: Vec::new(), changes: 0, waiting: 0, failed: 0, last_error: 0 }
+    }
+
+    /// Whether the message went out. If not, the other side is behind, and it has to be sent again.
+    #[unconfined]
+    fn tell(&mut self, what: u8, is_on: bool, protocol: u8, port: u16, address: &Address) -> bool {
+        let mut message: [u8; 24] = [0; 24];
+        message[0] = what;
+        message[1] = if is_on { 1 } else { 0 };
+        message[2] = protocol;
+        message[4..6].copy_from_slice(&port.to_be_bytes());
+        match address {
+            Address::V4(it) => {
+                message[18] = 255;
+                message[19] = 255;
+                message[20..24].copy_from_slice(&it.to_be_bytes());
+            }
+            Address::V6(it) => message[8..24].copy_from_slice(it),
+        }
+        let is_sent = linux::write(self.socket, &message) == 24;
+        if is_sent {
+            self.waiting = self.waiting.saturating_add(1);
+        }
+        is_sent
+    }
+
+    /// Takes the answers that have come.
+    #[unconfined]
+    pub fn listen(&mut self) {
+        let mut message: [u8; 24] = [0; 24];
+        while self.waiting != 0 && linux::read(self.socket, &mut message) == 24 {
+            self.waiting -= 1;
+            if message[3] != 0 {
+                self.failed = self.failed.saturating_add(1);
+                self.last_error = message[3];
+            }
+        }
+    }
+
+    /// Takes or leaves a port of ours, for TCP or UDP, and says whether that was sent. `settle` waits for the answer.
+    #[unconfined]
+    pub fn set_port(&mut self, is_on: bool, is_tcp: bool, address: &Address, port: u16) -> bool {
+        self.tell(PORT, is_on, if is_tcp { 6 } else { 17 }, port, address)
+    }
+
+    /// Waits until all is answered, up to a second, and says whether nothing failed so far.
+    #[partial]
+    #[unconfined]
+    pub fn settle(&mut self) -> bool {
+        for _ in 0..1000 {
+            self.listen();
+            if self.waiting == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.waiting == 0 && self.failed == 0
+    }
+
+    /// Sends what differs between the station's groups and those that were told, and says whether all is told now. If the other
+    /// side is behind, the rest has to be sent later.
+    #[unconfined]
+    pub fn follow(&mut self, station: &Station) -> bool {
+        if self.socket == NONE {
+            return true;
+        }
+        self.listen();
+        if station.groups.changes == self.changes {
+            return true;
+        }
+        while self.told.len() < station.groups.slots() {
+            self.told.push(None);
+        }
+        // First those that are left, since a group that is left and joined again may be in another slot now.
+        if !self.pass(station, false) || !self.pass(station, true) {
+            return false;
+        }
+        self.changes = station.groups.changes;
+        true
+    }
+
+    #[unconfined]
+    fn pass(&mut self, station: &Station, is_on: bool) -> bool {
+        for slot in 0..self.told.len() {
+            let now = if slot < station.groups.slots() { station.groups.wanted(slot).map(|it| it.group) } else { None };
+            let Some(told) = self.told.get(slot).copied() else {
+                return true;
+            };
+            if same(&told, &now) {
+                continue;
+            }
+            let change = if is_on { now } else { told };
+            if let Some(group) = change && !self.tell(GROUP, is_on, 17, 0, &group) {
+                return false;
+            }
+            if let Some(place) = self.told.get_mut(slot) {
+                *place = if is_on { now } else { None };
+            }
+        }
+        true
+    }
+}

@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT
+
+//! Neighbors that somebody else tells us of. The station asks for them as on any Ethernet, but its questions don't go
+//! out: they are answered here, by a frame like the one that the neighbor would have sent.
+//!
+//! Linux keeps ARP and neighbor discovery to itself, so answers from outside don't reach us.
+
+use link::frames::{self, Words};
+use link::neighbors::Hop;
+use multicast::station::Station;
+use std::hint::black_box;
+use wire::arp::{self, Packet};
+use wire::ethernet;
+use wire::icmp;
+use wire::ndp;
+
+ghost { use Rattle.multicast.specs.Station as station_spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+/// Whether a frame of ours is one of ARP or of neighbor discovery. None of these goes out.
+pub fn is_talk(frame: &[u8]) -> bool {
+    let kind = [frame.get(12).copied().unwrap_or(0), frame.get(13).copied().unwrap_or(0)];
+    match u16::from_be_bytes(kind) {
+        ethernet::ARP => true,
+        ethernet::IPV6 => frame.get(20).copied() == Some(icmp::V6) && match frame.get(54) {
+            Some(kind) => *kind == icmp::NEIGHBOR_SOLICITATION || *kind == icmp::NEIGHBOR_ADVERTISEMENT,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// A question of ours: whom we look for, and with which address of ours.
+#[derive(Clone, Copy)]
+pub struct Question {
+    pub hop: Hop,
+    pub own: u128,
+}
+
+fn address(bytes: &[u8]) -> Option<u128> {
+    let mut all: [u8; 16] = [0; 16];
+    if bytes.len() != 16 {
+        return None;
+    }
+    all.copy_from_slice(bytes);
+    Some(u128::from_be_bytes(all))
+}
+
+/// The question in a frame that `is_talk`.
+pub fn question(frame: &[u8]) -> Option<Question> {
+    if frame.get(12).copied() == Some(8) {
+        let it = arp::parse(frame.get(14..)?)?;
+        if it.operation != arp::REQUEST {
+            return None;
+        }
+        return Some(Question { hop: Hop { is_v6: false, address: it.target as u128 }, own: it.source as u128 });
+    }
+    if frame.get(54).copied() != Some(icmp::NEIGHBOR_SOLICITATION) {
+        return None;
+    }
+    Some(Question { hop: Hop { is_v6: true, address: address(frame.get(62..78)?)? }, own: address(frame.get(22..38)?)? })
+}
+
+/// Tells the station that who it looked for is at `mac`.
+pub fn answer(station: &mut Station, now: u64, random: u64, it: &Question, mac: &[u8; 6])
+    requires { station_spec.Sound station.old }
+    requires { now < timer_spec.latest }
+    ensures { station_spec.Sound station.new }
+{
+    let ours = station.link.mac;
+    if it.hop.is_v6 {
+        let target = it.hop.address.to_be_bytes();
+        // "Solicited" and "override" (RFC 4861, 4.4).
+        black_box(station.receive(now, now, random, &frames::neighbor(&Words {
+            to: ours, from: *mac, source: target, destination: it.own.to_be_bytes(), kind: icmp::NEIGHBOR_ADVERTISEMENT,
+            flags: 24576, target, option: ndp::TARGET,
+        })));
+    } else {
+        black_box(station.receive(now, now, random, &frames::arp(&ours, &Packet {
+            operation: arp::REPLY, source_mac: *mac, source: (it.hop.address % 4294967296) as u32, target_mac: ours,
+            target: (it.own % 4294967296) as u32,
+        })));
+    }
+}
+
+/// Neighbors that never change.
+#[derive(Drop)]
+pub struct Hops {
+    pub all: Vec<(Hop, [u8; 6])>,
+}
+
+impl Hops {
+    pub fn find(&self, hop: &Hop) -> Option<[u8; 6]> {
+        for (at, mac) in self.all.iter() {
+            if at.is(hop) {
+                return Some(*mac);
+            }
+        }
+        None
+    }
+}

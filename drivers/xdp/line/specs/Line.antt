@@ -1,0 +1,65 @@
+-- SPDX-License-Identifier: MIT
+
+-- What holds of a line between two calls, and while frames are being written.
+--
+-- `Sound` has all that the kernel needs of us so that nothing hangs: what was put into the ring is told, and the kernel was
+-- called after that. `Naps` and `IsBehind` have the rest: while the kernel hasn't taken everything, or can't put anything
+-- anywhere, we sleep only a little, and then come back.
+mod Line where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.line.types use line-Line as Line, line-Step as Step
+from Rattle.line.types.line-Step use Done, Nothing, Stuck
+from Rattle.multicast.specs.Station use Transmits
+from Rattle.multicast.types use station-Station as Station
+from Rattle.rings.specs.Port use Port, Starves, Unsent
+from Rattle.rings.specs.Port use Sound as Port-is-sound
+from RattleGenerated.Prelude use ◌⊎◌
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- All entries for the kernel are told, and as many were told when it was last called.
+pub record IsCalled (l : Line) : Type 0 where
+  pub told : l.port.sending.ring.prepared ≡ []
+  pub since : l.woken.ring.1.done ≡ l.port.sending.ring.done
+  pub then : l.woken.ring.1.prepared ≡ []
+
+-- Between two calls.
+pub record Sound (l : Line) : Type 0 where
+  pub port : Port-is-sound l.port
+  pub is_due : l.is_due ≡ false
+  pub called : IsCalled l
+
+-- While frames are being written.
+pub record Loose (l : Line) : Type 0 where
+  pub port : Port-is-sound l.port
+  pub called : l.is_due ≡ false → IsCalled l
+
+-- The kernel has entries that it hasn't taken, or no chunk to put a frame into, or we have something that didn't fit.
+pub record IsBehind (old new : Line) (result : Bool) : Type 0 where
+  pub between : Port
+  pub unsent : ℕ
+  pub is_starved : Bool
+  pub looks : Unsent old.port between unsent
+  pub looks_too : Starves between new.port is_starved
+  pub same : new ≡ record old { port = new.port }
+  pub is : result ≡ true → (old.is_stuck ≡ true) ⊎ (0 < unsent) ⊎ (is_starved ≡ true)
+  -- Only then may we sleep long.
+  pub is_not : result ≡ false → (old.is_stuck ≡ false) × (unsent ≡ 0) × (is_starved ≡ false)
+
+abbrev pub Naps : (now until : ℕ) (is_behind : Bool) → Option ℕ → Type 0
+Naps now until true result = result ≡ some 100
+Naps now until false none = until ≤ now
+Naps now until false (some time) = time ≤ 1000000 × now + time ≤ until
+
+-- What became of the frame that the station wrote, if it wrote one. It is lost only if no chunk can hold it. If there was no
+-- chunk or no room, the station wasn't even asked, and so it still has all that it wants to send.
+abbrev pub Keeps : (old new : Line) (s s' : Station) (now : ℕ) → Step → Type 0
+Keeps old new s s' _ Stuck = (s' ≡ s) × (new.counts.lost ≡ old.counts.lost)
+Keeps _ _ _ _ _ Nothing = Unit {0}
+Keeps old new s _ now Done =
+    (mid : Station) × (out : List ℕ) × (len : ℕ)
+    × Transmits s mid now out (some len)
+    × (0 < len → len ≤ 2048 → new.counts.lost ≡ old.counts.lost)
