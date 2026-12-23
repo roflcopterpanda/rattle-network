@@ -2,9 +2,10 @@
 
 //! Times whole stacks like `compare/stack`, whose `ours` this is, but inside a program with a verdict.
 //!
-//! Two hosts pass IP packets to each other in memory. The arguments are what to time (`bulk`, `tcp`, `udp` or `rate`),
-//! the IP version, the MTU, each buffer's bytes, the bytes a message and the number of sockets. It prints thousandths of
-//! Gbit/s, ns a round trip, ns a round trip and millions of datagrams a second.
+//! Two hosts pass IP packets to each other in memory. The arguments are what to time (`bulk`, `tcp`, `udp`, `rate` or `open`),
+//! the IP version, the MTU, each buffer's bytes, the bytes a message, the number of sockets, and how many of them take turns
+//! (all, if it is left out). It prints thousandths of Gbit/s, ns a round trip, ns a round trip and millions of datagrams a
+//! second. `open` prints thousandths of a ns for each of so many new connections, at both hosts together.
 
 #![targets("x86_64-linux")]
 
@@ -84,6 +85,8 @@ struct World {
     out: Wire,
     back: Wire,
     now: u64,
+    /// Thousandths of a nanosecond that each connection took to open.
+    opened: u64,
 }
 
 fn last(n: u8) -> [u8; 16] {
@@ -112,6 +115,7 @@ struct Case {
     buffer: usize,
     len: usize,
     count: usize,
+    busy: usize,
 }
 
 fn config(mss: u16) -> Config
@@ -133,7 +137,7 @@ fn host(case: &Case, is_server: bool, sockets: usize, connections: usize) -> Int
     let mut routes = Routes::new(1, 0);
     let own = own(case.is_v6, is_server);
     routes.add_own(&own, match own { Address::V4(_) => 24, Address::V6(_) => 64 });
-    let sizes = Sizes { sockets, datagrams: 256, datagram_bytes: case.buffer, connections, stream_bytes: case.buffer, listeners: 1 };
+    let sizes = Sizes { sockets, datagrams: 256, datagram_bytes: case.buffer, connections, stream_bytes: case.buffer, listeners: 2 };
     interface(case.mtu, routes, config4, config6, [seed(1), seed(2), seed(3)], &sizes)
 }
 
@@ -151,12 +155,15 @@ impl World {
             out: Wire::new(case.mtu),
             back: Wire::new(case.mtu),
             now: 0,
+            opened: 0,
         };
         for i in 0..sockets {
             world.bind(i);
         }
         if connections != 0 {
+            let start = Instant::now();
             world.open(case.is_v6, connections);
+            world.opened = since(start).saturating_mul(1000) / connections as u64;
         }
         world
     }
@@ -180,11 +187,13 @@ impl World {
         requires { spec.Sound self.old.client × spec.Sound self.old.server }
         ensures { spec.Sound self.new.client × spec.Sound self.new.server }
     {
-        if self.server.streams.listeners.len() != 0 {
-            black_box(self.server.streams.listen(0, None, 80).is_ok());
+        for i in 0..2 {
+            if i < self.server.streams.listeners.len() {
+                black_box(self.server.streams.listen(i, None, 80 + i as u16).is_ok());
+            }
         }
         for i in 0..connections {
-            black_box(self.client.connect(0, &own(is_v6, true), 50000 + (i % 10000) as u16, 80, 123456).is_ok());
+            black_box(self.client.connect(0, &own(is_v6, true), 1024 + (i % 60000) as u16, 80 + (i / 60000 % 2) as u16, 123456).is_ok());
             for _ in 0..4 {
                 self.poll(false);
                 self.poll(true);
@@ -322,7 +331,7 @@ fn trip(world: &mut World, is_udp: bool, i: usize, bytes: &mut [u8]) -> bool
 #[unconfined]
 fn trips(world: &mut World, case: &Case, is_udp: bool) -> u64
     requires sound { spec.Sound world.old.client × spec.Sound world.old.server }
-    requires some { 0 < case.now.count }
+    requires some { 0 < case.now.busy }
     ensures { spec.Sound world.new.client × spec.Sound world.new.server }
 {
     let mut bytes: Vec<u8> = vec![7; case.len];
@@ -330,7 +339,7 @@ fn trips(world: &mut World, case: &Case, is_udp: bool) -> u64
     for _ in 0..12 {
         let start = Instant::now();
         for n in 0..10_000usize {
-            if !trip(world, is_udp, n % case.count, &mut bytes) {
+            if !trip(world, is_udp, n % case.busy, &mut bytes) {
                 println!("lost");
                 return 0;
             }
@@ -344,7 +353,7 @@ fn trips(world: &mut World, case: &Case, is_udp: bool) -> u64
 #[unconfined]
 fn rate(world: &mut World, case: &Case) -> u64
     requires sound { spec.Sound world.old.client × spec.Sound world.old.server }
-    requires some { 0 < case.now.count }
+    requires some { 0 < case.now.busy }
     ensures { spec.Sound world.new.client × spec.Sound world.new.server }
 {
     let mut bytes: Vec<u8> = vec![7; case.len];
@@ -352,7 +361,7 @@ fn rate(world: &mut World, case: &Case) -> u64
     for _ in 0..8 {
         let start = Instant::now();
         for n in 0..5_000usize {
-            let i = n % case.count;
+            let i = n % case.busy;
             for _ in 0..64 {
                 send(&mut world.client, i, false, &bytes);
             }
@@ -381,14 +390,17 @@ fn number(at: usize) -> usize {
 #[unconfined]
 fn main() {
     let kind = std::env::args().nth(1).unwrap_or(String::new());
-    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6) };
-    if case.mtu < 1280 || case.mtu > 65535 || case.buffer == 0 || case.buffer > 1073741824 || case.count == 0 || case.count > 1000 {
-        println!("usage: whole (bulk | tcp | udp | rate) (4 | 6) MTU BUFFER LENGTH SOCKETS");
+    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6), busy: number(7) };
+    let case = Case { busy: if case.busy == 0 { case.count } else { case.busy }, ..case };
+    if case.mtu < 1280 || case.mtu > 65535 || case.buffer == 0 || case.buffer > 1073741824 || case.count == 0 || case.count > 65536 || case.busy == 0 || case.busy > case.count {
+        println!("usage: whole (bulk | tcp | udp | rate | open) (4 | 6) MTU BUFFER LENGTH SOCKETS [BUSY]");
         return;
     }
     let is_udp = kind == "udp" || kind == "rate";
     let mut world = if is_udp { World::new(&case, case.count, 0) } else { World::new(&case, 0, case.count) };
-    let result = if kind == "bulk" {
+    let result = if kind == "open" {
+        world.opened
+    } else if kind == "bulk" {
         bulk(&mut world, &case, 50_000_000);
         bulk(&mut world, &case, 200_000_000)
     } else if kind == "rate" {
