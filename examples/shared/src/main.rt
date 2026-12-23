@@ -4,7 +4,7 @@
 //!
 //! `drivers/xdp/filter/start` starts it, and puts numbers in the places of the words with `@`:
 //!
-//!   shared @interface @queue @map @filter @asks4 @asks6 @routes ADDRESS/PREFIX[,…] ADDRESS6
+//!   shared @interface @queue @socket @map @filter @asks4 @asks6 @routes @neighbors ADDRESS/PREFIX[,…] ADDRESS6
 //!
 //! Each ADDRESS is one that Linux has on that interface too, and ADDRESS6 is the link-local address that MLD reports come from,
 //! or `::`. The device's own address, the routes and the neighbors come from Linux, and so do all changes to them. TCP has an echo server on
@@ -14,11 +14,12 @@
 //!   connect OWN_PORT ADDRESS PORT BYTES | take tcp|udp PORT | give tcp|udp PORT | counts | quit
 //!
 //! `connect` sends so many bytes to an echo server, checks what comes back, and says so by a line that begins with `connect`.
-//! If nothing can go there, the answer says why, and if Linux doesn't find the neighbor, that line does.
+//! If nothing can go there, the answer says why, and if Linux doesn't find the neighbor, that line does. If `start` refuses a
+//! group, a line says `refused GROUP: error NUMBER`.
 
 #![targets("x86_64-linux")]
 
-use commands::{MTU, address, command, routes, show, start};
+use commands::{MTU, address, command, routes, show, shown, start};
 use line::filter::{Filter, NONE};
 use line::line::{Line, fits};
 use line::linux::Linux;
@@ -38,8 +39,7 @@ ghost { from native.List use length };
 ghost { use Rattle.line.specs.Line as line_spec };
 ghost { use Rattle.multicast.specs.Station as spec };
 
-const USAGE: &str = "usage: shared @interface @queue @map @filter @asks4 @asks6 @routes ADDRESS/PREFIX[,…] ADDRESS6";
-const EBUSY: u32 = 16;
+const USAGE: &str = "usage: shared @interface @queue @socket @map @filter @asks4 @asks6 @routes @neighbors ADDRESS/PREFIX[,…] ADDRESS6";
 const SLOTS: u32 = 2048;
 /// Enough for all rings at a time, so that sending never leaves the kernel without chunks for what comes.
 const CHUNKS: u32 = 8192;
@@ -326,8 +326,8 @@ fn obey(line: &mut Line, it: &mut Station, tasks: &mut Vec<Task>, own: &str, tex
     match word(0) {
         "quit" => std::process::exit(0),
         "counts" => format!(
-            "{} came, {} went, {} bad, {} lost, {} losses and {} strangers on netlink, {} refused by the filter, the last with error {}", line.counts.received,
-            line.counts.sent, line.counts.bad, line.counts.lost, line.linux.losses, line.linux.strangers, line.filter.failed, line.filter.last_error,
+            "{} came, {} went, {} bad, {} lost, {} losses and {} strangers on netlink, {} ports and {} groups refused, the last with error {}", line.counts.received,
+            line.counts.sent, line.counts.bad, line.counts.lost, line.linux.losses, line.linux.strangers, line.filter.ports_refused, line.filter.groups_refused, line.filter.last_error,
         ),
         "take" | "give" => {
             let is_ok = set_port(line, own, word(0) == "take", word(1) == "tcp", (number(2) % 65536) as u16);
@@ -375,6 +375,24 @@ fn prepare(line: &mut Line, it: &mut Station) -> bool
     false
 }
 
+/// Names the groups that were refused since there were `seen` of them, and says how many there are now.
+#[unconfined]
+fn show_refused(line: &mut Line, seen: u32, out: &mut String) -> u32
+    requires { line_spec.Sound line.old }
+    ensures { line_spec.Sound line.new }
+{
+    if line.filter.groups_refused == seen {
+        return seen;
+    }
+    for _ in 0..64 {
+        let Some((group, error)) = line.filter.refused() else {
+            return line.filter.groups_refused;
+        };
+        out.push_str(&format!("refused {}: error {error}\n", shown(&group)));
+    }
+    seen
+}
+
 #[unconfined]
 fn serve_all(linux: &Linux, it: &mut Station, now: u64, tasks: &mut Vec<Task>, buffer: &mut [u8], pattern: &[u8], out: &mut String)
     requires { spec.Sound it.old }
@@ -417,6 +435,7 @@ fn run(line: Line, station: Station, own: String) -> !
     let pattern = pattern();
     let mut stdout = std::io::stdout();
     println!("ready");
+    let mut refusals = 0;
     let mut is_idle = true;
     // It never leaves the loop, as a line can't be dropped.
     loop {
@@ -450,6 +469,7 @@ fn run(line: Line, station: Station, own: String) -> !
         show(&mut it, &mut out);
         let now = line.now();
         line.send(now, &mut it);
+        refusals = show_refused(&mut line, refusals, &mut out);
         if !out.is_empty() {
             black_box(stdout.write_all(out.as_bytes()).is_ok());
             black_box(stdout.flush().is_ok());
@@ -470,21 +490,21 @@ fn main() -> u8 {
     let args: Vec<String> = std::env::args().collect();
     let arg = |i: usize| args.get(i).map_or("", |it| it.as_str());
     let number = |i: usize| arg(i).parse::<u32>().ok();
-    let own4 = match arg(8).split_once('/') {
+    let own4 = match arg(10).split_once('/') {
         Some((ip, _)) => address(ip),
         None => None,
     };
-    let (Some(interface), Some(queue), Some(map), Some(filter), Some(asks4), Some(asks6), Some(tables)) =
-        (number(1), number(2), number(3), number(4), number(5), number(6), number(7))
+    let (Some(interface), Some(queue), Some(socket), Some(map), Some(filter), Some(asks4), Some(asks6), Some(tables), Some(neighbors)) =
+        (number(1), number(2), number(3), number(4), number(5), number(6), number(7), number(8), number(9))
     else {
         eprintln!("{USAGE}");
         return 2;
     };
-    let (Some(Address::V4(own4)), Some(Address::V6(own6)), Some(routes)) = (own4, address(arg(9)), routes(arg(8), ["-", "-"])) else {
+    let (Some(Address::V4(own4)), Some(Address::V6(own6)), Some(routes)) = (own4, address(arg(11)), routes(arg(10), ["-", "-"])) else {
         eprintln!("{USAGE}");
         return 2;
     };
-    let Some(linux) = Linux::new(tables, interface) else {
+    let Some(linux) = Linux::new(tables, neighbors, interface) else {
         eprintln!("@routes is no netlink socket");
         return 1;
     };
@@ -493,20 +513,12 @@ fn main() -> u8 {
         eprintln!("the MTU is too large");
         return 1;
     }
-    // Linux frees a queue a moment after the process ended that had it.
-    let mut tries = 0;
-    let port = loop {
-        match open(interface, queue, map, SLOTS, CHUNKS) {
-            Ok(port) => break port,
-            Err(EBUSY) if tries < 100 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(error) => {
-                eprintln!("no AF_XDP socket: error {error}");
-                return 1;
-            }
+    let port = match open(socket, interface, queue, map, SLOTS, CHUNKS) {
+        Ok(port) => port,
+        Err(error) => {
+            eprintln!("no AF_XDP socket: error {error}");
+            return 1;
         }
     };
-    run(Line::new(port, linux, Filter::new(filter), [asks4, asks6], &station), station, String::from(arg(8)))
+    run(Line::new(port, linux, Filter::new(filter), [asks4, asks6], &station), station, String::from(arg(10)))
 }

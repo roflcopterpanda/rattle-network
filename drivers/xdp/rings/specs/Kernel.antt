@@ -36,8 +36,8 @@
 --     So no chunk comes back twice, or without having been given.
 --     [xsk.c: __xsk_rcv, xsk_destruct_skb, xsk_cq_submit_addr_locked. xsk_buff_pool.c: xp_alloc, xp_free]
 --     For virtio_net with the option napi_tx=0 this is false: it has the device read a chunk that has come back
---     (IFF_TX_SKB_NO_LINEAR in xsk_build_skb, skb_orphan in start_xmit). open.c refuses that device. Linux lets the option
---     change only while the device is down, so nobody may do that while we run.
+--     (IFF_TX_SKB_NO_LINEAR in xsk_build_skb, skb_orphan in start_xmit). open.c refuses such a queue. Linux lets
+--     that change only while the device is down, so nobody may do that while we run.
 --
 -- K9. Frames reach the socket only from the NAPI of its own queue, or in generic mode. The way for native mode takes no lock
 --     and relies on there being one writer, while the generic one has the pool's rx_lock. Two writers at once would break K2
@@ -54,8 +54,9 @@
 --     child of `fork` doesn't get it (madvise(2), MADV_DONTFORK), and open.c doesn't unmap what it handed over, whatever
 --     becomes of the socket or the device.
 --     This holds only if nobody closes or replaces a descriptor that isn't his while open.c runs (`close`, `dup2`). Its
---     calls name the socket by number, so another socket behind that number would give its rings twice.
---     [xskq_create, xsk_mmap, xdp_umem_reg. If the device goes away, xsk_notifier unbinds the socket, and the rings stand
+--     calls name the socket by number, so another socket behind that number would give its rings twice. And no other
+--     process may have the socket, as it could map the rings: start.c, which can hand one over, closes its own.
+--     [xskq_create, xsk_mmap, xdp_umem_reg. xsk_setsockopt and xsk_init_queue refuse a second buffer or ring. If the device goes away, xsk_notifier unbinds the socket, and the rings stand
 --     still.]
 --
 -- Not assumed, and so nothing is proved from it: which bytes a frame has; that a frame ever comes, or a chunk ever comes

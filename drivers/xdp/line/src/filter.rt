@@ -3,114 +3,292 @@
 //! Tells the program that started us which ports and groups are ours, so that the XDP program sends us their frames.
 //!
 //! `drivers/xdp/filter` has the other end. A message has 24 bytes: what it is about, whether to take or to leave it, the
-//! protocol, a place for the answer's error number, the port in two of four bytes, and the address as one of IPv6. Each
-//! message is answered by the same one.
+//! protocol, a place for the answer's error number, the port in two bytes, the message's own number in two, and the address
+//! as one of IPv6. Each message is answered by the same one, in order. At most `MOST` wait for their answer, so there is
+//! always room for these, and none is lost.
+//!
+//! A port or a group can be refused: it isn't on the list that the other end was given, another program has it, or there is
+//! no room. `settle` says so for ports, and `refused` for groups.
 
 use multicast::station::Station;
 use std::os::linux;
 use wire::pseudo::Address;
 
 ghost { from native.List use length };
-ghost { use Rattle.multicast.specs.Station as station_spec };
+ghost { from std.Bool use false, true };
+ghost { use Rattle.line.specs.Filter as spec };
+ghost { from RattleGenerated.Prelude use ◌≢◌ };
 
 /// Stands for no descriptor.
 pub const NONE: u32 = u32::MAX;
 const PORT: u8 = 1;
 const GROUP: u8 = 2;
+const MOST: u32 = 64;
+
+/// What the other end has for a slot of the station's groups.
+#[derive(Clone, Copy)]
+pub struct Told {
+    /// It was asked for this one last, if for any.
+    pub group: Option<Address>,
+    /// And refused it with this error, or 0.
+    pub error: u8,
+}
 
 #[derive(Drop)]
 pub struct Filter {
     /// A SOCK_SEQPACKET socket that doesn't block, or `NONE`.
     socket: u32,
-    /// The group that each slot of the station's has in the filter.
-    told: Vec<Option<Address>>,
+    told: Vec<Told>,
     /// `Groups::changes` when all was told.
     changes: u64,
+    /// Of the next message, and of the oldest one that waits.
+    number: u16,
+    oldest: u16,
     /// How many messages aren't answered yet.
     waiting: u32,
-    /// How many were answered by an error.
-    pub failed: u32,
+    /// How many messages about ports, and about groups, were refused.
+    pub ports_refused: u32,
+    pub groups_refused: u32,
     pub last_error: u8,
-    /// `failed` when `settle` last looked.
+    /// `ports_refused` when `settle` last looked.
     known: u32,
 }
 
-fn same(a: &Option<Address>, b: &Option<Address>) -> bool {
+fn same_bytes(a: &[u8; 16], b: &[u8; 16]) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    *a == *b
+}
+
+fn same(a: &Option<Address>, b: &Option<Address>) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
     match (a, b) {
         (None, None) => true,
         (Some(Address::V4(a)), Some(Address::V4(b))) => *a == *b,
-        (Some(Address::V6(a)), Some(Address::V6(b))) => *a == *b,
+        (Some(Address::V6(a)), Some(Address::V6(b))) => same_bytes(a, b),
         _ => false,
     }
 }
 
+/// The address as one of IPv6.
+fn bytes(address: &Address) -> [u8; 16]
+    ensures { result ≡ spec.bytes address.now }
+{
+    match address {
+        Address::V4(it) => {
+            let it = it.to_be_bytes();
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, it[0], it[1], it[2], it[3]]
+        }
+        Address::V6(it) => *it,
+    }
+}
+
+fn message(what: u8, is_on: bool, protocol: u8, port: u16, number: u16, address: &Address) -> [u8; 24]
+    ensures { result ≡ spec.message what is_on protocol port number address.now }
+{
+    let a = bytes(address);
+    let (port, number) = (port.to_be_bytes(), number.to_be_bytes());
+    [
+        what, if is_on { 1 } else { 0 }, protocol, 0, port[0], port[1], number[0], number[1],
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+    ]
+}
+
+/// The group in a slot of the station's.
+fn wanted(station: &Station, slot: usize) -> Option<Address>
+    requires { slot < length station.now.groups.interface.groups }
+    ensures { spec.HasGroup station.now slot result }
+{
+    match station.groups.wanted(slot) {
+        Some(it) => Some(it.group),
+        None => None,
+    }
+}
+
+fn is_about(group: &Option<Address>, address: &[u8; 16]) -> bool
+    ensures { result ≡ true ↔ spec.IsAbout group.now address.now }
+{
+    match group {
+        Some(it) => same_bytes(&bytes(it), address),
+        None => false,
+    }
+}
+
+fn judge(it: &Told, address: &[u8; 16], error: u8) -> Told
+    ensures { spec.Judges1 address.now error it.now result }
+{
+    if is_about(&it.group, address) { Told { group: it.group, error } } else { *it }
+}
+
+fn judge_all(all: &mut Vec<Told>, address: &[u8; 16], error: u8)
+    ensures { spec.Judges address.now error all.old all.new }
+{
+    let mut i = 0;
+    while i < all.len() {
+        let it = judge(&all[i], address, error);
+        all[i] = it;
+        i += 1;
+    }
+}
+
+/// The first slot with a group that was refused, if there is one.
+fn first_refused(all: &Vec<Told>) -> Option<usize>
+    ensures { spec.FirstRefused all.now result }
+{
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].error != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 impl Filter {
-    pub fn new(socket: u32) -> Filter {
-        Filter { socket, told: Vec::new(), changes: 0, waiting: 0, failed: 0, last_error: 0, known: 0 }
+    pub fn new(socket: u32) -> Filter
+        ensures { result ≡ spec.new socket }
+    {
+        Filter {
+            socket, told: Vec::new(), changes: 0, number: 0, oldest: 0, waiting: 0, ports_refused: 0, groups_refused: 0, last_error: 0, known: 0,
+        }
     }
 
     /// Whether the message went out. If not, the other side is behind, and it has to be sent again.
     #[unconfined]
-    fn tell(&mut self, what: u8, is_on: bool, protocol: u8, port: u16, address: &Address) -> bool {
-        let mut message: [u8; 24] = [0; 24];
-        message[0] = what;
-        message[1] = if is_on { 1 } else { 0 };
-        message[2] = protocol;
-        message[4..6].copy_from_slice(&port.to_be_bytes());
-        match address {
-            Address::V4(it) => {
-                message[18] = 255;
-                message[19] = 255;
-                message[20..24].copy_from_slice(&it.to_be_bytes());
-            }
-            Address::V6(it) => message[8..24].copy_from_slice(it),
+    fn tell(&mut self, what: u8, is_on: bool, protocol: u8, port: u16, address: &Address) -> bool
+        ensures { spec.Says self.old self.new what is_on protocol port address.now result }
+    {
+        if self.waiting >= MOST {
+            return false;
         }
-        let is_sent = linux::write(self.socket, &message) == 24;
-        if is_sent {
-            self.waiting = self.waiting.saturating_add(1);
+        if linux::write(self.socket, &message(what, is_on, protocol, port, self.number, address)) != 24 {
+            return false;
         }
-        is_sent
+        self.waiting += 1;
+        self.number = self.number.wrapping_add(1);
+        true
+    }
+
+    /// Counts a message that was refused.
+    fn count(&mut self, what: u8, error: u8)
+        ensures { self.new ≡ spec.counted self.old what error }
+    {
+        if error == 0 {
+            return;
+        }
+        self.last_error = error;
+        if what == PORT {
+            self.ports_refused = self.ports_refused.wrapping_add(1);
+        } else {
+            self.groups_refused = self.groups_refused.wrapping_add(1);
+        }
+    }
+
+    /// Takes the answer to the oldest message.
+    fn heed(&mut self, it: &[u8; 24])
+        requires { self.old.waiting ≢ 0 }
+        ensures { spec.Heeds self.old self.new it.now }
+    {
+        self.waiting -= 1;
+        self.oldest = self.oldest.wrapping_add(1);
+        self.count(it[0], it[3]);
+        // As long as none was refused there is nothing to note. After that a group may be taken at last.
+        if it[0] == GROUP && it[1] == 1 && self.groups_refused != 0 {
+            let mut address: [u8; 16] = [0; 16];
+            address.copy_from_slice(&it[8..24]);
+            judge_all(&mut self.told, &address, it[3]);
+        }
+    }
+
+    /// Takes an answer. One that isn't to the oldest message is nobody's.
+    fn answered(&mut self, it: &[u8; 24])
+        ensures { spec.Answers self.old self.new it.now }
+    {
+        if self.waiting != 0 && it[6] as u16 * 256 + it[7] as u16 == self.oldest {
+            self.heed(it);
+        }
+    }
+
+    /// Whether there was an answer.
+    #[unconfined]
+    fn listen_once(&mut self) -> bool
+        ensures { spec.Hears self.old self.new result }
+    {
+        let mut it: [u8; 24] = [0; 24];
+        if linux::read(self.socket, &mut it) != 24 {
+            return false;
+        }
+        self.answered(&it);
+        true
     }
 
     /// Takes the answers that have come.
     #[unconfined]
-    pub fn listen(&mut self) {
-        let mut message: [u8; 24] = [0; 24];
-        while self.waiting != 0 && linux::read(self.socket, &mut message) == 24 {
-            self.waiting -= 1;
-            if message[3] != 0 {
-                self.failed = self.failed.saturating_add(1);
-                self.last_error = message[3];
-            }
+    pub fn listen(&mut self)
+        ensures { spec.Listens self.old self.new }
+    {
+        let mut count = 0;
+        while count < MOST && self.waiting != 0 && self.listen_once() {
+            count += 1;
         }
+    }
+
+    /// Waits until at most so many messages have no answer yet, up to a second.
+    #[partial]
+    #[unconfined]
+    fn wait(&mut self, most: u32) -> bool
+        ensures { spec.Waits self.old self.new most result }
+    {
+        let mut count: u32 = 0;
+        self.listen();
+        while self.waiting > most && count < 1000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.listen();
+            count += 1;
+        }
+        self.waiting <= most
     }
 
     /// Takes or leaves a port of ours, for TCP or UDP, and says whether that was sent. `settle` waits for the answer.
-    #[unconfined]
-    pub fn set_port(&mut self, is_on: bool, is_tcp: bool, address: &Address, port: u16) -> bool {
-        self.tell(PORT, is_on, if is_tcp { 6 } else { 17 }, port, address)
-    }
-
-    /// Waits until all is answered, up to a second, and says whether nothing failed since the last time.
     #[partial]
     #[unconfined]
-    pub fn settle(&mut self) -> bool {
-        for _ in 0..1000 {
-            self.listen();
-            if self.waiting == 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let is_good = self.waiting == 0 && self.failed == self.known;
-        self.known = self.failed;
+    pub fn set_port(&mut self, is_on: bool, is_tcp: bool, address: &Address, port: u16) -> bool
+        ensures { spec.SetsPort self.old self.new is_on is_tcp address.now port result }
+    {
+        self.wait(MOST - 1) && self.tell(PORT, is_on, if is_tcp { 6 } else { 17 }, port, address)
+    }
+
+    /// Waits until all is answered, up to a second, and says whether that is so and no port was refused since the last time.
+    #[partial]
+    #[unconfined]
+    pub fn settle(&mut self) -> bool
+        ensures { spec.Settles self.old self.new result }
+    {
+        let is_all = self.wait(0);
+        let is_good = is_all && self.ports_refused == self.known;
+        self.known = self.ports_refused;
         is_good
+    }
+
+    /// A group that was refused, and the error number, once each. The station is still in it, but gets nothing. To try again,
+    /// leave it, and join it after the next `send`. `groups_refused` says whether to look here.
+    pub fn refused(&mut self) -> Option<(Address, u8)>
+        ensures { spec.GivesRefused self.old self.new result }
+    {
+        let i = first_refused(&self.told)?;
+        let it = self.told[i];
+        self.told[i] = Told { group: it.group, error: 0 };
+        Some((it.group?, it.error))
     }
 
     /// Sends what differs between the station's groups and those that were told, and says whether all is told now. If the other
     /// side is behind, the rest has to be sent later.
     #[unconfined]
-    pub fn follow(&mut self, station: &Station) -> bool {
+    pub fn follow(&mut self, station: &Station) -> bool
+        ensures { spec.Follows self.old self.new station.now result }
+    {
         if self.socket == NONE {
             return true;
         }
@@ -118,9 +296,7 @@ impl Filter {
         if station.groups.changes == self.changes {
             return true;
         }
-        while self.told.len() < station.groups.slots() {
-            self.told.push(None);
-        }
+        self.grow(station.groups.slots());
         // First those that are left, since a group that is left and joined again may be in another slot now.
         if !self.pass(station, false) || !self.pass(station, true) {
             return false;
@@ -129,24 +305,48 @@ impl Filter {
         true
     }
 
+    fn grow(&mut self, count: usize)
+        ensures { spec.Grows self.old self.new count }
+    {
+        while self.told.len() < count {
+            self.told.push(Told { group: None, error: 0 });
+        }
+    }
+
     #[unconfined]
-    fn pass(&mut self, station: &Station, is_on: bool) -> bool {
-        for slot in 0..self.told.len() {
-            let now = if slot < station.groups.slots() { station.groups.wanted(slot).map(|it| it.group) } else { None };
-            let Some(told) = self.told.get(slot).copied() else {
-                return true;
-            };
-            if same(&told, &now) {
-                continue;
-            }
-            let change = if is_on { now } else { told };
-            if let Some(group) = change && !self.tell(GROUP, is_on, 17, 0, &group) {
+    fn pass(&mut self, station: &Station, is_on: bool) -> bool
+        requires { length station.now.groups.interface.groups ≤ length self.old.told }
+        ensures room { length self.new.told ≡ length self.old.told }
+        ensures done { spec.Passes self.old self.new station.now is_on result }
+    {
+        let mut slot = 0;
+        while slot < station.groups.slots() {
+            if !self.turn(station, slot, is_on) {
                 return false;
             }
-            if let Some(place) = self.told.get_mut(slot) {
-                *place = if is_on { now } else { None };
-            }
+            slot += 1;
         }
+        true
+    }
+
+    /// Whether this slot is told now, as far as `is_on` goes.
+    #[unconfined]
+    fn turn(&mut self, station: &Station, slot: usize, is_on: bool) -> bool
+        requires inside { slot < length station.now.groups.interface.groups }
+        requires room { slot < length self.old.told }
+        ensures room { length self.new.told ≡ length self.old.told }
+        ensures done { spec.Turns self.old self.new station.now slot is_on result }
+    {
+        let was = self.told[slot].group;
+        let now = wanted(station, slot);
+        if same(&was, &now) {
+            return true;
+        }
+        let change = if is_on { now } else { was };
+        if let Some(group) = change && !self.tell(GROUP, is_on, 17, 0, &group) {
+            return false;
+        }
+        self.told[slot] = Told { group: if is_on { now } else { None }, error: 0 };
         true
     }
 }

@@ -5,8 +5,10 @@
 // - The memory is new, only this process has it, and what is handed over is never unmapped or given to a child.
 // - The chunks are aligned, no socket shares them, and no metadata is asked for.
 // - Frames are copied. No statement was checked for zero-copy, which Linux would choose by itself if not told.
-// - Each call opens another socket, so two calls share nothing. That needs what K8 asks of the rest of the program: that
-//   nobody closes or replaces a descriptor that isn't his while this runs.
+// - No two calls share a socket. Either a call opens one itself, or it gets one that has no buffer yet: Linux refuses a second
+//   buffer (XDP_UMEM_REG), and a second ring of a kind. That needs what K8 asks of the rest: that nobody closes or replaces a
+//   descriptor that isn't his while this runs, and that no other process has the socket that is given, as it could map the
+//   rings.
 // If any step fails, nothing is handed over, and all is unmapped and closed. The kernel holds the pages that it may still
 // write to by itself. Closing alone wouldn't do, since a mapped ring keeps its socket, and that keeps the queue.
 
@@ -108,24 +110,48 @@ static int check_map(uint32_t map) {
   return info.type == BPF_MAP_TYPE_XSKMAP && info.key_size == 4 && info.value_size == 4 ? 0 : -EINVAL;
 }
 
-// virtio_net sends our chunk itself instead of a copy. If its queues for sending have no NAPI (its option napi_tx=0), it
-// says that it is done with a chunk before the device has read it.
-static int check_device(uint32_t interface) {
+// virtio_net sends our chunk itself instead of a copy. If its queue for sending has no NAPI (its option napi_tx=0), it
+// says that it is done with a chunk before the device has read it. Each queue can have its own answer, and the one for the
+// whole device is that of the first.
+static int check_device(uint32_t interface, uint32_t queue) {
   struct ifreq ask;
   struct ethtool_drvinfo driver = {.cmd = ETHTOOL_GDRVINFO};
-  struct ethtool_coalesce sending = {.cmd = ETHTOOL_GCOALESCE};
+  struct {
+    struct ethtool_per_queue_op head;
+    struct ethtool_coalesce sending;
+  } one = {.head = {.cmd = ETHTOOL_PERQUEUE, .sub_command = ETHTOOL_GCOALESCE}};
   memset(&ask, 0, sizeof ask);
+  one.head.queue_mask[queue / 32] = 1u << queue % 32;
   if (!if_indextoname(interface, ask.ifr_name)) return -errno;
   int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return -errno;
   int status = 0;
   ask.ifr_data = (void *)&driver;
-  if (!ioctl(fd, SIOCETHTOOL, &ask) && !strncmp(driver.driver, "virtio_net", sizeof driver.driver)) {
-    ask.ifr_data = (void *)&sending;
-    if (ioctl(fd, SIOCETHTOOL, &ask) || !sending.tx_max_coalesced_frames) status = -EOPNOTSUPP;
+  // A few virtual devices have no driver's name. None of them is virtio_net.
+  if (ioctl(fd, SIOCETHTOOL, &ask)) status = errno == EOPNOTSUPP ? 0 : -errno;
+  else if (!strncmp(driver.driver, "virtio_net", sizeof driver.driver)) {
+    ask.ifr_data = (void *)&one;
+    if (ioctl(fd, SIOCETHTOOL, &ask)) {
+      status = -EOPNOTSUPP;
+      fprintf(stderr, "xdp: %s doesn't say whether queue %u sends by NAPI: %s\n", ask.ifr_name, queue, strerror(errno));
+    } else if (!one.sending.tx_max_coalesced_frames) {
+      status = -EOPNOTSUPP;
+      fprintf(stderr, "xdp: queue %u of %s sends without NAPI, which isn't safe here. Load virtio_net with napi_tx=1, or, "
+                      "while the device is down: ethtool -C %s tx-frames 1\n", queue, ask.ifr_name, ask.ifr_name);
+    }
   }
   close(fd);
   return status;
+}
+
+// Linux frees a queue a moment after the process ended that had it.
+static int bind_to(int fd, const struct sockaddr_xdp *address) {
+  for (int i = 0; bind(fd, (const struct sockaddr *)address, sizeof *address); i++) {
+    if (errno != EBUSY || i == 100) return -errno;
+    usleep(10000);
+  }
+  // A device may have fewer queues for sending than for receiving. Then nothing could ever go out.
+  return sendto(fd, NULL, 0, MSG_DONTWAIT, NULL, 0) && errno == ENXIO ? -ENXIO : 0;
 }
 
 static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t map, uint32_t slots, uint32_t chunks,
@@ -134,7 +160,7 @@ static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t map, uin
   if (!slots || slots > MOST_SLOTS || (slots & (slots - 1)) || !chunks || chunks > MOST_CHUNKS || queue > UINT16_MAX)
     return -EINVAL;
   int status;
-  if ((status = check_kernel()) || (status = check_device(interface)) || (map != UINT32_MAX && (status = check_map(map))))
+  if ((status = check_kernel()) || (status = check_device(interface, queue)) || (map != UINT32_MAX && (status = check_map(map))))
     return status;
 
   size_t size = (size_t)chunks * CHUNK;
@@ -158,7 +184,7 @@ static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t map, uin
 
   struct sockaddr_xdp address = {
       .sxdp_family = AF_XDP, .sxdp_flags = XDP_COPY, .sxdp_ifindex = interface, .sxdp_queue_id = queue};
-  if (bind(fd, (struct sockaddr *)&address, sizeof address)) return -errno;
+  if ((status = bind_to(fd, &address))) return status;
 
   if (map != UINT32_MAX) {  // The XDP program finds the socket here.
     uint32_t value = fd;
@@ -172,20 +198,24 @@ static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t map, uin
   return 0;
 }
 
-struct opened xdp_open(uint32_t interface, uint32_t queue, uint32_t map, uint32_t slots,
+// `given` is an AF_XDP socket that nobody has used yet, or UINT32_MAX to open one, which takes CAP_NET_RAW. If this fails, a
+// given one stays open, but is of no use.
+struct opened xdp_open(uint32_t given, uint32_t interface, uint32_t queue, uint32_t map, uint32_t slots,
                        uint32_t chunks) {
   struct opened it;
   struct mapped kept = {0};
   memset(&it, 0, sizeof it);
-  int fd = socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    it.status = errno;
+  int domain = AF_XDP;
+  socklen_t length = sizeof domain;
+  int fd = given == UINT32_MAX ? socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0) : (int)given;
+  if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &length) || domain != AF_XDP) {
+    it.status = fd >= 0 && domain != AF_XDP ? EINVAL : errno;
     return it;
   }
   int status = prepare(fd, interface, queue, map, slots, chunks, &it, &kept);
   if (status) {
     while (kept.count--) munmap(kept.all[kept.count].base, kept.all[kept.count].size);
-    close(fd);
+    if (given == UINT32_MAX) close(fd);
     memset(&it, 0, sizeof it);
     it.status = -status;
     return it;

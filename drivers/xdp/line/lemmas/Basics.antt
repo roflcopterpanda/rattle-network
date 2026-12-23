@@ -1,12 +1,14 @@
 -- SPDX-License-Identifier: MIT
 
 mod Basics where
-from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from RattleGenerated.Prelude use inl, inr
 from RattleIntegers.Integer use negsuc, pos, positive_part, ℤ, ◌<ℤ◌
-from native.List use get_elem?, get_or, length
+from native.List use get_elem?, get_or, length, length-set, set
 from std.List use List, [], ◌∷◌
 from std.Option use some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub there : (bytes : List ℕ) (i : ℕ) (x : ℕ) → get_elem? bytes i ≡ some x → get_or bytes i 0 ≡ x
 there [] _ _ is = absurd (cc only is)
@@ -22,3 +24,23 @@ pub positive : (z : ℤ) → pos 0 <ℤ z → (n : ℕ) × (z ≡ pos (suc n)) �
 positive (pos zero) is = absurd (omega only is)
 positive (pos (suc n)) _ = (n, refl, refl)
 positive (negsuc _) is = absurd (omega only is)
+
+-- Each entry of a list is changed, one after another. `R` says how.
+mod _ {A : Type 0} (R : A → A → Type 0) where
+  pub record Until (old new : List A) (i : ℕ) : Type 0 where
+    pub size : length new ≡ length old
+    pub done : (j : ℕ) (x y : A) → j < i → get_elem? old j ≡ some x → get_elem? new j ≡ some y → R x y
+    pub left : (j : ℕ) → i ≤ j → get_elem? new j ≡ get_elem? old j
+
+  pub until-more : (old new : List A) (i : ℕ) (x z : A) → Until old new i → get_elem? new i ≡ some x → R x z → Until old (set new i z) (i + 1)
+  until-more old new i x z u at is = record {
+    size = length-set new i z ∙ u.size;
+    done = λ j x' y low was now. elim (same_or_not i j) [
+      | inl here ↦
+          let e : x ≡ x' = grind_qf only (here, at, was, u.left i omega) in
+          let f : z ≡ y = grind_qf only (here, now, at_set_same new i z (at_bound new i at)) in
+          subst (λ a. R a y) e (subst (λ b. R x b) f is)
+      | inr other ↦ u.done j x' y (omega (low, other)) was (sym (at_set_other new i j z (λ e. other (sym e))) ∙ now)
+    ];
+    left = λ j high. at_set_other new i j z (omega (high)) ∙ u.left j (omega (high));
+  }

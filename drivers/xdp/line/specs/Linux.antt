@@ -41,10 +41,14 @@ abbrev pub SentAs : (old new : Linux) (now : ℕ) → ℤ → (is_taken : Bool) 
 SentAs old new now (pos _) is_taken = (new ≡ old) × (is_taken ≡ true)
 SentAs old new now (negsuc _) is_taken = Loses old.follow new.follow now × (new ≡ record old { follow = new.follow }) × (is_taken ≡ false)
 
+-- RTM_NEWNEIGH, which has Linux look for a neighbor, takes a capability. The program that started us has it, and passes this on.
+abbrev pub whom : Linux → List ℕ → ℕ
+whom l bytes = cond (eqb (u8_at bytes 4) 28) l.neighbors l.socket
+
 -- If Linux doesn't take it, that is a loss.
 abbrev pub Sends : (old new : Linux) (now : ℕ) → List ℕ → (is_taken : Bool) → Type 0
 Sends old new now bytes is_taken = (answer : ℤ)
-    × Made (request "sendto" [ old.socket, length bytes, 64, 0, 0 ] [ bytes ]) [] answer × SentAs old new now answer is_taken
+    × Made (request "sendto" [ whom old bytes, length bytes, 64, 0, 0 ] [ bytes ]) [] answer × SentAs old new now answer is_taken
 
 -- One request goes out.
 pub record Asks1 (old new : Linux) (now : ℕ) (is_taken : Bool) : Type 0 where

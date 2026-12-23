@@ -6,6 +6,7 @@
 //! whole. Only the kernel has the number 0, so what another process sends us isn't even looked at. Linux says ENOBUFS once
 //! when it had to drop something for us.
 
+use crate::hops;
 use link::neighbors::Hop;
 use multicast::station::Station;
 use netlink::follow::{Follow, No};
@@ -26,11 +27,15 @@ const BATCH: u32 = 64;
 /// So often it asks and listens in turn.
 const ROUNDS: u32 = 8;
 const MSG_DONTWAIT: u32 = 0x40;
+/// RTM_NEWNEIGH.
+const NEW_NEIGHBOR: u8 = 28;
 const ENOBUFS: isize = -105;
 
 #[derive(Drop)]
 pub struct Linux {
     socket: u32,
+    /// Where the messages go that have Linux look for a neighbor.
+    neighbors: u32,
     follow: Follow,
     buffer: Vec<u8>,
     /// The station has looked for somebody since the last `follow`.
@@ -75,9 +80,10 @@ fn own(station: &Station, to: &Address) -> Option<Hop> {
 }
 
 impl Linux {
-    /// For a netlink socket that doesn't block and is in the groups that `start` names. It gives nothing if it is no such one.
+    /// For a netlink socket that doesn't block and is in the groups that `start` names, and the socket that `start` takes
+    /// messages about neighbors from. It gives nothing if the first is no such one.
     #[unconfined]
-    pub fn new(socket: u32, interface: u32) -> Option<Linux>
+    pub fn new(socket: u32, neighbors: u32, interface: u32) -> Option<Linux>
         ensures { (it : _) → result ≡ Some it → spec.Sound it }
     {
         let mut address: [u8; 128] = [0; 128];
@@ -87,7 +93,7 @@ impl Linux {
         }
         let port = number(&address)?;
         Some(Linux {
-            socket, follow: Follow::new(interface, port, PLACES), buffer: vec![0; LARGEST], is_asked: false, losses: 0, strangers: 0,
+            socket, neighbors, follow: Follow::new(interface, port, PLACES), buffer: vec![0; LARGEST], is_asked: false, losses: 0, strangers: 0,
         })
     }
 
@@ -120,7 +126,8 @@ impl Linux {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Sends self.old self.new now bytes.now result }
     {
-        if linux::sendto(self.socket, bytes, MSG_DONTWAIT, None, 0) < 0 {
+        let to = if hops::byte(bytes, 4) == NEW_NEIGHBOR { self.neighbors } else { self.socket };
+        if linux::sendto(to, bytes, MSG_DONTWAIT, None, 0) < 0 {
             self.follow.lose(now);
             return false;
         }

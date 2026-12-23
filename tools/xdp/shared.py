@@ -35,6 +35,8 @@ from multicast import Wrong, checksum, ip4, ip_frame, need, query, read_igmp  # 
 ROOT = os.path.join(HERE, "../..")
 US, PEER, ROUTER = "10.7.0.2", "10.7.0.1", multicast.ROUTER
 multicast.OURS = US
+# Who runs the program, and what it may take. The one group is left out.
+USER, ALLOWED = "4242:4243", "tcp:1-9999,tcp:20000-20099,udp:7,udp:20-9999,224.0.0.0/5,232.0.0.0/7,239.0.0.0/8,ff00::/8"
 libc = ctypes.CDLL(None, use_errno=True)
 CLONE_NEWNET = 0x40000000
 
@@ -54,6 +56,16 @@ class Skip(Exception):
     pass
 
 
+def can_run():
+    """Only what the machine lacks may be passed over. An error of ours never is."""
+    if tuple(int(n) for n in re.findall(r"\d+", os.uname().release)[:2]) < (6, 6):
+        raise Skip("Linux is older than 6.6")
+    try:
+        socket.socket(44, socket.SOCK_RAW).close()
+    except OSError as error:
+        raise Skip(f"no AF_XDP: {error.strerror}")
+
+
 class Place:
     """The two namespaces, and the device between them."""
 
@@ -68,7 +80,7 @@ class Place:
         except subprocess.CalledProcessError:
             raise Skip("no veth")
         run(f"ip link set x1 netns {self.sleeper.pid}")
-        for command in ("ethtool -K x0 rxvlan off", f"ip addr add {US}/24 dev x0", "ip link set x0 up", "ip link set lo up", "ip route add 224.0.0.0/4 dev x0"):
+        for command in ("ethtool -K x0 rxvlan off rx-vlan-stag-hw-parse off", f"ip addr add {US}/24 dev x0", "ip link set x0 up", "ip link set lo up", "ip route add 224.0.0.0/4 dev x0"):
             run(command)
         with self.peer():
             for command in (f"ip addr add {PEER}/24 dev x1", "ip link set x1 up", "ip link set lo up", "ip route add 224.0.0.0/4 dev x1",
@@ -97,26 +109,32 @@ class Ours:
     """Our program, by drivers/xdp/filter/start."""
 
     def __init__(self, place, mode, directory):
+        # The program has a user of its own, who can't look into everybody's directories.
+        os.chmod(directory, 0o755)
+        if not os.path.exists(f"{directory}/shared"):
+            shutil.copy(f"{ROOT}/bazel-bin/examples/shared/shared", directory)
         read, self.commands = os.pipe()
         os.set_blocking(read, False)
         self.program = subprocess.Popen(
-            [f"{directory}/start", mode, "x0", "0", f"{directory}/ours.o", f"{ROOT}/bazel-bin/examples/shared/shared", "@interface", "@queue",
-             "@map", "@filter", "@asks4", "@asks6", "@routes", f"{US}/24", "fe80::2"],
+            [f"{directory}/start", mode, "x0", "0", f"{directory}/ours.o", USER, ALLOWED, f"{directory}/shared", "@interface", "@queue",
+             "@socket", "@map", "@filter", "@asks4", "@asks6", "@routes", "@neighbors", f"{US}/24", "fe80::2"],
             stdin=read, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
         os.close(read)
         self.refused = 0
         self.raw = None  # For timing.py: a queue for the lines about datagrams
-        self.answers, self.connects, self.got, self.lock = queue.Queue(), queue.Queue(), [], threading.Lock()
+        self.answers, self.connects, self.refusals = queue.Queue(), queue.Queue(), queue.Queue()
+        self.got, self.lock = [], threading.Lock()
         first = self.program.stdout.readline()
         if first != "ready\n":
-            why = first + self.program.stderr.read()
-            raise Skip(why.strip()) if re.search(r"error (1|22|38|93|94|95|97)\b|Operation not permitted|Invalid argument", why) else Wrong(why)
+            raise Wrong(first + self.program.stderr.read())
         threading.Thread(target=self.lines, daemon=True).start()
 
     def lines(self):
         for line in self.program.stdout:
             if line.startswith("= "):
                 self.answers.put(line[2:].strip())
+            elif line.startswith("refused "):
+                self.refusals.put(line.strip())
             elif line.startswith("connect "):
                 self.connects.put(line.strip())
             else:
@@ -144,7 +162,8 @@ class Ours:
 
     def stop(self):
         need(self.program.poll() is None, f"the program has ended with {self.program.poll()}")
-        came, went, bad, lost, losses, strangers, refused, *_ = self.counts()
+        came, went, bad, lost, losses, strangers, ports, groups, *_ = self.counts()
+        refused = ports + groups
         os.write(self.commands, b"quit\n")
         need(self.program.wait(5) == 0, "it ended with an error")
         need("xdp" not in run("ip link show x0"), "the XDP program is still there")
@@ -438,8 +457,89 @@ def held(place, ours):
     with place.peer():
         socket.create_connection((US, 3333), 2).close()
     other.close()
-    ours.do("take tcp 3334")
-    ours.do("give tcp 3334")
+    # What we give back is free for others.
+    for kind, name in ((socket.SOCK_STREAM, "tcp"), (socket.SOCK_DGRAM, "udp")):
+        ours.do(f"take {name} 3334")
+        with socket.socket(socket.AF_INET, kind) as s:
+            try:
+                s.bind((US, 3334))
+            except OSError:
+                ours.do(f"give {name} 3334")
+                s.bind((US, 3334))
+            else:
+                raise Wrong(f"another program got {name} 3334")
+
+
+def multicast_sender():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, ip4(PEER))
+    return s
+
+
+def capabilities(pid):
+    text = open(f"/proc/{pid}/status").read()
+    return {name: int(value, 16) for name, value in re.findall(r"^(Cap\w+|NoNewPrivs):\s*(\w+)", text, re.M)}, re.findall(r"^(?:Uid|Gid|Groups):[ \t]*(.*?)[ \t]*$", text, re.M)
+
+
+@check("the program has no power, and gets only what is on the list")
+def power(place, ours):
+    starter = ours.program.pid
+    child = int(open(f"/proc/{starter}/task/{starter}/children").read())
+    has, who = capabilities(child)
+    user, group = USER.split(":")
+    # A container may not let the starter raise the limit for locked memory (CAP_SYS_RESOURCE).
+    left = 0 if capabilities("self")[0]["CapEff"] >> 24 & 1 else 1 << 14  # CAP_IPC_LOCK
+    need(has == {"CapInh": left, "CapPrm": left, "CapEff": left, "CapBnd": left, "CapAmb": left, "NoNewPrivs": 1}, has)
+    need(who == ["\t".join([user] * 4), "\t".join([group] * 4), ""], who)
+    has, _ = capabilities(starter)
+    needed = 1 << 12 | 1 << 5 | 1 << 10  # CAP_NET_ADMIN, CAP_KILL, CAP_NET_BIND_SERVICE
+    need(has == {"CapInh": 0, "CapPrm": needed, "CapEff": needed, "CapBnd": needed, "CapAmb": 0, "NoNewPrivs": 1}, has)
+    index = open("/sys/class/net/x0/ifindex").read().strip() if os.path.exists("/sys/class/net/x0") else run("ip -o link show x0").split(":")[0]
+    others = [it for it in open("/proc/net/packet").read().splitlines()[1:] if it.split()[3] != "0000" and it.split()[4] != index]
+    need(not others, f"packet sockets for other devices: {others}")
+    for word in ("tcp 10000", "udp 19"):
+        ours.do(f"take {word}", "no")
+        need(ours.do("counts", None).endswith("the last with error 13"), word)
+        ours.refused += 1
+    return "but for CAP_IPC_LOCK, as this machine lets nobody raise the limit for locked memory" if left else ""
+
+
+@check("a group that is refused is named, and doesn't hold up others")
+def refused_group(place, ours):
+    ours.do("bind 4 5004")
+    for group in ("238.1.1.1", "239.1.1.1", "238.1.1.2"):
+        ours.do(f"join 4 {group}")
+    got = {ours.refusals.get(timeout=2) for _ in range(2)}
+    need(got == {f"refused {it}: error 13" for it in ("238.1.1.1", "238.1.1.2")}, got)
+    ours.refused += 2
+    with place.peer():
+        s = multicast_sender()
+    s.sendto(b"to the one", ("239.1.1.1", 5004))
+    need([it[4] for it in ours.take()] == ["to the one"], "the group that is allowed gets nothing")
+    ours.do("take tcp 3335")
+    ours.do("give tcp 3335")
+    ours.do("leave 4 238.1.1.1")
+    ours.do("leave 4 238.1.1.2")
+    ours.do("close 4")
+    need(ours.refusals.empty(), ours.refusals.queue)
+
+
+@check("a thousand joins and leaves at once are all told")
+def burst(place, ours):
+    groups = [f"239.77.{i // 250}.{i % 250 + 1}" for i in range(1000)]
+    ours.do("bind 4 5005")
+    before = len(card(place))
+    for way, wanted in (("join", 1000), ("leave", 0), ("join", 1000)):
+        os.write(ours.commands, "".join(f"{way} 4 {it}\n" for it in groups).encode())
+        for it in groups:
+            need(ours.answers.get(timeout=5) == "ok", f"{way} {it}")
+        ours.do("take tcp 3336")  # `settle` works in the middle of it.
+        ours.do("give tcp 3336")
+        until = time.monotonic() + 2
+        while len(card(place)) != before + wanted:
+            need(time.monotonic() < until, f"{way}: the card has {len(card(place)) - before} of our groups")
+            time.sleep(0.01)
+    ours.do("close 4")
 
 
 # ---- The filter's decisions, frame by frame
@@ -488,7 +588,9 @@ def cases(place):
         ("ARP", "Linux", b"\xff" * 6 + peer + b"\x08\x06" + struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1) + peer + ip4(PEER) + b"\0" * 6 + ip4(US)),
         ("the first fragment of a datagram to our port", "Linux", four(US, 17, udp_(7), place=0x2000, ident=5)),
         ("a later fragment to us", "Linux", four(US, 17, udp_(7), place=0x2010, ident=5)),
-        ("the first fragment of a segment to our port", "nobody", four(US, 6, tcp_(7), place=0x2000, ident=6)),
+        ("the last fragment to us", "Linux", four(US, 17, udp_(7), place=0x0020, ident=5)),
+        ("the last fragment of a segment to us", "Linux", four(US, 6, tcp_(7), place=0x0020, ident=6)),
+        ("the first fragment of a segment to our port", "Linux", four(US, 6, tcp_(7), place=0x2000, ident=6)),
         ("the first fragment of a segment to Linux", "Linux", four(US, 6, tcp_(22), place=0x2000, ident=7)),
         ("a datagram to our group", "us", four("239.1.2.3", 17, udp_(5000))),
         ("the first fragment to our group", "us", four("239.1.2.3", 17, udp_(5000), place=0x2000, ident=8)),
@@ -498,6 +600,7 @@ def cases(place):
         ("mDNS", "Linux", four("224.0.0.251", 17, udp_(5353))),
         ("a question about our group", "Linux", query(2, 1, "239.1.2.3")),
         ("a question about all groups", "Linux", query(3, 1)),
+        ("a frame with a priority and no VLAN", "Linux", whole[:12] + b"\x81\0\xa0\0" + whole[12:]),
         ("a VLAN's frame with our address and port", "Linux", whole[:12] + b"\x81\0\0\x05" + whole[12:]),
         ("an unknown type", "Linux", whole[:12] + b"\x88\xb5" + whole[14:]),
         ("an IPv4 header that is cut off", "Linux", whole[:30]),
@@ -509,8 +612,11 @@ def cases(place):
         ("IPv6: TCP to our port", "us", six("fe80::2", 6, tcp_(7))),
         ("IPv6: TCP to another port", "Linux", six("fe80::2", 6, tcp_(22))),
         ("IPv6: TCP to our port after an option", "Linux", six("fe80::2", 0, options + tcp_(7))),
-        ("IPv6: the first fragment of a segment to our port", "nobody", six("fe80::2", 44, part(6, 0, 1, tcp_(7)))),
+        ("IPv6: the first fragment of a segment to our port", "Linux", six("fe80::2", 44, part(6, 0, 1, tcp_(7)))),
         ("IPv6: the first fragment of a datagram to our port", "Linux", six("fe80::2", 44, part(17, 0, 1, udp_(7)))),
+        ("IPv6: a segment that is one fragment", "Linux", six("fe80::2", 44, part(6, 0, 0, tcp_(7)))),
+        ("IPv6: a datagram that is one fragment", "Linux", six("fe80::2", 44, part(17, 0, 0, udp_(7)))),
+        ("IPv6: the last fragment to us", "Linux", six("fe80::2", 44, part(6, 8, 0, tcp_(7)))),
         ("IPv6: a later fragment to us", "Linux", six("fe80::2", 44, part(6, 8, 1, tcp_(7)))),
         ("IPv6: neighbor discovery", "Linux", six("fe80::2", 58, b"\x87\0\0\0\0\0\0\0" + b"\0" * 16)),
         ("IPv6: a datagram to our group", "us", six(group6, 17, udp_(5000), mac6)),
@@ -582,7 +688,7 @@ def decisions(place, ours):
     return f"{len(all_)} kinds"
 
 
-@check("Linux answers for no port of ours, not even fragments")
+@check("Linux answers for no port of ours, whatever it gets")
 def no_reset(place, ours):
     us = bytes.fromhex(place.mac.replace(":", ""))
     with place.peer():
@@ -595,14 +701,30 @@ def no_reset(place, ours):
     own = c.getsockname()[1]
     c.sendall(b"before")
     need(c.recv(100) == b"before", "no echo")
+    frames(watch, 0.2)  # Up to here it was us who answered.
     # A segment in two fragments, as a router on the way could make them.
     body = struct.pack("!HHIIBBHHH", own, 7, 1, 1, 5 << 4, 0x18, 1000, 0, 0) + b"f" * 44
     pseudo = ip4(PEER) + ip4(US) + struct.pack("!HH", 6, len(body))
     body = body[:16] + struct.pack("!H", checksum(pseudo + body)) + body[18:]
     for place_, piece in ((0x2000, body[:32]), (4, body[32:])):
         watch.send(ip_frame(PEER, US, 6, piece, ident=99, place=place_, mac=us, ttl=64, tos=0))
-    resets = [it for it in frames(watch, 0.5) if it[23] == 6 and it[34 + 13] & 4]
-    need(not resets, f"{len(resets)} RST")
+    # And frames that the XDP program leaves to Linux: with a priority and no VLAN, and in two tags.
+    def segment(port, flags, tag):
+        whole = ip_frame(PEER, US, 6, struct.pack("!HHIIBBHHH", port, 7, 1, 1, 5 << 4, flags, 1000, 0, 0), mac=us, ttl=64, tos=0)
+        body = whole[34:50] + struct.pack("!H", checksum(ip4(PEER) + ip4(US) + struct.pack("!HH", 6, 20) + whole[34:])) + whole[52:]
+        return whole[:12] + tag + whole[12:34] + body
+    tags = (b"\x81\0\xa0\0", b"\x88\xa8\0\0\x81\0\0\0")
+    for tag in tags:
+        for flags in (2, 0x10, 0x11, 4, 0x12):
+            watch.send(segment(own, flags, tag))
+    # Nor does it keep anything of those that would connect.
+    for i in range(3000):
+        watch.send(segment(10000 + i, 2, tags[0]))
+    answers = [it for it in frames(watch, 0.5) if it[23] == 6 and it[34:36] == b"\0\x07"]
+    need(not answers, f"{len(answers)} answers, with the flags {[it[47] for it in answers[:9]]}")
+    table = [it.split() for it in open("/proc/net/tcp").read().splitlines()[1:]]
+    ours_ = [it for it in table if it[1].endswith(":0007")]
+    need([(it[3], it[4]) for it in ours_] == [("0A", "00000000:00000000")], ours_)
     c.sendall(b"after")
     need(c.recv(100) == b"after", "the connection is gone")
     [it.close() for it in connections]
@@ -814,16 +936,95 @@ def endings(place, mode):
 
 
 def hides(place, mode):
-    """The starter refuses a card that takes VLAN tags out."""
-    run("ethtool -K x0 rxvlan on")
+    """The starter refuses a card that takes VLAN tags out, and ends if it does so later."""
+    for name in ("rxvlan", "rx-vlan-stag-hw-parse"):
+        run(f"ethtool -K x0 {name} on")
+        try:
+            Ours(place, mode, place.directory)
+        except Wrong as why:
+            need(f"{name} off" in str(why), why)
+        else:
+            raise Wrong("it starts")
+        finally:
+            run(f"ethtool -K x0 {name} off")
+        ours = Ours(place, mode, place.directory)
+        run(f"ethtool -K x0 {name} on")
+        try:
+            need(ours.program.wait(5) and f"{name} off" in ours.program.stderr.read(), f"it goes on with {name}")
+        finally:
+            run(f"ethtool -K x0 {name} off")
+
+
+# Takes port 7 as `filter.rt` would, says so, and then does what the first argument says.
+STANDIN = """
+import os, signal, socket, sys, time
+filter = socket.socket(fileno=int(sys.argv[2]))
+filter.setblocking(True)
+filter.send(bytes([1, 1, 6, 0, 0, 7, 0, 5]) + bytes(10) + b"\\xff\\xff" + socket.inet_aton(sys.argv[3]))
+answer = filter.recv(24)
+if sys.argv[1] == "stubborn": signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if sys.argv[1] == "forks" and not os.fork(): time.sleep(3); os._exit(0)
+print(os.getpid(), answer[3], answer[6:8].hex(), flush=True)
+if sys.argv[1] == "forks": sys.exit(5)
+time.sleep(60)
+"""
+
+
+def starter(place, mode):
+    """What the starter does by itself, with a program that opens no AF_XDP socket."""
+    def begin(*words, device="x0", number="0", allowed="tcp:7", program=(sys.executable, "-c", STANDIN), way=mode):
+        return subprocess.Popen([f"{place.directory}/start", way, device, number, f"{place.directory}/ours.o", USER, allowed, *program, *words],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def ready(what):
+        it = begin(what, "@filter", US)
+        line = it.stdout.readline().split()
+        need(line[1:] == ["0", "0005"], f"{what}: {line}, {it.stderr.read() if not line else ''}")
+        return it, int(line[0])
+
+    def lives(pid):
+        with contextlib.suppress(OSError):
+            return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+        return False
+
+    for options in (*({"number": it} for it in ("", "x", "1x", "0x1", "-1", " 1", "65536", "99999999999")),
+                    *({"allowed": it} for it in ("tcp", "tcp:", "tcp:0", "tcp:5-", "tcp:9-5", "tcp:65536", "sctp:5", "239.1.1.1", "239.1.1.1/33", "ff02::/129", "7"))):
+        it = begin(program=("/bin/true",), **options)
+        need(it.wait(5) == 2, f"{options}: {it.returncode}")
+
+    it, child = ready("waits")
+    linux = raw("x0")
+    with place.peer():
+        s = socket.socket()
+    s.setblocking(False)
+    s.connect_ex((US, 7))
+    need(any(f[23] == 6 and f[36:38] == b"\0\x07" for f in frames(linux)), "without an AF_XDP socket Linux doesn't get the frame")
+    s.close()
+    it.terminate()
+    need(it.wait(2) == 128 + 15 and not lives(child), "SIGTERM isn't passed on")
+
+    it, child = ready("stubborn")
+    start = time.monotonic()
+    it.terminate()
+    need(it.wait(6) == 128 + 9 and time.monotonic() - start > 2 and not lives(child), "a program that doesn't end isn't ended")
+    it, child = ready("stubborn")
+    it.kill()
+    it.wait()
+    time.sleep(0.2)
+    need(not lives(child), "the program outlives the starter")
+
+    it, child = ready("forks")
+    need(it.wait(2) == 5 and "xdp" not in run("ip link show x0"), "the starter waits for a child of the program")
+
     try:
-        Ours(place, mode, place.directory)
-    except (Wrong, Skip) as why:
-        need("rxvlan off" in str(why), why)
-    else:
-        raise Wrong("it starts")
-    finally:
-        run("ethtool -K x0 rxvlan off")
+        run("ip tuntap add dev t0 mode tap")
+    except subprocess.CalledProcessError:
+        return "no tun device here"
+    for off in ("rxvlan", "rx-vlan-stag-hw-parse"):
+        subprocess.run(["ethtool", "-K", "t0", off, "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    it = begin(device="t0", program=("/bin/true",), way="native")
+    need(it.wait(5) == 1 and "only safe in generic mode" in it.stderr.read(), "a tun device is taken in native mode")
+    run("ip link del t0")
 
 
 def main():
@@ -839,6 +1040,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         compile_all(directory)
         try:
+            can_run()
             place = Place()
             place.directory = directory
             ours = Ours(place, mode, directory)
@@ -854,6 +1056,7 @@ def main():
                     failed = True
             for name, stop in (("Linux's own TCP, ping and ARP on the same address, all that time", beside.stop), ("no frame was lost or refused", ours.stop),
                                ("a card that hides VLAN tags is refused", lambda: hides(place, mode)),
+                               ("the starter reads its words strictly, ends with its program, and ends it", lambda: starter(place, mode)),
                                ("Linux has all again when the starter is killed, and we end with the device", lambda: endings(place, mode))):
                 try:
                     said = stop()

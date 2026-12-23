@@ -3,14 +3,25 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.line.crate.given use
+    filter-first_refused-given, filter-impl-Filter-grow-given, filter-impl-Filter-listen-given, filter-impl-Filter-pass-given, filter-impl-Filter-wait-given, filter-judge_all-given
 from Rattle.line.crate.given use
     line-impl-Line-hear_routers-given, line-impl-Line-push-given, line-impl-Line-take_all-given, line-impl-Line-write_all-given
 from Rattle.line.crate.given use linux-impl-Linux-ask-given, linux-impl-Linux-listen-given, linux-impl-Linux-pass-given, linux-impl-Linux-talk-given
+from Rattle.line.specs.Filter use HearsSo as Filter-hears, Judges1, ListensSo as Filter-listens, PassesSo as Filter-passes, no_groups
+from Rattle.line.specs.Lemmas.Basics use Until
 from Rattle.line.specs.Line use HearsSo, Loose, Pushes, Sound, TakesSo, WritesSo
 from Rattle.line.specs.Linux use AsksSo, ListensSo, PassesSo, TalksSo
 from Rattle.line.specs.Linux use Sound as Linux-is-sound
 from Rattle.multicast.specs.Station use Sound as Station-is-sound
+from Rattle.line.types use filter-Told as Told
+from RattleGenerated.Prelude use ◌⊎◌
+from RattleIntegers.Integer use pos
+from native.List use get_elem?, length
+from std.List use ◌++◌
+from std.Option use some
+from std.Path use ◌≡◌
 
 abbrev pub line-impl-Line-take_all {𝓁} : line-impl-Line-take_all-given {𝓁, _}
 line-impl-Line-take_all = record {
@@ -46,4 +57,32 @@ abbrev pub linux-impl-Linux-pass {𝓁} : linux-impl-Linux-pass-given {𝓁, _}
 linux-impl-Linux-pass = record {
   loop-count = λ now. Linux-is-sound now.self.old × Station-is-sound now.station.old × now.count ≤ 64
     × PassesSo now.count now.args.self.old now.self.old now.args.station.old now.station.old now.now;
+}
+
+abbrev pub filter-judge_all {𝓁} : filter-judge_all-given {𝓁, _}
+filter-judge_all = record {
+  loop-i = λ now. Until (Judges1 now.address.now now.error) now.args.all.old now.all.old now.i;
+}
+
+abbrev pub filter-first_refused {𝓁} : filter-first_refused-given {𝓁, _}
+filter-first_refused = record {
+  loop-i = λ now. (j : ℕ) (x : Told) → j < now.i → get_elem? now.all.now j ≡ some x → x.error ≡ 0;
+}
+
+abbrev pub filter-impl-Filter-listen {𝓁} : filter-impl-Filter-listen-given {𝓁, _}
+filter-impl-Filter-listen = record { loop-count = λ now. now.count ≤ 64 × Filter-hears now.count now.args.self.old now.self.old }
+
+abbrev pub filter-impl-Filter-wait {𝓁} : filter-impl-Filter-wait-given {𝓁, _}
+filter-impl-Filter-wait = record { loop-self = λ now. now.count ≤ 1000 × Filter-listens now.count now.args.self.old now.self.old }
+
+abbrev pub filter-impl-Filter-grow {𝓁} : filter-impl-Filter-grow-given {𝓁, _}
+filter-impl-Filter-grow = record {
+  loop-self = λ now. (more : ℕ) × (now.self.old ≡ record now.args.self.old { told = now.args.self.old.told ++ no_groups more })
+    × ((more ≡ 0) ⊎ (length now.self.old.told ≤ now.args.count));
+}
+
+abbrev pub filter-impl-Filter-pass {𝓁} : filter-impl-Filter-pass-given {𝓁, _}
+filter-impl-Filter-pass = record {
+  loop-slot = λ now. (now.slot ≤ length now.station.now.groups.interface.groups) × (length now.self.old.told ≡ length now.args.self.old.told)
+    × Filter-passes now.slot now.args.self.old now.self.old now.station.now now.is_on;
 }
