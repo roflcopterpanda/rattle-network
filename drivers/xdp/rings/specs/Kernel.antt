@@ -1,0 +1,190 @@
+-- SPDX-License-Identifier: MIT
+
+-- What Linux is assumed to do with the memory that it shares with an AF_XDP socket. Nothing here is proved.
+--
+-- `Opens` is the one contract that is taken on trust. It says that `xdp_open` (drivers/xdp/open.c), whenever it
+-- succeeds, hands over our half of four rings (`side` in Ring.antt), and all chunks of a buffer. The kernel has the
+-- other half of each. A half lets its owner move its own index, and read the other's.
+--
+-- That is short, but it holds all the statements below. Each has its place in the formulas, and where Linux does it
+-- (names from net/xdp/ in Linux 6.18: xsk_queue.h, xsk_buff_pool.c, xsk.c, and include/net/xdp_sock_drv.h).
+--
+-- The rings (`passing_on` in Index.antt, `passes` in Ring.antt):
+-- K1. The kernel stores only to the producer of RX and completion, and to the consumer of fill and TX.
+--     [xsk_queue.h: __xskq_prod_submit, __xskq_cons_release. xsk.c: xsk_mmap maps all four for both sides.]
+-- K2. A number only grows, and an index is its lowest 32 bits. The kernel's producer never gets more than `slots`
+--     ahead of our consumer, and its consumer never passes our producer.
+--     [xskq_prod_nb_free, xskq_cons_nb_entries, xskq_cons_read_desc_batch]
+-- K3. The kernel writes an entry before it stores its producer, with release order, and doesn't touch it after that. It
+--     reads our producer with acquire order before it reads our entries, and has read them before it stores its consumer,
+--     with release order.
+--     [the text before __xskq_cons_release, with the pairs A to D. smp_store_release, smp_load_acquire]
+-- K4. It reads our consumer without acquire order (`xskq_prod_nb_free` has READ_ONCE, then a branch), and writes the slot
+--     after that. A branch orders later stores on every machine that Linux runs on, and x86-64 doesn't move a store
+--     before an earlier load at all. Rattle's machine has no such rule, so here the load counts as an acquire.
+--
+-- The chunks (`holds` and `IsValid`):
+-- K5. For an entry of the fill ring, the kernel writes only inside of the chunk that the address is in, as it clears the
+--     lower bits. That includes the 256 bytes before a frame (headroom), and metadata, which an XDP program can put there.
+--     [xp_aligned_extract_addr, xp_check_aligned, xp_get_xskb, xp_init_xskb_addr. xsk.c: xsk_copy_xdp]
+-- K6. For an entry of the TX ring, it touches only bytes inside of the chunk. In fact it reads the `len` bytes from the
+--     address on, and writes nothing, as we ask for no metadata. We rely on less: until completion the whole chunk is the
+--     kernel's, and nothing is known of its bytes after that.
+--     [xsk.c: xsk_build_skb, xsk_tx_metadata. xp_aligned_validate_desc]
+-- K7. It touches a chunk only from the time that our index passed it on until the kernel's index passes it back. If an RX or
+--     completion entry has an address within the buffer, the chunk there is one that the kernel had, and it is done with it.
+--     So no chunk comes back twice, or without having been given.
+--     [xsk.c: __xsk_rcv, xsk_destruct_skb, xsk_cq_submit_addr_locked. xsk_buff_pool.c: xp_alloc, xp_free]
+--     For virtio_net with the option napi_tx=0 this is false: it has the device read a chunk that has come back
+--     (IFF_TX_SKB_NO_LINEAR in xsk_build_skb, skb_orphan in start_xmit). open.c refuses such a queue. Linux lets
+--     that change only while the device is down, so nobody may do that while we run.
+--
+-- K9. Frames reach the socket only from the NAPI of its own queue, or in generic mode. The way for native mode takes no lock
+--     and relies on there being one writer, while the generic one has the pool's rx_lock. Two writers at once would break K2
+--     and K7: a chunk could come back twice, and this is then not safe.
+--     [xsk.c: __xsk_map_redirect, xsk_rcv, and xsk_generic_rcv with the lock]
+--     So what leads frames to the socket has to be trusted. It is the program in drivers/xdp/filter, attached to the queue's
+--     own device. These would break it: a program in a cpumap that redirects to the socket's map, as it runs on other
+--     processors and all its frames have queue 0; two threads that write to one queue of a tun device with a native program
+--     (start.c refuses such devices); and BPF_PROG_TEST_RUN with live frames. All of them need a map or a program of ours,
+--     so the map isn't pinned, and only start.c and the program that it starts have it. Root can get it all the same.
+--
+-- The setup:
+-- K8. After the calls in open.c all four indices are 0 and the buffer is ours. The memory is shared with nobody else: a
+--     child of `fork` doesn't get it (madvise(2), MADV_DONTFORK), and open.c doesn't unmap what it handed over, whatever
+--     becomes of the socket or the device.
+--     This holds only if nobody closes or replaces a descriptor that isn't his while open.c runs (`close`, `dup2`). Its
+--     calls name the socket by number, so another socket behind that number would give its rings twice. And no other
+--     process may have the socket, as it could map the rings: start.c, which can hand one over, closes its own.
+--     [xskq_create, xsk_mmap, xdp_umem_reg. xsk_setsockopt and xsk_init_queue refuse a second buffer or ring. If the device goes away, xsk_notifier unbinds the socket, and the rings stand
+--     still.]
+--
+-- Not assumed, and so nothing is proved from it: which bytes a frame has; that a frame ever comes, or a chunk ever comes
+-- back; in what order; that a length or an address makes sense. `Port.receive` checks the last at run time.
+--
+-- Evidence: `opens_met` in proofs/Met.antt proves that the contract can be met, so it contradicts nothing. `other` is a
+-- proved program that takes the kernel's steps with the kernel's half. And tools/xdp/kernel.c compares a running kernel with
+-- the statements, but for the memory order in K3 and K4, K9, and the conditions in K7 and K8, which nothing shows.
+--
+-- What we must do for this to be true, which the contracts of `Ring` ask for:
+-- * A TX descriptor is valid: 0 < len, it ends in its chunk, no options. Otherwise Linux drops it, and in 6.18.0 the chunk
+--   never comes back. [xskq_cons_read_desc, xp_aligned_validate_desc]
+-- * We never store to the kernel's indices, since it reads its own back from this memory. [xskq_prod_submit_n]
+-- And open.c sees to the rest: one socket for a queue, no XDP_SHARED_UMEM, aligned chunks, no headroom of ours, and the
+-- flag XDP_COPY. Nothing here was checked for zero-copy, or for a kernel before 6.6, which open.c refuses.
+mod Kernel {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.rings.specs.Data use Setup, completed, fill, received, sending, fresh_of, hand_of, setup_at, unused
+from Rattle.rings.specs.Ring {𝓁} use Parts, block, place_of, side
+from Rattle.core.specs.Threads.AtomicWord use a_u32
+from Rattle.core.specs.Unsafe.Memory use value_at
+use Rattle.rings.types {𝓁} as types
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Formula {𝓁} use Definition, Formula, feither, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use ffalse
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.References use HasBlock, pointer_model
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- What C returns.
+pub record Rows : Type 0 where
+  pub producer : Pointer
+  pub consumer : Pointer
+  pub entries : Pointer
+
+pub record Opened : Type 0 where
+  pub status : ℕ
+  pub socket : ℕ
+  pub buffers : Pointer
+  pub fill : Rows
+  pub received : Rows
+  pub sending : Rows
+  pub completed : Rows
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub rows_value : Rows → Value
+  rows_value r =
+      aggregate (concrete_of types.opened-Rows-name) 0 (to_values [ ptr r.producer, ptr r.consumer, ptr r.entries ])
+
+  abbrev pub opened_value : Opened → Value
+  opened_value o =
+      aggregate (concrete_of types.opened-Opened-name) 0
+        (to_values [
+          a_u32 o.status, a_u32 o.socket, ptr o.buffers, rows_value o.fill, rows_value o.received,
+          rows_value o.sending, rows_value o.completed,
+        ])
+
+  -- One side of a ring that is new. The names tell apart the marks of the two writers and the two readers.
+  abbrev pub parts_of : Rows → Pointer → Setup → ℕ × ℕ × ℕ × ℕ → Parts
+  parts_of at base r n = record {
+    index = cond r.produces at.producer at.consumer;
+    other = cond r.produces at.consumer at.producer;
+    entries = at.entries;
+    base = base;
+    writer = n.0;
+    reader = n.1;
+    other_writer = n.2;
+    other_reader = n.3;
+  }
+
+  abbrev pub new_side : Rows → Pointer → Setup → Formula
+  new_side at base r = fsome (ℕ × ℕ × ℕ × ℕ) λ n. side (parts_of at base r n) (unused r)
+
+  -- A run of chunks, with whatever is in them.
+  abbrev pub chunks_from : Pointer → (first count : ℕ) → Formula
+  chunks_from base first zero = ftrue
+  chunks_from base first (suc count) =
+      fsome Model (value_at block (place_of base first)) ⋆ chunks_from base (suc first) count
+
+  abbrev pub gives : Opened → (chunks slots : ℕ) → Formula
+  gives o chunks slots =
+      let at = setup_at (pointer_model o.buffers) chunks slots in
+      new_side o.fill o.buffers (at fill true)
+      ⋆ new_side o.received o.buffers (at received false)
+      ⋆ new_side o.sending o.buffers (at sending true)
+      ⋆ new_side o.completed o.buffers (at completed false)
+      ⋆ chunks_from o.buffers 0 chunks
+
+  -- The contract. The status is 0, or nothing is handed over.
+  abbrev pub Opens : (chunks slots : ℕ) → Value → Formula
+  Opens chunks slots v =
+      fsome ((o : Opened) × (opened_value o ≡ v)) λ o.
+        feither (ftruth (¬ (o.0.status ≡ 0)))
+          (fgiven (HasBlock o.0.buffers × (o.0.status ≡ 0)) (gives o.0 chunks slots))
+
+  -- ---- The same as a Rattle value, until it is taken apart
+
+  abbrev pub handed_value : (self : Concrete) → Opened → (chunks slots : ℕ) → Value
+  handed_value self o chunks slots = aggregate self 0 (to_values [ opened_value o, a_u32 chunks, a_u32 slots, a_u32 o.status ])
+
+  abbrev pub handed_definition : (self : Concrete) → Definition
+  handed_definition self = record {
+    owned = λ m v.
+        let h = hand_of m in
+        fsome ((o : Opened) × (handed_value self o h.chunks h.slots ≡ v)) λ o.
+          cond h.is_open
+            (fgiven (HasBlock o.0.buffers × (o.0.status ≡ 0) × (pointer_model o.0.buffers ≡ h.home))
+              (gives o.0 h.chunks h.slots))
+            (ftruth (¬ (o.0.status ≡ 0)));
+    lent = λ _ _ _. ffalse;
+    pinned = none;
+  }
+
+  abbrev pub fresh_value : (self : Concrete) (base : Pointer) (next chunks : ℕ) → Value
+  fresh_value self base next chunks = aggregate self 0 (to_values [ ptr base, a_u32 next, a_u32 chunks ])
+
+  abbrev pub fresh_definition : (self : Concrete) → Definition
+  fresh_definition self = record {
+    owned = λ m v.
+        let f = fresh_of m in
+        fsome ((base : Pointer) × (fresh_value self base f.next f.chunks ≡ v) × (pointer_model base ≡ f.home))
+          λ z. chunks_from z.0 f.next (f.chunks - f.next);
+    lent = λ _ _ _. ffalse;
+    pinned = none;
+  }

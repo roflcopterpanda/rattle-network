@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+
+//! Which of Linux's routes counts: the one with the longest prefix, and of those with the lowest metric. For `net::routes`, which
+//! knows no metrics, we keep only one for each net.
+
+use crate::words::{Found, Refusal};
+use net::routes::{Net, Next, Route};
+
+ghost { from native.List use length };
+ghost { from std.List use [] };
+ghost { use Rattle.netlink.specs.Choice as spec };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+
+/// A packet looks at every one of them, so many of them would cost time. With more, we send nothing.
+pub const MOST: usize = 256;
+
+fn is_same(a: &Net, b: &Net) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    a.first == b.first && a.last == b.last && a.len == b.len
+}
+
+/// Adds one that Linux named after those in `all`. It gives false if there is no room.
+pub fn add(all: &mut Vec<Found>, it: Found) -> bool
+    ensures { spec.Adds all.old all.new it result }
+{
+    let mut i = 0;
+    while i < all.len() {
+        if is_same(&all[i].net, &it.net) {
+            if it.metric < all[i].metric {
+                all[i] = it;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    if all.len() >= MOST {
+        return false;
+    }
+    all.push(it);
+    true
+}
+
+/// The one that a packet for `to` goes by.
+pub fn best(all: &[Found], to: u128) -> Option<Found>
+    ensures { result ≡ spec.best all.now to }
+{
+    let mut best: Option<Found> = None;
+    for it in all.iter() {
+        if it.net.contains(to) {
+            best = match best {
+                Some(old) => if old.net.len < it.net.len { Some(*it) } else { best },
+                None => Some(*it),
+            };
+        }
+    }
+    best
+}
+
+fn next(way: &Result<Option<u128>, Refusal>) -> Next
+    ensures { result ≡ spec.next way.now }
+{
+    match way {
+        Ok(Some(gateway)) => Next::Via(*gateway),
+        Ok(None) => Next::Direct,
+        Err(_) => Next::Nowhere,
+    }
+}
+
+/// The same for `net::routes`. `Lemmas.Choice` shows that it takes the same one.
+pub fn routes(all: &[Found]) -> Vec<Option<Route>>
+    ensures { result ≡ spec.routes all.now }
+{
+    let mut out = Vec::with_capacity(all.len());
+    for it in all.iter() {
+        out.push(Some(Route { net: it.net, next: next(&it.way) }));
+    }
+    out
+}

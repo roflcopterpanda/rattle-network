@@ -1,0 +1,93 @@
+-- SPDX-License-Identifier: MIT
+
+-- More steps than bytes change nothing, so the code's loops can go on from any attribute.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.netlink.specs.Message use attribute, find_from, find_next, inside, is_one_of, le16, only_from, only_next
+from native.Bool use eqb, leb
+from native.List use drop, length, length-drop
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub shorter : (bytes : List ℕ) (it : ℕ) (body rest : List ℕ) → attribute bytes ≡ some (it, body, rest) → length rest < length bytes
+shorter bytes it body rest is = by_cases (inside 4 (le16 bytes 0) bytes) refl
+  where
+    by_cases : (b : Bool) → inside 4 (le16 bytes 0) bytes ≡ b → length rest < length bytes
+    by_cases true good =
+        let same : rest ≡ drop ((le16 bytes 0 + 3) / 4 * 4) bytes = grind (is, good) in
+        let long : (4 ≤ length bytes) × (4 ≤ le16 bytes 0) = grind (good) in
+        omega (ap length same, length-drop ((le16 bytes 0 + 3) / 4 * 4) bytes, long)
+    by_cases false bad = absurd (grind (is, bad))
+
+-- What is asked of the next one is the same if it is on everything shorter.
+find_next-same : (f g : List ℕ → Option (List ℕ) → Option (Option (List ℕ))) (n kind : ℕ) (bytes : List ℕ) (best : Option (List ℕ))
+    (r : Option (ℕ × List ℕ × List ℕ)) → ((l : List ℕ) (o : Option (List ℕ)) → length l ≤ n → f l o ≡ g l o) → length bytes ≤ suc n
+    → attribute bytes ≡ r → find_next f kind r best ≡ find_next g kind r best
+find_next-same f g n kind bytes best none same fits is = refl
+find_next-same f g n kind bytes best (some (it, body, rest)) same fits is =
+    same rest (cond (eqb it kind) (some body) best) (omega (shorter bytes it body rest is, fits))
+
+only_next-same : (f g : List ℕ → Bool) (n : ℕ) (kinds bytes : List ℕ) (r : Option (ℕ × List ℕ × List ℕ))
+    → ((l : List ℕ) → length l ≤ n → f l ≡ g l) → length bytes ≤ suc n → attribute bytes ≡ r
+    → only_next f kinds r ≡ only_next g kinds r
+only_next-same f g n kinds bytes none same fits is = refl
+only_next-same f g n kinds bytes (some (it, body, rest)) same fits is =
+    ap (λ b. is_one_of it kinds && b) (same rest (omega (shorter bytes it body rest is, fits)))
+
+pub enough : (steps more kind : ℕ) (bytes : List ℕ) (best : Option (List ℕ)) → length bytes ≤ steps → length bytes ≤ more
+    → find_from steps kind bytes best ≡ find_from more kind bytes best
+enough zero zero kind [] best _ _ = refl
+enough zero (suc _) kind [] best _ _ = refl
+enough (suc _) zero kind [] best _ _ = refl
+enough (suc _) (suc _) kind [] best _ _ = refl
+enough zero _ kind (_ ∷ _) best f _ = absurd (omega f)
+enough (suc _) zero kind (_ ∷ _) best _ g = absurd (omega g)
+enough (suc steps) (suc more) kind (a ∷ l) best f g =
+    find_next-same (find_from steps kind) (find_from more kind) (length l) kind (a ∷ l) best (attribute (a ∷ l))
+      (λ m o s. enough steps more kind m o (omega (s, f)) (omega (s, g))) omega refl
+
+pub enough-only : (steps more : ℕ) (kinds bytes : List ℕ) → length bytes ≤ steps → length bytes ≤ more
+    → only_from steps kinds bytes ≡ only_from more kinds bytes
+enough-only zero zero kinds [] _ _ = refl
+enough-only zero (suc _) kinds [] _ _ = refl
+enough-only (suc _) zero kinds [] _ _ = refl
+enough-only (suc _) (suc _) kinds [] _ _ = refl
+enough-only zero _ kinds (_ ∷ _) f _ = absurd (omega f)
+enough-only (suc _) zero kinds (_ ∷ _) _ g = absurd (omega g)
+enough-only (suc steps) (suc more) kinds (a ∷ l) f g =
+    only_next-same (only_from steps kinds) (only_from more kinds) (length l) kinds (a ∷ l) (attribute (a ∷ l))
+      (λ m s. enough-only steps more kinds m (omega (s, f)) (omega (s, g))) omega refl
+
+-- ---- What is left, as the loops have it
+
+abbrev pub finds : (kind : ℕ) (bytes : List ℕ) → Option (List ℕ) → Option (Option (List ℕ))
+finds kind bytes best = find_from (length bytes) kind bytes best
+
+pub finds-one : (kind : ℕ) (bytes : List ℕ) (best : Option (List ℕ)) (it : ℕ) (body rest : List ℕ)
+    → attribute bytes ≡ some (it, body, rest) → finds kind bytes best ≡ finds kind rest (cond (eqb it kind) (some body) best)
+finds-one kind [] best it body rest is = absurd (omega (shorter [] it body rest is))
+finds-one kind (a ∷ l) best it body rest is =
+    ap (λ r. find_next (find_from (length l) kind) kind r best) is
+    ∙ enough (length l) (length rest) kind rest (cond (eqb it kind) (some body) best)
+        (omega (shorter (a ∷ l) it body rest is)) omega
+
+pub finds-bad : (kind : ℕ) (bytes : List ℕ) (best : Option (List ℕ)) → 0 < length bytes → attribute bytes ≡ none
+    → finds kind bytes best ≡ none
+finds-bad kind [] best some_bytes is = absurd (omega some_bytes)
+finds-bad kind (a ∷ l) best some_bytes is = ap (λ r. find_next (find_from (length l) kind) kind r best) is
+
+abbrev pub only : (kinds bytes : List ℕ) → Bool
+only kinds bytes = only_from (length bytes) kinds bytes
+
+pub only-one : (kinds bytes : List ℕ) (it : ℕ) (body rest : List ℕ) → attribute bytes ≡ some (it, body, rest)
+    → only kinds bytes ≡ (is_one_of it kinds && only kinds rest)
+only-one kinds [] it body rest is = absurd (omega (shorter [] it body rest is))
+only-one kinds (a ∷ l) it body rest is =
+    ap (λ r. only_next (only_from (length l) kinds) kinds r) is
+    ∙ ap (λ b. is_one_of it kinds && b) (enough-only (length l) (length rest) kinds rest (omega (shorter (a ∷ l) it body rest is)) omega)
+
+pub only-bad : (kinds bytes : List ℕ) → 0 < length bytes → attribute bytes ≡ none → only kinds bytes ≡ false
+only-bad kinds [] some_bytes is = absurd (omega some_bytes)
+only-bad kinds (a ∷ l) some_bytes is = ap (λ r. only_next (only_from (length l) kinds) kinds r) is

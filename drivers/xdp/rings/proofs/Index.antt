@@ -1,0 +1,432 @@
+-- SPDX-License-Identifier: MIT
+
+-- Each load and store of an index keeps its history.
+mod Index {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌
+from Rattle.core.specs.Threads.Atomic use
+    Landing, after_landing, before_landing, loads, shared_by, stores
+from Rattle.core.specs.Threads.AtomicWord use HoldsContent, a_u32, is_unsigned, u32_kind, word_type
+from Rattle.core.specs.Lemmas.Threads.AtomicSharing {𝓁} use
+    after_loading, after_storing, share_for_good
+from Rattle.rings.specs.Index {𝓁} use
+    IsMarked, IsWrite, Sees, Standing, cells_of, each_from, has_looked, has_read, has_written, origin, passing_on,
+    stands_at, unread, wraps_at
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, exists₁, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update, ◌or◌
+from RattleAssertions.Quantifiers use exists, truth
+from RattleAssertions.Shares use Changes, Piece, Splits, becomes, in_halves, whole
+from RattleAssertions.Views use ⊆_trans, ◌⊆◌
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Message, View, join
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Formula {𝓁} use Formula, ◌⋆◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model, left_of, number, number_of, pair, right_of
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleSep.Ghost {𝓁} use named_agree, named_change, named_join, named_split
+from RattleSep.Obtaining use learn
+from RattleSep.Script {𝓁} use refute
+from RattleSep.State.Messages {𝓁} use new_message
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, assoc, assoc', at_join, at_later, at_mono, at_objective, at_seen, at_split,
+    both_objective, comm, emp_objective, first, forget, from_view, itself, join_⊆, mono, second,
+    to_view, ⊆_refl, ⊆_right, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right, seen_at
+from RattleSpecs.Proofs.SepGhost {𝓁} use named_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    at_exists, choosing, exists_objective, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use basic, begin, by, cases, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Rules.Words {𝓁} use IsAtomic
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Facts, one for each of infinitely many
+
+mod _ ⦃R : Resources⦄ where
+  pub truths : {P : Assertion} {X : Type 0} (A : X → Type 0)
+      → ((x : X) → IsProp (A x))
+      → ((x : X) → P ⊢ truth (A x))
+      → P ⊢ truth ((x : X) → A x)
+  unfolding exists₁ emp RattleAssertions.Assertion.exists₀
+  truths {P} A props each = record {
+    at_view = λ V. record {
+      apply = λ r h.
+        ∣ (record { lower = record { lower = λ x.
+              ∥∥₁_rec (props x) (λ t. t.0.lower.lower) (((each x).at_view V).apply r h) } },
+            ((forget {P = P}).at_view V).apply r h) ∣₁;
+    };
+  }
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- ---- The ghost names
+
+  bit : Bool → ℕ
+  bit b = cond b 1 0
+
+  same_bit : (a b : Bool) → ◌≡◌ {A = Model} (number (cond a 1 0)) (number (cond b 1 0)) → a ≡ b
+  same_bit true true _ = refl
+  same_bit false false _ = refl
+  same_bit true false e = let n = ap number_of e in absurd omega
+  same_bit false true e = let n = ap number_of e in absurd omega
+
+  pub same_standing : (name : ℕ) (s r : Standing)
+      → mean (stands_at name s) ∗ mean (stands_at name r) ⊢ truth (s ≡ r)
+  same_standing name s r =
+      let own = λ (s : Standing). mean (stands_at name s) in
+      let views : own s ∗ own r ⊢ truth ((access : ℕ) → s.view access ≡ r.view access) =
+        truths (λ access. s.view access ≡ r.view access) (λ _. hlevel) λ access.
+          named_agree _ name (cells_of s) (cells_of r) 1 access refl refl
+          ⨾ for_each λ h. give (same_bit _ _ h.0) in
+      by do
+        from [ "both" ]
+        v ← learn [ "both" ] views
+        n ← learn [ "both" ] (named_agree _ name (cells_of s) (cells_of r) 0 0 refl refl)
+        let e = n.0
+        exact [] (give λ i. record {
+          total = ap (λ x. number_of (left_of x)) e i;
+          mark = ap (λ x. number_of (left_of (right_of x))) e i;
+          looks = ap (λ x. number_of (right_of (right_of x))) e i;
+          view = λ access. v access i;
+        })
+
+  -- Whoever has both halves may set them.
+  pub restand : {W : Assertion} (name : ℕ) (s r t : Standing)
+      → Update W
+          (mean (stands_at name s) ∗ mean (stands_at name r))
+          (mean (stands_at name t) ∗ mean (stands_at name t))
+  restand name s r t = by do
+    begin [ "s", "r" ]
+    e ← learn [ "s", "r" ] (same_standing name s r)
+    have [ "s", "r" ] [ "all" ] (
+        mono (along (λ (s : Standing). mean (stands_at name s)) e) itself
+        ⨾ named_join _ name (whole_cells r) (cells_of r) (cells_of r) (halves r))
+    update [ "all" ] [ "all" ] (basic (named_change _ name (whole_cells r) (whole_cells t) changed))
+    finish [ "all" ] (named_split _ name (whole_cells t) (cells_of t) (cells_of t) (halves t))
+    where
+      whole_cells : Standing → ℕ → ℕ → Piece Model
+      whole_cells s zero _ = some (whole, pair (number s.total) (pair (number s.mark) (number s.looks)))
+      whole_cells s (suc _) access = some (whole, number (cond (s.view access) 1 0))
+
+      halves : (s : Standing) (j k : ℕ) → Splits (whole_cells s j k) (cells_of s j k) (cells_of s j k)
+      halves s zero _ = in_halves
+      halves s (suc _) _ = in_halves
+
+      changed : (j k : ℕ) → Changes (whole_cells r j k) (whole_cells t j k)
+      changed zero _ = becomes
+      changed (suc _) _ = becomes
+
+abbrev AreUnseen : View → List Message → Type 0
+AreUnseen V = All λ (m : Message). V m.access ≡ false
+
+-- A thread doesn't pass over a store that it has seen.
+not_passed : (V : View) (mark : ℕ) (m found : Message) (rest older : List Message)
+    → Sees V mark
+    → IsMarked mark m (rest ++ found ∷ older)
+    → ¬ (V m.access ≡ false)
+not_passed _ zero _ found [] older _ is_first _ = cc
+not_passed _ zero _ found (m ∷ rest) older _ is_first _ = cc
+not_passed V (suc _) _ _ _ _ sees marked unseen =
+    let both : false ≡ true = sym unseen ∙ ap V marked.0 ∙ sees in cc
+
+sees_more : {V W : View} (mark : ℕ) → V ⊆ W → Sees V mark → Sees W mark
+sees_more zero _ _ = tt
+sees_more (suc access) grows sees = grows.each access sees
+
+sees_itself : (mark : ℕ) (m : Message) (older : List Message)
+    → IsMarked mark m older
+    → Sees m.view mark
+sees_itself zero _ _ _ = tt
+sees_itself (suc _) _ _ marked = marked.1
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (K : ℕ → Formula) where
+  abbrev pub each : (a count : ℕ) → Assertion
+  each a count = mean (each_from K a count)
+
+  pub each_join : (a c d : ℕ) → each a c ∗ each (a + c) d ⊢ each a (c + d)
+  each_join a zero d = second _ ⨾ along {x = a + 0} {y = a} (λ n. each n d) omega
+      ⨾ along {x = d} {y = 0 + d} (each a) omega
+  each_join a (suc c) d =
+      assoc _ _ _
+      ⨾ mono itself (
+          mono itself (along {x = a + suc c} {y = suc a + c} (λ n. each n d) omega)
+          ⨾ each_join (suc a) c d)
+      ⨾ along {x = suc (c + d)} {y = suc c + d} (each a) omega
+
+  pub each_split : (a c d : ℕ) → each a (c + d) ⊢ each a c ∗ each (a + c) d
+  each_split a zero d =
+      along {x = 0 + d} {y = d} (each a) omega
+      ⨾ along {x = a} {y = a + 0} (λ n. each n d) omega ⨾ add_emp
+  each_split a (suc c) d =
+      along {x = suc c + d} {y = suc (c + d)} (each a) omega
+      ⨾ mono itself (
+        each_split (suc a) c d
+        ⨾ mono itself (along {x = suc a + c} {y = a + suc c} (λ n. each n d) omega))
+      ⨾ assoc' _ _ _
+
+  mod _ (writer reader : ℕ) (p : Pointer) (born : View) where
+    abbrev waiting : Standing → List Message → Assertion
+    waiting s messages = mean (unread K writer reader p born s messages)
+
+    abbrev history : List Message → Assertion
+    history messages = mean (passing_on K writer reader p born messages)
+
+    waiting_objective : (s : Standing) (messages : List Message) → Objective (waiting s messages)
+    unfolding ◌or◌
+    waiting_objective _ [] = exists_objective λ _. emp_objective
+    waiting_objective s (m ∷ older) = exists_objective λ _.
+        exists_objective (elim [
+          | true ↦ exists_objective λ _. named_objective _ _ _
+          | false ↦ exists_objective λ z.
+              both_objective (at_objective _ _) (waiting_objective z.0 older)
+        ])
+
+    objective : (messages : List Message) → Objective (history messages)
+    objective messages = exists_objective λ s.
+        both_objective (named_objective _ _ _) (waiting_objective s messages)
+
+    -- The reader takes all that has been passed on up to s.
+    collects : (mine s : Standing) (messages : List Message)
+        → waiting s messages ∗ mean (stands_at reader mine)
+          ⊢ exists λ (z : (count : ℕ) × (mine.total + count ≡ s.total)).
+              (mean (stands_at reader mine) ∗ mean (stands_at reader mine)) ∗ each mine.total z.0 at s.view
+    collects mine s [] = for_each_beside _ _ λ never. absurd never
+    collects mine s (m ∷ older) = by do
+      from [ "waiting", "mine" ]
+      _ ← obtain "waiting" itself
+      cases "waiting" itself (do
+        z ← obtain "waiting" itself
+        e ← learn [ "waiting", "mine" ] (same_standing reader z.0 mine)
+        exact [ "waiting", "mine" ] (
+            mono (along (λ r. mean (stands_at reader r)) e) itself
+            ⨾ alone
+            ⨾ mono itself (to_view _ emp_objective)
+            ⨾ choosing _ (0, omega (ap (λ (r : Standing). r.total) e, z.1)) itself))
+      z ← obtain "waiting" itself
+      have [ "waiting" ] [ "last", "waiting" ] itself
+      have [ "waiting", "mine" ] [ "all" ] (collects mine z.0 older)
+      y ← obtain "all" itself
+      have [ "all" ] [ "both", "each" ] itself
+      exact [ "both", "each", "last" ] (
+          mono itself (
+            mono (at_later _ z.3)
+              (at_mono _ (along {x = z.0.total} {y = mine.total + y.0} (λ n. each n z.1) (omega (y.1, z.2))))
+            ⨾ at_join _ _ _
+            ⨾ at_mono _ (each_join mine.total y.0 z.1))
+          ⨾ choosing _ (y.0 + z.1, omega (y.1, z.2)) itself)
+
+    mod _ (V N : View) (mine : Standing) (sees : Sees V mine.mark) (found : Message)
+        (older : List Message) where
+      passing : (m : Message) (rest : List Message) (other : ℕ)
+          → other ≡ mine.mark
+          → IsMarked other m (rest ++ found ∷ older)
+          → ¬ (V m.access ≡ false)
+      passing m rest other e = not_passed V other m found rest older (subst (Sees V) (sym e) sees)
+
+      abbrev pub Found : Type 0
+      Found =
+          (r : Standing) × (count : ℕ) × (mine.total + count ≡ r.total) × (r.looks ≡ suc mine.looks)
+          × IsWrite K writer reader p r found older
+
+      reads : (s : Standing) (passed : List Message)
+          → AreUnseen V passed
+          → join born found.view ⊆ N
+          → waiting s (passed ++ found ∷ older) ∗ mean (stands_at reader mine)
+            ⇛ waiting s (passed ++ found ∷ older)
+              ∗ exists λ (z : Found). mean (stands_at reader z.0) ∗ each mine.total z.1 at N
+      reads s [] _ acquires = by do
+        begin [ "waiting", "mine" ]
+        facts ← obtain "waiting" (for_each λ facts. give facts)
+        have [ "waiting", "mine" ] [ "all" ] (
+            mono (give facts) itself ⨾ collects mine s (found ∷ older))
+        y ← obtain "all" itself
+        have [ "all" ] [ "one", "other", "each" ] (assoc _ _ _)
+        let r : Standing = record {
+          total = s.total; mark = s.mark; looks = suc mine.looks; view = mine.view;
+        }
+        update [ "one", "other" ] [ "one", "other" ] (restand reader mine mine r)
+        finish [ "one", "other", "each" ] (
+            mono (choosing _ (r, refl, refl) itself ⨾ on_left _ ⨾ give facts) (
+              mono itself (at_later _ (⊆_trans facts.1 acquires))
+              ⨾ choosing _ (r, y.0, y.1, refl, facts.0) itself))
+      reads s (m ∷ rest) unseen acquires = by do
+        begin [ "waiting", "mine" ]
+        facts ← obtain "waiting" (for_each λ facts. give facts)
+        cases "waiting" itself (do
+          z ← obtain "waiting" itself
+          e ← learn [ "waiting", "mine" ] (same_standing reader z.0 mine)
+          refute [] (
+              give (passing m rest s.mark (sym z.2 ∙ ap (λ (r : Standing). r.mark) e) facts.0.1 unseen.0)))
+        z ← obtain "waiting" itself
+        have [ "waiting" ] [ "last", "waiting" ] itself
+        update [ "waiting", "mine" ] [ "waiting", "mine" ] (reads z.0 rest unseen.1 acquires)
+        finish [ "last", "waiting", "mine" ] (
+            assoc' _ _ _ ⨾ mono (choosing _ z itself ⨾ on_right _ ⨾ give facts) itself)
+
+      -- The only writer has seen the latest store, so its own follows that.
+      writes : (count : ℕ) (new : Message) (passed : List Message)
+          → AreUnseen V passed
+          → mine.view ⊆ N
+          → N ⊆ join born new.view
+          → let t : Standing = record {
+              total = mine.total + count; mark = suc new.access; looks = 0; view = N;
+            } in
+            IsWrite K writer reader p t new (found ∷ older)
+          → history (passed ++ found ∷ older)
+              ∗ mean (stands_at writer mine)
+              ∗ each mine.total count at N
+            ⇛ history (passed ++ new ∷ found ∷ older) ∗ mean (stands_at writer t)
+      writes count new (m ∷ rest) unseen _ _ _ = by do
+        begin [ "history", "mine", "_" ]
+        s ← obtain "history" itself
+        have [ "history" ] [ "writer", "waiting" ] itself
+        e ← learn [ "writer", "mine" ] (same_standing writer s mine)
+        facts ← obtain "waiting" itself
+        refute [] (
+            give (passing m rest s.mark (ap (λ (r : Standing). r.mark) e) facts.0.1 unseen.0))
+      writes count new [] _ grows carried is_write = by do
+        let t : Standing = record {
+          total = mine.total + count; mark = suc new.access; looks = 0; view = N;
+        }
+        begin [ "history", "mine", "each" ]
+        s ← obtain "history" itself
+        have [ "history" ] [ "writer", "waiting" ] itself
+        e ← learn [ "writer", "mine" ] (same_standing writer s mine)
+        have [ "waiting" ] [ "waiting" ] (along (λ s. waiting s (found ∷ older)) e)
+        update [ "writer", "mine" ] [ "writer", "mine" ] (restand writer s mine t)
+        have [ "each", "waiting" ] [ "waiting" ] (
+            choosing _ (mine, count, refl, grows) itself ⨾ on_right _ ⨾ give (is_write, carried))
+        finish [ "writer", "waiting", "mine" ] (assoc' _ _ _ ⨾ mono (choosing _ t itself) itself)
+
+  mod _ (name : ℕ) where
+    written_out : (total : ℕ) (V : View)
+        → mean (has_written name total) at V
+          ⊢ exists λ (z : (s : Standing) × (s.total ≡ total) × Sees V s.mark × s.view ⊆ V).
+              mean (stands_at name z.0)
+    written_out _ _ =
+        at_exists _ _ _
+        ⨾ for_each λ z.
+          at_split _ _ _
+          ⨾ mono (seen_at _ _) (from_view _ (named_objective _ _ _))
+          ⨾ for_each_beside _ _ λ grows.
+            second _ ⨾ choosing _ (z.0, z.1, sees_more z.0.mark grows z.3, ⊆_trans z.4 grows) itself
+
+    written_in : (s : Standing) (V : View)
+        → Sees V s.mark
+        → s.view ⊆ V
+        → mean (stands_at name s) ⊢ mean (has_written name s.total) at V
+    written_in s V sees grows =
+        add_emp
+        ⨾ mono (at_seen (⊆_refl {V = V})) (to_view V (named_objective _ _ _))
+        ⨾ at_join _ _ _
+        ⨾ at_mono _ (choosing _ (s, refl, V, sees, grows) itself)
+
+    read_out : (total looks : ℕ) (V : View)
+        → mean (has_read name total looks) at V
+          ⊢ exists λ (z : (s : Standing) × (s.total ≡ total) × (s.looks ≡ looks) × Sees V s.mark).
+              mean (stands_at name z.0)
+    read_out _ _ _ =
+        at_exists _ _ _
+        ⨾ for_each λ z.
+          at_split _ _ _
+          ⨾ mono (seen_at _ _) (from_view _ (named_objective _ _ _))
+          ⨾ for_each_beside _ _ λ grows.
+            second _ ⨾ choosing _ (z.0, z.1, z.2, sees_more z.0.mark grows z.4) itself
+
+    read_in : (s : Standing) (total looks : ℕ) (V : View)
+        → s.total ≡ total
+        → s.looks ≡ looks
+        → Sees V s.mark
+        → mean (stands_at name s) ⊢ mean (has_read name total looks) at V
+    read_in s total looks V is_total is_looks sees =
+        add_emp
+        ⨾ mono (at_seen (⊆_refl {V = V})) (to_view V (named_objective _ _ _))
+        ⨾ at_join _ _ _
+        ⨾ at_mono _ (choosing _ (s, is_total, is_looks, V, sees) itself)
+
+  mod _ (writer reader : ℕ) (p : Pointer) where
+    pub loading_keeps : (total looks : ℕ) (z : Landing p loads)
+        → mean (before_landing (passing_on K writer reader p) (has_read reader total looks) z)
+          ⇛ mean (after_landing (passing_on K writer reader p) (has_looked K reader total looks) z)
+    loading_keeps total looks z = by do
+      begin [ "history", "mine" ]
+      let s = z.step
+      let here = s.position
+      let acquires = s.acquires (sym z.is.reading)
+      let past = history writer reader p z.born
+      have [ "history" ] [ "history" ]
+          (from_view _ (objective writer reader p z.born z.messages) ⨾ along past here.parts)
+      mine ← obtain "mine" (read_out reader total looks z.view)
+      last ← obtain "history" itself
+      have [ "history" ] [ "writer", "waiting" ] itself
+      update [ "waiting", "mine" ] [ "waiting", "mine" ] (
+          reads writer reader p z.born z.view s.view mine.0 mine.3 here.found here.older last here.passed
+            here.unseen (join_⊆ (⊆_trans z.since s.grows) acquires))
+      y ← obtain "mine" itself
+      let (r, count, is_total, is_looks, is_write) = y
+      let sees = sees_more r.mark acquires (sees_itself r.mark here.found here.older is_write.1)
+      let adds : r.total ≡ total + count = omega (is_total, mine.1)
+      finish [ "writer", "waiting", "mine" ] (
+          assoc' _ _ _
+          ⨾ mono
+              (choosing _ last itself
+                ⨾ along past (sym (after_loading z ∙ here.parts))
+                ⨾ to_view _ (objective writer reader p z.born _))
+              (choosing _ (r.total % wraps_at, is_write.0) (
+                mono (read_in reader r (total + count) (suc looks) _ adds (is_looks ∙ ap suc mine.2) sees)
+                  (along (λ n. each n count at s.view) mine.1)
+                ⨾ at_join _ _ _
+                ⨾ at_mono _ (choosing _ (count, ap (λ n. n % wraps_at) (sym adds)) itself))))
+
+    pub storing_keeps : (total count n : ℕ)
+        → (total + count) % wraps_at ≡ n
+        → (z : Landing p (stores n))
+        → mean (before_landing (passing_on K writer reader p) (has_written writer total ⋆ each_from K total count) z)
+          ⇛ mean (after_landing (passing_on K writer reader p) (λ _. has_written writer (total + count)) z)
+    storing_keeps total count n is_word z = by do
+      begin [ "history", "mine" ]
+      let s = z.step
+      let here = s.position
+      let past = history writer reader p z.born
+      have [ "history" ] [ "history" ]
+          (from_view _ (objective writer reader p z.born z.messages) ⨾ along past here.parts)
+      have [ "mine" ] [ "mine", "each" ] (at_split _ _ _ ⨾ mono itself (at_later _ s.grows))
+      mine ← obtain "mine" (written_out writer total z.view)
+      have [ "each" ] [ "each" ] (along (λ n. each n count at s.view) (sym mine.1))
+      let (bytes, holds, is_after) = after_storing z
+      let new = new_message s bytes
+      let is_word : (mine.0.total + count) % wraps_at ≡ n = ap (λ t. (t + count) % wraps_at) mine.1 ∙ is_word
+      update [ "history", "mine", "each" ] [ "history", "mine" ] (
+          writes writer reader p z.born z.view s.view mine.0 mine.2 here.found here.older count new
+            here.passed here.unseen (⊆_trans mine.3 s.grows) (⊆_right z.born s.view)
+            (subst (λ n. HoldsContent p n new.bytes) (sym is_word) holds, (refl, s.has_access)))
+      finish [ "history", "mine" ] (
+          mono (along past (sym is_after) ⨾ to_view _ (objective writer reader p z.born _)) (
+            choosing _ z.found (
+              written_in writer _ _ s.has_access (⊆_refl {V = s.view})
+              ⨾ at_mono _ (along (λ t. mean (has_written writer (t + count))) mine.1))))
+
+    -- The contracts can be met: any word that is owned becomes an index.
+    pub starts : IsAtomic word_type → (total : ℕ) (σ : Token)
+        → points word_type whole p (a_u32 (total % wraps_at))
+            ∗ (mean (stands_at writer (origin total)) ∗ mean (stands_at reader (origin total)))
+            ∗ alive σ
+          ⇛ mean (shared_by (passing_on K writer reader p) [] p) ∗ alive σ
+    starts aligned total σ =
+        share_for_good (is_unsigned u32 refl) aligned (passing_on K writer reader p) p
+          (total % wraps_at) _ σ λ _ V _ holds _.
+            from_view V (both_objective (named_objective _ _ _) (named_objective _ _ _))
+            ⨾ mono itself (
+                choosing _ (origin total, refl, refl) itself
+                ⨾ on_left _
+                ⨾ give ((holds, refl), record { each = λ _ never. absurd (false≢true never) }))
+            ⨾ choosing _ (origin total) itself

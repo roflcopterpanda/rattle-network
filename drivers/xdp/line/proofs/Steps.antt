@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: MIT
+
+-- The steps of `receive` and `send`.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Rattle.core.specs.slice use between
+from Rattle.line.specs.Lemmas.Basics use there
+use Rattle.line.crate.needs as needs
+from Rattle.line.specs.Lemmas.Basics use positive
+from Rattle.line.specs.Line use Fits, GoesOn, HearsRouters, IsReady, Takes, TakesSo, Writes, WritesInto, WritesSo
+from Rattle.line.types use line-Line as Line, line-Step as Step
+from Rattle.line.types.line-Step use Done, Nothing, Stuck
+from Rattle.multicast.specs.Station use Receives as Station-receives
+from Rattle.multicast.types use station-Station as Station
+from Rattle.rings.specs.Port use Port
+from RattleIntegers.Integer use pos
+from native.List use take, take_of_length-le
+from std.Bool use true
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub line-impl-Line-take_all-loop-count-preserved {𝓁} : needs.line-impl-Line-take_all-loop-count-preserved-goal {𝓁}
+line-impl-Line-take_all-loop-count-preserved known =
+    let (_, _, _, so) = known.loop-count.invariant in
+    let line = known.borrow-take-then-count-lt64.new in
+    let station = known.borrow-take.new in
+    let one : Takes known.loop-count.self line known.loop-count.station station known.args.now true = rw known.if-take.is at known.take.ensures.done in
+    let next : suc known.loop-count.count ≡ known.count.result = omega in
+    (known.take.ensures.sound, known.take.ensures.station, omega,
+      subst (λ n. TakesSo n known.args.self.old line known.args.station.old station known.args.now) next (_, _, so, one))
+
+pub line-impl-Line-write_all-loop-count-preserved {𝓁} : needs.line-impl-Line-write_all-loop-count-preserved-goal {𝓁}
+line-impl-Line-write_all-loop-count-preserved known =
+    let (_, _, _, so) = known.loop-count.invariant in
+    let line = known.borrow-goes_on-then-count-lt64.new in
+    let station = known.borrow-goes_on.new in
+    let one : GoesOn known.loop-count.self line known.loop-count.station station known.args.now true = rw known.if-goes_on.is at known.goes_on.ensures.done in
+    let next : suc known.loop-count.count ≡ known.count.result = omega in
+    (known.goes_on.ensures.loose, known.goes_on.ensures.station, omega,
+      subst (λ n. WritesSo n known.args.self.old line known.args.station.old station known.args.now) next (_, _, so, one))
+
+pub line-impl-Line-take-returns-clause-done {𝓁} : needs.line-impl-Line-take-returns-clause-done-goal {𝓁}
+line-impl-Line-take-returns-clause-done known = record {
+  mid = known.borrow-receive.new;
+  arrival = known.receive.result;
+  receives = known.receive.ensures.done;
+  does = elim known.match-receive.branch [
+    | inl way ↦ rw way.in-Bad.is (refl, way.end-station, grind_qf)
+    | inr way ↦ rw way.in-Frame.is
+        (refl, way.next.result, way.receive-got.result, way.borrow-bytes_mut.new, subst (λ bytes. Station-receives known.args.station.old known.args.station.new known.args.now known.args.now way.next.result bytes way.receive-got.result)
+          ((way.index.ensures.value ∙ ap (λ bytes. between bytes way.in-Frame.field-0.start (way.in-Frame.field-0.start + way.in-Frame.field-0.len)) way.bytes_mut-bytes.ensures.before)) way.receive-got.ensures.done, grind_qf)
+  ];
+}
+
+pub line-impl-Line-hear-returns-clause-done {𝓁} : needs.line-impl-Line-hear-returns-clause-done-goal {𝓁}
+line-impl-Line-hear-returns-clause-done known =
+    let first = there known.args.self.old.questions 0 _ known.element-self-questions.is in
+    let second = there known.args.self.old.questions 1 _ known.element-self-questions-2.is in
+    inr (known.if-now-heard.is, known.borrow-follow-2.new, known.borrow-hear_routers-2.new, known.borrow-follow.new, known.borrow-hear_routers.new,
+      known.follow.ensures.done,
+      subst (λ socket. HearsRouters known.borrow-follow-2.new known.borrow-hear_routers-2.new known.borrow-follow.new known.borrow-hear_routers.new known.args.now socket)
+        (sym first) known.hear_routers.ensures.done,
+      subst (λ socket. HearsRouters known.borrow-hear_routers-2.new known.args.self.new known.borrow-hear_routers.new known.args.station.new known.args.now socket)
+        (sym second) known.hear_routers-2.ensures.done)
+
+writes_next : (old new : Line) (s s' : Station) (now : ℕ) (step : Step) (ready : Port) → Fits s → IsReady old.port ready
+    → WritesInto (record old { port = ready }) new s s' now step → Writes old new s s' now step
+writes_next old new s s' now Stuck ready fits is it = absurd it
+writes_next old new s s' now Nothing ready fits is it = inr (fits, ready, is, it)
+writes_next old new s s' now Done ready fits is it = (fits, ready, is, it)
+
+pub line-impl-Line-write-returns-clause-done {𝓁} : needs.line-impl-Line-write-returns-clause-done-goal {𝓁}
+line-impl-Line-write-returns-clause-done known =
+    let ready : IsReady known.args.self.old.port known.borrow-blank.new =
+      (known.borrow-has_room.new, known.in-Some.field-0, rw known.if-not-has_room.is at known.has_room.ensures.done, rw known.in-Some.is at known.blank-chunk.ensures.done) in
+    writes_next known.args.self.old known.args.self.new known.args.station.old known.args.station.new known.args.now known.write_into.result
+      known.borrow-blank.new (known.fits.ensures.yes known.if-not-fits.is) ready known.write_into.ensures.done
+
+pub line-impl-Line-hear_one-returns-clause-done {𝓁} : needs.line-impl-Line-hear_one-returns-clause-done-goal {𝓁}
+line-impl-Line-hear_one-returns-clause-done known =
+    let (n, is, as_number) = positive known.read-len.result known.if-len-le0.is in
+    let buffer = known.borrow-deref_mut.new in
+    let picked : known.index.result.now ≡ take known.if-len-len.len buffer = grind_qf in
+    let frame : known.index.result.now ≡ take (suc n) buffer = elim known.if-len-len.branch [
+      | inl way ↦ picked ∙ ap (λ n. take n buffer) (way.len-is ∙ way.len-2.is ∙ as_number)
+      | inr way ↦ picked ∙ take_of_length-le buffer {i = known.if-len-len.len} grind_qf ∙ sym (take_of_length-le buffer {i = suc n} grind_qf)
+    ] in
+    (known.read-len.result, grind_qf, rw is (refl, known.next.result, known.receive.result, grind_qf only (frame, known.receive.ensures.done, known.end-self), grind_qf only known.end-self))
+
+pub line-impl-Line-write_all-returns-clause-done {𝓁} : needs.line-impl-Line-write_all-returns-clause-done-goal {𝓁}
+line-impl-Line-write_all-returns-clause-done known =
+    let (_, _, low, so) = known.loop-count.invariant in
+    elim known.not-then-count-lt64.branch [
+      | inl way ↦ (known.loop-count.count, known.loop-count.self, known.loop-count.station, so,
+          inl (omega (low, way.if-count-lt64.is), known.end-self ∙ way.self-is, known.end-station ∙ way.station-is))
+      | inr way ↦ (known.loop-count.count, known.loop-count.self, known.loop-count.station, so,
+          inr (rw (known.end-self ∙ way.self-is, known.end-station ∙ way.station-is) (rw way.if-goes_on.is at way.goes_on.ensures.done)))
+    ]

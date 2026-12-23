@@ -21,6 +21,7 @@ use wire::pseudo::{Address, Addresses};
 ghost { from native.List use drop };
 ghost { from native.List use length };
 ghost { from native.List use take };
+ghost { use Rattle.link.specs.Neighbors as neighbors_spec };
 ghost { use Rattle.link.specs.Station as spec };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
 ghost { from Rattle.wire.specs.Ipv4 use u8_at };
@@ -429,6 +430,30 @@ impl Station {
             to, from: self.mac, source: it.neighbor.target, destination: it.source, kind: icmp::NEIGHBOR_ADVERTISEMENT,
             flags: 24576, target: it.neighbor.target, option: ndp::TARGET,
         }));
+    }
+
+    // ---- What somebody else finds out for us
+
+    /// `hop` is at `mac`, says who keeps the table for us. What waits for it can go.
+    pub fn tell(&mut self, now: u64, hop: &Hop, mac: &[u8; 6]) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures same { spec.SameButLink self.old self.new × (self.new.answers ≡ self.old.answers) }
+        ensures done { spec.IsTold self.old self.new result × neighbors_spec.Tells self.old.neighbors self.new.neighbors now hop.now mac.now result }
+    {
+        let is_new = self.neighbors.tell(now, hop, mac);
+        self.is_released = self.is_released || is_new;
+        is_new
+    }
+
+    /// `hop` isn't where we think.
+    pub fn forget(&mut self, hop: &Hop) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures same { spec.SameButLink self.old self.new × (self.new.answers ≡ self.old.answers) }
+        ensures done { neighbors_spec.Forgets self.old.neighbors self.new.neighbors hop.now result }
+    {
+        self.neighbors.forget(hop)
     }
 
     // ---- Going out

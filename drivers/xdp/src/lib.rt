@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT
+
+//! Frames to and from a network device through an AF_XDP socket, without a call for each.
+//!
+//! `xdp_open` is the only thing here that is assumed. `rings/specs/Kernel.antt` says what, and why it should be true.
+
+#![targets("x86_64-linux")]
+
+use rings::opened::{Handed, Opened, hand};
+use rings::port::Port;
+
+ghost { from native.List use length };
+ghost { from Rattle.rings.specs.Kernel use Opens };
+ghost { use Rattle.rings.specs.Port as spec };
+
+unsafe extern "C" {
+    /// Opens and binds a socket (`open.c`). On success it hands over our side of four new rings and all chunks of a buffer.
+    /// `socket` is an AF_XDP socket that nobody has used, or `NEW`. `map` is an XSKMAP to put it in, or `NO_MAP`.
+    pub safe fn xdp_open(socket: u32, interface: u32, queue: u32, map: u32, slots: u32, chunks: u32) -> Opened
+        ensures* { Opens chunks slots result-mir };
+}
+
+const EINVAL: u32 = 22;
+/// Has `open` open the socket itself, which takes CAP_NET_RAW. Nothing else here takes a capability.
+pub const NEW: u32 = u32::MAX;
+/// Stands for no map.
+pub const NO_MAP: u32 = u32::MAX;
+
+fn opened(socket: u32, interface: u32, queue: u32, map: u32, slots: u32, chunks: u32) -> Handed
+    ensures of_chunks { result.chunks ≡ chunks }
+    ensures of_slots { result.slots ≡ slots }
+{
+    let opened = xdp_open(socket, interface, queue, map, slots, chunks);
+    unsafe { hand(opened, chunks, slots) }
+}
+
+/// Opens a socket, or says which error came up. The result can't be dropped, so no chunk is lost, and the memory is never
+/// used for anything else.
+///
+/// While this runs, no other thread may close or replace a descriptor that isn't its own, as with `dup2` onto a number. Then
+/// two calls could get one ring, and no contract keeps a program from that.
+///
+/// No other process may have the socket that is given. If this fails, it is of no use any more.
+///
+/// Only the XDP program of `filter/` may lead frames to `map`: see K9 in `rings/specs/Kernel.antt`.
+///
+/// A socket stops only when its process ends. Closing the descriptor doesn't stop it, since the rings are still mapped.
+pub fn open(socket: u32, interface: u32, queue: u32, map: u32, slots: u32, chunks: u32) -> Result<Port, u32>
+    ensures sound { (port : _) → result ≡ Ok port → spec.Sound port }
+    ensures all_free { (port : _) → result ≡ Ok port → length port.free ≡ chunks }
+{
+    if slots == 0 || slots > 0x8000_0000 || 0x1_0000_0000u64 % slots as u64 != 0 {
+        return Err(EINVAL);
+    }
+    let mut handed = opened(socket, interface, queue, map, slots, chunks);
+    let status = handed.status();
+    if status != 0 {
+        handed.give_up();
+        return Err(status);
+    }
+    Ok(Port::start(handed, chunks, slots))
+}

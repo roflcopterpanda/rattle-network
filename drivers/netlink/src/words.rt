@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+
+//! What Linux's messages say of an interface, an address, a rule, a route or a neighbor (`rtnetlink`). `None` stands for a
+//! message that isn't well-formed, or that isn't about IP.
+
+use crate::message::{find, has_only, large, small};
+use link::neighbors::Hop;
+use net::routes::Net;
+
+ghost { from native.List use length };
+ghost { from std.Option use map };
+ghost { use Rattle.net.specs.Routes as routes_spec };
+ghost { use Rattle.netlink.specs.Choice as choice_spec };
+ghost { use Rattle.netlink.specs.Words as spec };
+
+/// Why we don't send to somebody.
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    /// It is an address of this machine, and Linux would hand it over itself.
+    ThisMachine,
+    /// The way goes through another interface.
+    OtherInterface,
+    /// Linux says that nobody gets it: "blackhole", "unreachable" and the like.
+    Forbidden,
+    /// Several ways at once, a tunnel, a route for certain sources, or an IPv4 net behind an IPv6 router.
+    Unsupported,
+}
+
+/// A net in Linux's main table, or an address of this machine.
+#[derive(Clone, Copy)]
+pub struct Found {
+    pub net: Net,
+    /// Of two for one net, the one with the lower metric counts.
+    pub metric: u32,
+    /// The gateway, or none if the net is on our link.
+    pub way: Result<Option<u128>, Refusal>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Told {
+    Four(Found),
+    Six(Found),
+    /// A route that is none for us: for another table, multicast, a kind of traffic that isn't ours, or one that is dead.
+    Other,
+}
+
+#[derive(Clone, Copy)]
+pub struct Interface {
+    pub index: u32,
+    pub mac: Option<[u8; 6]>,
+    /// It is a part of a bridge, a bond or a VRF.
+    pub has_master: bool,
+}
+
+/// What Linux knows of a neighbor.
+#[derive(Clone, Copy)]
+pub struct Neighbor {
+    pub interface: u32,
+    /// One of NUD_*, or 0.
+    pub state: u16,
+    pub hop: Hop,
+    pub mac: Option<[u8; 6]>,
+}
+
+fn family(it: u8) -> Option<bool>
+    ensures { result ≡ spec.family it }
+{
+    match it {
+        2 => Some(false),
+        10 => Some(true),
+        _ => None,
+    }
+}
+
+/// An address as a number, if it has the length of one.
+fn number(is_v6: bool, bytes: &[u8]) -> Option<u128>
+    ensures value { result ≡ spec.number is_v6 bytes.now }
+    ensures fits { (n : _) → result ≡ Some n → n < 2 ^ spec.bits is_v6 }
+{
+    if is_v6 {
+        let all: &[u8; 16] = bytes.as_array()?;
+        return Some(u128::from_be_bytes(*all));
+    }
+    let all: &[u8; 4] = bytes.as_array()?;
+    Some(u32::from_be_bytes(*all) as u128)
+}
+
+fn mac(bytes: Option<&[u8]>) -> Option<[u8; 6]>
+    ensures { result ≡ spec.mac (map (λ r. r.now) bytes) }
+{
+    let all: &[u8; 6] = bytes?.as_array()?;
+    Some(*all)
+}
+
+/// An attribute of four bytes, or `other` if there is none.
+fn word(rest: &[u8], kind: u16, other: u32) -> Option<u32>
+    ensures { result ≡ spec.word rest.now kind other }
+{
+    match find(rest, kind)? {
+        Some(bytes) => {
+            let all: &[u8; 4] = bytes.as_array()?;
+            Some(large(all))
+        }
+        None => Some(other),
+    }
+}
+
+/// `struct ifinfomsg`, with IFLA_ADDRESS and IFLA_MASTER.
+pub fn interface(body: &[u8]) -> Option<Interface>
+    ensures { result ≡ spec.interface body.now }
+{
+    let (front, rest) = body.split_first_chunk::<16>()?;
+    let mac = mac(find(rest, 1)?);
+    let has_master = word(rest, 10, 0)? != 0;
+    Some(Interface { index: large(&[front[4], front[5], front[6], front[7]]), mac, has_master })
+}
+
+/// An address that this machine has, from `struct ifaddrmsg`, IFA_LOCAL or else IFA_ADDRESS, and IFA_FLAGS. It isn't one while
+/// Linux still looks whether somebody else has it, or if somebody does.
+pub fn address(body: &[u8]) -> Option<Hop>
+    ensures { result ≡ spec.address body.now }
+{
+    let (front, rest) = body.split_first_chunk::<8>()?;
+    let is_v6 = family(front[0])?;
+    let flags = word(rest, 8, front[2] as u32)?;
+    if flags / 8 % 2 == 1 || flags / 64 % 2 == 1 {
+        return None;
+    }
+    let bytes = match find(rest, 2)? {
+        Some(own) => own,
+        None => find(rest, 1)??,
+    };
+    Some(Hop { is_v6, address: number(is_v6, bytes)? })
+}
+
+/// Whether a rule of Linux's is one of the three that it always starts with: first the table of its own addresses, then the
+/// main one, then the default one. `struct fib_rule_hdr`, with FRA_PRIORITY and FRA_TABLE.
+pub fn is_usual_rule(body: &[u8]) -> bool
+    ensures { result ≡ spec.is_usual_rule body.now }
+{
+    let Some((front, rest)) = body.split_first_chunk::<12>() else {
+        return false;
+    };
+    let is_for_all = front[1] == 0 && front[2] == 0 && front[3] == 0 && front[7] == 1 && large(&[front[8], front[9], front[10], front[11]]) / 2 == 0;
+    // Besides those two, only FRA_SUPPRESS_PREFIXLEN, padding and FRA_PROTOCOL.
+    if !is_for_all || !has_only(rest, &[6, 14, 15, 18, 21]) || word(rest, 14, 4294967295) != Some(4294967295) {
+        return false;
+    }
+    match (word(rest, 6, 0), word(rest, 15, front[4] as u32)) {
+        (Some(0), Some(255)) | (Some(32766), Some(254)) | (Some(32767), Some(253)) => true,
+        _ => false,
+    }
+}
+
+/// Whether the main table still decides for our packets if Linux has this rule. A question about all families brings those for multicast
+/// routing too, if the kernel has them (`RTNL_FAMILY_IPMR` and `RTNL_FAMILY_IP6MR`). They say nothing about what we send.
+pub fn allows(body: &[u8]) -> bool
+    ensures { result ≡ spec.allows body.now }
+{
+    if let Some((front, _)) = body.split_first_chunk::<12>() && family(front[0]).is_none() {
+        return true;
+    }
+    is_usual_rule(body)
+}
+
+/// Whether a change that a message speaks of may be one for us. All of them begin with a family, which is 0 for an interface. Others, such
+/// as those of a bridge or of MPLS, aren't ours.
+pub fn is_ours(body: &[u8]) -> bool
+    ensures { result ≡ spec.is_ours body.now }
+{
+    match body.first() {
+        Some(it) => *it == 0 || *it == 2 || *it == 10,
+        None => true,
+    }
+}
+
+/// Whether the message has any of what we don't know to follow: RTA_MULTIPATH, RTA_VIA and RTA_ENCAP.
+fn is_odd(rest: &[u8]) -> Option<bool>
+    ensures { result ≡ spec.is_odd rest.now }
+{
+    Some(find(rest, 9)?.is_some() || find(rest, 18)?.is_some() || find(rest, 22)?.is_some())
+}
+
+/// Where a route of the main table leads, by RTA_OIF and RTA_GATEWAY.
+fn way(is_v6: bool, kind: u8, has_source: bool, rest: &[u8], interface: u32) -> Option<Result<Option<u128>, Refusal>>
+    ensures value { result ≡ spec.way is_v6 kind has_source rest.now interface }
+    ensures fits { (w : _) → result ≡ Some w → routes_spec.Fits (spec.bits is_v6) (choice_spec.next w) }
+{
+    if kind != 1 {
+        return Some(Err(Refusal::Forbidden));
+    }
+    if has_source || is_odd(rest)? {
+        return Some(Err(Refusal::Unsupported));
+    }
+    let out = word(rest, 4, 0)?;
+    if out == 0 {
+        return Some(Err(Refusal::Unsupported));
+    }
+    if out != interface {
+        return Some(Err(Refusal::OtherInterface));
+    }
+    match find(rest, 5)? {
+        Some(bytes) => Some(Ok(Some(number(is_v6, bytes)?))),
+        None => Some(Ok(None)),
+    }
+}
+
+/// The addresses that begin with the same `len` bits.
+fn net_of(is_v6: bool, address: u128, len: u8) -> Net
+    requires len { len ≤ spec.bits is_v6 }
+    requires fits { address < 2 ^ spec.bits is_v6 }
+    ensures value { result ≡ spec.net_of (spec.bits is_v6) address len }
+    ensures net { routes_spec.IsNet (spec.bits is_v6) result }
+{
+    Net::new(address, if is_v6 { 128 } else { 32 }, len)
+}
+
+/// The net that a route is for. No RTA_DST stands for all addresses.
+fn net(is_v6: bool, len: u8, rest: &[u8]) -> Option<Net>
+    ensures value { result ≡ spec.net is_v6 len rest.now }
+    ensures net { (n : _) → result ≡ Some n → routes_spec.IsNet (spec.bits is_v6) n }
+{
+    let address = match find(rest, 1)? {
+        Some(bytes) => number(is_v6, bytes)?,
+        None => if len == 0 { 0 } else { return None },
+    };
+    if len <= if is_v6 { 128 } else { 32 } { Some(net_of(is_v6, address, len)) } else { None }
+}
+
+/// `struct rtmsg`, for who sends through this interface. The local table (255) only counts for this machine's own addresses.
+pub fn route(body: &[u8], interface: u32) -> Option<Told>
+    ensures value { result ≡ spec.route body.now interface }
+    ensures sound { choice_spec.IsTold result }
+{
+    let (front, rest) = body.split_first_chunk::<12>()?;
+    let [kind_of, len, source, tos, table, _, _, kind, a, b, c, d] = *front;
+    let Some(is_v6) = family(kind_of) else {
+        return Some(Told::Other);
+    };
+    let flags = small(&[a, b]);
+    let table = word(rest, 15, table as u32)?;
+    // RTNH_F_DEAD, and RTM_F_CLONED for what Linux only has learnt for one address.
+    if flags % 2 == 1 || flags / 512 % 2 == 1 || tos != 0 || !(table == 254 && kind != 5 || table == 255 && kind == 2) {
+        return Some(Told::Other);
+    }
+    let net = net(is_v6, len, rest)?;
+    let metric = word(rest, 6, 0)?;
+    let way = if table == 255 { Err(Refusal::ThisMachine) } else { way(is_v6, kind, source != 0, rest, interface)? };
+    let it = Found { net, metric, way };
+    Some(if is_v6 { Told::Six(it) } else { Told::Four(it) })
+}
+
+/// `struct ndmsg`, with NDA_DST and NDA_LLADDR. An entry of NTF_PROXY says where Linux answers for another, and is none.
+pub fn neighbor(body: &[u8]) -> Option<Neighbor>
+    ensures { result ≡ spec.neighbor body.now }
+{
+    let (front, rest) = body.split_first_chunk::<12>()?;
+    let is_v6 = family(front[0])?;
+    if front[10] / 8 % 2 == 1 {
+        return None;
+    }
+    let address = number(is_v6, find(rest, 1)??)?;
+    Some(Neighbor {
+        interface: large(&[front[4], front[5], front[6], front[7]]), state: small(&[front[8], front[9]]), hop: Hop { is_v6, address },
+        mac: mac(find(rest, 2)?),
+    })
+}

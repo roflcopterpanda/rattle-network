@@ -1,0 +1,183 @@
+-- SPDX-License-Identifier: MIT
+
+-- Runs of entries and slots: how they are joined and taken apart, and that there is only so much room.
+mod Runs {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Safety {𝓁} use bytes_exclusive
+from Rattle.core.specs.Unsafe.Memory use bytes_at
+from Rattle.rings.crate.proofs.Index {𝓁} use each, each_join, each_split
+from Rattle.rings.specs.Data use
+    IsValid, Packet, Setup, State, bytes_of, is_wide, lead, later_of, next_of, packet_of, setup_of,
+    state_of
+from Rattle.rings.specs.Ring {𝓁} use
+    Parts, Sound, holds, is_empty, is_free, is_given, passes, run, slot_of, stands, word,
+    word_in
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use never
+from RattleAssertions.Quantifiers use exists, truth
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Formula {𝓁} use Formula
+from RattleOwnership.Meaning {𝓁} use mean, place
+from RattleOwnership.Model use Model, listed, number, pair
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.Place {𝓁} use room
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleSep.Places.Laws {𝓁} use points_room, room_raw
+from RattleSep.Script {𝓁} use refute
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, assoc, assoc', drop_emp, first, forget, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use by, exact, from, have, ◌>>=◌, ◌>>◌
+from RattleTypes.Slice.Elements {𝓁} use unlisted_listed
+from native.Decide use dec_le
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+in_turn : (i n : ℕ) → (i + n) % n ≡ i % n
+in_turn i n = grind
+
+-- ---- Any packet has a model
+
+model_of_packet : Packet → Model
+model_of_packet x = pair (number x.address) (pair (number x.rest) (listed (map number x.bytes)))
+
+pub numbers_kept : (ns : List ℕ) → bytes_of (listed (map number ns)) ≡ ns
+numbers_kept [] = refl
+numbers_kept (n ∷ rest) = λ i. n ∷ numbers_kept rest i
+
+packet_kept : (x : Packet) → packet_of (model_of_packet x) ≡ x
+unfolding model_of_packet
+packet_kept x = λ i. record { address = x.address; rest = x.rest; bytes = numbers_kept x.bytes i }
+
+pub models_of : List Packet → List Model
+models_of = map model_of_packet
+
+pub packets_kept : (xs : List Packet) → map packet_of (models_of xs) ≡ xs
+unfolding models_of
+packets_kept [] = refl
+packets_kept (x ∷ rest) = λ i. packet_kept x i ∷ packets_kept rest i
+
+-- The model of a ring in any state, given its setup's.
+pub model_of : (setup : Model) → State → Model
+model_of setup s =
+    pair setup (
+      pair (number s.done) (
+        pair (listed (models_of s.prepared)) (pair (listed (models_of s.waiting)) (number s.looks))))
+
+pub state_kept : (setup : Model) (s : State) → setup_of setup ≡ s.setup → state_of (model_of setup s) ≡ s
+unfolding model_of
+state_kept setup s is_setup = λ i. record {
+  setup = is_setup i;
+  done = s.done;
+  prepared = (ap (map packet_of) (unlisted_listed (models_of s.prepared)) ∙ packets_kept s.prepared) i;
+  waiting = (ap (map packet_of) (unlisted_listed (models_of s.waiting)) ∙ packets_kept s.waiting) i;
+  looks = s.looks;
+}
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (r : Setup) (z : Parts) where
+  abbrev pub runs : (produces : Bool) → ℕ → List Packet → Assertion
+  runs produces i xs = mean (run r z produces i xs)
+
+  pub run_join : (produces : Bool) (i : ℕ) (xs ys : List Packet)
+      → runs produces i xs ∗ runs produces (i + length xs) ys ⊢ runs produces i (xs ++ ys)
+  run_join produces i [] ys = drop_emp ⨾ along {x = i + 0} {y = i} (λ n. runs produces n ys) omega
+  run_join produces i (x ∷ rest) ys =
+      assoc _ _ _
+      ⨾ mono itself (
+          mono itself (
+            along {x = i + suc (length rest)} {y = suc i + length rest} (λ n. runs produces n ys) omega)
+          ⨾ run_join produces (suc i) rest ys)
+
+  pub run_next : (produces : Bool) (i : ℕ) (xs : List Packet)
+      → 0 < length xs
+      → runs produces i xs
+        ⊢ mean (stands r z produces i (next_of xs)) ∗ runs produces (suc i) (later_of xs)
+  run_next _ _ [] none = absurd omega
+  run_next _ _ (_ ∷ _) _ = itself
+
+  pub run_after : (produces : Bool) (i : ℕ) (xs : List Packet) (x : Packet)
+      → runs produces i xs ∗ mean (stands r z produces (i + length xs) x) ⊢ runs produces i (xs ++ [ x ])
+  run_after produces i xs x = mono itself alone ⨾ run_join produces i xs [ x ]
+
+  -- What was passed on is a run of some packets.
+  pub passes_run : (produces : Bool) (i count : ℕ)
+      → each (passes r z produces) i count
+        ⊢ exists λ (z' : (xs : List Packet) × (length xs ≡ count)). runs produces i z'.0
+  passes_run _ i zero = choosing _ ([], refl) itself
+  passes_run true i (suc count) = by do
+    from [ "first", "rest" ]
+    x ← obtain "first" itself
+    y ← obtain "rest" (passes_run true (suc i) count)
+    exact [ "first", "rest" ] (mono (give x.1) itself ⨾ choosing _ (x.0 ∷ y.0, ap suc y.1) itself)
+  passes_run false i (suc count) = by do
+    from [ "first", "rest" ]
+    y ← obtain "rest" (passes_run false (suc i) count)
+    let blank : Packet = record { address = 0; rest = 0; bytes = [] }
+    exact [ "first", "rest" ] (choosing _ (blank ∷ y.0, ap suc y.1) itself)
+
+  -- ---- The slots are used in turn
+
+  free_again : (i : ℕ) → mean (is_free r z i) ⊢ mean (is_free r z (i + r.slots))
+  free_again i = along (λ slot. mean (is_empty r z slot)) (sym (in_turn i r.slots))
+
+  pub all_free_again : (i count : ℕ) → each (is_free r z) i count ⊢ each (is_free r z) (i + r.slots) count
+  all_free_again _ zero = itself
+  all_free_again i (suc count) =
+      mono (free_again i) (
+        all_free_again (suc i) count
+        ⨾ along {x = suc i + r.slots} {y = suc (i + r.slots)} (λ n. each (is_free r z) n count) omega)
+
+  -- ---- There is only so much room
+
+  taken_up : (slot : ℕ) → Formula
+  taken_up slot = bytes_at (word_in r z slot 0) (1 + 7)
+
+  taken : ℕ → Formula
+  taken i = taken_up (slot_of r z i)
+
+  word_raw : (p : Pointer) → room (concrete_of word) p ⊢ mean (bytes_at p (1 + 7))
+  unfolding RattleOwnership.Values.layout_for RattleOwnership.Values.layout_if_any
+  word_raw p = room_raw (concrete_of word) p
+
+  filled_raw : (p : Pointer) (n : ℕ) → place word (number n) p ⊢ mean (bytes_at p (1 + 7))
+  filled_raw p n = for_each λ v. first _ ⨾ points_room _ _ _ ⨾ word_raw p
+
+  takes : (produces : Bool) (i : ℕ) (x : Packet) → mean (stands r z produces i x) ⊢ mean (taken i)
+  unfolding taken taken_up
+  takes true i x = for_each λ _. first _ ⨾ first _ ⨾ filled_raw _ x.address
+  takes false i x = first _ ⨾ word_raw _
+
+  run_takes : (produces : Bool) (i : ℕ) (xs : List Packet)
+      → runs produces i xs ⊢ each taken i (length xs)
+  run_takes _ _ [] = itself
+  run_takes produces i (x ∷ rest) = mono (takes produces i x) (run_takes produces (suc i) rest)
+
+  -- Entry i and entry i + slots would lie in the same slot.
+  crowded : (i count : ℕ) → r.slots < count → 0 < r.slots → each taken i count ⊢ never
+  unfolding taken taken_up
+  crowded i count too_many some_slots =
+      let n = r.slots in
+      along {x = count} {y = n + suc (count - suc n)} (each taken i) omega
+      ⨾ each_split taken i n (suc (count - suc n))
+      ⨾ mono (along {x = n} {y = suc (n - 1)} (each taken i) omega ⨾ first _) (
+          first _ ⨾ along (λ slot. mean (taken_up slot)) (in_turn i n))
+      ⨾ bytes_exclusive _ _ 7 7 refl
+
+  pub only_so_many : (one other : Bool) (i : ℕ) (xs ys : List Packet)
+      → 0 < r.slots
+      → runs one i xs ∗ runs other (i + length xs) ys ⊢ truth (length xs + length ys ≤ r.slots)
+  only_so_many one other i xs ys some_slots = by do
+    from [ "xs", "ys" ]
+    let count = length xs + length ys
+    have [ "xs", "ys" ] [ "all" ] (
+        mono (run_takes one i xs) (run_takes other (i + length xs) ys)
+        ⨾ each_join taken i (length xs) (length ys))
+    elim (dec_le count r.slots) [
+      | yes fits ↦ exact [] (give fits)
+      | no more ↦ refute [ "all" ] (crowded i count omega some_slots)
+    ]

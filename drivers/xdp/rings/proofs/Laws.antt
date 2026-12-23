@@ -1,0 +1,288 @@
+-- SPDX-License-Identifier: MIT
+
+-- Opening and closing one side of a ring through a `&mut`, and what its entries and slots take up.
+mod Laws {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use end_nest, nest_part, start_nest
+from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use Means, owned_in, owned_out
+from Rattle.core.specs.Threads.AtomicWord use a_u32
+from Rattle.rings.crate.proofs.Index {𝓁} use each
+from Rattle.rings.specs.Data use
+    IsValid, Packet, Setup, State, bytes_of, chunk_of, is_wide, lead, packet_of, reach, setup_of, state_of
+from Rattle.rings.specs.Ring {𝓁} use
+    Parts, Sound, chunk_at, chunk_definition, chunk_fields, holds, is_free, is_given, is_written, passes, ring_definition, owned_side, ring_fields, run, side,
+    block, place_of, stands
+use Rattle.rings.types {𝓁} as types
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use whole
+from RattleDescriptions.DataType {𝓁} use type_arguments
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut
+from RattleOwnership.Formula {𝓁} use Formula
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use defining, mean, own, place
+from RattleOwnership.Model use Model, left_of, listed, number, pair, right_of
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.References use HasBlock, mut, mut_name, mut_now, pointer_model
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token, halved
+from RattleOwnership.Values use
+    FieldValues, IsVariant, field_pointer, hides_niche, pointer_of, raw_pointer_type
+from RattleSep.Places.Fields {𝓁} use get_field, points_field, set_field
+from RattleSep.Typing use field_values
+from RattleSep.Obtaining use learn
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, assoc', comm, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give, picking
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Alive {𝓁} use alive_join, alive_split
+from RattleTypes.Builtin.Mutable {𝓁} use
+    mut_close, mut_drop, mut_in, only_part, mut_open, mut_out, mut_shape, opened_mut
+from RattleTypes.Builtin.Pointers {𝓁} use same_pointer
+from RattleTypes.Builtin.Owned {𝓁} use place_in
+from RattleOwnership.Observations.Observing use observed
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Slice.Elements {𝓁} use unlisted_listed
+from RattleTypes.Tracking {𝓁} use ended_with, follows_ends, tracks_ends
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Ring : Name
+Ring = types.Ring-name
+
+-- The model of a ring whose setup is as it was.
+abbrev pub ring_model :
+    (setup : Model) (done : ℕ) (prepared waiting : List Model) (looks : ℕ) → Model
+ring_model setup done prepared waiting looks =
+    pair setup (pair (number done) (pair (listed prepared) (pair (listed waiting) (number looks))))
+
+pub state_of_model : (setup : Model) (done : ℕ) (prepared waiting : List Model) (looks : ℕ)
+    → state_of (ring_model setup done prepared waiting looks)
+      ≡ record {
+        setup = setup_of setup;
+        done = done;
+        prepared = map packet_of prepared;
+        waiting = map packet_of waiting;
+        looks = looks;
+      }
+state_of_model setup done prepared waiting looks = λ i. record {
+  setup = setup_of setup;
+  done = done;
+  prepared = map packet_of (unlisted_listed prepared i);
+  waiting = map packet_of (unlisted_listed waiting i);
+  looks = looks;
+}
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- ---- What a type can own means the same in full
+
+  mod _ (r : Setup) (z : Parts) where
+    second_word : (b : Bool) (P Q : Formula) → mean P ⊢ defining P → mean Q ⊢ defining Q
+        → mean (cond b P Q) ⊢ defining (cond b P Q)
+    second_word true _ _ p _ = p
+    second_word false _ _ _ q = q
+
+    free_defining : (i : ℕ) → mean (is_free r z i) ⊢ defining (is_free r z i)
+    free_defining i = mono itself (second_word (is_wide r.kind) _ _ itself itself)
+
+    holds_defining : (i : ℕ) (x : Packet) → mean (holds r z i x) ⊢ defining (holds r z i x)
+    holds_defining i x = mono (mono itself (second_word (is_wide r.kind) _ _ itself itself)) itself
+
+    stands_defining : (produces : Bool) (i : ℕ) (x : Packet)
+        → mean (stands r z produces i x) ⊢ defining (stands r z produces i x)
+    stands_defining true i x = for_each λ valid. holds_defining i x ⨾ give valid
+    stands_defining false i _ = free_defining i
+
+    run_defining : (produces : Bool) (i : ℕ) (xs : List Packet)
+        → mean (run r z produces i xs) ⊢ defining (run r z produces i xs)
+    run_defining _ _ [] = itself
+    run_defining produces i (x ∷ rest) =
+        mono (stands_defining produces i x) (run_defining produces (suc i) rest)
+
+    -- What has been prepared can be passed on.
+    pub run_passes : (produces : Bool) (i : ℕ) (xs : List Packet)
+        → mean (run r z produces i xs) ⊢ each (passes r z produces) i (length xs)
+    run_passes _ _ [] = itself
+    run_passes true i (x ∷ rest) =
+        mono (for_each λ valid. choosing _ (x, valid) itself) (run_passes true (suc i) rest)
+    run_passes false i (_ ∷ rest) = mono itself (run_passes false (suc i) rest)
+
+  pub side_defining : (z : Parts) (s : State) → mean (side z s) ⊢ defining (side z s)
+  side_defining z s =
+      let r = s.setup in
+      mono itself (
+        mono itself (
+          mono itself (
+            mono itself (
+              mono (run_defining r z r.produces s.done s.prepared)
+                (run_defining r z (not r.produces) (s.done + length s.prepared) s.waiting)))))
+
+  -- ---- Through a `&mut`
+
+  abbrev pub ring_type : Concrete
+  ring_type = concrete_of Ring
+
+  abbrev pub ring_field_types : List Concrete
+  ring_field_types = [ raw_pointer_type, raw_pointer_type, raw_pointer_type, raw_pointer_type, scalar (Ty.int u32) ]
+
+  abbrev pub IsRing : Type (𝓁 + 1)
+  IsRing =
+      Means types.Ring-head.id (type_arguments types.Ring-head [] [] []) (ring_definition ring_type)
+      × IsVariant ring_type (hides_niche ring_type) 0 ring_field_types
+
+  -- What a method has while it works, beside the ring's fields: its memory and its indices.
+  abbrev pub Facts : Parts → State → Type 0
+  Facts z s = (pointer_model z.base ≡ s.setup.home) × HasBlock z.base × Sound s
+
+  abbrev pub header : Pointer → Parts → (chunks : ℕ) → Assertion
+  header p z chunks = points ring_type whole p (ring_fields ring_type z chunks)
+
+  -- It takes half of the token, which leaves the other half for calls.
+  pub open_ring : ⦃B : HasBuiltins⦄ {κ : Lifetime} (is : IsRing) (τ : Token) (m : Model) (v : Value)
+      → τ.lifetime ⊑ κ
+      → let s = state_of (mut_now m) in
+        own (Mut κ Ring) m v ∗ alive τ
+        ⇛ opened_mut κ Ring (mut_name m) (ptr (pointer_of v)) (halved τ)
+          ∗ (exists λ (z : (z : Parts) × Facts z s).
+              header (pointer_of v) z.0 s.setup.chunks ∗ mean (side z.0 s))
+          ∗ alive (halved τ)
+  open_ring {κ} is τ m v lasts = by do
+    let p = pointer_of v
+    begin [ "self", "alive" ]
+    is_mut ← learn [ "self" ] (mut_shape κ Ring m v)
+    have [ "self" ] [ "self" ] (
+        mut_out κ Ring m v
+        ⨾ mut_in κ Ring m (ptr p)
+        ⨾ along (λ n. own (Mut κ Ring) n (ptr p)) is_mut)
+    have [ "alive" ] [ "half", "alive" ] (alive_split τ)
+    update [ "self", "half" ] [ "opened", "place" ]
+        (mut_open emp (halved τ) Ring (mut_name m) (mut_now m) (ptr p) lasts)
+    w ← obtain "place" itself
+    have [ "place" ] [ "header", "side" ] itself
+    z ← obtain "side" (owned_out is.0 ring_type (mut_now m) w)
+    have [ "header" ] [ "header" ] (along (points ring_type whole p) (sym z.1))
+    finish [ "opened", "header", "side", "alive" ] (
+        mono itself (assoc' _ _ _ ⨾ mono (choosing _ (z.0, (z.2, z.3, z.4)) itself) itself))
+
+  pub close_ring : ⦃B : HasBuiltins⦄ {κ : Lifetime} (is : IsRing) (τ : Token) (γ : ℕ) (p : Pointer)
+      (z : Parts) (m : Model) (s : State)
+      → state_of m ≡ s
+      → Facts z s
+      → opened_mut κ Ring γ (ptr p) (halved τ)
+          ∗ alive (halved τ)
+          ∗ header p z s.setup.chunks
+          ∗ mean (side z s)
+        ⇛ ended_with γ m ∗ alive τ
+  close_ring {κ} is τ γ p z m s is_state facts = by do
+    begin [ "opened", "alive", "header", "side" ]
+    let v = ring_fields ring_type z s.setup.chunks
+    have [ "side" ] [ "side" ] (
+        side_defining z s
+        ⨾ choosing _ (z, refl, facts.0, facts.1, facts.2) itself
+        ⨾ along (λ s. defining (owned_side ring_type v s)) (sym is_state)
+        ⨾ owned_in is.0 ring_type m v)
+    have [ "header", "side" ] [ "place" ] (place_in m p _ Ring)
+    update [ "opened", "place" ] [ "self", "half" ] (mut_close emp κ (halved τ) Ring γ m (ptr p))
+    finish [ "self", "half", "alive" ]
+        (mono (mut_drop κ Ring γ m (ptr p) ⨾ tracks_ends γ _) (alive_join τ))
+
+  -- One field, and the way back.
+  pub one_field : {c : Concrete} (is : IsRing) (p : Pointer) (z : Parts) (chunks i : ℕ)
+      → get_elem? ring_field_types i ≡ some c
+      → let parts : FieldValues ring_field_types =
+          (ptr z.index, (ptr z.other, (ptr z.entries, (ptr z.base, (a_u32 chunks, tt))))) in
+        let v = get_field ring_field_types parts i in
+        let field = points c whole (field_pointer ring_type 0 i p) v in
+        header p z chunks
+        ⊢ field
+          ∗ (field
+              -∗ points ring_type whole p (
+                aggregate ring_type 0
+                  (field_values ring_field_types (set_field ring_field_types parts i v))))
+  one_field is p z chunks i found =
+      points_field whole p is.1 (ptr z.index, (ptr z.other, (ptr z.entries, (ptr z.base, (a_u32 chunks, tt))))) i found
+      ⨾ mono itself (picking _ _)
+
+  -- ---- A chunk
+
+  abbrev pub Chunk : Name
+  Chunk = types.Chunk-name
+
+  abbrev pub chunk_type : Concrete
+  chunk_type = concrete_of Chunk
+
+  abbrev pub IsChunk : Type (𝓁 + 1)
+  IsChunk =
+      Means types.Chunk-head.id (type_arguments types.Chunk-head [] [] []) (chunk_definition chunk_type)
+
+  -- The chunk is where the ring's buffer has it, if both have the same home.
+  pub chunk_out : (is : IsChunk) (m : Model) (v : Value) (base : Pointer)
+      → HasBlock base
+      → pointer_model base ≡ (chunk_of m).home
+      → own Chunk m v
+        ⊢ exists λ (_ : v ≡ chunk_fields chunk_type base (chunk_of m).index).
+            mean (chunk_at base (chunk_of m).index (chunk_of m).bytes)
+  chunk_out is m v base has is_home =
+      owned_out is chunk_type m v
+      ⨾ for_each λ z.
+        let same_base = same_pointer base z.0 has (z.2 ∙ sym is_home) in
+        along (λ p. mean (chunk_at p (chunk_of m).index (chunk_of m).bytes)) same_base
+        ⨾ choosing _ (sym z.1 ∙ ap (λ p. chunk_fields chunk_type p (chunk_of m).index) same_base) itself
+
+  pub chunk_in : (is : IsChunk) (base : Pointer) (index : ℕ) (m : Model)
+      → mean (chunk_at base index (bytes_of m))
+        ⊢ own Chunk (pair (pointer_model base) (pair (number index) m)) (chunk_fields chunk_type base index)
+  chunk_in is base index m =
+      choosing _ (base, refl, refl) itself
+      ⨾ owned_in is chunk_type (pair (pointer_model base) (pair (number index) m))
+          (chunk_fields chunk_type base index)
+
+  abbrev pub chunk_field_types : List Concrete
+  chunk_field_types = [ raw_pointer_type, scalar (Ty.int u32) ]
+
+  abbrev pub with_bytes : (chunk bytes : Model) → Model
+  with_bytes m w = pair (left_of m) (pair (left_of (right_of m)) w)
+
+  -- The bytes are lent for as long as the chunk was, and what is written to them is then the chunk's.
+  pub lend_bytes : ⦃B : HasBuiltins⦄ {κ : Lifetime} (is : IsChunk) (τ : Token) (γ : ℕ) (self : Value)
+      (m bytes : Model) (v : Value) (base : Pointer)
+      → chunk_fields chunk_type base (chunk_of m).index ≡ v
+      → pointer_model base ≡ (chunk_of m).home
+      → let p = place_of base (chunk_of m).index in
+        opened_mut κ Chunk γ self (halved τ)
+          ∗ points chunk_type whole (pointer_of self) v
+          ∗ place block bytes p
+          ∗ alive (halved τ)
+        ⇛ exists λ ε. own (Mut κ block) (mut ε bytes) (ptr p) ∗ observed (λ π. π γ ≡ with_bytes m (π ε)) ∗ alive τ
+  lend_bytes {κ} is τ γ self m bytes v base is_v is_home = by do
+    let p = place_of base (chunk_of m).index
+    begin [ "nest", "cell", "place", "alive" ]
+    have [ "nest" ] [ "nest" ] (start_nest Chunk γ self (halved τ) (with_bytes m) (⊑_refl {α = κ}))
+    have [ "nest", "cell" ] [ "nest" ] (
+        nest_part κ _ (λ w. place block w p) _ (points chunk_type whole (pointer_of self) v)
+          λ w.
+            comm _ _
+            ⨾ mono itself (
+                choosing _ (w, refl) itself
+                ⨾ choosing _ (base, is_v, is_home) itself
+                ⨾ owned_in is chunk_type (with_bytes m w) v)
+            ⨾ place_in (with_bytes m w) (pointer_of self) v Chunk)
+    update [ "nest", "place" ] [ "all" ] (end_nest emp κ _ γ block bytes p)
+    z ← obtain "all" itself
+    have [ "all" ] [ "result", "outer" ] itself
+    have [ "outer" ] [ "link", "_", "half" ] itself
+    have [ "link" ] [ "link" ]
+        (follows_ends γ [ z.0 ] (λ xs. with_bytes m (only_part xs)) λ π ρ agrees. ap (with_bytes m) (agrees z.0 z.1))
+    finish [ "result", "link", "half", "alive" ]
+        (choosing _ z.0 (mono itself (mono itself (alive_join τ))))

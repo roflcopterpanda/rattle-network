@@ -1,0 +1,328 @@
+-- SPDX-License-Identifier: MIT
+
+-- What is known of Linux's tables, and what of it after a loss.
+--
+-- `now` is what the station goes by. It is a whole reading of Linux's tables: it is replaced only by `finish`, at the end of one
+-- (`Waits`, `finish`). `is_due` says that something has changed or was lost since the reading began. Nothing but the beginning of a
+-- new one, with empty tables, takes that back (`begin`), and as long as it holds, no reading counts. So:
+-- * After a loss `now` stays as it was, and `is_current` is false, until all was read again by a reading that began after the loss.
+-- * Such a reading begins only when the socket was seen empty after the loss (`Requests`), as Linux goes on dropping until then without
+--   saying so.
+-- * Then `now` has nothing from before it.
+-- What Linux knows of a neighbor is asked for again after a loss, one by one (`Loses`). Until the answer is there, the address from
+-- before is used.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Neighbors use later
+from Rattle.link.types use neighbors-Hop as Hop
+from Rattle.net.types use routes-Route as NetRoute
+from Rattle.net.specs.Routes use AreRoutes
+from Rattle.netlink.specs.Choice use Adds, AreFound, Differ
+from Rattle.netlink.specs.Message use le32
+from Rattle.netlink.specs.Wanted use Each, IsGone, lose, pass, refuse
+from Rattle.netlink.types use ask-Need as Need, follow-Follow as Follow, follow-No as No, follow-Step as Step, follow-Tables as Tables, message-Head as Head
+from Rattle.netlink.types use wanted-Wanted as Wanted, words-Found as Found, words-Interface as Interface, words-Neighbor as Neighbor, words-Refusal as Refusal
+from Rattle.netlink.types use words-Told as Told
+from Rattle.netlink.types.follow-No use HasMaster, HasRules, NoAddress, NoInterface, NoRoute, NotYet, Route, TooMuch, Unreachable
+from Rattle.netlink.types.follow-Step use Addresses, Interface as Link, Nothing, Routes, Rules
+from Rattle.netlink.types.words-Told use Four, Other, Six
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.netlink.specs.Ask as ask
+use Rattle.netlink.specs.Choice as choice
+use Rattle.netlink.specs.Message as message
+use Rattle.netlink.specs.Wanted as wanted
+use Rattle.netlink.specs.Words as words
+
+-- ---- The tables
+
+abbrev pub empty : Tables
+empty = record {
+  is_there = false; mac = none; has_master = false; is_plain = true; is_whole = true; own = []; four = []; six = [] }
+
+-- There is one route for each net.
+pub record TableIsSound (is_v6 : Bool) (table : List Found) : Type 0 where
+  pub found : AreFound (words.bits is_v6) table
+  pub differ : Differ table
+
+pub record AreSound (t : Tables) : Type 0 where
+  pub four : TableIsSound false t.four
+  pub six : TableIsSound true t.six
+
+pub record Sound (f : Follow) : Type 0 where
+  pub now : AreSound f.now
+  pub next : AreSound f.next
+
+abbrev pub interface_for : Tables → (index : ℕ) → Option Interface → Tables
+interface_for t index none = record t { is_whole = false }
+interface_for t index (some it) = cond (eqb it.index index) (record t { is_there = true; mac = it.mac; has_master = it.has_master })
+    (record t { is_whole = false })
+
+abbrev pub take_interface : Tables → List ℕ → (index : ℕ) → Tables
+take_interface t body index = interface_for t index (words.interface body)
+
+abbrev pub take_rule : Tables → List ℕ → Tables
+take_rule t body = record t { is_plain = words.allows body && t.is_plain }
+
+abbrev pub address_for : Tables → Option Hop → Tables
+address_for t none = t
+address_for t (some it) = cond (ltb (length t.own) 256) (record t { own = t.own ++ [ it ] }) (record t { is_whole = false })
+
+abbrev pub take_address : Tables → List ℕ → Tables
+take_address t body = address_for t (words.address body)
+
+-- What is no route for us changes nothing. If a message isn't understood or a table is full, the reading isn't whole.
+abbrev pub RouteFor : (old new : Tables) → Option Told → Type 0
+RouteFor old new none = new ≡ record old { is_whole = false }
+RouteFor old new (some Other) = new ≡ old
+RouteFor old new (some (Four it)) = (four : List Found) × (is_kept : Bool) × Adds old.four four it is_kept
+    × (new ≡ record old { four = four; is_whole = is_kept && old.is_whole })
+RouteFor old new (some (Six it)) = (six : List Found) × (is_kept : Bool) × Adds old.six six it is_kept
+    × (new ≡ record old { six = six; is_whole = is_kept && old.is_whole })
+
+abbrev pub TakesRoute : (old new : Tables) → List ℕ → (index : ℕ) → Type 0
+TakesRoute old new body index = RouteFor old new (words.route body index)
+
+abbrev pub best : Tables → Hop → Option Found
+best t to = cond to.is_v6 (choice.best t.six to.address) (choice.best t.four to.address)
+
+abbrev pub has : List Hop → Hop → Bool
+has [] own = false
+has (it ∷ rest) own = (eqb it.address own.address && cond it.is_v6 own.is_v6 (not own.is_v6)) || has rest own
+
+-- ---- A reading
+
+abbrev pub is_reading : Step → Bool
+is_reading Nothing = false
+is_reading Link = true
+is_reading Rules = true
+is_reading Addresses = true
+is_reading Routes = true
+
+abbrev pub is_current : Follow → Bool
+is_current f = not f.is_due && not (is_reading f.step)
+
+-- RTM_NEWLINK, RTM_DELLINK, and the same for addresses, routes, rules and next hops.
+abbrev pub is_change : (kind : ℕ) → Bool
+is_change k = eqb k 16 || eqb k 17 || eqb k 20 || eqb k 21 || eqb k 24 || eqb k 25 || eqb k 32 || eqb k 33 || eqb k 104 || eqb k 105
+
+abbrev pub is_fine : List ℕ → Bool
+is_fine body = not (leb 4 (length body)) || eqb (le32 body 0) 0
+
+abbrev pub finish : Follow → Follow
+finish f = cond f.is_due (record f { step = Nothing }) (record f { step = Nothing; now = f.next; next = empty; is_new = true; is_read = true })
+
+abbrev pub go_on : Follow → Step → Follow
+go_on f step = record f { step = step; is_unsent = true }
+
+abbrev pub end_of : Step → Follow → Follow
+end_of Nothing f = f
+end_of Link f = f
+end_of Rules f = go_on f Addresses
+end_of Addresses f = go_on f Routes
+end_of Routes f = finish f
+
+abbrev pub end : Follow → List ℕ → Follow
+end f body = end_of f.step (record f { is_due = f.is_due || not (is_fine body) })
+
+-- What one message of the answer adds, by the step.
+abbrev pub TakesIn : Step → (old new : Follow) (kind : ℕ) → List ℕ → Type 0
+TakesIn Nothing old new kind body = new ≡ old
+TakesIn Link old new kind body = new ≡ cond (eqb kind 16) (go_on (record old { next = take_interface old.next body old.interface }) Rules) old
+TakesIn Rules old new kind body = new ≡ cond (eqb kind 32) (record old { next = take_rule old.next body }) old
+TakesIn Addresses old new kind body = new ≡ cond (eqb kind 20) (record old { next = take_address old.next body }) old
+TakesIn Routes old new kind body =
+    ((kind ≡ 24) × (next : Tables) × TakesRoute old.next next body old.interface × (new ≡ record old { next = next }))
+    ⊎ ((kind ≢ 24) × (new ≡ old))
+
+abbrev pub Takes : (old new : Follow) (kind : ℕ) → List ℕ → Type 0
+Takes old new kind body = ((kind ≡ 3) × (new ≡ end old body)) ⊎ ((kind ≢ 3) × TakesIn old.step old new kind body)
+
+-- If Linux doesn't know the interface, that is the whole reading. If it refuses anything else, we begin again.
+abbrev pub fail_in : Step → Follow → Follow
+fail_in Nothing f = f
+fail_in Link f = finish f
+fail_in Rules f = record f { is_due = true; step = Nothing }
+fail_in Addresses f = record f { is_due = true; step = Nothing }
+fail_in Routes f = record f { is_due = true; step = Nothing }
+
+abbrev pub Fails : (old new : Follow) (now seq : ℕ) → Type 0
+Fails old new now seq =
+    ((is_reading old.step && eqb seq old.read ≡ true) × (new ≡ fail_in old.step old))
+    ⊎ ((is_reading old.step && eqb seq old.read ≡ false) × (all : List Wanted) × Each (refuse now seq) old.wanted all
+      × (new ≡ record old { wanted = all }))
+
+abbrev pub Loses : (old new : Follow) (now : ℕ) → Type 0
+Loses old new now = (all : List Wanted) × Each (lose now) old.wanted all × (new ≡ record old { is_due = true; step = Nothing; is_behind = true; wanted = all })
+
+-- Neighbors are asked for again even if something was heard of them since the loss, as what came after that may be lost too.
+abbrev pub CatchesUp : (old new : Follow) (now : ℕ) → Type 0
+CatchesUp old new now =
+    ((old.is_behind ≡ false) × (new ≡ old))
+    ⊎ ((old.is_behind ≡ true) × (all : List Wanted) × Each (lose now) old.wanted all × (new ≡ record old { is_behind = false; wanted = all }))
+
+-- RTM_DELNEIGH is 29.
+abbrev pub NeighborFor : (old new : Follow) (now kind : ℕ) → Option Neighbor → Type 0
+NeighborFor old new now kind none = new ≡ old
+NeighborFor old new now kind (some it) =
+    ((it.interface ≡ old.interface) × (all : List Wanted) × wanted.Hears old.wanted all now it.hop (cond (eqb kind 29) 0 it.state) it.mac
+      × (new ≡ record old { wanted = all }))
+    ⊎ ((it.interface ≢ old.interface) × (new ≡ old))
+
+abbrev pub HearsNeighbor : (old new : Follow) (now kind : ℕ) → List ℕ → Type 0
+HearsNeighbor old new now kind body = NeighborFor old new now kind (words.neighbor body)
+
+abbrev pub is_neighbor : (kind : ℕ) → Bool
+is_neighbor kind = eqb kind 28 || eqb kind 29
+
+-- What it answers to is what we asked for in this step.
+abbrev pub is_answer : Follow → Head → Bool
+is_answer f head = is_reading f.step && eqb head.seq f.read
+
+abbrev pub Answers : (old new : Follow) (now : ℕ) → Head → List ℕ → Type 0
+Answers old new now head body =
+    ((head.kind ≡ 2) × (((is_fine body ≡ true) × (new ≡ old)) ⊎ ((is_fine body ≡ false) × Fails old new now head.seq)))
+    ⊎ ((head.kind ≢ 2) × (is_answer old head ≡ false) × (new ≡ old))
+    ⊎ ((head.kind ≢ 2) × (is_answer old head ≡ true)
+      × Takes (record old { is_due = old.is_due || eqb (head.flags / 16 % 2) 1 }) new head.kind body)
+
+abbrev pub Hears : (old new : Follow) (now : ℕ) → Head → List ℕ → Type 0
+Hears old new now head body =
+    ((is_neighbor head.kind ≡ true) × HearsNeighbor old new now head.kind body)
+    ⊎ ((is_neighbor head.kind ≡ false) × (head.port ≢ old.port) × (new ≡ record old { is_due = old.is_due || (is_change head.kind && words.is_ours body) }))
+    ⊎ ((is_neighbor head.kind ≡ false) × (head.port ≡ old.port) × Answers old new now head body)
+
+-- Of a whole datagram: once a reading is out of date, it stays so, and the tables in use stay too.
+pub record Waits (old new : Follow) : Type 0 where
+  pub due : old.is_due ≡ true → new.is_due ≡ true
+  pub kept : old.is_due ≡ true → new.now ≡ old.now
+
+-- What was heard when so much of the datagram is left: each message in turn.
+pub data HasHeard (start : Follow) (now : ℕ) (bytes : List ℕ) : Follow → (rest : List ℕ) → Type 0 where
+  begins : HasHeard start now bytes start bytes
+  goes_on : (mid new : Follow) (rest : List ℕ) (head : Head) (body next : List ℕ) → HasHeard start now bytes mid rest
+    → message.split rest ≡ some (head, body, next) → Hears mid new now head body → HasHeard start now bytes new next
+
+-- All of it, or up to where it makes no sense. That counts as a loss.
+abbrev pub HearsAll : (old new : Follow) (now : ℕ) → List ℕ → Type 0
+HearsAll old new now bytes = (mid : Follow) × (rest : List ℕ) × HasHeard old now bytes mid rest
+    × (((rest ≡ []) × (new ≡ mid)) ⊎ ((0 < length rest) × (message.split rest ≡ none) × Loses mid new now))
+
+-- ---- Requests
+
+abbrev pub stop : Follow → (now : ℕ) → Follow
+stop f now = cond (is_reading f.step && leb f.until now) (record f { is_due = true; step = Nothing }) f
+
+-- A reading begins with nothing, and has all to come.
+abbrev pub start : Follow → (now : ℕ) → Follow
+start f now = cond (not (is_reading f.step) && f.is_due && leb f.start_at now)
+    (record f {
+      next = empty; is_due = false; start_at = later now 50000; until = later now 1000000; step = Link; is_unsent = true }) f
+
+abbrev pub begin : Follow → (now : ℕ) → Follow
+begin f now = start (stop f now) now
+
+abbrev pub number : Follow → ℕ
+number f = (f.seq + 1) % 4294967296
+
+abbrev pub read_by : Step → (interface seq : ℕ) → List ℕ
+read_by Nothing interface seq = ask.interface interface seq
+read_by Link interface seq = ask.interface interface seq
+read_by Rules interface seq = ask.all 34 seq
+read_by Addresses interface seq = ask.all 22 seq
+read_by Routes interface seq = ask.all 26 seq
+
+-- What a step asks for goes out first. Neighbors have their turn when the answer is awaited.
+abbrev pub is_to_read : Follow → Bool
+is_to_read f = is_reading f.step && f.is_unsent
+
+abbrev pub Reads : (old new : Follow) (now : ℕ) → Option (List ℕ) → Type 0
+Reads old new now none = (is_to_read old ≡ false) × (new ≡ old)
+Reads old new now (some bytes) = (is_to_read old ≡ true) × (bytes ≡ read_by old.step old.interface (number old))
+    × (new ≡ record old { seq = number old; read = number old; is_unsent = false; until = later now 1000000 })
+
+abbrev pub AsksFor : (old new : Follow) (all : List Wanted) → Option (Need × Hop) → Option (List ℕ) → Type 0
+AsksFor old new all none result = (result ≡ none) × (new ≡ record old { wanted = all })
+AsksFor old new all (some (need, hop)) result = (result ≡ some (ask.neighbor need old.interface hop (number old)))
+    × (new ≡ record old { wanted = all; seq = number old })
+
+abbrev pub AsksNeighbor : (old new : Follow) (now : ℕ) → Option (List ℕ) → Type 0
+AsksNeighbor old new now result = (between : List Wanted) × (all : List Wanted) × (asked : Option (Need × Hop))
+    × Each (pass now) old.wanted between × wanted.Asks between all now (number old) asked × AsksFor old new all asked result
+
+abbrev pub RequestsNow : (old new : Follow) (now : ℕ) → Option (List ℕ) → Type 0
+RequestsNow old new now result =
+    (Reads (begin old now) new now result × (result ≢ none))
+    ⊎ (Reads (begin old now) (begin old now) now none × AsksNeighbor (begin old now) new now result)
+
+-- Nothing is asked, and no reading begins, while more may be lost.
+abbrev pub Requests : (old new : Follow) (now : ℕ) → Option (List ℕ) → Type 0
+Requests old new now result =
+    ((old.is_behind ≡ true) × (result ≡ none) × (new ≡ old))
+    ⊎ ((old.is_behind ≡ false) × RequestsNow old new now result)
+
+-- ---- For the station
+
+abbrev pub Wants : (old new : Follow) (now : ℕ) → Hop → Type 0
+Wants old new now hop = (all : List Wanted) × wanted.Wants old.wanted all now hop × (new ≡ record old { wanted = all })
+
+abbrev pub Tells : (old new : Follow) → Option (Hop × Option (List ℕ)) → Type 0
+Tells old new result = (all : List Wanted) × wanted.Tells old.wanted all result × (new ≡ record old { wanted = all })
+
+-- Without a whole reading there are none, so nothing goes out.
+abbrev pub given : Tables → List (Option NetRoute) × List (Option NetRoute)
+given t = (cond t.is_whole (choice.routes t.four) [], cond t.is_whole (choice.routes t.six) [])
+
+abbrev pub GivesRoutes : (old new : Follow) → Option (List (Option NetRoute) × List (Option NetRoute)) → Type 0
+GivesRoutes old new none = (old.is_new ≡ false) × (new ≡ old)
+GivesRoutes old new (some both) = (old.is_new ≡ true) × (both ≡ given old.now) × (new ≡ record old { is_new = false })
+
+abbrev pub AreUsable : Option (List (Option NetRoute) × List (Option NetRoute)) → Type 0
+AreUsable none = ⊤
+AreUsable (some (four, six)) = AreRoutes 32 four × AreRoutes 128 six
+
+-- ---- Why nothing goes out
+
+abbrev pub first_of : List (Bool × No) → Option No
+first_of [] = none
+first_of ((is, why) ∷ rest) = cond is (some why) (first_of rest)
+
+abbrev pub general : Follow → (own : Hop) → Option No
+general f own = first_of [
+  (not f.is_read, NotYet), (not f.now.is_there, NoInterface), (f.now.has_master, HasMaster), (not f.now.is_plain, HasRules),
+  (not f.now.is_whole, TooMuch), (not (has f.now.own own), NoAddress) ]
+
+abbrev pub by_way : (to : Hop) → Result (Option ℕ) Refusal → Result Hop No
+by_way to (Err why) = Err (Route why)
+by_way to (Ok none) = Ok to
+by_way to (Ok (some gateway)) = Ok (record { is_v6 = to.is_v6; address = gateway })
+
+abbrev pub by_route : (to : Hop) → Option Found → Result Hop No
+by_route to none = Err NoRoute
+by_route to (some it) = by_way to it.way
+
+abbrev pub after_general : Option No → Result Hop No → Result Hop No
+after_general none hop = hop
+after_general (some why) _ = Err why
+
+abbrev pub next_hop : Follow → (own to : Hop) → Result Hop No
+next_hop f own to = after_general (general f own) (by_route to (best f.now to))
+
+abbrev pub RefusesHop : Follow → Result Hop No → Option No → Type 0
+RefusesHop f (Err why) result = result ≡ some why
+RefusesHop f (Ok hop) result = (is_gone : Bool) × IsGone f.wanted hop is_gone × (result ≡ cond is_gone (some Unreachable) none)
+
+abbrev pub Refuses : Follow → (own to : Hop) → Option No → Type 0
+Refuses f own to result = RefusesHop f (next_hop f own to) result
+
+abbrev pub OpensHop : (old new : Follow) (now : ℕ) → Result Hop No → Option No → Type 0
+OpensHop old new now (Err why) result = (result ≡ some why) × (new ≡ old)
+OpensHop old new now (Ok hop) result = (result ≡ none) × Wants old new now hop
+
+abbrev pub Opens : (old new : Follow) (now : ℕ) → (own to : Hop) → Option No → Type 0
+Opens old new now own to result = OpensHop old new now (next_hop old own to) result

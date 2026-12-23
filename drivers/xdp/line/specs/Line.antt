@@ -1,0 +1,328 @@
+-- SPDX-License-Identifier: MIT
+
+-- What holds of a line between two calls, and while frames are being written.
+--
+-- `Sound` has all that the kernel needs of us so that nothing hangs: what was put into the ring is told, and the kernel was
+-- called after that. `Naps` and `IsBehind` have the rest: while the kernel hasn't taken everything, or can't put anything
+-- anywhere, we sleep only a little, and then come back.
+mod Line where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.slice use between
+pub from Rattle.line.specs.Broken use is_broken
+from Rattle.line.specs.Wake use Calls
+from Rattle.line.specs.Filter use Follows as Filter-follows
+from Rattle.line.specs.Hops use is_talk, question
+from Rattle.line.specs.Linux use Follows as Linux-follows
+from Rattle.line.specs.Linux use Sound as Linux-is-sound
+from Rattle.line.specs.Linux use Want
+from Rattle.line.types use filter-Filter as Filter, line-Line as Line, line-Step as Step, linux-Linux as Linux
+from Rattle.link.types use neighbors-Hop as Hop
+from Rattle.line.types.line-Step use Done, Nothing, Stuck
+from Rattle.multicast.specs.Station use IsDeadline, Transmits
+from Rattle.multicast.specs.Station use Receives as Station-receives
+from Rattle.multicast.types use station-Got as Got, station-Station as Station
+from Rattle.rings.specs.Data use Chunk
+from Rattle.rings.specs.Port use Arrival, Lends, MakesRoom, Port, Reclaims, Refills, Sends, Starves, Unsent, with_free
+from Rattle.rings.specs.Port use Receives as Port-receives
+from Rattle.rings.types.port-Arrival use Bad, Frame
+from Rattle.rings.types.port-Arrival use Nothing as NoFrame
+from Rattle.rings.specs.Port use Sound as Port-is-sound
+from Rattle.rings.specs.Queue use Renews
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, Made, request
+from Rattle.std.specs.System.Time use Reads, instant
+from RattleIntegers.Integer use negative, pos, ℤ
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- All entries for the kernel are told, and as many were told when it was last called.
+pub record IsCalled (l : Line) : Type 0 where
+  pub told : l.port.sending.ring.prepared ≡ []
+  pub since : l.woken.ring.1.done ≡ l.port.sending.ring.done
+  pub then : l.woken.ring.1.prepared ≡ []
+
+-- Between two calls.
+pub record Sound (l : Line) : Type 0 where
+  pub port : Port-is-sound l.port
+  pub is_due : l.is_due ≡ false
+  pub called : IsCalled l
+  pub linux : Linux-is-sound l.linux
+
+-- While frames are being written.
+pub record Loose (l : Line) : Type 0 where
+  pub port : Port-is-sound l.port
+  pub called : l.is_due ≡ false → IsCalled l
+  pub linux : Linux-is-sound l.linux
+
+-- The kernel has entries that it hasn't taken, or no chunk to put a frame into, or we have something that didn't fit.
+pub record IsBehind (old new : Line) (result : Bool) : Type 0 where
+  pub between : Port
+  pub unsent : ℕ
+  pub is_starved : Bool
+  pub looks : Unsent old.port between unsent
+  pub looks_too : Starves between new.port is_starved
+  pub same : new ≡ record old { port = new.port }
+  pub is : result ≡ true → (old.is_stuck ≡ true) ⊎ (0 < unsent) ⊎ (is_starved ≡ true)
+  -- Only then may we sleep long.
+  pub is_not : result ≡ false → (old.is_stuck ≡ false) × (unsent ≡ 0) × (is_starved ≡ false)
+
+-- We never sleep past `until`, when the station has something to do, such as the probe of a lost tail. The one exception is a frame
+-- that found no chunk or no room: then nothing can go out before the kernel is done with another.
+abbrev pub Naps : (now until : ℕ) (is_behind is_stuck : Bool) → Option ℕ → Type 0
+Naps now until is_behind true result = result ≡ some 100
+Naps now until is_behind false none = until ≤ now
+Naps now until is_behind false (some time) = (time ≤ cond is_behind 100 1000000) × (now + time ≤ until)
+
+-- ---- Waiting. This speaks of the calls that were made, `before` and `after`.
+
+-- The time of all steps: microseconds since `Line::new`.
+abbrev pub ReadsNow : Line → (before after : List Exchange) (now : ℕ) → Type 0
+ReadsNow l before after now = Reads true before after λ time. now ≡ (time - instant l.start) / 1000 % 4611686018427387904
+
+abbrev pub le32 : ℕ → List ℕ
+le32 n = little_endian 4 n
+
+-- A `struct pollfd` that waits for POLLIN.
+abbrev pub polled : (socket : ℕ) → List ℕ
+polled socket = le32 socket ++ [ 1, 0, 0, 0 ]
+
+abbrev pub watched : (questions : List ℕ) (socket : ℕ) (others : List ℕ) (linux : ℕ) → List ℕ
+watched questions socket others linux =
+    polled (get_or questions 0 0) ++ polled (get_or questions 1 0) ++ polled socket ++ polled (get_or others 0 0) ++ polled (get_or others 1 0)
+    ++ polled linux
+
+-- A `struct timespec`.
+abbrev pub timespec : (micros : ℕ) → List ℕ
+timespec micros = little_endian 8 (micros / 1000000) ++ little_endian 8 (micros % 1000000 * 1000)
+
+abbrev pub SameButHeard : (old new : Line) → Type 0
+SameButHeard old new = new ≡ record old { heard = new.heard }
+
+-- One call of ppoll, on the socket, the questions, netlink and the caller's own, which ends after `micros` at the latest.
+abbrev pub Polls : Line → (others : List ℕ) (micros : ℕ) (before after : List Exchange) (ready : ℤ) → Type 0
+Polls l others micros before after ready =
+    (it : Appends (request "ppoll" [ 6, 1, 0 ] [ watched l.questions l.port.socket others l.linux.socket, timespec micros ]) before after)
+    × (ready ≡ it.call.result)
+
+-- The kernel was asked again if nothing came, or a second after the last time.
+abbrev pub AsksAgain : (between new : Line) (now : ℕ) (ready : ℤ) (before after : List Exchange) → Type 0
+AsksAgain between new now ready before after =
+    (((ready ≡ pos 0) ⊎ (between.ask_at ≤ now)) × (new ≡ record between { woken = new.woken; ask_at = now + 1000000 }) × Calls between.port.socket before after new.woken.answer)
+    ⊎ ((ready ≢ pos 0) × (now < between.ask_at) × (after ≡ before) × (new ≡ between))
+
+-- It is a shorter time than `Naps` allows only if Linux owes us an answer.
+pub record Sleeps (between new : Line) (others : List ℕ) (now time : ℕ) (before after : List Exchange) : Type 0 where
+  pub micros : ℕ
+  pub short : (micros ≡ time) ⊎ ((micros ≡ 50000) × micros < time)
+  pub slept : List Exchange
+  pub ready : ℤ
+  pub polls : Polls between others micros before slept ready
+  pub then : Line
+  pub same : SameButHeard between then
+  pub again : AsksAgain then new now ready slept after
+
+abbrev pub SleepsIf : (between new : Line) (others : List ℕ) (now : ℕ) → Option ℕ → (before after : List Exchange) → Type 0
+SleepsIf between new others now none before after = (after ≡ before) × (new ≡ between)
+SleepsIf between new others now (some time) before after = Sleeps between new others now time before after
+
+pub record Waits (old new : Line) (s : Station) (others : List ℕ) (before after : List Exchange) : Type 0 where
+  pub is_behind : Bool
+  pub between : Line
+  pub looks : IsBehind old between is_behind
+  pub now : ℕ
+  pub read : List Exchange
+  pub reads : ReadsNow between before read now
+  pub until : ℕ
+  pub due : IsDeadline s until
+  pub time : Option ℕ
+  pub naps : Naps now until is_behind between.is_stuck time
+  pub sleeps : SleepsIf between new others now time read after
+
+-- The answer to the last call, which `Woken` has.
+pub record IsDead (l : Line) (result : Bool) : Type 0 where
+  pub is : result ≡ true → l.woken.answer ≡ negative 6
+  pub is_not : result ≡ false → l.woken.answer ≢ negative 6
+
+abbrev pub Works : Line → (result : Bool) → Type 0
+Works l result = IsDead l (not result)
+
+-- ---- What comes in
+
+abbrev pub next : ℕ → ℕ
+next n = (n + 1) % 18446744073709551616
+
+abbrev pub Follows : (old new : Line) (s s' : Station) (now : ℕ) → Type 0
+Follows old new s s' now = Linux-follows old.linux new.linux s s' now × (new ≡ record old { linux = new.linux })
+
+-- The station gets just the frame: the bytes from `start` on, `len` of them, of the chunk that the entry names.
+abbrev pub TakesAs : (old new : Line) (mid : Port) (s s' : Station) (now : ℕ) → Arrival → (result : Bool) → Type 0
+TakesAs old new mid s s' now NoFrame result = (result ≡ false) × (s' ≡ s) × (new ≡ record old { port = mid })
+TakesAs old new mid s s' now Bad result =
+    (result ≡ true) × (s' ≡ s) × (new ≡ record old { port = mid; counts = record old.counts { bad = next old.counts.bad } })
+TakesAs old new mid s s' now (Frame f) result = (result ≡ true) × (random : ℕ) × (got : Got) × (back : Chunk)
+    × Station-receives s s' now now random (between f.chunk.bytes f.start (f.start + f.len)) got
+    × (new ≡ record old { port = with_free mid [ back ]; pool = new.pool; counts = record old.counts {
+      received = next old.counts.received; broken = cond (is_broken got) (next old.counts.broken) old.counts.broken } })
+
+-- The next entry of the ring. There is none only if a look at the kernel's index just now showed none (`Arrives`).
+pub record Takes (old new : Line) (s s' : Station) (now : ℕ) (result : Bool) : Type 0 where
+  pub mid : Port
+  pub arrival : Arrival
+  pub receives : Port-receives old.port mid arrival
+  pub does : TakesAs old new mid s s' now arrival result
+
+-- So many entries, in the order of the ring.
+abbrev pub TakesSo : (count : ℕ) (old new : Line) (s s' : Station) (now : ℕ) → Type 0
+TakesSo zero old new s s' now = (new ≡ old) × (s' ≡ s)
+TakesSo (suc n) old new s s' now = (mid : Line) × (t : Station) × TakesSo n old mid s t now × Takes mid new t s' now true
+
+-- It stops only when there is none, or after 64.
+abbrev pub TakesAll : (old new : Line) (s s' : Station) (now count : ℕ) → Type 0
+TakesAll old new s s' now count = (taken : Line) × (t : Station) × TakesSo count old taken s t now
+    × (((count ≡ 64) × (new ≡ taken) × (s' ≡ t)) ⊎ Takes taken new t s' now false)
+
+-- A frame from a packet socket.
+abbrev pub HeardOne : (old new : Line) (s s' : Station) (now : ℕ) → ℤ → (result : Bool) → Type 0
+HeardOne old new s s' now (pos (suc n)) result = (result ≡ true) × (random : ℕ) × (got : Got)
+    × Station-receives s s' now now random (take (suc n) new.buffer) got × (new ≡ record old { buffer = new.buffer; pool = new.pool })
+HeardOne old new s s' now _ result = (result ≡ false) × (s' ≡ s) × (new ≡ record old { buffer = new.buffer })
+
+abbrev pub HearsOne : (old new : Line) (s s' : Station) (now socket : ℕ) (result : Bool) → Type 0
+HearsOne old new s s' now socket result = (size : ℤ)
+    × Made (request "read" [ socket, length old.buffer ] []) [ (old.buffer, new.buffer) ] size × HeardOne old new s s' now size result
+
+abbrev pub HearsSo : (count : ℕ) (old new : Line) (s s' : Station) (now socket : ℕ) → Type 0
+HearsSo zero old new s s' now socket = (new ≡ old) × (s' ≡ s)
+HearsSo (suc n) old new s s' now socket =
+    (mid : Line) × (t : Station) × HearsSo n old mid s t now socket × HearsOne mid new t s' now socket true
+
+-- All that came to it, or 64 frames.
+abbrev pub HearsRouters : (old new : Line) (s s' : Station) (now socket : ℕ) → Type 0
+HearsRouters old new s s' now socket =
+    ((socket ≡ 4294967295) × (new ≡ old) × (s' ≡ s))
+    ⊎ ((count : ℕ) × (mid : Line) × (t : Station) × HearsSo count old mid s t now socket
+      × (((count ≡ 64) × (new ≡ mid) × (s' ≡ t)) ⊎ HearsOne mid new t s' now socket false))
+
+-- Every 10 ms, or once ppoll says so.
+abbrev pub Hears : (old new : Line) (s s' : Station) (now : ℕ) → Type 0
+Hears old new s s' now =
+    ((now < old.heard) × (new ≡ old) × (s' ≡ s))
+    ⊎ ((old.heard ≤ now) × (a b : Line) × (t u : Station) × Follows (record old { heard = now + 10000 }) a s t now
+      × HearsRouters a b t u now (get_or old.questions 0 0) × HearsRouters b new u s' now (get_or old.questions 1 0))
+
+pub record Receives (old new : Line) (s s' : Station) (now count : ℕ) : Type 0 where
+  -- What was sent is free again, and the kernel gets chunks for what comes.
+  pub freed : Port
+  pub filled : Port
+  pub reclaims : Reclaims old.port freed
+  pub refills : Refills freed filled 256
+  -- Linux's news, and the routers' questions.
+  pub heard : Line
+  pub knows : Station
+  pub hears : Hears (record old { port = filled }) heard s knows now
+  -- The frames.
+  pub last : Line
+  pub takes : TakesAll heard last knows s' now count
+  -- The kernel gets chunks in place of those.
+  pub again : Refills last.port new.port 256
+  pub same : new ≡ record last { port = new.port }
+
+-- ---- What goes out
+
+-- Each frame of the station's fits into a chunk.
+abbrev pub Fits : Station → Type 0
+Fits s = (s.link.host.ip.mtu ≤ 2034) × (s.groups.mtu ≤ 2034)
+
+-- What was put into `sending`: nothing, or one entry. It names the first `len` bytes of a chunk that has what the station
+-- wrote, so nothing goes out that somebody else left there.
+abbrev pub PutsNothing : (old new : Port) → Type 0
+PutsNothing old new = (new.sending ≡ old.sending) ⊎ Renews old.sending.ring new.sending.ring
+
+pub record PutsFrame (old new : Port) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub before : Port
+  pub same : PutsNothing old before
+  pub chunk : Chunk
+  pub bytes : chunk.bytes ≡ out
+  pub sends : Sends before new chunk 0 len none
+
+abbrev pub AsksFor : (old new : Linux) (now : ℕ) → Option Hop → Type 0
+AsksFor old new now none = new ≡ old
+AsksFor old new now (some hop) = Want old new now hop
+
+abbrev pub with_lost : Line → Port → Line
+with_lost l port = record l { port = port; counts = record l.counts { lost = next l.counts.lost } }
+
+-- What became of the frame that the station wrote.
+abbrev pub Goes : (old new : Line) (now : ℕ) (out : List ℕ) (len : ℕ) → Type 0
+Goes old new now out len =
+    -- No chunk can hold it, or it is none. That is counted.
+    (((len ≡ 0) ⊎ (2048 < len)) × PutsNothing old.port new.port × (new ≡ record (with_lost old new.port) { pool = new.pool }))
+    -- It looks for a neighbor, and Linux is asked in its place.
+    ⊎ ((0 < len) × (len ≤ 2048) × (is_talk (take len out) ≡ true) × PutsNothing old.port new.port
+      × AsksFor old.linux new.linux now (question (take len out)) × (new ≡ record old { port = new.port; pool = new.pool; linux = new.linux }))
+    -- It goes out.
+    ⊎ ((0 < len) × (len ≤ 2048) × (is_talk (take len out) ≡ false) × PutsFrame old.port new.port out len
+      × (new ≡ record old { port = new.port; pool = new.pool; is_due = true; counts = record old.counts { sent = next old.counts.sent } }))
+
+abbrev pub WritesInto : (old new : Line) (s s' : Station) (now : ℕ) → Step → Type 0
+WritesInto old new s s' now Stuck = ⊥
+WritesInto old new s s' now Nothing = (out : List ℕ) × Transmits s s' now out none × PutsNothing old.port new.port
+    × (new ≡ record old { port = new.port; pool = new.pool })
+WritesInto old new s s' now Done = (out : List ℕ) × (len : ℕ) × Transmits s s' now out (some len) × Goes old new now out len
+
+-- There is room for a frame, and a chunk was taken for it.
+abbrev pub IsReady : (old ready : Port) → Type 0
+IsReady old ready = (mid : Port) × (c : Chunk) × MakesRoom old mid true × Lends mid ready (some c)
+
+abbrev pub WritesNext : (old new : Line) (s s' : Station) (now : ℕ) → Step → Type 0
+WritesNext old new s s' now step =
+    Fits s × (ready : Port) × IsReady old.port ready × WritesInto (record old { port = ready }) new s s' now step
+
+-- The station has nothing, or it was given an MTU that no chunk can hold, which counts as a loss. It isn't even asked if the ring is
+-- full, as a look at the kernel's index just now showed, or if no chunk is free. Then it still has all that it wants to send.
+abbrev pub Writes : (old new : Line) (s s' : Station) (now : ℕ) → Step → Type 0
+Writes old new s s' now Stuck = (s' ≡ s) × (new ≡ record old { port = new.port })
+    × (MakesRoom old.port new.port false ⊎ (MakesRoom old.port new.port true × (new.port.free ≡ [])))
+Writes old new s s' now Nothing =
+    ((¬ Fits s) × (s' ≡ s) × (new ≡ with_lost old old.port))
+    ⊎ WritesNext old new s s' now Nothing
+Writes old new s s' now Done = WritesNext old new s s' now Done
+
+abbrev pub GoesOn : (old new : Line) (s s' : Station) (now : ℕ) (result : Bool) → Type 0
+GoesOn old new s s' now true = Writes old new s s' now Done
+GoesOn old new s s' now false =
+    Writes old new s s' now Nothing ⊎ ((mid : Line) × Writes old mid s s' now Stuck × (new ≡ record mid { is_stuck = true }))
+
+abbrev pub WritesSo : (count : ℕ) (old new : Line) (s s' : Station) (now : ℕ) → Type 0
+WritesSo zero old new s s' now = (new ≡ old) × (s' ≡ s)
+WritesSo (suc n) old new s s' now = (mid : Line) × (t : Station) × WritesSo n old mid s t now × GoesOn mid new t s' now true
+
+-- It stops only if there is nothing, or nowhere to put it, or after 64.
+abbrev pub WritesAll : (old new : Line) (s s' : Station) (now : ℕ) → Type 0
+WritesAll old new s s' now = (count : ℕ) × (mid : Line) × (t : Station) × WritesSo count old mid s t now
+    × (((count ≡ 64) × (new ≡ mid) × (s' ≡ t)) ⊎ GoesOn mid new t s' now false)
+
+-- The kernel is told and called (`Sound`). It gives chunks back meanwhile.
+abbrev pub Pushes : (old new : Line) → Type 0
+Pushes old new = new ≡ record old { port = new.port; woken = new.woken; is_due = false }
+
+pub record SendsAll (old new : Line) (s s' : Station) (now : ℕ) : Type 0 where
+  -- The filter hears of groups that were joined or left first. As long as it isn't told all of them, we come back soon.
+  pub filter : Filter
+  pub is_told : Bool
+  pub tells : Filter-follows old.filter filter s is_told
+  pub freed : Port
+  pub reclaims : Reclaims old.port freed
+  -- The frames.
+  pub last : Line
+  pub u : Station
+  pub writes : WritesAll (record old { filter = filter; port = freed; is_stuck = not is_told }) last s u now
+  pub pushed : Line
+  pub pushes : Pushes last pushed
+  -- If the station looks for somebody, Linux hears of it at once.
+  pub asks : ((last.linux.is_asked ≡ true) × Follows pushed new u s' now) ⊎ ((last.linux.is_asked ≡ false) × (new ≡ pushed) × (s' ≡ u))

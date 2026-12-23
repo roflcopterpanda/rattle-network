@@ -1,0 +1,774 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a ring does to its entries.
+from RattleGenerated.Prelude use ThisTarget
+mod Entries {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌/◌
+use Rattle.core.contracts {𝓁} as core
+from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
+    and_scalar, asking_only, calls_down, the_callee, naming_latest_pointer, naming_size, only_starred,
+    rewriting_latest, scalar_owned, scalars, starred_part, starred_result
+from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
+from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
+from Rattle.core.specs.Lemmas.Steps.Unlimited {𝓁} use implementing_plain
+from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use without_parameters
+from Rattle.core.specs.Lemmas.Tokens {𝓁} use for_ever
+from Rattle.core.specs.Lemmas.Written use asked_possible, to_clause
+from Rattle.core.specs.Unsafe.Addresses use at_address
+from Rattle.core.specs.Unsafe.Memory use IsAddressable, element, room_at, value_at
+use Rattle.rings.contracts {𝓁} as contracts
+use Rattle.rings.crate.goals {𝓁} as goals
+from Rattle.rings.crate.proofs.Laws {𝓁} use
+    Chunk, Facts, IsChunk, IsRing, Ring, chunk_in, chunk_out, chunk_type, close_ring, one_field, open_ring,
+    ring_field_types, ring_type
+from Rattle.rings.crate.proofs.Runs {𝓁} use model_of, numbers_kept, run_after, run_next, runs, state_kept
+from Rattle.rings.specs.Steps {𝓁} use an_u64, naming_u32, naming_u64
+use Rattle.rings.crate.src
+from Rattle.rings.specs.Data use
+    IsValid, Kind, Packet, Setup, State, bytes_of, chunk_bytes, chunk_of, completed, fill, index_in, is_wide, later_of, lead,
+    next_of, next_word, prepares, reach, received, sending, state_of, width
+from Rattle.rings.specs.Index {𝓁} use has_read, has_written
+from Rattle.rings.specs.Ring {𝓁} use
+    Parts, block, chunk_at, chunk_definition, holds, is_empty, is_free, is_index, is_written, ring_definition, run, side,
+    slot_of, place_of, stands, word, word_in
+use Rattle.rings.types {𝓁} as types
+from RattleAssertions.Shares use whole
+from RattleAssertions.Quantifiers use exists, truth
+from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌, ◌⊢◌
+from RattleContracts.Steps {𝓁, 𝓁} use leaving
+from RattleLanguage.Syntax use Ty, u64, u8
+from RattleLanguage.Value use Pointer, Value, ptr, unit
+from RattleOwnership.Builtin {𝓁} use HasBuiltins
+from RattleOwnership.Formula.Binders use ftruth
+from RattleOwnership.Formula {𝓁} use Formula, feither, ftrue
+from RattleOwnership.Lifetime use ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean, place
+from RattleOwnership.Model use Model, left_of, listed, nil, number, number_of, pair, right_of
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleLanguage.Types use Concrete, scalar
+from RattleOwnership.Place {𝓁} use points, room
+from RattleOwnership.Proofs.Lifetime use ⊑_static, ⊑_trans
+from RattleOwnership.References use mut_name, mut_now, pointer_model, scalar_model
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Source {𝓁} use unsigned_source
+from RattleOwnership.Tokens use halved
+from RattleOwnership.Values use IsPlace, a_usize, first_value, pointer_of
+from RattleOwnership.Slice {𝓁} use U8
+from RattleTriples.Locations use offset_by
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Laws {𝓁} use points_room, room_place
+from RattleSep.Statements.Accesses {𝓁} use loading, storing
+from RattleSep.Statements.Copies {𝓁} use past_copies
+from RattleSep.Statements.Effects {𝓁} use known_variant
+from RattleSep.Statements.Steps {𝓁} use assigning, returning, rewriting
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, along, alone, applied, assoc, assoc', comm, first, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use have, update, ◌>>=◌, ◌>>◌
+from RattleStatements.Proofs.Calls {𝓁} use known_by
+from RattleStatements.Use {𝓁} use calls_function
+from RattleTypes.Builtin.Owned {𝓁} use place_in, scalar_place_in, scalar_place_out
+from RattleTypes.Lifetime use meet_left
+from RattleTyping.Givens {𝓁} use use_among
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, not, true, true≢false
+from std.List use List, [], map, ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  pub addressable : {c : Concrete} {p : Pointer} → IsPlace c p → IsAddressable p
+  addressable fits = let inside = fits.in_space in omega
+
+  one_word_on : (start : Pointer) (n : ℕ) → element word (element word start (n + 0)) 1 ≡ element word start (n + 1)
+  unfolding RattleOwnership.Values.layout_for RattleOwnership.Values.layout_if_any
+  one_word_on start n = λ i. at_address start (same i)
+    where
+      same : start.address + (n + 0) * 8 + 1 * 8 ≡ start.address + (n + 1) * 8
+      same = omega
+
+  pub byte_at : (base : Pointer) (n m : ℕ) → n ≡ m → element U8 base n ≡ offset_by base m
+  unfolding RattleOwnership.Values.layout_for RattleOwnership.Values.layout_if_any
+  byte_at base n m same = λ i. at_address base (sum i)
+    where
+      sum : base.address + n * 1 ≡ base.address + m
+      sum = omega
+
+  -- ---- The words of one entry
+
+  mod _ (r : Setup) (z : Parts) where
+    narrow_free : (i : ℕ)
+        → is_wide r.kind ≡ false
+        → mean (is_free r z i) ⊢ room (concrete_of word) (word_in r z (slot_of r z i) 0)
+    narrow_free i _ = first _
+
+    wide_free : (i : ℕ)
+        → is_wide r.kind ≡ true
+        → mean (is_free r z i)
+          ⊢ room (concrete_of word) (word_in r z (slot_of r z i) 0)
+            ∗ room (concrete_of word) (word_in r z (slot_of r z i) 1)
+    wide_free i wide =
+        mono itself (along (λ b. mean (cond b (room_at word (word_in r z (slot_of r z i) 1)) ftrue)) wide)
+
+    wide_written : (i address rest : ℕ)
+        → is_wide r.kind ≡ true
+        → place word (number address) (word_in r z (slot_of r z i) 0)
+          ∗ place word (number rest) (word_in r z (slot_of r z i) 1)
+          ⊢ mean (is_written r z i address rest)
+    wide_written i address rest wide =
+        mono itself (
+          along (λ b. mean (cond b (value_at word (word_in r z (slot_of r z i) 1) (number rest)) ftrue)) (sym wide))
+
+    narrow_written : (i address : ℕ)
+        → is_wide r.kind ≡ false
+        → place word (number address) (word_in r z (slot_of r z i) 0) ⊢ mean (is_written r z i address 0)
+    narrow_written i address narrow =
+        alone
+        ⨾ mono itself (
+            along (λ b. mean (cond b (value_at word (word_in r z (slot_of r z i) 1) (number 0)) ftrue)) (sym narrow))
+
+  one_later : (xs : List Packet) → 0 < length xs → length xs ≡ suc (length (later_of xs))
+  one_later [] never = absurd omega
+  one_later (_ ∷ _) _ = refl
+
+  same_reach : (s : State) (x : Packet) → 0 < length s.waiting → reach (prepares s x) ≡ reach s
+  same_reach s x some_waiting =
+      let more = length-append s.prepared [ x ] in
+      let fewer = one_later s.waiting some_waiting in
+      omega
+
+  in_right_case : (P : Type 0) (Q : Formula) → mean Q ⊢ mean (feither (ftruth P) Q)
+  unfolding RattleAssertions.Derived.◌or◌
+  in_right_case _ _ = choosing _ false itself
+
+  -- The side of a ring whose next slot is prepared.
+  prepared_side : (z : Parts) (s : State) (x : Packet)
+      → 0 < length s.waiting
+      → let r = s.setup in
+        let i = s.done + length s.prepared in
+        mean (is_index r z z.index r.produces z.writer z.reader)
+        ∗ mean (is_index r z z.other (not r.produces) z.other_writer z.other_reader)
+        ∗ mean (has_written z.writer s.done)
+        ∗ mean (has_read z.other_reader (reach s - lead r) s.looks)
+        ∗ (runs r z r.produces s.done s.prepared ∗ mean (stands r z r.produces i x))
+        ∗ runs r z (not r.produces) (suc i) (later_of s.waiting)
+        ⊢ mean (side z (prepares s x))
+  prepared_side z s x some_waiting =
+      let r = s.setup in
+      let more = length-append s.prepared [ x ] in
+      mono itself (
+        mono itself (
+          mono itself (
+            mono
+              (along (λ n. mean (has_read z.other_reader (n - lead r) s.looks)) (sym (same_reach s x some_waiting))) (
+                mono (run_after r z r.produces s.done s.prepared x) (
+                  along (λ n. runs r z (not r.produces) n (later_of s.waiting)) omega)))))
+
+  narrow_valid : (r : Setup) (x : Packet) → is_wide r.kind ≡ false → index_in x < r.chunks → IsValid r x
+  narrow_valid r x = by_kind r.kind refl
+    where
+      by_kind : (k : Kind)
+          → r.kind ≡ k → is_wide k ≡ false → index_in x < r.chunks
+          → IsValid (record r { kind = k }) x
+      by_kind fill _ _ inside = inside
+      by_kind received _ wide _ = absurd (true≢false wide)
+      by_kind sending _ wide _ = absurd (true≢false wide)
+      by_kind completed _ _ _ = tt
+
+  -- ---- An entry that the other side passed on
+
+  mod _ (r : Setup) (z : Parts) where
+    entry_out : (p : Bool) (i : ℕ) (xs : List Packet)
+        → p ≡ false
+        → 0 < length xs
+        → runs r z (not p) i xs
+          ⊢ exists λ (_ : IsValid r (next_of xs)). mean (holds r z i (next_of xs)) ∗ runs r z (not p) (suc i) (later_of xs)
+    entry_out p i xs reads some =
+        run_next r z (not p) i xs some
+        ⨾ mono (along (λ b. mean (stands r z (not b) i (next_of xs))) reads) itself
+        ⨾ for_each_beside _ _ λ valid. choosing _ valid itself
+
+    entry_in : (p : Bool) (i : ℕ) (xs : List Packet)
+        → p ≡ false
+        → 0 < length xs
+        → IsValid r (next_of xs)
+        → mean (holds r z i (next_of xs)) ∗ runs r z (not p) (suc i) (later_of xs) ⊢ runs r z (not p) i xs
+    entry_in _ _ [] _ never _ = absurd omega
+    entry_in p i (x ∷ _) reads _ valid =
+        mono (give valid ⨾ along (λ b. mean (stands r z (not b) i x)) (sym reads)) itself
+
+    -- What is left of an entry that was read is an empty slot.
+    emptied : (i : ℕ) (x : Packet) → mean (is_written r z i x.address x.rest) ⊢ mean (is_free r z i)
+    emptied i x = mono (word_left _ x.address) (by_width (is_wide r.kind))
+      where
+        word_left : (p : Pointer) (n : ℕ) → place word (number n) p ⊢ room (concrete_of word) p
+        word_left p n = for_each λ v. first _ ⨾ points_room _ _ _
+
+        by_width : (wide : Bool)
+            → mean (cond wide (value_at word (word_in r z (slot_of r z i) 1) (number x.rest)) ftrue)
+              ⊢ mean (cond wide (room_at word (word_in r z (slot_of r z i) 1)) ftrue)
+        by_width true = word_left _ x.rest
+        by_width false = itself
+
+    passed_over : (p : Bool) (i : ℕ) (x : Packet)
+        → p ≡ false
+        → mean (is_written r z i x.address x.rest) ⊢ mean (stands r z p i x)
+    passed_over p i x reads = emptied i x ⨾ along (λ b. mean (stands r z b i x)) (sym reads)
+
+    chunk_there : (x : Packet)
+        → index_in x < r.chunks
+        → mean (feither (ftruth (r.chunks ≤ index_in x)) (chunk_at z.base (index_in x) x.bytes))
+          ⊢ mean (chunk_at z.base (index_in x) x.bytes)
+    unfolding RattleAssertions.Derived.◌or◌
+    chunk_there x inside = for_each λ b. by_case b
+      where
+        by_case : (b : Bool)
+            → cond b (mean (ftruth (r.chunks ≤ index_in x))) (mean (chunk_at z.base (index_in x) x.bytes))
+              ⊢ mean (chunk_at z.base (index_in x) x.bytes)
+        by_case true = for_each λ outside. absurd omega
+        by_case false = itself
+
+  word_fits : (p : Pointer) (n : ℕ) → place word (number n) p ⊢ truth (IsPlace (concrete_of word) p)
+  word_fits p n = for_each λ v. first _ ⨾ points_room _ _ _ ⨾ room_place _ _
+
+  word_back : ⦃B : HasBuiltins⦄ (p : Pointer) (n : ℕ) (v : Value)
+      → scalar_model v ≡ number n
+      → points (scalar (Ty.int u64)) whole p v ⊢ place word (number n) p
+  word_back p n v is_n =
+      scalar_place_in (Ty.int u64) p v ⨾ along (λ m. place word m p) is_n
+
+  pub chunk_fits : (p : Pointer) (m : Model) → place block m p ⊢ truth (IsPlace (concrete_of block) p)
+  chunk_fits p m = for_each λ v. first _ ⨾ points_room _ _ _ ⨾ room_place _ _
+
+  -- Something moved from what was ahead to what is prepared.
+  after_preparing : (z : Parts) (s : State) (x : Packet)
+      → Facts z s
+      → 0 < length s.waiting
+      → Facts z (prepares s x)
+  after_preparing _ s x (is_home, has, sound) some_waiting =
+      let within = sound.within in
+      let leads = sound.leads in
+      let more = length-append s.prepared [ x ] in
+      let fewer = one_later s.waiting some_waiting in
+      (is_home, has, record {
+        some_slots = sound.some_slots; few_slots = sound.few_slots; within = omega; leads = omega;
+      })
+
+  pub impl-Ring-put_address-by_hand : goals.impl-Ring-put_address
+  impl-Ring-put_address-by_hand G B x uses met _ =
+      let K = known_by G B.callees goals.impl-Ring-put_address-uses uses in
+      implementing_plain src.impl-Ring-put_address [] contracts.impl-Ring-put_address-contract none B x K refl refl
+        λ no_limit (a, _) τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let has = use_among G B.callees goals.impl-Ring-put_address-uses uses
+          let is : IsRing =
+              (without_parameters types.Ring-head ring_definition (has contracts.Ring-ownership refl),
+                known_variant {types = ring_field_types} K ring_type 0 refl)
+          let is_chunk : IsChunk =
+              without_parameters types.Chunk-head chunk_definition (has contracts.Chunk-ownership refl)
+          let κ = a.ghost.0 0
+          let v = first_value a.values
+          let m = left_of a.models
+          let p = pointer_of v
+          let old = mut_now m
+          let s = state_of old
+          let r = s.setup
+          let at = number_of (left_of (right_of a.models))
+          let address = number_of (left_of (right_of (right_of a.models)))
+          let given = left_of (right_of (right_of (right_of a.models)))
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "self", "at", "address", "chunk", "_" ] itself
+          asked ← learn [ "requires" ] (asked_possible _)
+          let is_produced : r.produces ≡ true = asked.1.0.writes
+          let narrow : is_wide r.kind ≡ false = asked.1.0.is_narrow
+          update [ "self", "alive" ] [ "opened", "side", "alive" ]
+              (open_ring is τ m v (⊑_trans lasts (meet_left κ _)))
+          z ← obtain "side" itself
+          have [ "side" ] [ "header", "index", "other", "written", "read", "run", "ahead" ] itself
+          e ← obtain "chunk" (chunk_out is_chunk given _ z.0.base z.1.1 (z.1.0 ∙ sym asked.1.0.is_ours))
+          rewriting 3 refl e
+          let i = s.done + length s.prepared
+          have [ "ahead" ] [ "slot", "ahead" ] (
+              run_next r z.0 (not r.produces) i s.waiting asked.1.0.has_room
+              ⨾ mono (along (λ b. mean (stands r z.0 (not b) i (next_of s.waiting))) is_produced) itself
+              ⨾ mono (narrow_free r z.0 i narrow) itself)
+          let place = word_in r z.0 (slot_of r z.0 i) 0
+          fits ← learn [ "slot" ] (room_place _ _)
+          have [ "at" ] [ "at" ] alone
+          have [ "address" ] [ "address" ] alone
+          _ ← naming_size _ (left_of (right_of a.models)) G 1 "at" refl
+          _ ← naming_u64 (left_of (right_of (right_of a.models))) G 2 "address" refl
+          past_copies refl
+          assigning refl
+          assigning refl
+          have [ "header" ] [ "field", "header" ] (one_field is p z.0 r.chunks 2 refl)
+          loading _ _ "field" refl itself
+          have [ "field", "header" ] [ "header" ] (comm _ _ ⨾ applied _)
+          let start = z.0.entries
+          let same_word : element word start at ≡ place = ap (element word start) (asked.1.0.is_next ∙ omega)
+          let in_space : IsAddressable (element word start at) =
+              subst IsAddressable (sym same_word) (addressable fits)
+          let add = core.ptr-impl-mut-T-add-contract
+          w ←
+              invoking (halved τ) t
+                (the_callee G B add (record { T = unsigned_source u64 })
+                  (has (calls_function add) refl) (tt, (for_ever, tt)))
+                (scalars [ ptr start, a_usize at ]) [] "raw" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (give in_space
+                  ⨾ only_starred (and_scalar G _ (ptr start) (and_scalar G _ (a_usize at) itself))
+                      λ _. asking_only B.wanted tt)
+          moved ← obtain "raw" (starred_part _ _ (λ q. truth (q ≡ element word start at)) w)
+          naming_latest_pointer refl λ is_raw. is_raw
+          rewriting_latest refl (ap ptr (moved ∙ same_word))
+          past_copies refl
+          storing "slot" refl itself
+          let filled : Packet = record { address = address; rest = 0; bytes = (chunk_of given).bytes }
+          let names : index_in filled ≡ (chunk_of given).index =
+              ap (λ n. n / chunk_bytes) asked.1.0.names_it ∙ grind
+          have [ "slot" ] [ "slot" ] (
+              alone
+              ⨾ mono itself (scalar_owned G (Ty.int u64) (an_u64 address))
+              ⨾ place_in (number address) place (an_u64 address) word
+              ⨾ narrow_written r z.0 i address narrow)
+          have [ "chunk" ] [ "chunk" ]
+              (along (λ n. mean (chunk_at z.0.base n (chunk_of given).bytes)) (sym names))
+          let after = prepares s filled
+          let new = model_of (left_of old) after
+          let is_new : state_of new ≡ after = state_kept (left_of old) after refl
+          let is_valid : IsValid r filled = narrow_valid r filled narrow (subst (λ n. n < r.chunks) (sym names) asked.1.0.in_buffer)
+          have [ "slot", "chunk" ] [ "stands" ] (
+              mono itself (in_right_case (r.chunks ≤ index_in filled) (chunk_at z.0.base (index_in filled) filled.bytes))
+              ⨾ give is_valid
+              ⨾ along (λ b. mean (stands r z.0 b i filled)) (sym is_produced))
+          have [ "index", "other", "written", "read", "run", "stands", "ahead" ] [ "side" ] (
+              mono itself (mono itself (mono itself (mono itself (assoc' _ _ _))))
+              ⨾ prepared_side z.0 s filled asked.1.0.has_room)
+          update [ "opened", "alive", "header", "side" ] [ "self", "alive" ]
+              (close_ring is τ (mut_name m) p z.0 new after is_new
+                (after_preparing z.0 s filled z.1 asked.1.0.has_room))
+          past_copies refl
+          returning refl
+          leaving [ "self" ] refl (
+              choosing _ nil (
+                add_emp
+                ⨾ mono (scalar_owned G Ty.unit unit) (to_clause λ π ends. ap state_of ends ∙ is_new)))
+
+  pub impl-Ring-put_packet-by_hand : goals.impl-Ring-put_packet
+  impl-Ring-put_packet-by_hand G B x uses met _ =
+      let K = known_by G B.callees goals.impl-Ring-put_packet-uses uses in
+      implementing_plain src.impl-Ring-put_packet [] contracts.impl-Ring-put_packet-contract none B x K refl refl
+        λ no_limit (a, _) τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let has = use_among G B.callees goals.impl-Ring-put_packet-uses uses
+          let is : IsRing =
+              (without_parameters types.Ring-head ring_definition (has contracts.Ring-ownership refl),
+                known_variant {types = ring_field_types} K ring_type 0 refl)
+          let is_chunk : IsChunk =
+              without_parameters types.Chunk-head chunk_definition (has contracts.Chunk-ownership refl)
+          let κ = a.ghost.0 0
+          let v = first_value a.values
+          let m = left_of a.models
+          let p = pointer_of v
+          let old = mut_now m
+          let s = state_of old
+          let r = s.setup
+          let at = number_of (left_of (right_of a.models))
+          let address = number_of (left_of (right_of (right_of a.models)))
+          let rest = number_of (left_of (right_of (right_of (right_of a.models))))
+          let given = left_of (right_of (right_of (right_of (right_of a.models))))
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "self", "at", "address", "rest", "chunk", "_" ] itself
+          asked ← learn [ "requires" ] (asked_possible _)
+          let is_produced : r.produces ≡ true = asked.1.0.writes
+          let is_two : is_wide r.kind ≡ true = asked.1.0.is_two_words
+          update [ "self", "alive" ] [ "opened", "side", "alive" ]
+              (open_ring is τ m v (⊑_trans lasts (meet_left κ _)))
+          z ← obtain "side" itself
+          have [ "side" ] [ "header", "index", "other", "written", "read", "run", "ahead" ] itself
+          e ← obtain "chunk" (chunk_out is_chunk given _ z.0.base z.1.1 (z.1.0 ∙ sym asked.1.0.is_ours))
+          rewriting 4 refl e
+          let i = s.done + length s.prepared
+          have [ "ahead" ] [ "slot", "other slot", "ahead" ] (
+              run_next r z.0 (not r.produces) i s.waiting asked.1.0.has_room
+              ⨾ mono (along (λ b. mean (stands r z.0 (not b) i (next_of s.waiting))) is_produced) itself
+              ⨾ mono (wide_free r z.0 i is_two) itself ⨾ assoc _ _ _)
+          let place = word_in r z.0 (slot_of r z.0 i) 0
+          let other = word_in r z.0 (slot_of r z.0 i) 1
+          fits ← learn [ "slot" ] (room_place _ _)
+          other_fits ← learn [ "other slot" ] (room_place _ _)
+          have [ "at" ] [ "at" ] alone
+          have [ "address" ] [ "address" ] alone
+          have [ "rest" ] [ "rest" ] alone
+          _ ← naming_size _ (left_of (right_of a.models)) G 1 "at" refl
+          _ ← naming_u64 (left_of (right_of (right_of a.models))) G 2 "address" refl
+          _ ← naming_u64 (left_of (right_of (right_of (right_of a.models)))) G 3 "rest" refl
+          past_copies refl
+          assigning refl
+          assigning refl
+          have [ "header" ] [ "field", "header" ] (one_field is p z.0 r.chunks 2 refl)
+          loading _ _ "field" refl itself
+          have [ "field", "header" ] [ "header" ] (comm _ _ ⨾ applied _)
+          let start = z.0.entries
+          let same_word : element word start at ≡ place = ap (element word start) (asked.1.0.is_next ∙ omega)
+          let in_space : IsAddressable (element word start at) =
+              subst IsAddressable (sym same_word) (addressable fits)
+          let add = core.ptr-impl-mut-T-add-contract
+          w ←
+              invoking (halved τ) t
+                (the_callee G B add (record { T = unsigned_source u64 })
+                  (has (calls_function add) refl) (tt, (for_ever, tt)))
+                (scalars [ ptr start, a_usize at ]) [] "raw" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (give in_space
+                  ⨾ only_starred (and_scalar G _ (ptr start) (and_scalar G _ (a_usize at) itself))
+                      λ _. asking_only B.wanted tt)
+          moved ← obtain "raw" (starred_part _ _ (λ q. truth (q ≡ element word start at)) w)
+          naming_latest_pointer refl λ is_raw. is_raw
+          rewriting_latest refl (ap ptr (moved ∙ same_word))
+          past_copies refl
+          storing "slot" refl itself
+          let one_more : element word place 1 ≡ other = one_word_on start (slot_of r z.0 i * width r.kind)
+          past_copies refl
+          w' ←
+              invoking (halved τ) t
+                (the_callee G B add (record { T = unsigned_source u64 })
+                  (has (calls_function add) refl) (tt, (for_ever, tt)))
+                (scalars [ ptr place, a_usize 1 ]) [] "raw" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (give (subst IsAddressable (sym one_more) (addressable other_fits))
+                  ⨾ only_starred (and_scalar G _ (ptr place) (and_scalar G _ (a_usize 1) itself))
+                      λ _. asking_only B.wanted tt)
+          moved' ← obtain "raw" (starred_part _ _ (λ q. truth (q ≡ element word place 1)) w')
+          naming_latest_pointer refl λ is_raw. is_raw
+          rewriting_latest refl (ap ptr (moved' ∙ one_more))
+          past_copies refl
+          storing "other slot" refl itself
+          let filled : Packet = record { address = address; rest = rest; bytes = (chunk_of given).bytes }
+          let names : index_in filled ≡ (chunk_of given).index = asked.1.0.names_it
+          have [ "slot", "other slot" ] [ "slot" ] (
+              mono
+                (alone ⨾ mono itself (scalar_owned G (Ty.int u64) (an_u64 address))
+                  ⨾ place_in (number address) place (an_u64 address) word)
+                (alone ⨾ mono itself (scalar_owned G (Ty.int u64) (an_u64 rest))
+                  ⨾ place_in (number rest) other (an_u64 rest) word)
+              ⨾ wide_written r z.0 i address rest is_two)
+          have [ "chunk" ] [ "chunk" ]
+              (along (λ n. mean (chunk_at z.0.base n (chunk_of given).bytes)) (sym names))
+          let after = prepares s filled
+          let new = model_of (left_of old) after
+          let is_new : state_of new ≡ after = state_kept (left_of old) after refl
+          let is_valid : IsValid r filled = asked.1.0.is_valid
+          have [ "slot", "chunk" ] [ "stands" ] (
+              mono itself (in_right_case (r.chunks ≤ index_in filled) (chunk_at z.0.base (index_in filled) filled.bytes))
+              ⨾ give is_valid
+              ⨾ along (λ b. mean (stands r z.0 b i filled)) (sym is_produced))
+          have [ "index", "other", "written", "read", "run", "stands", "ahead" ] [ "side" ] (
+              mono itself (mono itself (mono itself (mono itself (assoc' _ _ _))))
+              ⨾ prepared_side z.0 s filled asked.1.0.has_room)
+          update [ "opened", "alive", "header", "side" ] [ "self", "alive" ]
+              (close_ring is τ (mut_name m) p z.0 new after is_new
+                (after_preparing z.0 s filled z.1 asked.1.0.has_room))
+          past_copies refl
+          returning refl
+          leaving [ "self" ] refl (
+              choosing _ nil (
+                add_emp
+                ⨾ mono (scalar_owned G Ty.unit unit) (to_clause λ π ends. ap state_of ends ∙ is_new)))
+
+  pub impl-Ring-read_address-by_hand : goals.impl-Ring-read_address
+  impl-Ring-read_address-by_hand G B x uses met _ =
+      let K = known_by G B.callees goals.impl-Ring-read_address-uses uses in
+      implementing_plain src.impl-Ring-read_address [] contracts.impl-Ring-read_address-contract none B x K refl refl
+        λ no_limit (a, _) τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let has = use_among G B.callees goals.impl-Ring-read_address-uses uses
+          let is : IsRing =
+              (without_parameters types.Ring-head ring_definition (has contracts.Ring-ownership refl),
+                known_variant {types = ring_field_types} K ring_type 0 refl)
+          let κ = a.ghost.0 0
+          let v = first_value a.values
+          let m = left_of a.models
+          let p = pointer_of v
+          let old = mut_now m
+          let s = state_of old
+          let r = s.setup
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "self", "at" ] itself
+          asked ← learn [ "requires" ] (asked_possible _)
+          let reads : r.produces ≡ false = asked.1.0.reads
+          let some_entry = asked.1.0.has_entry
+          update [ "self", "alive" ] [ "opened", "side", "alive" ]
+              (open_ring is τ m v (⊑_trans lasts (meet_left κ _)))
+          z ← obtain "side" itself
+          have [ "side" ] [ "header", "index", "other", "written", "read", "run", "ahead" ] itself
+          let i = s.done + length s.prepared
+          let x = next_of s.waiting
+          valid ← obtain "ahead" (entry_out r z.0 r.produces i s.waiting reads some_entry)
+          let place = word_in r z.0 (slot_of r z.0 i) 0
+          have [ "ahead" ] [ "slot", "second", "chunk", "ahead" ] (assoc _ _ _ ⨾ assoc _ _ _)
+          fits ← learn [ "slot" ] (word_fits place x.address)
+          let at = number_of (left_of (right_of a.models))
+          _ ← naming_size _ (left_of (right_of a.models)) G 1 "at" refl
+          past_copies refl
+          have [ "header" ] [ "field", "header" ] (one_field is p z.0 r.chunks 2 refl)
+          loading _ _ "field" refl itself
+          have [ "field", "header" ] [ "header" ] (comm _ _ ⨾ applied _)
+          let start = z.0.entries
+          let same_word : element word start at ≡ place = ap (element word start) (asked.1.0.is_next ∙ omega)
+          let add = core.ptr-impl-mut-T-add-contract
+          w ←
+              invoking (halved τ) t
+                (the_callee G B add (record { T = unsigned_source u64 })
+                  (has (calls_function add) refl) (tt, (for_ever, tt)))
+                (scalars [ ptr start, a_usize at ]) [] "raw" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (give (subst IsAddressable (sym same_word) (addressable fits))
+                  ⨾ only_starred (and_scalar G _ (ptr start) (and_scalar G _ (a_usize at) itself))
+                      λ _. asking_only B.wanted tt)
+          moved ← obtain "raw" (starred_part _ _ (λ q. truth (q ≡ element word start at)) w)
+          naming_latest_pointer refl λ is_raw. is_raw
+          rewriting_latest refl (ap ptr (moved ∙ same_word))
+          past_copies refl
+          read ← obtain "slot" (scalar_place_out (Ty.int u64) (number x.address) _)
+          loading _ read.0 "slot" refl itself
+          have [ "slot" ] [ "slot" ] (word_back place x.address read.0 read.1)
+          have [ "slot", "second", "chunk", "ahead" ] [ "ahead" ] (
+              assoc' _ _ _ ⨾ assoc' _ _ _ ⨾ entry_in r z.0 r.produces i s.waiting reads some_entry valid)
+          have [ "index", "other", "written", "read", "run", "ahead" ] [ "side" ] itself
+          update [ "opened", "alive", "header", "side" ] [ "self", "alive" ]
+              (close_ring is τ (mut_name m) p z.0 old s refl z.1)
+          past_copies refl
+          returning refl
+          leaving [ "self" ] refl (
+              choosing _ (scalar_model read.0) (
+                add_emp
+                ⨾ mono (scalar_owned G (Ty.int u64) read.0)
+                    (to_clause λ π ends. record { is_same = ap state_of ends; is_read = ap number_of read.1; })))
+
+  pub impl-Ring-read_rest-by_hand : goals.impl-Ring-read_rest
+  impl-Ring-read_rest-by_hand G B x uses met _ =
+      let K = known_by G B.callees goals.impl-Ring-read_rest-uses uses in
+      implementing_plain src.impl-Ring-read_rest [] contracts.impl-Ring-read_rest-contract none B x K refl refl
+        λ no_limit (a, _) τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let has = use_among G B.callees goals.impl-Ring-read_rest-uses uses
+          let is : IsRing =
+              (without_parameters types.Ring-head ring_definition (has contracts.Ring-ownership refl),
+                known_variant {types = ring_field_types} K ring_type 0 refl)
+          let κ = a.ghost.0 0
+          let v = first_value a.values
+          let m = left_of a.models
+          let p = pointer_of v
+          let old = mut_now m
+          let s = state_of old
+          let r = s.setup
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "self", "at" ] itself
+          asked ← learn [ "requires" ] (asked_possible _)
+          let reads : r.produces ≡ false = asked.1.0.reads
+          let some_entry = asked.1.0.has_entry
+          update [ "self", "alive" ] [ "opened", "side", "alive" ]
+              (open_ring is τ m v (⊑_trans lasts (meet_left κ _)))
+          z ← obtain "side" itself
+          have [ "side" ] [ "header", "index", "other", "written", "read", "run", "ahead" ] itself
+          let i = s.done + length s.prepared
+          let x = next_of s.waiting
+          valid ← obtain "ahead" (entry_out r z.0 r.produces i s.waiting reads some_entry)
+          let place = word_in r z.0 (slot_of r z.0 i) 0
+          have [ "ahead" ] [ "slot", "second", "chunk", "ahead" ] (assoc _ _ _ ⨾ assoc _ _ _)
+          fits ← learn [ "slot" ] (word_fits place x.address)
+          let at = number_of (left_of (right_of a.models))
+          _ ← naming_size _ (left_of (right_of a.models)) G 1 "at" refl
+          past_copies refl
+          have [ "header" ] [ "field", "header" ] (one_field is p z.0 r.chunks 2 refl)
+          loading _ _ "field" refl itself
+          have [ "field", "header" ] [ "header" ] (comm _ _ ⨾ applied _)
+          let start = z.0.entries
+          let same_word : element word start at ≡ place = ap (element word start) (asked.1.0.is_next ∙ omega)
+          let add = core.ptr-impl-mut-T-add-contract
+          w ←
+              invoking (halved τ) t
+                (the_callee G B add (record { T = unsigned_source u64 })
+                  (has (calls_function add) refl) (tt, (for_ever, tt)))
+                (scalars [ ptr start, a_usize at ]) [] "raw" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (give (subst IsAddressable (sym same_word) (addressable fits))
+                  ⨾ only_starred (and_scalar G _ (ptr start) (and_scalar G _ (a_usize at) itself))
+                      λ _. asking_only B.wanted tt)
+          moved ← obtain "raw" (starred_part _ _ (λ q. truth (q ≡ element word start at)) w)
+          naming_latest_pointer refl λ is_raw. is_raw
+          rewriting_latest refl (ap ptr (moved ∙ same_word))
+          past_copies refl
+          let other = word_in r z.0 (slot_of r z.0 i) 1
+          have [ "second" ] [ "second" ]
+              (along (λ b. mean (cond b (value_at word other (number x.rest)) ftrue)) asked.1.0.is_two_words)
+          other_fits ← learn [ "second" ] (word_fits other x.rest)
+          let one_more : element word place 1 ≡ other = one_word_on start (slot_of r z.0 i * width r.kind)
+          w' ←
+              invoking (halved τ) t
+                (the_callee G B add (record { T = unsigned_source u64 })
+                  (has (calls_function add) refl) (tt, (for_ever, tt)))
+                (scalars [ ptr place, a_usize 1 ]) [] "raw" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (give (subst IsAddressable (sym one_more) (addressable other_fits))
+                  ⨾ only_starred (and_scalar G _ (ptr place) (and_scalar G _ (a_usize 1) itself))
+                      λ _. asking_only B.wanted tt)
+          moved' ← obtain "raw" (starred_part _ _ (λ q. truth (q ≡ element word place 1)) w')
+          naming_latest_pointer refl λ is_raw. is_raw
+          rewriting_latest refl (ap ptr (moved' ∙ one_more))
+          past_copies refl
+          read ← obtain "second" (scalar_place_out (Ty.int u64) (number x.rest) _)
+          loading _ read.0 "second" refl itself
+          have [ "second" ] [ "second" ] (word_back other x.rest read.0 read.1
+              ⨾ along (λ b. mean (cond b (value_at word other (number x.rest)) ftrue)) (sym asked.1.0.is_two_words))
+          have [ "slot", "second", "chunk", "ahead" ] [ "ahead" ] (
+              assoc' _ _ _ ⨾ assoc' _ _ _ ⨾ entry_in r z.0 r.produces i s.waiting reads some_entry valid)
+          have [ "index", "other", "written", "read", "run", "ahead" ] [ "side" ] itself
+          update [ "opened", "alive", "header", "side" ] [ "self", "alive" ]
+              (close_ring is τ (mut_name m) p z.0 old s refl z.1)
+          past_copies refl
+          returning refl
+          leaving [ "self" ] refl (
+              choosing _ (scalar_model read.0) (
+                add_emp
+                ⨾ mono (scalar_owned G (Ty.int u64) read.0)
+                    (to_clause λ π ends. record { is_same = ap state_of ends; is_read = ap number_of read.1; })))
+
+  pub impl-Ring-take-by_hand : goals.impl-Ring-take
+  impl-Ring-take-by_hand G B x uses met _ =
+      let K = known_by G B.callees goals.impl-Ring-take-uses uses in
+      implementing_plain src.impl-Ring-take [] contracts.impl-Ring-take-contract none B x K refl refl
+        λ no_limit (a, _) τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let has = use_among G B.callees goals.impl-Ring-take-uses uses
+          let is : IsRing =
+              (without_parameters types.Ring-head ring_definition (has contracts.Ring-ownership refl),
+                known_variant {types = ring_field_types} K ring_type 0 refl)
+          let is_chunk : IsChunk =
+              without_parameters types.Chunk-head chunk_definition (has contracts.Chunk-ownership refl)
+          let κ = a.ghost.0 0
+          let v = first_value a.values
+          let m = left_of a.models
+          let p = pointer_of v
+          let old = mut_now m
+          let s = state_of old
+          let r = s.setup
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "self", "index of chunk", "offset" ] itself
+          asked ← learn [ "requires" ] (asked_possible _)
+          let reads : r.produces ≡ false = asked.1.0.reads
+          let some_entry = asked.1.0.has_entry
+          update [ "self", "alive" ] [ "opened", "side", "alive" ]
+              (open_ring is τ m v (⊑_trans lasts (meet_left κ _)))
+          z ← obtain "side" itself
+          have [ "side" ] [ "header", "index", "other", "written", "read", "run", "ahead" ] itself
+          let i = s.done + length s.prepared
+          let x = next_of s.waiting
+          valid ← obtain "ahead" (entry_out r z.0 r.produces i s.waiting reads some_entry)
+          have [ "ahead" ] [ "words", "chunk", "ahead" ] (assoc _ _ _)
+          let index = number_of (left_of (right_of a.models))
+          let offset = number_of (left_of (right_of (right_of a.models)))
+          have [ "index of chunk" ] [ "index of chunk" ] alone
+          _ ← naming_u32 (left_of (right_of a.models)) G 1 "index of chunk" refl
+          _ ← naming_size _ (left_of (right_of (right_of a.models))) G 2 "offset" refl
+          have [ "chunk" ] [ "chunk" ] (
+              chunk_there r z.0 x (subst (λ n. n < r.chunks) asked.1.0.names_it asked.1.0.in_buffer)
+              ⨾ along (λ n. mean (chunk_at z.0.base n x.bytes)) (sym asked.1.0.names_it))
+          let place = place_of z.0.base index
+          fits ← learn [ "chunk" ] (for_each λ c. chunk_fits place c.0)
+          have [ "header" ] [ "field", "header" ] (one_field is p z.0 r.chunks 3 refl)
+          loading _ _ "field" refl itself
+          have [ "field", "header" ] [ "header" ] (comm _ _ ⨾ applied _)
+          let base = z.0.base
+          let same_place : element U8 base offset ≡ place = byte_at base offset (index * chunk_bytes) asked.1.0.is_offset
+          let add = core.ptr-impl-mut-T-add-contract
+          w ←
+              invoking (halved τ) t
+                (the_callee G B add (record { T = unsigned_source u8 })
+                  (has (calls_function add) refl) (tt, (for_ever, tt)))
+                (scalars [ ptr base, a_usize offset ]) [] "raw" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (give (subst IsAddressable (sym same_place) (addressable fits))
+                  ⨾ only_starred (and_scalar G _ (ptr base) (and_scalar G _ (a_usize offset) itself))
+                      λ _. asking_only B.wanted tt)
+          moved ← obtain "raw" (starred_part _ _ (λ q. truth (q ≡ element U8 base offset)) w)
+          naming_latest_pointer refl λ is_raw. is_raw
+          rewriting_latest refl (ap ptr (moved ∙ same_place))
+          past_copies refl
+          let after = prepares s x
+          let new = model_of (left_of old) after
+          let is_new : state_of new ≡ after = state_kept (left_of old) after refl
+          have [ "words" ] [ "stands" ] (passed_over r z.0 r.produces i x reads)
+          have [ "index", "other", "written", "read", "run", "stands", "ahead" ] [ "side" ] (
+              mono itself (mono itself (mono itself (mono itself (assoc' _ _ _))))
+              ⨾ prepared_side z.0 s x some_entry)
+          update [ "opened", "alive", "header", "side" ] [ "self", "alive" ]
+              (close_ring is τ (mut_name m) p z.0 new after is_new (after_preparing z.0 s x z.1 some_entry))
+          assigning refl
+          returning refl
+          let taken = listed (map number x.bytes)
+          leaving [ "chunk", "self" ] refl (
+              mono
+                (along (λ bytes. mean (chunk_at base index bytes)) (sym (numbers_kept x.bytes))
+                  ⨾ chunk_in is_chunk base index taken)
+                itself
+              ⨾ choosing _ (pair (pointer_model base) (pair (number index) taken)) (
+                mono itself (
+                  to_clause λ π ends.
+                    record { is_moved = ap state_of ends ∙ is_new; is_chunk = λ i. record {
+                      home = z.1.0 i; index = index; bytes = numbers_kept x.bytes i;
+                    }; })))
+
+  pub impl-Ring-skip-by_hand : goals.impl-Ring-skip
+  impl-Ring-skip-by_hand G B x uses met _ =
+      let K = known_by G B.callees goals.impl-Ring-skip-uses uses in
+      implementing_plain src.impl-Ring-skip [] contracts.impl-Ring-skip-contract none B x K refl refl
+        λ no_limit (a, _) τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let has = use_among G B.callees goals.impl-Ring-skip-uses uses
+          let is : IsRing =
+              (without_parameters types.Ring-head ring_definition (has contracts.Ring-ownership refl),
+                known_variant {types = ring_field_types} K ring_type 0 refl)
+          let κ = a.ghost.0 0
+          let v = first_value a.values
+          let m = left_of a.models
+          let p = pointer_of v
+          let old = mut_now m
+          let s = state_of old
+          let r = s.setup
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "self", "_" ] itself
+          asked ← learn [ "requires" ] (asked_possible _)
+          let reads : r.produces ≡ false = asked.1.0.reads
+          let some_entry = asked.1.0.has_entry
+          update [ "self", "alive" ] [ "opened", "side", "alive" ]
+              (open_ring is τ m v (⊑_trans lasts (meet_left κ _)))
+          z ← obtain "side" itself
+          have [ "side" ] [ "header", "index", "other", "written", "read", "run", "ahead" ] itself
+          let i = s.done + length s.prepared
+          let x = next_of s.waiting
+          valid ← obtain "ahead" (entry_out r z.0 r.produces i s.waiting reads some_entry)
+          have [ "ahead" ] [ "words", "_", "ahead" ] (assoc _ _ _)
+          let after = prepares s x
+          let new = model_of (left_of old) after
+          let is_new : state_of new ≡ after = state_kept (left_of old) after refl
+          have [ "words" ] [ "stands" ] (passed_over r z.0 r.produces i x reads)
+          have [ "index", "other", "written", "read", "run", "stands", "ahead" ] [ "side" ] (
+              mono itself (mono itself (mono itself (mono itself (assoc' _ _ _))))
+              ⨾ prepared_side z.0 s x some_entry)
+          update [ "opened", "alive", "header", "side" ] [ "self", "alive" ]
+              (close_ring is τ (mut_name m) p z.0 new after is_new (after_preparing z.0 s x z.1 some_entry))
+          returning refl
+          leaving [ "self" ] refl (
+              choosing _ nil (
+                add_emp
+                ⨾ mono (scalar_owned G Ty.unit unit) (to_clause λ π ends. ap state_of ends ∙ is_new)))

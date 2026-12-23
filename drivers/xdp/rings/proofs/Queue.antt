@@ -1,0 +1,52 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod Queue ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌%◌
+from Rattle.rings.crate.needs use
+    queue-impl-Queue-give-put_address-requires-clause-is_next-goal,
+    queue-impl-Queue-next-read_address-address-requires-clause-is_next-goal,
+    queue-impl-Queue-next-read_rest-rest-requires-clause-is_next-goal,
+    queue-impl-Queue-send-put_packet-requires-clause-is_next-goal
+from Rattle.rings.specs.Data use is_wide, next_word
+from Rattle.rings.specs.Queue use Queue, Sound
+from native.List use length
+from native.Nat use dvd_of_mod-eq-zero, mod-mod_of_dvd
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- The counter wraps, and slots are still used in turn, since their number divides 2^32.
+pub next_slot : (q : Queue) → Sound q → q.at % q.slots ≡ (q.ring.done + length q.ring.prepared) % q.ring.setup.slots
+next_slot q sound =
+    ap (λ at. at % q.slots) sound.at
+    ∙ mod-mod_of_dvd _ _ (dvd_of_mod-eq-zero _ sound.in_turn)
+    ∙ ap (λ n. (q.ring.done + length q.ring.prepared) % n) sound.slots
+
+next_word_is : (q : Queue) (wide : Bool) (word : ℕ)
+    → Sound q
+    → is_wide q.ring.setup.kind ≡ wide
+    → word ≡ q.at % q.slots * cond wide 2 1
+    → word ≡ next_word q.ring
+next_word_is q wide word sound is_width is_word =
+    is_word ∙ λ i. next_slot q sound i * cond (sym is_width i) 2 1
+
+pub queue-impl-Queue-give-put_address-requires-clause-is_next {𝓁} : queue-impl-Queue-give-put_address-requires-clause-is_next-goal {𝓁}
+queue-impl-Queue-give-put_address-requires-clause-is_next known =
+    next_word_is known.args.self.old false _ known.requires.sound known.requires.is_narrow known.word_at.ensures.value
+
+pub queue-impl-Queue-send-put_packet-requires-clause-is_next {𝓁} : queue-impl-Queue-send-put_packet-requires-clause-is_next-goal {𝓁}
+queue-impl-Queue-send-put_packet-requires-clause-is_next known =
+    next_word_is known.args.self.old true _ known.requires.sound known.requires.is_two_words known.word_at.ensures.value
+
+pub queue-impl-Queue-next-read_address-address-requires-clause-is_next {𝓁} : queue-impl-Queue-next-read_address-address-requires-clause-is_next-goal {𝓁}
+queue-impl-Queue-next-read_address-address-requires-clause-is_next known =
+    let sound = known.requires.sound in
+    next_word_is known.args.self.old _ _ sound (sym sound.is_wide) known.word_at-word.ensures.value
+
+pub queue-impl-Queue-next-read_rest-rest-requires-clause-is_next {𝓁} : queue-impl-Queue-next-read_rest-rest-requires-clause-is_next-goal {𝓁}
+queue-impl-Queue-next-read_rest-rest-requires-clause-is_next known =
+    let sound = known.requires.sound in
+    next_word_is known.args.self.old _ _ sound (sym sound.is_wide) known.word_at-word.ensures.value
+    ∙ ap next_word (sym known.read_address-address.ensures.is_same)

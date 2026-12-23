@@ -1,0 +1,301 @@
+-- SPDX-License-Identifier: MIT
+
+-- What the choice means. `Stands named table` says that `table` is what became of all routes that Linux named. Then the one that is
+-- taken for an address has the longest prefix of all that Linux named for it, and the lowest metric of those as long (`chosen`), and
+-- there is one if Linux named any (`never-missed`). And `net::routes` sends packets by just that one (`same-hop`).
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, has_some, same_or_not
+from Rattle.net.specs.Routes use AreRoutes, IsNet, by_route, contains, hop, hop_of, next_hop
+from Rattle.net.specs.Routes use longer as longer_way
+from Rattle.net.types use routes-Net as Net, routes-Own as Own, routes-Way as Way
+from Rattle.netlink.specs.Choice use Adds, AreFound, Differ, IsFound, best, best_of, longer, next, routes
+from Rattle.netlink.specs.Lemmas.Words use one-net
+from Rattle.netlink.specs.Words use net_of
+from Rattle.netlink.types use words-Found as Found
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One more at the end
+
+at-end : {A : Type 0} (l : List A) (it : A) → get_elem? (l ++ [ it ]) (length l) ≡ some it
+at-end [] it = refl
+at-end (_ ∷ l) it = at-end l it
+
+at-front : {A : Type 0} (l : List A) (it : A) (i : ℕ) (a : A) → get_elem? l i ≡ some a → get_elem? (l ++ [ it ]) i ≡ some a
+at-front [] it i a is = absurd (grind only (is))
+at-front (_ ∷ l) it zero a is = is
+at-front (_ ∷ l) it (suc i) a is = at-front l it i a is
+
+-- Each is an old one or the new one.
+either : {A : Type 0} (l : List A) (it : A) (i : ℕ) (a : A) → get_elem? (l ++ [ it ]) i ≡ some a
+    → (get_elem? l i ≡ some a) ⊎ ((i ≡ length l) × (a ≡ it))
+either [] it zero a is = inr (refl, let e : a ≡ it = grind only (is) in e)
+either [] it (suc i) a is = absurd (grind only (is))
+either (_ ∷ l) it zero a is = inl is
+either (_ ∷ l) it (suc i) a is = elim (either l it i a is) [ inl old ↦ inl old | inr (at, same) ↦ inr (ap suc at, same) ]
+
+-- ---- What the table keeps of all that Linux named
+
+pub record Stands (named table : List Found) : Type 0 where
+  pub from : (i : ℕ) (f : Found) → get_elem? table i ≡ some f → (j : ℕ) × (get_elem? named j ≡ some f)
+  -- For each net the lowest metric.
+  pub covers : (j : ℕ) (g : Found) → get_elem? named j ≡ some g
+      → (i : ℕ) × (f : Found) × (get_elem? table i ≡ some f) × (f.net ≡ g.net) × (f.metric ≤ g.metric)
+  pub differ : Differ table
+
+pub stands-empty : Stands [] []
+stands-empty = record {
+  from = λ i f is. absurd (grind only (is)); covers = λ j g is. absurd (grind only (is)); differ = λ i j f g is _ _. absurd (grind only (is)) }
+
+-- An entry gives way to one for the same net with a lower metric.
+swaps : (named table : List Found) (it f : Found) (k : ℕ) → Stands named table → get_elem? table k ≡ some f → f.net ≡ it.net
+    → it.metric < f.metric → Stands (named ++ [ it ]) (set table k it)
+swaps named table it f k s at same low = record {
+  from = λ i g is. elim (same_or_not k i) [
+    | inl here ↦ (length named, at-end named it ∙ ap some (sym (now i g is here)))
+    | inr other ↦ let old = s.from i g (sym (at_set_other table k i it (λ e. other (sym e))) ∙ is) in (old.0, at-front named it old.0 g old.1)
+  ];
+  covers = λ j g is. elim (either named it j g is) [
+    | inl old ↦ kept g (s.covers j g old)
+    | inr (_, new) ↦ (k, it, at_set_same table k it (at_bound table k at), ap (λ x. x.net) (sym new), rw new omega)
+  ];
+  differ = λ i j g h is_g is_h e. elim (same_or_not k i) [
+    | inl here ↦ elim (same_or_not k j) [
+      | inl there ↦ sym here ∙ there
+      | inr other ↦ absurd (other (s.differ k j f h at (before j h other is_h) (same ∙ sym (ap (λ x. x.net) (now i g is_g here)) ∙ e)))
+    ]
+    | inr away ↦ elim (same_or_not k j) [
+      | inl there ↦ absurd (away (sym (s.differ i k g f (before i g away is_g) at (e ∙ ap (λ x. x.net) (now j h is_h there) ∙ sym same))))
+      | inr other ↦ s.differ i j g h (before i g away is_g) (before j h other is_h) e
+    ]
+  ];
+}
+  where
+    now : (i : ℕ) (g : Found) → get_elem? (set table k it) i ≡ some g → k ≡ i → g ≡ it
+    now i g is here = grind_qf only (at_set_same table k it (at_bound table k at), is, here)
+    before : (i : ℕ) (g : Found) → k ≢ i → get_elem? (set table k it) i ≡ some g → get_elem? table i ≡ some g
+    before i g other is = sym (at_set_other table k i it (λ e. other (sym e))) ∙ is
+    kept : (g : Found) → (i : ℕ) × (h : Found) × (get_elem? table i ≡ some h) × (h.net ≡ g.net) × (h.metric ≤ g.metric)
+        → (i : ℕ) × (h : Found) × (get_elem? (set table k it) i ≡ some h) × (h.net ≡ g.net) × (h.metric ≤ g.metric)
+    kept g (i, h, is, net, metric) = elim (same_or_not k i) [
+      | inl here ↦
+          let e : h ≡ f = grind_qf only (is, at, here) in
+          (k, it, at_set_same table k it (at_bound table k at), sym same ∙ ap (λ x. x.net) (sym e) ∙ net, omega (low, metric, ap (λ x. x.metric) e))
+      | inr other ↦ (i, h, at_set_other table k i it (λ e. other (sym e)) ∙ is, net, metric)
+    ]
+
+stays : (named table : List Found) (it f : Found) (k : ℕ) → Stands named table → get_elem? table k ≡ some f → f.net ≡ it.net
+    → f.metric ≤ it.metric → Stands (named ++ [ it ]) table
+stays named table it f k s at same low = record {
+  from = λ i g is. let old = s.from i g is in (old.0, at-front named it old.0 g old.1);
+  covers = λ j g is. elim (either named it j g is) [
+    | inl old ↦ s.covers j g old
+    | inr (_, new) ↦ (k, f, at, same ∙ ap (λ x. x.net) (sym new), rw new low)
+  ];
+  differ = s.differ;
+}
+
+grows : (named table : List Found) (it : Found) → Stands named table
+    → ((i : ℕ) (f : Found) → get_elem? table i ≡ some f → ¬ (f.net ≡ it.net)) → Stands (named ++ [ it ]) (table ++ [ it ])
+grows named table it s new_net = record {
+  from = λ i g is. elim (either table it i g is) [
+    | inl old ↦ let at = s.from i g old in (at.0, at-front named it at.0 g at.1)
+    | inr (_, new) ↦ (length named, at-end named it ∙ ap some (sym new))
+  ];
+  covers = λ j g is. elim (either named it j g is) [
+    | inl old ↦ let c = s.covers j g old in (c.0, c.1, at-front table it c.0 c.1 c.2, c.3, c.4)
+    | inr (_, new) ↦ (length table, it, at-end table it, ap (λ x. x.net) (sym new), rw new omega)
+  ];
+  differ = λ i j g h is_g is_h e. elim (either table it i g is_g) [
+    | inl old ↦ elim (either table it j h is_h) [
+      | inl old' ↦ s.differ i j g h old old' e
+      | inr (_, new) ↦ absurd (new_net i g old (e ∙ ap (λ x. x.net) new))
+    ]
+    | inr (at, new) ↦ elim (either table it j h is_h) [
+      | inl old' ↦ absurd (new_net j h old' (sym e ∙ ap (λ x. x.net) new))
+      | inr (at', _) ↦ at ∙ sym at'
+    ]
+  ];
+}
+
+pub stands-more : (named table table' : List Found) (it : Found) → Stands named table → Adds table table' it true
+    → Stands (named ++ [ it ]) table'
+stands-more named table table' it s (inl (k, f, at, same, now)) = by_cases (ltb it.metric f.metric) refl
+  where
+    by_cases : (b : Bool) → ltb it.metric f.metric ≡ b → Stands (named ++ [ it ]) table'
+    by_cases true low = rw (now, low) (swaps named table it f k s at same (let l : it.metric < f.metric = grind (low) in l))
+    by_cases false high = rw (now, high) (stays named table it f k s at same (let l : f.metric ≤ it.metric = grind (high) in l))
+stands-more named table table' it s (inr (new_net, now)) = rw now (grows named table it s new_net)
+
+-- ---- The best one in a table
+
+abbrev AtLeast : ℕ → Option Found → Type 0
+AtLeast n none = ⊥
+AtLeast n (some f) = n ≤ f.net.len
+
+longer-both : (n : ℕ) (it : Found) (best : Option Found) → AtLeast it.net.len (longer it best) × (AtLeast n best → AtLeast n (longer it best))
+longer-both n it none = (omega, λ h. absurd h)
+longer-both n it (some old) = by_cases (ltb old.net.len it.net.len) refl
+  where
+    by_cases : (b : Bool) → ltb old.net.len it.net.len ≡ b → AtLeast it.net.len (cond b (some it) (some old))
+        × (n ≤ old.net.len → AtLeast n (cond b (some it) (some old)))
+    by_cases true is = (omega, λ h. let l : old.net.len < it.net.len = grind (is) in omega (l, h))
+    by_cases false is = (let l : it.net.len ≤ old.net.len = grind (is) in l, λ h. h)
+
+step-keeps : (n to : ℕ) (it : Found) (best : Option Found) → AtLeast n best → AtLeast n (cond (contains it.net to) (longer it best) best)
+step-keeps n to it best h = by_cases (contains it.net to)
+  where
+    by_cases : (b : Bool) → AtLeast n (cond b (longer it best) best)
+    by_cases true = (longer-both n it best).1 h
+    by_cases false = h
+
+keeps : (n : ℕ) (l : List Found) (to : ℕ) (best : Option Found) → AtLeast n best → AtLeast n (best_of l to best)
+keeps n [] to best h = h
+keeps n (it ∷ l) to best h = keeps n l to (cond (contains it.net to) (longer it best) best) (step-keeps n to it best h)
+
+sees : (l : List Found) (to i : ℕ) (f : Found) (best : Option Found) → get_elem? l i ≡ some f → contains f.net to ≡ true
+    → AtLeast f.net.len (best_of l to best)
+sees [] to i f best is has = absurd (grind only (is))
+sees (it ∷ l) to zero f best is has =
+    rw (let e : it ≡ f = grind only (is) in e) (keeps f.net.len l to (cond (contains f.net to) (longer f best) best) (rw has (longer-both 0 f best).0))
+sees (it ∷ l) to (suc i) f best is has = sees l to i f (cond (contains it.net to) (longer it best) best) is has
+
+abbrev Good : List Found → (to : ℕ) → Option Found → Type 0
+Good all to none = Unit {0}
+Good all to (some f) = (i : ℕ) × (get_elem? all i ≡ some f) × (contains f.net to ≡ true)
+
+longer-good : (all : List Found) (to : ℕ) (it : Found) (best : Option Found) → Good all to best → Good all to (some it)
+    → Good all to (longer it best)
+longer-good all to it none h new = new
+longer-good all to it (some old) h new = by_cases (ltb old.net.len it.net.len)
+  where
+    by_cases : (b : Bool) → Good all to (cond b (some it) (some old))
+    by_cases true = new
+    by_cases false = h
+
+step-good : (all : List Found) (to i : ℕ) (it : Found) (best : Option Found) → get_elem? all i ≡ some it → Good all to best
+    → Good all to (cond (contains it.net to) (longer it best) best)
+step-good all to i it best at h = by_cases (contains it.net to) refl
+  where
+    by_cases : (b : Bool) → contains it.net to ≡ b → Good all to (cond b (longer it best) best)
+    by_cases true has = longer-good all to it best h (i, at, has)
+    by_cases false _ = h
+
+goods : (all l : List Found) (to : ℕ) (best : Option Found) → Good all to best
+    → ((i : ℕ) (f : Found) → get_elem? l i ≡ some f → (j : ℕ) × (get_elem? all j ≡ some f)) → Good all to (best_of l to best)
+goods all [] to best h each = h
+goods all (it ∷ l) to best h each =
+    let at = each zero it refl in
+    goods all l to (cond (contains it.net to) (longer it best) best) (step-good all to at.0 it best at.1 h) (λ i f is. each (suc i) f is)
+
+-- ---- The best one of all that Linux named
+
+pub record IsChosen (named : List Found) (to : ℕ) (f : Found) : Type 0 where
+  pub named_so : (j : ℕ) × (get_elem? named j ≡ some f)
+  pub has : contains f.net to ≡ true
+  pub longest : (j : ℕ) (g : Found) → get_elem? named j ≡ some g → contains g.net to ≡ true → g.net.len ≤ f.net.len
+  pub lowest : (j : ℕ) (g : Found) → get_elem? named j ≡ some g → contains g.net to ≡ true → g.net.len ≡ f.net.len → f.metric ≤ g.metric
+
+pub chosen : (bits : ℕ) (named table : List Found) (to : ℕ) (f : Found) → Stands named table → AreFound bits named → best table to ≡ some f
+    → IsChosen named to f
+chosen bits named table to f s good is =
+    let taken = subst (Good table to) is (goods table table to none tt (λ i g at. (i, at))) in
+    let long : (i : ℕ) (g : Found) → get_elem? table i ≡ some g → contains g.net to ≡ true → g.net.len ≤ f.net.len =
+      λ i g at has. subst (AtLeast g.net.len) is (sees table to i g none at has) in
+    record {
+      named_so = s.from taken.0 f taken.1;
+      has = taken.2;
+      longest = λ j g at has.
+        let c = s.covers j g at in
+        omega (long c.0 c.1 c.2 (ap (λ n. contains n to) c.3 ∙ has), ap (λ n. n.len) c.3);
+      lowest = λ j g at has len.
+        let c = s.covers j g at in
+        let home = s.from taken.0 f taken.1 in
+        -- Both nets have as many bits and the address, so they are one, and the table has it once.
+        let one : c.1.net ≡ f.net =
+          c.3 ∙ one-net bits to f.net.len g.net (good j g at).net has len
+            ∙ sym (one-net bits to f.net.len f.net (good home.0 f home.1).net taken.2 refl) in
+        let place = s.differ c.0 taken.0 c.1 f c.2 taken.1 one in
+        let same : c.1 ≡ f = grind_qf only (place, c.2, taken.1) in
+        omega (c.4, ap (λ x. x.metric) same);
+    }
+
+pub never-missed : (named table : List Found) (to : ℕ) → Stands named table → best table to ≡ none
+    → (j : ℕ) (g : Found) → get_elem? named j ≡ some g → ¬ (contains g.net to ≡ true)
+never-missed named table to s is j g at has =
+    let c = s.covers j g at in
+    subst (AtLeast c.1.net.len) is (sees table to c.0 c.1 none c.2 (ap (λ n. contains n to) c.3 ∙ has))
+
+-- ---- `net::routes` takes the same one
+
+abbrev as_way : (to : ℕ) → Option Found → Option Way
+as_way to none = none
+as_way to (some f) = some (record { len = f.net.len; hop = next_hop (next f.way) to })
+
+abbrev pub hop_by : (to : ℕ) → Option Found → Option ℕ
+hop_by to none = none
+hop_by to (some f) = next_hop (next f.way) to
+
+longer-same : (to : ℕ) (it : Found) (best : Option Found)
+    → longer_way it.net.len (next_hop (next it.way) to) (as_way to best) ≡ as_way to (longer it best)
+longer-same to it none = refl
+longer-same to it (some old) = by_cases (ltb old.net.len it.net.len)
+  where
+    by_cases : (b : Bool) → cond b (as_way to (some it)) (as_way to (some old)) ≡ as_way to (cond b (some it) (some old))
+    by_cases true = refl
+    by_cases false = refl
+
+same-way : (l : List Found) (to : ℕ) (best : Option Found) → by_route (routes l) to (as_way to best) ≡ as_way to (best_of l to best)
+same-way [] to best = refl
+same-way (it ∷ l) to best =
+    ap (by_route (routes l) to) (by_cases (contains it.net to))
+    ∙ same-way l to (cond (contains it.net to) (longer it best) best)
+  where
+    by_cases : (b : Bool) → cond b (longer_way it.net.len (next_hop (next it.way) to) (as_way to best)) (as_way to best)
+        ≡ as_way to (cond b (longer it best) best)
+    by_cases true = longer-same to it best
+    by_cases false = refl
+
+to-hop : (to : ℕ) (best : Option Found) → hop_of (as_way to best) ≡ hop_by to best
+to-hop to none = refl
+to-hop to (some f) = refl
+
+pub same-hop : (own : List (Option Own)) (table : List Found) (to : ℕ)
+    → hop (record { own = own; routes = routes table; has_near = false }) to ≡ hop_by to (best table to)
+same-hop own table to = ap hop_of (same-way table to none) ∙ to-hop to (best table to)
+
+-- ---- All entries stay sound
+
+pub found-more : (bits : ℕ) (old new : List Found) (it : Found) (result : Bool) → AreFound bits old → IsFound bits it → Adds old new it result
+    → AreFound bits new
+found-more bits old new it false good one (same, _) = rw same good
+found-more bits old new it true good one (inr (_, now)) = rw now λ i f is.
+    elim (either old it i f is) [ inl was ↦ good i f was | inr (_, e) ↦ rw e one ]
+found-more bits old new it true good one (inl (k, g, at, _, now)) = rw now (by_cases (ltb it.metric g.metric))
+  where
+    by_cases : (b : Bool) → AreFound bits (cond b (set old k it) old)
+    by_cases false i f is = good i f is
+    by_cases true i f is = elim (same_or_not k i) [
+      | inl here ↦ rw (let e : f ≡ it = grind_qf only (at_set_same old k it (at_bound old k at), is, here) in e) one
+      | inr other ↦ good i f (sym (at_set_other old k i it (λ e. other (sym e))) ∙ is)
+    ]
+
+pub differ-more : (old new : List Found) (it : Found) (result : Bool) → Differ old → Adds old new it result → Differ new
+differ-more old new it false d (same, _) = rw same d
+differ-more old new it true d adds =
+    let whole : Stands old old = record { from = λ i f is. (i, is); covers = λ j g is. (j, g, is, refl, omega); differ = d } in
+    (stands-more old old new it whole adds).differ
+
+pub routes-sound : (bits : ℕ) (all : List Found) → AreFound bits all → AreRoutes bits (routes all)
+routes-sound bits [] good i r is = absurd (grind only (is))
+routes-sound bits (it ∷ all) good zero r is =
+    let sound = good zero it refl in
+    let e : r ≡ record { net = it.net; next = next it.way } = grind only (is) in
+    rw e record { net = sound.net; fits = sound.fits }
+routes-sound bits (it ∷ all) good (suc i) r is = routes-sound bits all (λ j f at. good (suc j) f at) i r is

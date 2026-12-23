@@ -1,0 +1,74 @@
+#![targets("x86_64-linux")]
+#![total]
+// SPDX-License-Identifier: MIT
+
+//! The kernel's part of `rings/specs/Kernel.antt`, played by a proved program.
+//!
+//! It has the other side of each ring, and takes the steps that Linux takes: a frame goes into a chunk from the fill ring
+//! and then through the RX ring, and a chunk from the TX ring goes through the completion ring. So those steps keep
+//! to what we assume of Linux, and what we assume leaves room for them. `opens_met` in `rings/proofs/Met.antt` has both sides
+//! of all four rings made from plain memory. Nothing here is assumed.
+
+use rings::queue::Queue;
+use rings::CHUNK;
+
+ghost { from std.Bool use false, true };
+ghost { from native.List use length };
+ghost { use Rattle.other.specs.Other as spec };
+
+/// What Linux keeps free before a frame.
+pub const HEADROOM: usize = 256;
+
+pub struct Other {
+    pub fill: Queue,
+    pub received: Queue,
+    pub sending: Queue,
+    pub completed: Queue,
+}
+
+impl Other {
+    /// A frame came. Without a chunk for it, or a slot to tell of it, it is lost, as in Linux.
+    pub fn deliver(&mut self, frame: &[u8]) -> bool
+        requires sound { spec.Sound self.old }
+        requires is_frame { 0 < length frame.now }
+        requires is_short { length frame.now ≤ 1792 }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Delivers self.old self.new result }
+    {
+        if self.received.available() == 0 || self.fill.available() == 0 {
+            return false;
+        }
+        let Some(chunk) = self.fill.next().chunk else {
+            self.fill.flush();
+            return false;
+        };
+        let mut chunk = chunk;
+        chunk.bytes_mut()[HEADROOM..HEADROOM + frame.len()].copy_from_slice(frame);
+        self.received.send(chunk, HEADROOM as u32, frame.len() as u32);
+        self.received.flush();
+        self.fill.flush();
+        true
+    }
+
+    /// Sends one frame, whose bytes go to `out`, and gives its chunk back.
+    pub fn transmit(&mut self, out: &mut Vec<u8>) -> bool
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Transmits self.old self.new result }
+    {
+        if self.completed.available() == 0 || self.sending.available() == 0 {
+            return false;
+        }
+        let entry = self.sending.next();
+        self.sending.flush();
+        let Some(chunk) = entry.chunk else { return false };
+        let mut chunk = chunk;
+        let start = (entry.address % CHUNK as u64) as usize;
+        if entry.rest <= (CHUNK - start) as u64 {
+            out.extend_from_slice(&chunk.bytes_mut()[start..start + entry.rest as usize]);
+        }
+        self.completed.give(chunk);
+        self.completed.flush();
+        true
+    }
+}

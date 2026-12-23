@@ -1,0 +1,204 @@
+-- SPDX-License-Identifier: MIT
+
+-- What goes over the netlink socket, and what the station learns by it.
+--
+-- `netlink.specs.Follow` says what each message means. Here: every request of `Follow`'s is sent, every datagram that comes from the
+-- kernel is heard, a loss is a loss, and all that `Follow` has to tell reaches the station (`Follows`).
+mod Linux where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.line.types use linux-Datagram as Datagram, linux-Linux as Linux
+from Rattle.line.types.linux-Datagram use Lost, Nothing, Stranger, Whole
+from Rattle.link.specs.Neighbors use Forgets, Tells
+from Rattle.link.specs.Station use IsTold, SameButLink
+from Rattle.link.types use neighbors-Hop as Hop
+from Rattle.multicast.types use station-Station as Station
+from Rattle.net.specs.Routes use only
+from Rattle.net.types use routes-Route as Route
+from Rattle.netlink.specs.Follow use CatchesUp, GivesRoutes, HearsAll, Loses, Requests, Wants
+from Rattle.netlink.specs.Follow use Sound as Follow-is-sound
+from Rattle.netlink.specs.Follow use Tells as Follow-tells
+from Rattle.netlink.specs.Message use le32
+from Rattle.wire.specs.Ipv4 use u8_at
+from Rattle.std.specs.System.Linux use Made, request
+from RattleGenerated.Prelude use ◌⊎◌
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Sound (l : Linux) : Type 0 where
+  pub follow : Follow-is-sound l.follow
+
+abbrev pub Want : (old new : Linux) (now : ℕ) → Hop → Type 0
+Want old new now hop = Wants old.follow new.follow now hop × (new ≡ record old { follow = new.follow; is_asked = true })
+
+-- ---- Asking
+
+abbrev pub SentAs : (old new : Linux) (now : ℕ) → ℤ → (is_taken : Bool) → Type 0
+SentAs old new now (pos _) is_taken = (new ≡ old) × (is_taken ≡ true)
+SentAs old new now (negsuc _) is_taken = Loses old.follow new.follow now × (new ≡ record old { follow = new.follow }) × (is_taken ≡ false)
+
+-- RTM_NEWNEIGH, which has Linux look for a neighbor, takes a capability. The program that started us has it, and passes this on.
+abbrev pub whom : Linux → List ℕ → ℕ
+whom l bytes = cond (eqb (u8_at bytes 4) 28) l.neighbors l.socket
+
+-- If Linux doesn't take it, that is a loss.
+abbrev pub Sends : (old new : Linux) (now : ℕ) → List ℕ → (is_taken : Bool) → Type 0
+Sends old new now bytes is_taken = (answer : ℤ)
+    × Made (request "sendto" [ whom old bytes, length bytes, 64, 0, 0 ] [ bytes ]) [] answer × SentAs old new now answer is_taken
+
+-- One request goes out.
+pub record Asks1 (old new : Linux) (now : ℕ) (is_taken : Bool) : Type 0 where
+  pub mid : Linux
+  pub same : mid ≡ record old { follow = mid.follow }
+  pub bytes : List ℕ
+  pub asks : Requests old.follow mid.follow now (some bytes)
+  pub sends : Sends mid new now bytes is_taken
+
+abbrev pub AsksSo : (count : ℕ) (old new : Linux) (now : ℕ) → Type 0
+AsksSo zero old new now = new ≡ old
+AsksSo (suc n) old new now = (mid : Linux) × AsksSo n old mid now × Asks1 mid new now true
+
+-- It ends only when there is nothing to ask, Linux takes no more, or after 64.
+abbrev pub Asks : (old new : Linux) (now : ℕ) (result : Bool) → Type 0
+Asks old new now result = (count : ℕ) × (mid : Linux) × AsksSo count old mid now
+    × (((count ≡ 64) × (new ≡ mid) × (result ≡ true))
+      ⊎ (Requests mid.follow new.follow now none × (new ≡ record mid { follow = new.follow }) × (result ≡ false → count ≡ 0))
+      ⊎ (Asks1 mid new now false × (result ≡ false)))
+
+-- ---- Hearing
+
+-- The number of who sent it, from a `struct sockaddr_nl`.
+abbrev pub number : List ℕ → Option ℕ
+number b = cond (leb 8 (length b) && eqb (u8_at b 0) 16 && eqb (u8_at b 1) 0) (some (le32 b 4)) none
+
+abbrev pub is_kernel : Option ℕ → Bool
+is_kernel (some zero) = true
+is_kernel _ = false
+
+-- One that fills the buffer may have been longer. -105 is ENOBUFS.
+abbrev pub meaning : (size : ℤ) (address : List ℕ) (room : ℕ) → Datagram
+meaning (pos size) address room = cond (is_kernel (number address)) (cond (ltb size room) (Whole size) Lost) Stranger
+meaning (negsuc error) address room = cond (eqb error 104) Lost Nothing
+
+pub record Reads (old new : Linux) (result : Datagram) : Type 0 where
+  pub same : new ≡ record old { buffer = new.buffer }
+  pub before : List ℕ
+  pub address : List ℕ
+  pub len : List ℕ
+  pub size : ℤ
+  pub made : Made (request "recvfrom" [ old.socket, length old.buffer, 64, 1 ] [ [ 128, 0, 0, 0 ] ])
+      [ (old.buffer, new.buffer), (before, address), ([ 128, 0, 0, 0 ], len) ] size
+  pub is : result ≡ meaning size address (length new.buffer)
+
+abbrev pub next : ℕ → ℕ
+next n = (n + 1) % 18446744073709551616
+
+abbrev pub Heeds : (old new : Linux) (now : ℕ) → Datagram → Type 0
+Heeds old new now Nothing = CatchesUp old.follow new.follow now × (new ≡ record old { follow = new.follow })
+Heeds old new now Lost = Loses old.follow new.follow now × (new ≡ record old { follow = new.follow; losses = next old.losses })
+Heeds old new now Stranger = new ≡ record old { strangers = next old.strangers }
+Heeds old new now (Whole size) = HearsAll old.follow new.follow now (take size old.buffer) × (new ≡ record old { follow = new.follow })
+
+abbrev pub whole : ℕ → Datagram
+whole = Whole
+
+abbrev pub is_some : Datagram → Bool
+is_some Nothing = false
+is_some Lost = true
+is_some Stranger = true
+is_some (Whole _) = true
+
+pub record Listens1 (old new : Linux) (now : ℕ) (result : Bool) : Type 0 where
+  pub mid : Linux
+  pub datagram : Datagram
+  pub reads : Reads old mid datagram
+  pub heeds : Heeds mid new now datagram
+  pub is : result ≡ is_some datagram
+
+abbrev pub ListensSo : (count : ℕ) (old new : Linux) (now : ℕ) → Type 0
+ListensSo zero old new now = new ≡ old
+ListensSo (suc n) old new now = (mid : Linux) × ListensSo n old mid now × Listens1 mid new now true
+
+-- It ends only when nothing is left, or after 64.
+abbrev pub Listens : (old new : Linux) (now : ℕ) (result : Bool) → Type 0
+Listens old new now result = (count : ℕ) × (mid : Linux) × ListensSo count old mid now
+    × (((count ≡ 64) × (new ≡ mid) × (result ≡ true)) ⊎ (Listens1 mid new now false × (result ≡ false → count ≡ 0)))
+
+pub record Talks1 (old new : Linux) (now : ℕ) (result : Bool) : Type 0 where
+  pub mid : Linux
+  pub has_asked : Bool
+  pub has_heard : Bool
+  pub asks : Asks old mid now has_asked
+  pub listens : Listens mid new now has_heard
+  pub is : result ≡ cond has_heard true has_asked
+
+abbrev pub TalksSo : (count : ℕ) (old new : Linux) (now : ℕ) → Type 0
+TalksSo zero old new now = new ≡ old
+TalksSo (suc n) old new now = (mid : Linux) × TalksSo n old mid now × Talks1 mid new now true
+
+-- In turns, until there is nothing to ask or to hear, or after 8.
+abbrev pub Talks : (old new : Linux) (now : ℕ) → Type 0
+Talks old new now = (count : ℕ) × (mid : Linux) × TalksSo count old mid now
+    × (((count ≡ 8) × (new ≡ mid)) ⊎ Talks1 mid new now false)
+
+-- ---- What the station learns
+
+abbrev pub Learns : (s s' : Station) (now : ℕ) → Hop → Option (List ℕ) → Type 0
+Learns s s' now hop (some mac) = (is_new : Bool) × Tells s.link.neighbors s'.link.neighbors now hop mac is_new × IsTold s.link s'.link is_new
+Learns s s' now hop none = (is : Bool) × Forgets s.link.neighbors s'.link.neighbors hop is
+
+pub record Passes1 (old new : Linux) (s s' : Station) (now : ℕ) : Type 0 where
+  pub hop : Hop
+  pub mac : Option (List ℕ)
+  pub tells : Follow-tells old.follow new.follow (some (hop, mac))
+  pub same : new ≡ record old { follow = new.follow }
+  pub learns : Learns s s' now hop mac
+  pub only_link : s' ≡ record s { link = s'.link }
+  pub only_neighbors : SameButLink s.link s'.link × (s'.link.answers ≡ s.link.answers)
+
+abbrev pub PassesIf : (old new : Linux) (s s' : Station) (now : ℕ) (result : Bool) → Type 0
+PassesIf old new s s' now true = Passes1 old new s s' now
+PassesIf old new s s' now false = Follow-tells old.follow new.follow none × (new ≡ record old { follow = new.follow }) × (s' ≡ s)
+
+abbrev pub PassesSo : (count : ℕ) (old new : Linux) (s s' : Station) (now : ℕ) → Type 0
+PassesSo zero old new s s' now = (new ≡ old) × (s' ≡ s)
+PassesSo (suc n) old new s s' now = (mid : Linux) × (t : Station) × PassesSo n old mid s t now × Passes1 mid new t s' now
+
+-- All news, or 64 of them.
+abbrev pub Passes : (old new : Linux) (s s' : Station) (now : ℕ) → Type 0
+Passes old new s s' now = (count : ℕ) × (mid : Linux) × PassesSo count old mid s s' now
+    × (((count ≡ 64) × (new ≡ mid)) ⊎ (Follow-tells mid.follow new.follow none × (new ≡ record mid { follow = new.follow })))
+
+abbrev pub mac_or : Option (List ℕ) → List ℕ → List ℕ
+mac_or (some mac) _ = mac
+mac_or none own = own
+
+-- The station gets these routes in place of all others, and our own Ethernet address.
+abbrev pub with_routes : Station → (four six : List (Option Route)) → Option (List ℕ) → Station
+with_routes s four six mac = record s { link = record s.link {
+  mac = mac_or mac s.link.mac;
+  host = record s.link.host { ip = record s.link.host.ip { routes = record s.link.host.ip.routes {
+    four = only s.link.host.ip.routes.four four; six = only s.link.host.ip.routes.six six } } } } }
+
+abbrev pub Routes-are : (s s' : Station) (mac : Option (List ℕ)) → Option (List (Option Route) × List (Option Route)) → Type 0
+Routes-are s s' mac none = s' ≡ s
+Routes-are s s' mac (some (four, six)) = s' ≡ with_routes s four six mac
+
+pub record Routes-given (old new : Linux) (s s' : Station) : Type 0 where
+  pub routes : Option (List (Option Route) × List (Option Route))
+  pub gives : GivesRoutes old.follow new.follow routes
+  pub same : new ≡ record old { follow = new.follow }
+  pub are : Routes-are s s' new.follow.now.mac routes
+
+-- All of it: ask and hear, then tell the station.
+pub record Follows (old new : Linux) (s s' : Station) (now : ℕ) : Type 0 where
+  pub talked : Linux
+  pub told : Linux
+  pub knows : Station
+  pub talks : Talks (record old { is_asked = false }) talked now
+  pub passes : Passes talked told s knows now
+  pub routes : Routes-given told new knows s'

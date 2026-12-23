@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+
+//! The two shapes that all of netlink is made of: messages one after another, and attributes one after another in a message.
+//! Each says how long it is, and the next one begins at a multiple of four. Lengths are checked, never believed.
+
+ghost { from std.Option use map };
+ghost { use Rattle.netlink.specs.Message as spec };
+
+/// `struct nlmsghdr`, all numbers with the lowest byte first.
+#[derive(Clone, Copy)]
+pub struct Head {
+    pub len: u32,
+    pub kind: u16,
+    pub flags: u16,
+    pub seq: u32,
+    /// The socket that caused it.
+    pub port: u32,
+}
+
+#[inline(always)]
+pub fn small(bytes: &[u8; 2]) -> u16
+    ensures { result ≡ spec.le16 bytes.now 0 }
+{
+    u16::from_be_bytes([bytes[1], bytes[0]])
+}
+
+#[inline(always)]
+pub fn large(bytes: &[u8; 4]) -> u32
+    ensures { result ≡ spec.le32 bytes.now 0 }
+{
+    u32::from_be_bytes([bytes[3], bytes[2], bytes[1], bytes[0]])
+}
+
+/// The bytes from the next multiple of four after `len` on.
+#[inline(always)]
+fn after(bytes: &[u8], len: usize) -> &[u8]
+    requires { len ≤ 4294967295 }
+    ensures { result.now ≡ spec.after len bytes.now }
+{
+    bytes.get((len + 3) / 4 * 4..).unwrap_or(&[])
+}
+
+/// The first message, what is in it, and all that comes behind. There is none if its length isn't one.
+pub fn split(bytes: &[u8]) -> Option<(Head, &[u8], &[u8])>
+    ensures { map (λ r. (r.0, r.1.now, r.2.now)) result ≡ spec.split bytes.now }
+{
+    let (front, _) = bytes.split_first_chunk::<16>()?;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *front;
+    let head = Head {
+        len: large(&[a, b, c, d]), kind: small(&[e, f]), flags: small(&[g, h]), seq: large(&[i, j, k, l]), port: large(&[m, n, o, p]),
+    };
+    let body = bytes.get(16..head.len as usize)?;
+    Some((head, body, after(bytes, head.len as usize)))
+}
+
+/// The first attribute's kind, without the two bits that say how it is written, what is in it, and all that comes behind.
+pub fn attribute(bytes: &[u8]) -> Option<(u16, &[u8], &[u8])>
+    ensures { map (λ r. (r.0, r.1.now, r.2.now)) result ≡ spec.attribute bytes.now }
+{
+    let (front, _) = bytes.split_first_chunk::<4>()?;
+    let [a, b, c, d] = *front;
+    let len = small(&[a, b]) as usize;
+    let body = bytes.get(4..len)?;
+    Some((small(&[c, d]) % 16384, body, after(bytes, len)))
+}
+
+/// The last attribute of this kind, if there is one. It gives `None` if any of them is malformed.
+pub fn find(bytes: &[u8], kind: u16) -> Option<Option<&[u8]>>
+    ensures { map (map (λ r. r.now)) result ≡ spec.find kind bytes.now }
+{
+    let mut rest = bytes;
+    let mut found: Option<&[u8]> = None;
+    'rest: while !rest.is_empty() {
+        let (it, body, next) = attribute(rest)?;
+        if it == kind {
+            found = Some(body);
+        }
+        rest = next;
+    }
+    Some(found)
+}
+
+fn is_one_of(it: u16, kinds: &[u16]) -> bool
+    ensures { result ≡ spec.is_one_of it kinds.now }
+{
+    for kind in kinds.iter() {
+        if it == *kind {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether all are well-formed and of one of these kinds.
+pub fn has_only(bytes: &[u8], kinds: &[u16]) -> bool
+    ensures { result ≡ spec.has_only kinds.now bytes.now }
+{
+    let mut rest = bytes;
+    'rest: while !rest.is_empty() {
+        let Some((it, _, next)) = attribute(rest) else {
+            return false;
+        };
+        if !is_one_of(it, kinds) {
+            return false;
+        }
+        rest = next;
+    }
+    true
+}

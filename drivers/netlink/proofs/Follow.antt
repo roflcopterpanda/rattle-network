@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Follow ⦃this_target : ThisTarget⦄ where
+
+from Rattle.netlink.crate.needs use follow-impl-Follow-hear-rest-init-goal, follow-impl-Follow-hear-rest-preserved-goal,
+    follow-impl-Follow-routes-returns-clause-usable-goal, follow-keep-returns-clause-sound-goal
+from Rattle.netlink.specs.Follow use Waits, begins, goes_on
+from std.Path use refl, ◌∙◌
+from Rattle.netlink.specs.Lemmas.Choice use differ-more, found-more, routes-sound
+from Rattle.netlink.specs.Words use bits
+
+pub follow-keep-returns-clause-sound {𝓁} : follow-keep-returns-clause-sound-goal {𝓁}
+follow-keep-returns-clause-sound known =
+    let old = known.requires.sound in
+    record {
+      found = found-more (bits known.args.is_v6) _ _ known.args.it known.add.result old.found known.requires.it known.add.ensures.value;
+      differ = differ-more _ _ known.args.it known.add.result old.differ known.add.ensures.value }
+
+pub follow-impl-Follow-routes-returns-clause-usable {𝓁} : follow-impl-Follow-routes-returns-clause-usable-goal {𝓁}
+follow-impl-Follow-routes-returns-clause-usable known =
+    let sound = known.requires.now in
+    (rw (known.routes.ensures.value, known.deref.ensures.value) (routes-sound 32 known.args.self.old.now.four sound.four.found),
+      rw (known.routes-2.ensures.value, known.deref-2.ensures.value) (routes-sound 128 known.args.self.old.now.six sound.six.found))
+
+pub follow-impl-Follow-hear-rest-init {𝓁} : follow-impl-Follow-hear-rest-init-goal {𝓁}
+follow-impl-Follow-hear-rest-init known = (known.requires, record { due = λ is. is; kept = λ _. refl }, begins)
+
+pub follow-impl-Follow-hear-rest-preserved {𝓁} : follow-impl-Follow-hear-rest-preserved-goal {𝓁}
+follow-impl-Follow-hear-rest-preserved known =
+    let (sound, waits, heard) = known.rest.invariant in
+    let next = known.in-Some.field-0 in
+    let waits_on : Waits known.rest.self known.borrow-message.new = grind_qf only (known.message.ensures.done) in
+    (known.message.ensures.sound,
+      record {
+        due = λ is. waits_on.due (waits.due is);
+        kept = λ is. waits_on.kept (waits.due is) ∙ waits.kept is;
+      },
+      goes_on _ _ _ next.0 next.1.now next.2.now heard (grind_qf only (known.split-head.ensures.value, known.in-Some.is)) known.message.ensures.done)
