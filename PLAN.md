@@ -928,10 +928,11 @@ retransmission timeout of at least 1 s. Loss is random. `tools/compare.sh loss` 
 - NewReno without SACK crawls at 50 and 100 ms: slow start overruns the queue, many segments of one window are lost, and
   it repairs one hole each round trip. A peer without SACK gets this. RFC 6582 has no better.
 
-**What it costs without loss.** `compare/whole` with SACK and CUBIC off, against the code before them, in alternating
-runs: round trips take 4 to 6 % longer (64 bytes: 189 ns, was 180), and bulk transfers are 1 to 4 % slower at MTU 1500
-and 64 KB. Most of it is what each segment now carries for the blocks, and the check for text that came twice. To look at
-whether cwnd is used costs round trips another 2 to 3 %, and bulk transfers nothing that can be measured.
+**What it costs without loss.** `compare/whole` with SACK and CUBIC off, against `main` before them, in alternating runs
+(120 each, by the best times, since the medians differ more from run to run): round trips take 1 to 2 % longer over IPv4 and
+4 % over IPv6 (64 bytes: 197 ns, was 193), and bulk transfers differ by less than 2 %. It is what each segment now carries for
+the blocks, and the checks for text that came twice and whether cwnd is used. It was 4 to 7 %, until `wire::tcp::read_options`
+got a short way for a segment without options.
 
 **Tail loss.** If the last segment of a short message is lost, only the retransmission timeout notices, so the message
 takes 1 s longer, with smoltcp too. With a minimum of 200 ms, like Linux's, it takes 200 ms longer.
