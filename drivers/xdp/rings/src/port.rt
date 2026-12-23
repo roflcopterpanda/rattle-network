@@ -121,6 +121,33 @@ impl Port {
         }
     }
 
+    /// Whether `send` has room for a frame now. Who asks this before he writes one never has to throw it away.
+    pub fn has_room(&mut self) -> bool
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.MakesRoom self.old self.new result }
+    {
+        self.sending.available() != 0
+    }
+
+    /// Tells the kernel of all that was put into `sending`, and asks how much of it it hasn't taken yet.
+    pub fn unsent(&mut self) -> u32
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Unsent self.old self.new result }
+    {
+        self.sending.behind()
+    }
+
+    /// Whether the kernel has no chunk left to put a frame into. Then nothing can come.
+    pub fn is_starved(&mut self) -> bool
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Starves self.old self.new result }
+    {
+        self.fill.behind() == 0
+    }
+
     /// Sends `len` bytes of a chunk from `start` on, once `flush` was called. If there is no room, the chunk comes back.
     pub fn send(&mut self, chunk: Chunk, start: u32, len: u32) -> Option<Chunk>
         requires sound { spec.Sound self.old }

@@ -82,6 +82,20 @@ impl Queue {
         self.left
     }
 
+    /// Tells the other side of all that was put, and asks it how many entries it hasn't taken yet.
+    pub fn behind(&mut self) -> u32
+        requires sound { spec.Sound self.old }
+        requires writes { self.old.ring.setup.produces ≡ true }
+        ensures sound { spec.Sound self.new }
+        ensures count { result + length self.new.ring.waiting ≡ self.new.ring.setup.slots }
+        ensures looks { spec.LooksAgain self.old.ring self.new.ring }
+    {
+        self.flush();
+        let seen = self.ring.look();
+        self.left = seen.wrapping_add(self.slots).wrapping_sub(self.at);
+        self.slots - self.left
+    }
+
     /// Passes a chunk on: we give one to be filled, or the kernel gives back one that was sent.
     pub fn give(&mut self, chunk: Chunk)
         requires sound { spec.Sound self.old }

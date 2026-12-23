@@ -9,7 +9,7 @@ from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.rings.specs.Data use
     Chunk, Fresh, Hand, Kind, Packet, Setup, State, chunk_bytes, completed, fill, index_in, next_of, prepares, received, sending, setup_at,
     unused
-from Rattle.rings.specs.Queue use Queue, Renews, flushed, named, part
+from Rattle.rings.specs.Queue use LooksAgain, Queue, Renews, flushed, named, part
 from Rattle.rings.specs.Queue use Sound as Queue-is-sound
 from Rattle.rings.types use port-Arrival as ArrivalOf, port-Port as PortOf
 from Rattle.rings.types.port-Arrival use Bad, Frame, Nothing
@@ -146,6 +146,24 @@ pub record Sends (old new : Port) (c : Chunk) (start len : ℕ) (result : Option
   pub seen : State
   pub renews : Renews old.sending.ring seen
   pub goes : Goes new seen c start len result
+
+pub record MakesRoom (old new : Port) (result : Bool) : Type 0 where
+  pub others : new ≡ record old { sending = new.sending }
+  pub renews : Renews old.sending.ring new.sending.ring
+  pub room : result ≡ true → 0 < length new.sending.ring.waiting
+  pub none_left : result ≡ false → new.sending.ring.waiting ≡ []
+
+-- Every slot that isn't empty has an entry that the kernel hasn't taken.
+pub record Unsent (old new : Port) (result : ℕ) : Type 0 where
+  pub others : new ≡ record old { sending = new.sending }
+  pub looks : LooksAgain old.sending.ring new.sending.ring
+  pub count : result + length new.sending.ring.waiting ≡ new.sending.ring.setup.slots
+
+pub record Starves (old new : Port) (result : Bool) : Type 0 where
+  pub others : new ≡ record old { fill = new.fill }
+  pub looks : LooksAgain old.fill.ring new.fill.ring
+  pub empty : result ≡ true → length new.fill.ring.waiting ≡ new.fill.ring.setup.slots
+  pub some_left : result ≡ false → length new.fill.ring.waiting < new.fill.ring.setup.slots
 
 pub record Flushes (old new : Port) : Type 0 where
   pub others : new ≡ record old { sending = new.sending }
