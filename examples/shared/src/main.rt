@@ -36,6 +36,7 @@ ghost { use Rattle.line.specs.Line as line_spec };
 ghost { use Rattle.multicast.specs.Station as spec };
 
 const USAGE: &str = "usage: shared @interface @queue @map @filter @asks4 @asks6 MAC ADDRESS/PREFIX[,…] ADDRESS6 GATEWAY4|- GATEWAY6|- NEIGHBOR=MAC[,…]";
+const EBUSY: u32 = 16;
 const SLOTS: u32 = 2048;
 /// Enough for all rings at a time, so that sending never leaves the kernel without chunks for what comes.
 const CHUNKS: u32 = 8192;
@@ -399,7 +400,10 @@ fn run(line: Line, station: Station, own: String) -> !
         }
         is_idle = count == 0;
         if is_idle {
-            line.wait(&it, &[0, NONE]);
+            if !line.wait(&it, &[0, NONE]) {
+                eprintln!("the device is gone");
+                std::process::exit(1);
+            }
         }
     }
 }
@@ -427,11 +431,19 @@ fn main() -> u8 {
         return 2;
     };
     let station = start(routes, mac, own4, own6, true, true);
-    let port = match open(interface, queue, map, SLOTS, CHUNKS) {
-        Ok(port) => port,
-        Err(error) => {
-            eprintln!("no AF_XDP socket: error {error}");
-            return 1;
+    // Linux frees a queue a moment after the process ended that had it.
+    let mut tries = 0;
+    let port = loop {
+        match open(interface, queue, map, SLOTS, CHUNKS) {
+            Ok(port) => break port,
+            Err(EBUSY) if tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => {
+                eprintln!("no AF_XDP socket: error {error}");
+                return 1;
+            }
         }
     };
     run(Line::new(port, hops, Filter::new(filter), [asks4, asks6]), station, String::from(arg(8)))

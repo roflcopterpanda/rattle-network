@@ -11,11 +11,14 @@ from Rattle.line.types use line-Line as Line, line-Step as Step
 from Rattle.line.types.line-Step use Done, Nothing, Stuck
 from Rattle.multicast.specs.Station use Transmits
 from Rattle.multicast.types use station-Station as Station
-from Rattle.rings.specs.Port use Port, Starves, Unsent
+from Rattle.rings.specs.Data use Chunk
+from Rattle.rings.specs.Port use Port, Sends, Starves, Unsent
 from Rattle.rings.specs.Port use Sound as Port-is-sound
-from RattleGenerated.Prelude use ◌⊎◌
+from Rattle.rings.specs.Queue use Renews
+from RattleIntegers.Integer use negative
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from native.List use length
-from std.Bool use Bool, false, true
+from std.Bool use Bool, false, not, true
 from std.List use List, []
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -54,12 +57,33 @@ Naps now until true result = result ≡ some 100
 Naps now until false none = until ≤ now
 Naps now until false (some time) = time ≤ 1000000 × now + time ≤ until
 
+-- The answer to the last call, which `Woken` has.
+pub record IsDead (l : Line) (result : Bool) : Type 0 where
+  pub is : result ≡ true → l.woken.answer ≡ negative 6
+  pub is_not : result ≡ false → l.woken.answer ≢ negative 6
+
+abbrev pub Works : Line → (result : Bool) → Type 0
+Works l result = IsDead l (not result)
+
+-- What was put into `sending`: nothing, or one entry. It names the first `len` bytes of a chunk that has what the station
+-- wrote, so nothing goes out that somebody else left there.
+abbrev pub PutsNothing : (old new : Port) → Type 0
+PutsNothing old new = (new.sending ≡ old.sending) ⊎ Renews old.sending.ring new.sending.ring
+
+pub record PutsFrame (old new : Port) (out : List ℕ) (len : ℕ) : Type 0 where
+  pub before : Port
+  pub same : PutsNothing old before
+  pub chunk : Chunk
+  pub bytes : chunk.bytes ≡ out
+  pub sends : Sends before new chunk 0 len none
+
 -- What became of the frame that the station wrote, if it wrote one. It is lost only if no chunk can hold it. If there was no
 -- chunk or no room, the station wasn't even asked, and so it still has all that it wants to send.
 abbrev pub Keeps : (old new : Line) (s s' : Station) (now : ℕ) → Step → Type 0
-Keeps old new s s' _ Stuck = (s' ≡ s) × (new.counts.lost ≡ old.counts.lost)
-Keeps _ _ _ _ _ Nothing = Unit {0}
+Keeps old new s s' _ Stuck = (s' ≡ s) × (new.counts.lost ≡ old.counts.lost) × PutsNothing old.port new.port
+Keeps old new _ _ _ Nothing = PutsNothing old.port new.port
 Keeps old new s _ now Done =
     (mid : Station) × (out : List ℕ) × (len : ℕ)
     × Transmits s mid now out (some len)
     × (0 < len → len ≤ 2048 → new.counts.lost ≡ old.counts.lost)
+    × (PutsNothing old.port new.port ⊎ PutsFrame old.port new.port out len)

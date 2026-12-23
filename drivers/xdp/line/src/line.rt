@@ -5,6 +5,9 @@
 //! Between any two of them, all that was put into `sending` was told to the kernel, and the kernel was called since. This
 //! is `Sound`'s last part. All of them keep it and nothing outside can touch the rings, so no caller has to remember it.
 //!
+//! What goes out: each entry that is put into `sending` names just the bytes that the station wrote for that frame (`Puts`
+//! in `specs/Line.antt`). A chunk has had other connections' frames, and nothing of those can go with it.
+//!
 //! What becomes of a frame:
 //! - One of ours that finds no chunk or no room isn't made yet. The station still has what it is made of, and is asked again.
 //! - One that came is given to the station, which may drop it as it does on any wire.
@@ -39,6 +42,11 @@ const CALLS: u32 = 8;
 /// How often the packet socket is read at least, in microseconds. Routers wait for an answer at least a tenth of a second.
 const HEARING: u64 = 10_000;
 const EINTR: isize = -4;
+/// So many chunks aren't given to the kernel for frames to come, so that we can always send, unless as many are on their way
+/// out.
+pub const RESERVE: usize = 256;
+/// Linux's answer once the device has gone away. It doesn't come back for this socket, and the chunks in the rings are lost.
+const ENXIO: isize = -6;
 
 #[derive(Clone, Copy, Drop)]
 pub struct Counts {
@@ -96,17 +104,26 @@ fn nap(now: u64, until: u64, is_behind: bool) -> Option<u64>
 impl Line {
     #[unconfined]
     pub fn new(port: Port, hops: Hops, filter: Filter, questions: [u32; 2]) -> Line
-        requires { port_spec.Sound port }
-        ensures { spec.Sound result }
+        requires sound { port_spec.Sound port }
+        requires enough { 256 < length port.free }
+        ensures sound { spec.Sound result }
+        ensures reserve { 256 ≤ length result.port.free }
     {
         let mut port = port;
-        port.refill();
+        port.refill(RESERVE);
         port.flush();
         let woken = wake(&port);
         Line {
             port, woken, is_due: false, is_stuck: false, start: Instant::now(), pool: Pool::new(), hops, filter, questions,
             buffer: vec![0; CHUNK], heard: 0, counts: Counts { received: 0, sent: 0, bad: 0, lost: 0, unanswered: 0 },
         }
+    }
+
+    /// Whether the device had gone away when the kernel was last called. Then nothing will ever come or go through this line.
+    pub fn is_dead(&self) -> bool
+        ensures { spec.IsDead self.now result }
+    {
+        self.woken.answer() == ENXIO
     }
 
     /// Microseconds since `new`.
@@ -127,7 +144,7 @@ impl Line {
     {
         let now = self.now();
         self.port.reclaim();
-        self.port.refill();
+        self.port.refill(RESERVE);
         self.hear(now, station);
         let mut count = 0;
         while count < BATCH {
@@ -145,7 +162,7 @@ impl Line {
             }
             count += 1;
         }
-        self.port.refill();
+        self.port.refill(RESERVE);
         count
     }
 
@@ -296,20 +313,25 @@ impl Line {
 
     /// Sleeps until a frame comes, the station has something to do, or one of the descriptors in `others` can be read. While
     /// the kernel is behind, it sleeps only a little.
+    ///
+    /// It says whether the line still works. If not, the device has gone away, and the program needs a new process for a new
+    /// one: this one keeps its memory.
     #[unconfined]
-    pub fn wait(&mut self, station: &Station, others: &[u32; 2])
+    #[must_use]
+    pub fn wait(&mut self, station: &Station, others: &[u32; 2]) -> bool
         requires sound { spec.Sound self.old }
         requires station { station_spec.Sound station.now }
         ensures sound { spec.Sound self.new }
+        ensures works { spec.Works self.new result }
     {
         let is_behind = self.is_behind();
         let Some(micros) = nap(self.now(), station.deadline(), is_behind) else {
-            return;
+            return !self.is_dead();
         };
         // Five of `struct pollfd`, which wait for POLLIN, and a `struct timespec`. Linux passes over descriptor -1.
         let a = self.questions[0].to_le_bytes();
         let b = self.questions[1].to_le_bytes();
-        let c = self.port.socket.to_le_bytes();
+        let c = self.port.socket().to_le_bytes();
         let d = others[0].to_le_bytes();
         let e = others[1].to_le_bytes();
         let mut entries = [
@@ -327,5 +349,10 @@ impl Line {
         if entries[6] != 0 || entries[14] != 0 {
             self.heard = 0;
         }
+        if ready == 0 {
+            // Nothing says that the device has gone away, but the answer to this. So it is known after `LONGEST` at most.
+            self.woken = wake(&self.port);
+        }
+        !self.is_dead()
     }
 }

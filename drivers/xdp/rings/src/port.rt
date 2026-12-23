@@ -19,7 +19,7 @@ pub struct Port {
     pub completed: Queue,
     pub free: Vec<Chunk>,
     /// The socket's file descriptor.
-    pub socket: u32,
+    socket: u32,
 }
 
 /// `len` bytes from `start` on.
@@ -64,6 +64,13 @@ impl Port {
         }
     }
 
+    /// The socket's file descriptor, to call the kernel or to wait. Nobody may close it or put something else in its place.
+    pub fn socket(&self) -> u32
+        ensures { result ≡ self.now.socket }
+    {
+        self.socket
+    }
+
     /// Something to write a frame into.
     pub fn blank(&mut self) -> Option<Chunk>
         requires sound { spec.Sound self.old }
@@ -84,13 +91,14 @@ impl Port {
         self.free.push(chunk);
     }
 
-    /// Gives free chunks to the kernel, for frames to come, as many as it has room for.
-    pub fn refill(&mut self)
+    /// Gives free chunks to the kernel, for frames to come, as many as it has room for, but keeps `reserve` of them. If
+    /// there are no more chunks than slots, it would otherwise take them all, and we could never send anything of our own.
+    pub fn refill(&mut self, reserve: usize)
         requires sound { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Refills self.old self.new }
+        ensures done { spec.Refills self.old self.new reserve }
     {
-        while !self.free.is_empty() {
+        while self.free.len() > reserve {
             if self.fill.available() == 0 {
                 break;
             }

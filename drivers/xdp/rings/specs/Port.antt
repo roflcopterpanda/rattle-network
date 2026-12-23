@@ -84,23 +84,26 @@ abbrev pub total : Queue → ℕ
 total q = q.ring.done + length q.ring.prepared
 
 -- Between two chunks. The ring got just as many as are missing from the free ones.
-pub record Refilling (start now : Port) : Type 0 where
+pub record Refilling (start now : Port) (reserve : ℕ) : Type 0 where
   pub sound : Sound now
   pub others : now ≡ record start { fill = now.fill; free = now.free }
   pub setup : now.fill.ring.setup ≡ start.fill.ring.setup
   pub count : total now.fill + length now.free ≡ total start.fill + length start.free
   pub free : now.free ≡ take (length now.free) start.free
   pub looks : start.fill.ring.looks ≤ now.fill.ring.looks
+  pub kept : (now.free ≡ start.free) ⊎ (reserve ≤ length now.free)
 
-pub record Refills (old new : Port) : Type 0 where
+pub record Refills (old new : Port) (reserve : ℕ) : Type 0 where
   pub others : new ≡ record old { fill = new.fill; free = new.free }
   pub setup : new.fill.ring.setup ≡ old.fill.ring.setup
   pub count : total new.fill + length new.free ≡ total old.fill + length old.free
   pub free : new.free ≡ take (length new.free) old.free
   -- All is told to the kernel.
   pub told : new.fill.ring.prepared ≡ []
-  -- It stops only if no chunk is left, or the ring is full, as a new look showed.
-  pub most : (new.free ≡ []) ⊎ ((new.fill.ring.waiting ≡ []) × old.fill.ring.looks < new.fill.ring.looks)
+  -- It takes none of the reserve.
+  pub kept : (new.free ≡ old.free) ⊎ (reserve ≤ length new.free)
+  -- It stops only if no more than the reserve is left, or the ring is full, as a new look showed.
+  pub most : (length new.free ≤ reserve) ⊎ ((new.fill.ring.waiting ≡ []) × old.fill.ring.looks < new.fill.ring.looks)
 
 abbrev pub start_of : Packet → ℕ
 start_of x = x.address % chunk_bytes
