@@ -47,6 +47,7 @@ pub unsafe extern "C" fn rattle_timer(
         time_wait: (s[2] % 4294967296) as u32,
         user_timeout: option(s[3]),
         keep_alive: option(s[4]),
+        tail_probe: None,
     };
     let args = unsafe { *args };
     let (a, b) = ((args[0] % 4294967296) as u32, (args[1] % 4294967296) as u32);
@@ -109,6 +110,8 @@ pub unsafe extern "C" fn rattle_timer(
         Phase::Guarded => 1,
         Phase::Recovery => 2,
         Phase::Loss => 3,
+        Phase::Probed => 4,
+        Phase::Repeated => 5,
     };
     o[9] = c.recover as u64;
     o[10] = c.again as u64;
@@ -122,7 +125,7 @@ pub unsafe extern "C" fn rattle_timer(
 /// What a sender does for each segment that it sends and gets acknowledged, and then what a receiver does for each.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_timer_run(both: *mut Both, is_sender: u32, count: u32) -> u64 {
-    let settings = Settings { min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 60_000_000, user_timeout: None, keep_alive: None };
+    let settings = Settings { min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 60_000_000, user_timeout: None, keep_alive: None, tail_probe: Some(50_000) };
     let mut it = unsafe { *both };
     let mut now = 1_000_000;
     let mut end = 0u32;

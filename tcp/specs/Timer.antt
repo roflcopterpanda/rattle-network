@@ -112,6 +112,7 @@ SameWait old new = (new.wait ≡ old.wait) × (new.at ≡ old.at) × (new.give_u
 
 abbrev pub SameRest : Timer → Timer → Type 0
 SameRest old new = (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut)
+    × (new.is_probed ≡ old.is_probed)
 
 -- ---- The events
 
@@ -136,6 +137,7 @@ pub record Starts (s : Settings) (t : Timer) : Type 0 where
   -- 2.1: "the sender SHOULD set RTO <- 1 second".
   pub timeout : t.timeout ≡ max s.min_timeout 1000000
   pub fresh : (t.is_timing ≡ false) × (t.estimate.is_measured ≡ false) × (t.syn_resent ≡ false) × (t.was_shut ≡ false)
+  pub tail : (t.tail_at ≡ never) × (t.is_probed ≡ false)
   -- No limit is used up yet, and none waits for a time to come.
   pub limits : t.limits ≡ record { challenge_at = 0; repeats_until = 0; repeats = 0; }
 
@@ -173,6 +175,8 @@ pub record IsUsual (s : Settings) : Type 0 where
   pub time_wait : s.time_wait ≡ 10000000
   pub user_timeout : s.user_timeout ≡ none
   pub keep_alive : s.keep_alive ≡ none
+  -- Only for connections with selective acknowledgments, which it doesn't have by default either.
+  pub tail_probe : s.tail_probe ≡ some 50000
 
 -- When what we wait for has to come, if the wait starts now. RFC 6298, 5.1: "start it running so that it will expire
 -- after RTO seconds". RFC 9293, 3.8.6.1: "the first zero-window probe when a zero window has existed for the RTO".
@@ -238,14 +242,14 @@ pub record StartsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : 
   pub was_shut : new.was_shut ≡ (old.was_shut || is_shut old.wait && is_unfinished w)
   pub probe_delay : new.wait ≡ Shut → new.probe_delay ≡ old.timeout
   pub same : SameRtt old new × SameTiming old new × SameAck old new × (new.sent_at ≡ old.sent_at)
-      × (new.limits ≡ old.limits)
+      × (new.limits ≡ old.limits) × (new.is_probed ≡ old.is_probed)
 
 pub record OpensFor (s : Settings) (is_ours : Bool) (old : Timer) (now : ℕ) (new : Timer) : Type 0 where
   pub sound : Sound s new
   pub wait : new.wait ≡ Flight
   pub at : (new.at ≡ now + old.timeout) × (new.timeout ≡ old.timeout)
   pub ends : new.give_up_at ≡ opening_end s is_ours now
-  pub rest : (new.ack_at ≡ old.ack_at) × (new.limits ≡ old.limits) × (new.is_timing ≡ old.is_timing)
+  pub rest : (new.ack_at ≡ old.ack_at) × (new.limits ≡ old.limits) × (new.is_timing ≡ old.is_timing) × (new.is_probed ≡ old.is_probed)
 
 -- A timer that is running for the same reason goes on, so that nothing can put a deadline off for ever.
 pub record WaitsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : Timer) : Type 0 where
@@ -259,7 +263,7 @@ pub record Sends (old : Timer) (now end : ℕ) (new : Timer) : Type 0 where
   pub starts : old.is_timing ≡ false → (new.is_timing ≡ true) × (new.timed_end ≡ end) × (new.timed_at ≡ now)
   pub goes_on : old.is_timing ≡ true → SameTiming old new
   pub same : SameRtt old new × SameAck old new × SameWait old new × (new.probe_delay ≡ old.probe_delay)
-      × (new.sent_at ≡ now) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut)
+      × (new.sent_at ≡ now) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut) × (new.is_probed ≡ old.is_probed)
   pub sound : (s : Settings) → Sound s old → Sound s new
 
 -- The round trip that an ACK shows, if any. Timestamps go first. Otherwise it is the timed segment's, if the
@@ -273,12 +277,15 @@ Shows t now ack none took =
 
 -- What the round trip makes of the estimate and of RTO, which ends any back-off (5, after 5.7). One of more than
 -- a minute counts as a minute, since RTO has no more. Without a round trip, RTO stays backed off (Karn), but
--- "MUST be re-initialized to 3 seconds when data transmission begins" after a lost SYN (5.7).
+-- "MUST be re-initialized to 3 seconds when data transmission begins" after a lost SYN (5.7). And only a round trip allows
+-- the next tail loss probe (RFC 8985, 7.3).
 abbrev pub Learns : Settings → (old new : Timer) → (took : Option ℕ) → Type 0
 Learns s old new (some r) =
     Measures old.estimate (min r max_timeout) new.estimate × (new.timeout ≡ timeout_of new.estimate s.min_timeout)
+    × (new.is_probed ≡ false)
 Learns s old new none =
     (new.estimate ≡ old.estimate) × (new.timeout ≡ cond old.syn_resent (max s.min_timeout 3000000) old.timeout)
+    × (new.is_probed ≡ old.is_probed)
 
 pub record Acknowledges (s : Settings) (old : Timer) (now ack : ℕ) (echoed : Option ℕ) (new : Timer) : Type 0 where
   pub learns : (took : Option ℕ) × Shows old now ack echoed took × Learns s old new took
@@ -322,7 +329,7 @@ pub record Probes (s : Settings) (old : Timer) (now : ℕ) (new : Timer) : Type 
   pub at : new.at ≡ now + new.probe_delay
   pub untimed : new.is_timing ≡ false
   pub same : (new.wait ≡ old.wait) × (new.give_up_at ≡ old.give_up_at) × SameRtt old new × SameAck old new
-      × (new.sent_at ≡ old.sent_at) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut)
+      × (new.sent_at ≡ old.sent_at) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut) × (new.is_probed ≡ old.is_probed)
   pub sound : Sound s new
 
 -- The user timeout starts with the first keep-alive that has no answer.
@@ -358,7 +365,7 @@ with_ack_at t ack_at = record {
   wait = t.wait; at = t.at; give_up_at = t.give_up_at; ack_at = ack_at; unanswered = t.unanswered;
   timeout = t.timeout; probe_delay = t.probe_delay; is_timing = t.is_timing; timed_end = t.timed_end;
   timed_at = t.timed_at; syn_resent = t.syn_resent; estimate = t.estimate;
-  sent_at = t.sent_at; limits = t.limits; was_shut = t.was_shut;
+  sent_at = t.sent_at; limits = t.limits; was_shut = t.was_shut; tail_at = t.tail_at; is_probed = t.is_probed;
 }
 
 -- Everything that came is acknowledged.
@@ -367,7 +374,7 @@ answered t = record {
   wait = t.wait; at = t.at; give_up_at = t.give_up_at; ack_at = never; unanswered = 0;
   timeout = t.timeout; probe_delay = t.probe_delay; is_timing = t.is_timing; timed_end = t.timed_end;
   timed_at = t.timed_at; syn_resent = t.syn_resent; estimate = t.estimate;
-  sent_at = t.sent_at; limits = t.limits; was_shut = t.was_shut;
+  sent_at = t.sent_at; limits = t.limits; was_shut = t.was_shut; tail_at = t.tail_at; is_probed = t.is_probed;
 }
 
 -- RFC 5681, 4.1: "if the TCP has not sent data in an interval exceeding the retransmission timeout".
@@ -380,6 +387,7 @@ pub record Challenges (old : Timer) (now : ℕ) (new : Timer) (may : Bool) : Typ
   pub no : now < old.limits.challenge_at → (may ≡ false) × (new ≡ old)
   pub same : SameRtt old new × SameTiming old new × SameAck old new × SameWait old new
       × (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.was_shut ≡ old.was_shut)
+      × (new.is_probed ≡ old.is_probed)
 
 -- Text or a FIN that came before is acknowledged again, since our ACK may have been lost, and then the peer goes on only
 -- with this one. But whoever sends the same segment again and again shouldn't get an ACK for each, nor should two hosts
@@ -401,13 +409,59 @@ pub record Repeats (old : Timer) (now : ℕ) (new : Timer) (is_yes : Bool) : Typ
   pub no : is_owed old.limits now ≡ false → new ≡ old
   pub same : SameRtt old new × SameTiming old new × SameAck old new × SameWait old new
       × (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.was_shut ≡ old.was_shut)
+      × (new.is_probed ≡ old.is_probed)
+
+-- ---- Tail loss probes: RFC 8985, 7
+
+abbrev pub is_flight : Wait → Bool
+is_flight Flight = true
+is_flight Idle = false
+is_flight Shut = false
+is_flight Small = false
+is_flight Linger = false
+
+-- 7.2: "2 * SRTT", and "if FlightSize is one segment: PTO += TLP.max_ack_delay", which is `delay`. With more in flight the peer
+-- acknowledges at once, and there are 2 ms for all else that may hold its ACK up. That is for round trips of less than a
+-- millisecond, and Linux has the same. "When there is no SRTT estimate available, the PTO SHOULD be 1 second".
+abbrev pub overdue_after : (delay : ℕ) → Estimate → (is_single : Bool) → ℕ
+overdue_after delay e is_single = cond e.is_measured (e.smoothed / 4 + cond is_single delay 2000) 1000000
+
+-- "The sender SHOULD start or restart a loss probe PTO timer after transmitting new data [..] or upon receiving an ACK that
+-- cumulatively acknowledges new data". The former is at `sent_at`. With the latter, and with whatever is sent again, the
+-- retransmission timer starts, which is `at - timeout`.
+abbrev pub overdue_at : (delay : ℕ) → Timer → (is_single : Bool) → ℕ
+overdue_at delay t is_single = max t.sent_at (t.at - t.timeout) + overdue_after delay t.estimate is_single
+
+-- Never later than the retransmission timer. If that is first, it does what it always does, and there is no probe. The RFC
+-- would send one in its place, and the retransmission only one more RTO later.
+abbrev pub probes_at : Option ℕ → Timer → (is_single : Bool) → ℕ
+probes_at none t is_single = never
+probes_at (some delay) t is_single = cond (ltb (overdue_at delay t is_single) t.at) (overdue_at delay t is_single) never
+
+-- 7.3: only if "the sender has obtained an RTT measurement since the last loss probe transmission". `may` is the rest.
+abbrev pub tail_of : Settings → Timer → (may is_single : Bool) → ℕ
+tail_of s t may is_single = cond (may && not t.is_probed) (probes_at s.tail_probe t is_single) never
+
+abbrev pub watched : Settings → Timer → (may is_single : Bool) → Timer
+watched s t may is_single = record t { tail_at = tail_of s t may is_single }
+
+-- "After attempting to send a loss probe [..] the sender MUST re-arm the RTO timer". It isn't a retransmission timeout, so RTO
+-- stays, and so does the time to give up.
+pub record ProbesTail (old : Timer) (now : ℕ) (is_new : Bool) (new : Timer) : Type 0 where
+  pub at : new.at ≡ now + old.timeout
+  pub is_probed : (new.is_probed ≡ true) × (new.tail_at ≡ never)
+  -- Karn's algorithm.
+  pub timing : (new.is_timing ≡ cond is_new old.is_timing false) × (new.timed_end ≡ old.timed_end) × (new.timed_at ≡ old.timed_at)
+  pub same : (new.wait ≡ old.wait) × (new.give_up_at ≡ old.give_up_at) × SameRtt old new × SameAck old new
+      × (new.probe_delay ≡ old.probe_delay) × (new.sent_at ≡ old.sent_at) × (new.limits ≡ old.limits) × (new.was_shut ≡ old.was_shut)
+  pub sound : (s : Settings) → Sound s old → Sound s new
 
 -- ---- What is due
 
 -- The first deadline of all.
 pub record IsNext (t : Timer) (next : ℕ) : Type 0 where
-  pub first : (next ≤ t.at) × (next ≤ t.give_up_at) × (next ≤ t.ack_at)
-  pub one : (next ≡ t.at) ⊎ (next ≡ t.give_up_at) ⊎ (next ≡ t.ack_at)
+  pub first : (next ≤ t.at) × (next ≤ t.give_up_at) × (next ≤ t.ack_at) × (next ≤ t.tail_at)
+  pub one : (next ≡ t.at) ⊎ (next ≡ t.give_up_at) ⊎ (next ≡ t.ack_at) ⊎ (next ≡ t.tail_at)
 
 abbrev pub due_of : Wait → Due
 due_of Idle = KeepAlive

@@ -7,11 +7,11 @@ from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.tcp.crate.needs use
     congestion-impl-Congestion-selective-selected-requires-clause-sound-goal,
     congestion-impl-Congestion-selective-add-requires-goal, congestion-impl-Congestion-selective-blocks-init-goal,
-    congestion-impl-Congestion-selective-blocks-preserved-goal,
+    congestion-impl-Congestion-selective-blocks-preserved-goal, congestion-impl-Congestion-selective-returns-clause-within-goal,
     congestion-impl-Congestion-progress-first-requires-goal, congestion-impl-Congestion-progress-seek-requires-goal,
     congestion-impl-Congestion-selected-returns-goal, congestion-impl-Congestion-selected-returns-then-duplicates-ge2-goal
 from RattleGenerated.Prelude use inl, inr
-from Rattle.tcp.specs.Lemmas.Congestion use stays-empty, wider
+from Rattle.tcp.specs.Lemmas.Congestion use detects-behind, stays-empty, wider
 from Rattle.tcp.specs.Scoreboard use Marks, Valid, begins, edge_at, largest_flight, marks, min, skips
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
 from std.Bool use Bool, false, true, ◌||◌
@@ -42,6 +42,7 @@ congestion-impl-Congestion-progress-seek-requires known =
     ; lost = grind_qf
     ; calm = grind_qf
     ; all = grind_qf
+    ; probing = grind_qf
     ; plain = λ off. (empty (sound.plain off).0, grind_qf)
     }
 
@@ -123,5 +124,13 @@ congestion-impl-Congestion-selective-selected-requires-clause-sound known =
     ; lost = sound.lost
     ; calm = sound.calm
     ; all = sound.all
+    ; probing = sound.probing
     ; plain = λ off. absurd (grind_qf only (off, known.requires.sack))
     }
+
+pub congestion-impl-Congestion-selective-returns-clause-within {𝓁} : congestion-impl-Congestion-selective-returns-clause-within-goal {𝓁}
+congestion-impl-Congestion-selective-returns-clause-within known = λ behind.
+  let is = known.selected.ensures.value in
+  let few = known.requires.sound.holds.duplicates in
+  (detects-behind _ known.args.flight _ known.args.self.new known.blocks.news known.selected.result is.2 few behind.0
+  , rw is.2.same.1 (known.blocks.invariant.2 known.args.flight behind.1 omega))

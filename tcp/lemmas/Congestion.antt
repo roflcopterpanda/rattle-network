@@ -5,8 +5,8 @@ from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from Rattle.tcp.specs.Scoreboard use Moves, Sound, largest_flight, range, within
 from Rattle.tcp.types use scoreboard-Scoreboard as Scoreboard
 from Rattle.tcp.types use congestion-Congestion as Congestion
-from Rattle.tcp.specs.Congestion use Acknowledges, IsWithin, Resends, Sound as IsSound, is_repeating
-from std.Bool use Bool, false
+from Rattle.tcp.specs.Congestion use Acknowledges, DetectsAt, IsWithin, is_repairing, Resends, Sound as IsSound, is_repeating
+from std.Bool use Bool, false, true
 from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
 pub wider : (small large : ℕ) (b : Scoreboard) → small ≤ large → Sound small b → Sound large b
@@ -66,3 +66,11 @@ acks-behind old new now rtt count flight resend is behind =
     | inl opened ↦ empty-sound new.board flight (ap (λ b. b.used) opened.2 ∙ opened.1)
     | inr moves ↦ subst (λ n. Sound n new.board) omega (moves.sound (flight + count) behind.1)
   ])
+
+pub detects-behind : (edge flight : ℕ) (old new : Congestion) (news resend : Bool) → DetectsAt edge old flight news new resend
+    → old.duplicates < 3 → old.recover ≤ flight → new.recover ≤ flight
+detects-behind edge flight old new news resend is few behind = go (is_repairing old.phase) refl
+  where
+    go : (b : Bool) → is_repairing old.phase ≡ b → new.recover ≤ flight
+    go false off = grind only (is.enters off, is.waits off, few, behind)
+    go true on = grind only (is.more, is.skips, on, behind)

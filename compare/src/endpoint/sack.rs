@@ -280,7 +280,243 @@ fn test_floods() {
     assert!(pieces < 40.0 * plain + 5000.0);
 }
 
+/// Both have SACK, and the handshake took 20 ms, so the probe comes after 42 ms, or 90 with one segment in flight.
+fn measured(settings: Settings, window: u16) -> Play {
+    let mut play = Play::new(settings, 64, 65536, false);
+    play.put(Seg { permitted: true, window, ..syn() });
+    play.get();
+    play.wait(20);
+    play.put(seg("A", R, L, window, b""));
+    play.quiet();
+    play
+}
+
+/// The peer says that it got the bytes from `from` to `to` twice, and everything up to `count`.
+fn twice(count: u32, from: u32, to: u32) -> Seg {
+    ack(count, &[(from, to)])
+}
+
+fn test_probes() {
+    let s = SIZE;
+    let on = settings(true);
+    let cwnd = |p: &Play| p.end.congestion()[0];
+
+    // RFC 8985, 7.3: the last segment again, once, with cwnd as it was. The timeout then runs from there, and backs off from
+    // where it was.
+    let mut p = measured(on, 65535);
+    p.end.write(&[1; 3 * SIZE as usize]);
+    assert_eq!(starts(&mut p), [0, s, 2 * s]);
+    let before = cwnd(&p);
+    assert_eq!(p.alarm(), 42);
+    assert_eq!(starts(&mut p), [2 * s]);
+    assert_eq!(cwnd(&p), before);
+    assert_eq!(p.alarm(), 1000);
+    assert_eq!(starts(&mut p), [0]);
+    assert_eq!(p.alarm(), 2000);
+    assert_eq!(starts(&mut p), [0]);
+
+    // One segment in flight, whose ACK may be late.
+    let mut p = measured(on, 65535);
+    p.end.write(&[1; 100]);
+    assert_eq!(starts(&mut p), [0]);
+    assert_eq!(p.alarm(), 90);
+    let probe = p.get();
+    assert_eq!((probe.seq, probe.text.len()), (L, 100));
+    p.quiet();
+
+    // Without SACK, or if it is off, or before anything was measured, there is none within a second.
+    let mut without = on;
+    without[10] = 0;
+    let mut off = on;
+    off[12] = NEVER;
+    for settings in [without, off] {
+        let mut p = measured(settings, 65535);
+        p.end.write(&[1; 3 * SIZE as usize]);
+        starts(&mut p);
+        assert_eq!(p.alarm(), 1000);
+        assert_eq!(starts(&mut p), [0]);
+    }
+
+    // New text goes first, also what Nagle's algorithm holds back.
+    let mut nagle = on;
+    nagle[9] = 1;
+    let mut p = measured(nagle, 65535);
+    p.end.write(&[1; 2 * SIZE as usize + 10]);
+    assert_eq!(starts(&mut p), [0, s]);
+    p.alarm();
+    assert_eq!(starts(&mut p), [2 * s]);
+    // But not beyond the window: with room for two and a half segments the second goes again.
+    let mut p = measured(nagle, 2 * s as u16 + 9);
+    p.end.write(&[1; 3 * SIZE as usize]);
+    assert_eq!(starts(&mut p), [0, s]);
+    p.alarm();
+    assert_eq!(starts(&mut p), [s]);
+
+    // A FIN is a last segment too.
+    let mut p = measured(on, 65535);
+    p.end.write(&[1; 300]);
+    p.end.close();
+    let all: Vec<_> = std::iter::from_fn(|| p.maybe()).map(|s| (s.flags, s.seq - L, s.text.len())).collect();
+    assert_eq!(all.last().unwrap().1 as usize + all.last().unwrap().2, 300);
+    assert!(all.last().unwrap().0.contains('F'));
+    p.alarm();
+    let probe = p.get();
+    assert!(probe.flags.contains('F') && probe.seq - L + probe.text.len() as u32 == 300, "{probe:?}");
+    p.quiet();
+
+    // The peer shuts its window, and only the probes of a zero window go out.
+    let mut p = measured(on, 65535);
+    p.end.write(&[1; 3 * SIZE as usize]);
+    starts(&mut p);
+    p.put(Seg { window: 0, ..ack(3 * s, &[]) });
+    p.end.write(&[1; 100]);
+    p.quiet();
+    assert_eq!(p.alarm(), 1000);
+
+    // 7.4.2: the probe repaired a loss, as one ACK of it says. When more is acknowledged cwnd gets smaller. 7.4.1: with a DSACK, or
+    // with a second ACK of the same, nothing was lost.
+    let more = |p: &mut Play| {
+        p.end.write(&[1; 2 * SIZE as usize]);
+        starts(p);
+        p.wait(20);
+        p.put(ack(5 * s, &[]));
+        starts(p);
+    };
+    for (acks, is_lost) in [
+        (vec![ack(3 * s, &[])], true),
+        (vec![twice(3 * s, 2 * s, 3 * s)], false),
+        (vec![ack(3 * s, &[]), twice(3 * s, 2 * s, 3 * s)], false),
+        (vec![ack(3 * s, &[]), ack(3 * s, &[])], false),
+    ] {
+        let mut p = measured(on, 65535);
+        p.end.write(&[1; 3 * SIZE as usize]);
+        starts(&mut p);
+        p.wait(10);
+        p.put(ack(2 * s, &[]));
+        starts(&mut p);
+        let before = cwnd(&p);
+        p.alarm();
+        assert_eq!(starts(&mut p), [2 * s]);
+        p.wait(20);
+        for ack in &acks {
+            p.put(ack.clone());
+            assert_eq!(starts(&mut p), []);
+        }
+        more(&mut p);
+        assert_eq!(cwnd(&p) < before, is_lost, "{acks:?}: {} was {before}", cwnd(&p));
+    }
+
+    // The probe shows a hole, and what is before it goes out at once although three segments aren't above it.
+    let mut p = measured(on, 65535);
+    p.end.write(&[1; 5 * SIZE as usize]);
+    starts(&mut p);
+    p.wait(20);
+    p.put(ack(2 * s, &[]));
+    p.quiet();
+    p.alarm();
+    assert_eq!(starts(&mut p), [4 * s]);
+    let before = cwnd(&p);
+    p.wait(20);
+    p.put(ack(2 * s, &[(4 * s, 5 * s)]));
+    assert_eq!(starts(&mut p), [2 * s, 3 * s]);
+    assert!(cwnd(&p) < before);
+
+    // No second one, whatever the peer sends, before both an ACK of new text and a round trip that was measured. A segment that
+    // went out twice measures none.
+    let mut p = measured(on, 65535);
+    p.end.write(&[1; 3 * SIZE as usize]);
+    starts(&mut p);
+    p.alarm();
+    assert_eq!(starts(&mut p), [2 * s]);
+    let probed = p.now;
+    for _ in 0..40 {
+        p.wait(20);
+        p.put(ack(0, &[]));
+        // Limited transmit has nothing new to send.
+        assert_eq!(starts(&mut p), [], "{} ms after the probe", (p.now - probed) / MS);
+        if p.end.congestion()[2] != 0 {
+            break;
+        }
+    }
+    let mut p = measured(on, 65535);
+    p.end.write(&[1; 3 * SIZE as usize]);
+    starts(&mut p);
+    p.alarm();
+    starts(&mut p);
+    p.wait(20);
+    p.put(ack(3 * s, &[]));
+    p.end.write(&[1; 3 * SIZE as usize]);
+    assert_eq!(starts(&mut p), [3 * s, 4 * s, 5 * s]);
+    assert_eq!(p.alarm(), 1000);
+    assert_eq!(starts(&mut p), [3 * s]);
+
+    // A peer that takes one segment at a time as late as it can, or says that it lost all else, gets at most one extra segment
+    // for each ACK of something new.
+    let mut p = measured(on, 65535);
+    let text = vec![1; 60_000];
+    let (mut done, mut sent, mut acks, mut all) = (0, 0, 0, 0);
+    while acks < 200 {
+        p.end.write(&text);
+        let count = starts(&mut p).len();
+        sent += count;
+        if count == 0 && all < 3 {
+            all += 1;
+            p.alarm();
+            continue;
+        }
+        all = 0;
+        done += 100;
+        acks += 1;
+        p.wait(1);
+        p.put(ack(done, &[]));
+    }
+    let flight = p.end.congestion()[0] as usize / SIZE as usize + 1;
+    assert!(sent <= 200 * 100 / SIZE as usize + 5 * acks + flight, "{sent} segments for {acks} ACKs");
+}
+
+/// To the peer a probe is old text. It gets an ACK at once that says so, but only 10 times a second. If one is swallowed, the
+/// sender's timeout asks again.
+fn test_answers_to_probes() {
+    let mut p = open(settings(false), 65536, 64);
+    receives(&mut p, &[(0, 500, &[])]);
+    for _ in 0..3 {
+        for _ in 0..10 {
+            p.wait(1);
+            p.put(seg("A", R, L, 65535, &[7; 500]));
+            assert_eq!(p.get().sack, [(R, R + 500)]);
+        }
+        p.put(seg("A", R, L, 65535, &[7; 500]));
+        p.quiet();
+        p.wait(1000);
+    }
+}
+
+/// A peer that never answers is given up at the same time with probes as without.
+fn test_probes_and_silence() {
+    let ends = [NEVER, 50 * MS].map(|allowance| {
+        let mut settings = settings(true);
+        (settings[3], settings[12]) = (30_000 * MS, allowance);
+        let mut p = measured(settings, 65535);
+        p.end.write(&[1; 3 * SIZE as usize]);
+        let mut count = 0;
+        while p.end.state() != Closed {
+            count += starts(&mut p).len();
+            assert!(p.now < 100_000 * MS);
+            if p.end.state() != Closed {
+                p.alarm();
+            }
+        }
+        (p.now, count)
+    });
+    println!("without probes given up after {} ms and {} segments, with them after {} and {}", ends[0].0 / MS, ends[0].1, ends[1].0 / MS, ends[1].1);
+    assert_eq!(ends[0].0, ends[1].0);
+    assert!(ends[1].1 <= ends[0].1 + 1);
+}
+
 pub fn test() {
+    test_probes();
+    test_answers_to_probes();
+    test_probes_and_silence();
     test_receiver();
     test_sender();
     test_liars();

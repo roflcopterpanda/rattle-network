@@ -4,6 +4,9 @@
 //! spoils packets. The scenarios of `buffers` and `sockets` are those of smoltcp's own tests in `storage/packet_buffer.rs`
 //! and `socket/udp.rs` (0BSD), with what each expects.
 
+#[path = "tails.rs"]
+pub(crate) mod tails;
+
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
@@ -1136,6 +1139,7 @@ pub fn run() {
         assert!(slowest < if kinds == [true, true] { 4_000_000 } else { 17_000_000 });
         assert!(most <= 40);
     }
+    tails::check(calls);
     rules(calls);
 }
 

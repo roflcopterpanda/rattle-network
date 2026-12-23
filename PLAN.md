@@ -916,7 +916,8 @@ turn them on. Both are on in the examples, as they are by default in Linux.
 - Blocks outside of the flight, and those upside down, are ignored. A block frees no data, as the peer may take it back
   (RFC 2018, 8), and a timeout clears the scoreboard.
 - A segment is lost by RFC 6675's `IsLost`: three ranges, or more than two segments' worth, are above it. All that the
-  peer lacks before the last such place counts as lost. `flight - credit` is its `pipe`.
+  peer lacks before the last such place counts as lost. `flight - credit` is its `pipe`. While a probe of the tail is in
+  flight, a block that ends with it is enough.
 - Limited transmit (RFC 3042) works with SACK and without.
 
 **CUBIC (RFC 9438)** counts in integers, and `tcp/specs/Cubic.antt` bounds how far it may be from the real formula. In the
@@ -966,22 +967,59 @@ retransmission timeout of at least 1 s. Loss is random. `tools/compare.sh loss` 
 the blocks, and the checks for text that came twice and whether cwnd is used. It was 4 to 7 %, until `wire::tcp::read_options`
 got a short way for a segment without options.
 
-**Tail loss.** If the last segment of a short message is lost, only the retransmission timeout notices, so the message
-takes 1 s longer, with smoltcp too. With a minimum of 200 ms, like Linux's, it takes 200 ms longer.
+**Tail loss.** If the last segments of a message are lost, no later ones tell of it, and only the retransmission timeout
+notices. So we send a tail loss probe (RFC 8985, 7) on connections with SACK, unless `Settings::tail_probe` is `None`.
+- It comes after two smoothed round trips without an ACK of new data, and a bit: 2 ms as in Linux, or `tail_probe` if only
+  one segment is in flight, whose ACK the peer may delay. The default, 50 ms, is above the 40 ms of Linux and our own 10 ms.
+  Before a round trip was measured it is one second.
+- It is new text if there is some and the peer's window has room, else the last segment again, with the FIN if that was sent. Neither
+  Nagle's algorithm nor cwnd holds it back, so there can be one segment more than cwnd in flight.
+- There is no second one before a round trip was measured on new data. Nor is there one in recovery, against a window of 0,
+  before the handshake is over or in TIME-WAIT.
+- It is no sign of a loss. cwnd, the RTO, and the time at which a silent peer is given up stay as they are. The
+  retransmission timer starts again from the probe.
+- If the ACK for it has a block, there is a hole below, which goes out at once although fewer than three segments are above
+  it. RFC 8985 leaves this to RACK. We need only one comparison for it (`lost_for` in
+  `tcp/specs/Congestion.antt`).
+- If the probe itself filled the hole, cwnd gets smaller once more is acknowledged. A DSACK or a second ACK of the same
+  says that nothing was lost, and then it stays (7.4).
+- `Endpoint::next` says in its contract when the probe comes, so a stack that forgets it isn't proved (`Watches`), and
+  `net` wakes for it (`Sleeps`).
+
+We differ from the RFC twice:
+- If the timeout comes first, it does its usual work. The RFC would have a probe at that time instead, and the timeout an RTO later.
+- We also probe while the peer reports blocks but no loss is declared yet. RACK's reordering timer does that in the RFC.
+
+The time in ms until the peer has a message of 1 to 10 segments of which the last are lost, with a shortest timeout of
+200 ms. smoltcp's is a second. `tools/compare.sh stack tails` and `tools/tails.py` give all cases:
+
+| Round trip, lost | Ours to ours, before | Ours to ours | Ours to smoltcp | smoltcp to ours | Ours to Linux, before | Ours to Linux | Linux to Linux |
+|---|---|---|---|---|---|---|---|
+| 0.1 ms, last 1 | 210 to 220 | 2 to 51 | 2 to 50 | 1000 to 1010 | 201 | 3 to 5 | 205 to 208 |
+| 0.1 ms, last 2 or 3 | 210 to 230 | 3 | 3 | 1000 to 1010 | 201 to 204 | 3 to 5 | 5 to 12 |
+| 1 ms, last 1 | 212 to 223 | 6 to 55 | 5 to 54 | 1001 to 1012 | 201 to 207 | 8 to 10 | 206 to 209 |
+| 1 ms, last 2 or 3 | 213 to 234 | 6 to 8 | 6 to 7 | 1001 to 1012 | 202 to 203 | 9 to 12 | 12 to 19, at times 220 |
+| 20 ms, last 1 | 240 to 270 | 120 to 153 | 100 to 133 | 1010 to 1040 | 212 to 235 | 87 to 110 | 235 to 257 |
+| 20 ms, last 2 or 3 | 260 to 300 | 72 to 125 | 72 to 105 | 1010 to 1040 | 231 to 259 | 109 to 131 | 95 to 119, at times 330 |
+| 100 ms, last 1 | 373 to 470 | 373 to 470 | 263 to 360 | 1050 to 1160 | 499 to 740 | 415 to 531 | 386 to 473 |
+| 100 ms, last 2 or 3 | 473 to 580 | 352 to 580 | 352 to 470 | 1050 to 1160 | 622 to 841 | 526 to 632 | 356 to 561, at times 790 |
+
+- At 100 ms our timeout, which is the round trip and four times its variation but at least 200 ms, comes before two round trips. Linux adds
+  its 200 ms to the round trip instead.
+- Towards Linux our FIN follows right behind the text, so there is always more than one segment in flight.
+- With one segment in flight Linux waits 200 ms for a delayed ACK, and we 50 ms.
+- If the probe is lost as well, the timeout comes after it as it did before.
+- Without a loss we never sent a segment twice with round trips of 0.1 to 100 ms, delayed ACKs, and delays that change by
+  up to a round trip, or by 2 ms at 0.1 ms, 470 000 segments in all.
+- If 10 % of the ACKs get lost at 0.1 ms, 200 messages of up to 30 kB take 0.6 s, and 14.5 s without probes.
+- To the peer a repeated probe is old text, and it answers such at most 10 times a second. If that swallows the answer, the
+  timeout asks again.
+- If the DSACK for a needless probe comes only with an ACK of later text, since the one before was lost, cwnd still gets smaller.
+- For bulk transfers with loss the probe changes nothing up to 3 %. At 10 % goodput is 0 to 19 % higher.
+- `next` works out the time of the probe each time it has nothing more to send. With SACK a round trip in memory takes 3 to
+  7 % longer (64 bytes: 208 ns, was 196), and without it up to 3 %. Bulk transfers differ by less than they vary.
 
 **Left out, and why.**
-- **A tail loss probe (RFC 8985, 7)** would bring that to about two round trips. It needs:
-  - from the timers: a deadline at 2 SRTT, later if one segment is in flight (its ACK may be delayed), never after the
-    retransmission timeout, and 1 s without an estimate. New text and an ACK of new data start it, except in recovery or
-    while the scoreboard has ranges. `Wait` gets one more case, and `IsCalm` has to know of it;
-  - one number, `TLP.end_seq`, and one flag, whether the probe was sent before. There is at most one probe in flight, and
-    none before the round trip was measured again;
-  - from the sender: a segment of new text, or else the *last* segment of the flight. Today we only send again from
-    SND.UNA or a hole;
-  - from the scoreboard: that a block for the probe marks what is before it as lost, although fewer than three ranges are
-    above. RACK does that by time, and `IsLost` can't;
-  - from `selective`: the peer's DSACK, which we ignore today. It tells a needless probe from one that repaired a loss, and
-    the latter has to make cwnd smaller.
 - **RACK (RFC 8985)** needs the time at which each segment was sent, so a list as long as the flight.
 - **PRR (RFC 9937)** paces recovery. We follow RFC 6675, which halves at once and then sends as `pipe` allows.
 - **RFC 6675's rules 3 and 4 of `NextSeg`** (segments not yet known to be lost, and the rescue retransmission). The

@@ -2,14 +2,21 @@
 
 -- What the steps inside of endpoint.rt promise each other, and what follows from the state machine's rules for them.
 
+from Rattle.tcp.specs.Timer use WaitsFor
+from Rattle.tcp.specs.Endpoint use IsProbe
+from Rattle.tcp.specs.Endpoint use Watches
+from Rattle.tcp.specs.Endpoint use may_probe
+from Rattle.tcp.specs.Timer use latest
+from Rattle.tcp.specs.Timer use watched
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Lemmas.Congestion use small-board
 from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.tcp.specs.Lemmas.Receive use still-holds
 from Rattle.tcp.specs.Congestion use SameUse, SameWindow, Sound as IsSoundCongestion, initial_window, is_repeating, largest_flight
+from Rattle.tcp.specs.Congestion use Probes as ProbesCongestion
 from Rattle.tcp.specs.Endpoint use
-    Agrees, flight_of, HasBlocks, has_to_tell, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of, Connects, IsOffer, IsScaleFor, StartsOver, Untouched, is_credible, waits_for
+    has_fresh, tail_for, waited, Agrees, flight_of, HasBlocks, has_to_tell, learned, Answers, Drops, Arrived, HasRepeated, HasSent, IsBehind, is_news, promised_of, sayable, Replies, is_due, is_pending, is_refusal, spend, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of, Connects, IsOffer, IsScaleFor, StartsOver, Untouched, is_credible, waits_for
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, HoldsSame, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
@@ -60,7 +67,7 @@ Keeps old new = SameConnection old new × SameBuffers old new × (new.congestion
 -- What selective acknowledgments tell of stays as it is, and so does when they go out.
 abbrev pub TellsSame : Endpoint → Endpoint → Type 0
 TellsSame old new = (new.receive ≡ old.receive) × (new.repeat ≡ old.repeat) × (new.congestion.is_sack ≡ old.congestion.is_sack)
-    × (new.stamps.is_on ≡ old.stamps.is_on) × (new.timer.ack_at ≡ old.timer.ack_at)
+    × (new.stamps.is_on ≡ old.stamps.is_on) × (new.timer.ack_at ≡ old.timer.ack_at) × (new.timer.is_probed ≡ old.timer.is_probed)
 
 pub tells-earlier : (c : Config) (e m e' : Endpoint) (s : Segment) → TellsSame e m → HasBlocks c m e' s → HasBlocks c e e' s
 tells-earlier c e m e' s alike is =
@@ -73,7 +80,7 @@ tells-earlier c e m e' s alike is =
   }
 
 pub tells-both : (e m n : Endpoint) → TellsSame e m → TellsSame m n → TellsSame e n
-tells-both e m n one_ two = (two.0 ∙ one_.0, two.1 ∙ one_.1, two.2 ∙ one_.2, two.3 ∙ one_.3, two.4 ∙ one_.4)
+tells-both e m n one_ two = (two.0 ∙ one_.0, two.1 ∙ one_.1, two.2 ∙ one_.2, two.3 ∙ one_.3, two.4 ∙ one_.4, two.5 ∙ one_.5)
 
 -- What the first segments leave alone if they aren't the peer's SYN.
 abbrev pub KeepsBuffers : Endpoint → Endpoint → Type 0
@@ -163,6 +170,48 @@ pub record HasRested (c : Config) (now : ℕ) (old new : Endpoint) : Type 0 wher
   pub same : new.connection.state ≢ Closed → new.connection ≡ old.connection
   pub acks : new.timer.ack_at ≡ old.timer.ack_at
   pub told : TellsSame old new
+  pub limits : SameLimits old.congestion new.congestion
+
+-- What the time of a tail loss probe depends on.
+pub record SameTail (old new : Endpoint) : Type 0 where
+  pub connection : (new.connection ≡ old.connection) × (new.resend ≡ old.resend)
+  pub congestion : (new.congestion.phase ≡ old.congestion.phase) × (new.congestion.lost ≡ old.congestion.lost) × SameLimits old.congestion new.congestion
+  pub is_probed : (new.timer.is_probed ≡ old.timer.is_probed) × (new.timer.timeout ≡ old.timer.timeout)
+  pub waits : new.timer.wait ≡ waits_for new
+  pub timer : old.timer.wait ≡ new.timer.wait
+    → (new.timer.at ≡ old.timer.at) × (new.timer.sent_at ≡ old.timer.sent_at) × (new.timer.estimate ≡ old.timer.estimate)
+      × (new.timer.give_up_at ≡ old.timer.give_up_at)
+
+-- What a tail loss probe takes, for `IsProbe`.
+pub record Probes (now : ℕ) (old new : Endpoint) (result : ℕ × ℕ × Bool) : Type 0 where
+  pub some : 0 < result.1 + one result.2
+  pub fresh : has_fresh old ≡ true → (result.0 ≡ flight_of old.connection) × (result.1 ≡ min (old.send.len - old.send.sent) old.congestion.mss)
+      × (new.send.sent ≡ old.send.sent + result.1) × (new.timer.is_timing ≡ true)
+      × (old.timer.is_timing ≡ true → SameTiming old.timer new.timer)
+      × (old.timer.is_timing ≡ false → (new.timer.timed_at ≡ now) × (new.timer.timed_end ≡ new.connection.next))
+  pub last : has_fresh old ≡ false → (new.connection ≡ old.connection) × (new.send ≡ old.send) × (result.0 + result.1 ≡ old.send.sent)
+      × (result.0 + result.1 + one result.2 ≡ flight_of old.connection)
+      × (result.1 ≡ min old.send.sent old.congestion.mss) × (result.2 ≡ old.connection.fin_sent) × (new.timer.is_timing ≡ false)
+  pub timer : (new.timer.at ≡ now + old.timer.timeout) × (new.timer.timeout ≡ old.timer.timeout) × (new.timer.give_up_at ≡ old.timer.give_up_at)
+      × (new.timer.wait ≡ Flight) × (new.timer.is_probed ≡ true)
+  pub congestion : ProbesCongestion old.congestion (flight_of new.connection) (has_fresh old) new.congestion
+  pub same : (new.trip ≡ old.trip) × (new.answer ≡ old.answer) × (new.resend ≡ old.resend) × (new.send.len ≡ old.send.len)
+      × (new.stamps ≡ old.stamps) × (new.edge ≡ old.edge) × (new.receive ≡ old.receive) × (new.repeat ≡ old.repeat)
+      × (new.timer.ack_at ≡ old.timer.ack_at) × (new.connection.state ≡ old.connection.state) × (new.connection.syn_acked ≡ old.connection.syn_acked)
+      × (new.connection.expected ≡ old.connection.expected) × (new.connection.receive_window ≡ old.connection.receive_window)
+      × (new.connection.terms ≡ old.connection.terms)
+
+-- What `step` leaves if it has nothing to send.
+pub record Paused (old new : Endpoint) : Type 0 where
+  pub connection : new.connection ≡ old.connection
+  pub limits : SameLimits old.congestion new.congestion
+  pub told : TellsSame old new
+  pub spends : (is_pending new.answer ≡ false) × (spend new ≤ spend old)
+
+-- `step`, if no timer has expired and nothing is to be sent again.
+pub record Calmly (old new : Endpoint) (result : Option Segment) : Type 0 where
+  pub fresh : (s : Segment) → result ≡ some s → 0 < s.count + one s.fin → s.offset ≡ flight_of old.connection
+  pub quiet_ : ((s : Segment) → result ≡ some s → s.count + one s.fin ≡ 0) → SameTail old new
 
 -- After a timeout, all that is in flight may be lost.
 pub record IsLost (e : Endpoint) : Type 0 where
@@ -1813,3 +1862,95 @@ offered c size incoming terms is ours = record
 pub agreed : (window : ℕ) (terms : Terms) (at : ℕ) (g : Arrival) (c : Connection) → Listens window terms at g (Ok c)
     → (options : Options) × (g.options ≡ some options) × (c.terms ≡ agree (offer terms) options)
 agreed window terms at g c (accepts options t may syn there is made) = (options, there, is.terms ∙ made.terms)
+
+-- ---- Tail loss probes
+
+-- What the user and the peer can't see doesn't move the probe.
+pub tail-same : (c : Config) (old new : Endpoint) → SameTail old new → old.timer.wait ≡ Flight → tail_for c new ≡ tail_for c old
+tail-same c old new is flies = go old.timer.wait refl new.timer.wait refl
+  where
+    go : (v : Wait) → old.timer.wait ≡ v → (w : Wait) → new.timer.wait ≡ w → tail_for c new ≡ tail_for c old
+    go v was Flight waits =
+      grind only (is.connection, is.congestion, is.is_probed, is.timer (flies ∙ sym waits), waits, flies)
+    go v was Idle waits = grind only (is, waits, flies)
+    go v was Shut waits = grind only (is, waits, flies)
+    go v was Small waits = grind only (is, waits, flies)
+    go v was Linger waits = grind only (is, waits, flies)
+
+-- If nothing was sent, the connection is where it was.
+pub stays-put : (d d' : Connection) (t u : Tcb) → Is d t → Is d' u → d' ≡ d → d'.state ≢ Closed → Sending t u → u ≡ t
+stays-put d d' t u was is alike lives (same at) = at
+stays-put d d' t u was is alike lives (sends count fin may does) = grind only (was, is, alike, may, does)
+stays-put d d' t u was is alike lives (gives_up at) = absurd (lives (is.state ∙ ap (λ t. t.state) at))
+stays-put d d' t u was is alike lives (waited over at) = absurd (lives (is.state ∙ ap (λ t. t.state) at))
+
+pub watched-sound : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (may is_single : Bool) (t : Tcb) → Sound c incoming outgoing e t
+    → Sound c incoming outgoing (with_timer e (watched c.timers e.timer may is_single)) t
+watched-sound c incoming outgoing e may is_single t was =
+  kept-sound c incoming outgoing e (with_timer e (watched c.timers e.timer may is_single)) t was (refl, (refl, refl), refl, refl, refl) (record {
+    timeout = was.timer.timeout; probe_delay = was.timer.probe_delay; estimate = was.timer.estimate; runs = was.timer.runs; answers = was.timer.answers;
+  })
+
+-- There is only a time for it if there may be one.
+pub overdue : (c : Config) (e : Endpoint) (now : ℕ) → tail_for c e ≤ now → now < latest → (may_probe e ≡ true) × (e.timer.is_probed ≡ false)
+overdue c e now due soon = go (may_probe e) refl e.timer.is_probed refl
+  where
+    go : (m : Bool) → may_probe e ≡ m → (p : Bool) → e.timer.is_probed ≡ p → (may_probe e ≡ true) × (e.timer.is_probed ≡ false)
+    go true may false not_yet = (may, not_yet)
+    go false may p is = absurd (let at : never ≤ now = rw may at due in omega (at, soon))
+    go true may true is = absurd (let at : never ≤ now = rw (may, is) at due in omega (at, soon))
+
+-- An endpoint that `fresh` had no text for, once its timers are set.
+pub calm-rests : (now : ℕ) (s : Settings) (e b m new : Endpoint)
+    → (b.connection ≡ e.connection) × (b.send ≡ e.send) × (b.timer ≡ e.timer) × (b.resend ≡ e.resend)
+    → (b.congestion.phase ≡ e.congestion.phase) × (b.congestion.lost ≡ e.congestion.lost) × SameLimits e.congestion b.congestion
+    → Keeps b m → WaitsFor s b.timer now m.timer.wait m.timer → m.timer.wait ≡ waits_for b → m.resend ≡ b.resend
+    → (new.connection ≡ m.connection) × (new.send ≡ m.send) × (new.resend ≡ m.resend)
+    → (new.congestion.phase ≡ m.congestion.phase) × (new.congestion.lost ≡ m.congestion.lost) × SameLimits m.congestion new.congestion
+    → (new.timer.wait ≡ m.timer.wait) × (new.timer.at ≡ m.timer.at) × (new.timer.timeout ≡ m.timer.timeout) × (new.timer.sent_at ≡ m.timer.sent_at)
+      × (new.timer.estimate ≡ m.timer.estimate) × (new.timer.give_up_at ≡ m.timer.give_up_at)
+    → new.timer.is_probed ≡ e.timer.is_probed → SameTail e new
+calm-rests now s e b m new alike slow keeps settles waits resend after paced timer probed = record {
+  connection = (after.0 ∙ keeps.0 ∙ alike.0, after.2 ∙ resend ∙ alike.3);
+  congestion = grind only (slow, keeps.2, paced);
+  is_probed = (probed, kept_ e.timer.wait refl m.timer.wait refl);
+  waits = grind only (timer.0, waits, after, keeps.0, keeps.1);
+  timer = λ is. let still_ : m.timer ≡ b.timer = settles.goes_on (ap (λ m. m.wait) alike.2 ∙ is ∙ timer.0) in
+    grind only (timer, still_, alike.2);
+}
+  where
+    kept_ : (v : Wait) → e.timer.wait ≡ v → (w : Wait) → m.timer.wait ≡ w → new.timer.timeout ≡ e.timer.timeout
+    kept_ v was w is = grind only (settles, alike.2, timer)
+
+-- What `next` promises of a probe, if `m` is what is left after all else.
+pub watches-probe : (c : Config) (now : ℕ) (e m e' : Endpoint) (s : Segment) → SameTail e m → m.send ≡ e.send
+    → tail_for c m ≤ now → m.timer.is_probed ≡ false → m.timer.wait ≡ Flight → IsProbe now m e' s → Watches c now e e' (some s)
+watches-probe c now e m e' s tail alike due not_yet flies is = record {
+  sends = λ none. absurd (grind_qf only (none));
+  probes = λ s' is-s some. inr (go e.timer.wait refl, sym tail.is_probed.0 ∙ not_yet, subst (IsProbe now e e') (some-injective is-s) moved_);
+  acks = λ s' is-s empty. absurd (omega (is.some, ap (λ s. s.count + one s.fin) (some-injective is-s), empty));
+}
+  where
+    go : (v : Wait) → e.timer.wait ≡ v → (tail_for c e ≤ now) ⊎ (e.timer.wait ≢ Flight)
+    go Flight was = inl (rw (tail-same c e m tail was) at due)
+    go Idle was = inr grind
+    go Shut was = inr grind
+    go Small was = inr grind
+    go Linger was = inr grind
+    moved_ : IsProbe now e e' s
+    moved_ = grind only (is, alike, tail.connection, tail.congestion, tail.is_probed, tail.timer, flies)
+
+-- The probe leaves its marks once its text is taken.
+pub picks-probed : (c : Config) (incoming outgoing : ℕ) (e b : Endpoint) (g : Congestion) (m : Timer) (offset n : ℕ) (fin : Bool) (t u : Tcb)
+    → Picks c incoming outgoing e b (some (offset, n, fin)) t u → IsSoundCongestion g → SameLimits b.congestion g
+    → (g.recover ≤ u.nxt - u.una) × (g.board ≡ b.congestion.board) → IsSoundTimer c.timers m
+    → Picks c incoming outgoing e (with_events b g m b.trip b.edge b.answer b.resend b.stamps) (some (offset, n, fin)) t u
+picks-probed c incoming outgoing e b g m offset n fin t u is sound limits marks timer = record {
+  sound = still c incoming outgoing b g m b.trip b.edge b.answer b.resend b.stamps u is.sound sound limits
+    (marks.0, rw marks.1 is.sound.recover.1) (λ at. absurd (grind only (is.choice.text, at, is.sound.is.valid.opening at))) timer (λ on. on);
+  does = is.does; ours = is.ours; theirs = is.theirs; edge = is.edge;
+  choice = record {
+    after_syn = is.choice.after_syn; text = is.choice.text; some = is.choice.some; here = is.choice.here; ends = is.choice.ends;
+    in_window = is.choice.in_window; short = rw limits.0 is.choice.short;
+  };
+}

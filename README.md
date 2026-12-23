@@ -49,6 +49,8 @@ tools/compare.sh whole                    # time whole stacks: ours in a proved 
 tools/compare.sh ethernet                 # and over Ethernet, with ARP and neighbor discovery
 tools/compare.sh multicast                # time groups: ours in a proved program, against smoltcp's
 tools/compare.sh stack                    # the same with ours unproved, and in one program
+tools/compare.sh stack tails              # how long messages take whose last segments get lost
+sudo tools/tails.py                       # the same with Linux, as sender and receiver
 ```
 
 ## Calling it
