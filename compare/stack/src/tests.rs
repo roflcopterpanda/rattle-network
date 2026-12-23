@@ -20,6 +20,9 @@ use std::mem::transmute;
 #[path = "attacks.rs"]
 pub mod attacks;
 
+#[path = "cookies.rs"]
+pub mod cookies;
+
 #[path = "strangers.rs"]
 pub mod strangers;
 
@@ -47,7 +50,7 @@ pub type Raw = *mut c_void;
 
 #[derive(Clone, Copy)]
 pub struct Calls {
-    pub open: unsafe extern "C" fn(*const u8, usize, usize, *const [usize; 6], u64) -> Raw,
+    pub open: unsafe extern "C" fn(*const u8, usize, usize, *const [usize; 7], u64, u64) -> Raw,
     pub close: unsafe extern "C" fn(Raw),
     pub receive: unsafe extern "C" fn(Raw, u64, u64, *const u8, usize) -> usize,
     pub transmit: unsafe extern "C" fn(Raw, u64, *mut u8, usize) -> usize,
@@ -137,7 +140,12 @@ impl Host {
     }
     /// With a user timeout in microseconds, or none if it is 0.
     fn with_timeout(calls: Calls, own: &[u8], mtu: usize, sizes: [usize; 6], user_timeout: u64) -> Host {
-        Host { calls, it: unsafe { (calls.open)(own.as_ptr(), own.len(), mtu, &sizes, user_timeout) }, mtu }
+        Host::with_cookies(calls, own, mtu, sizes, user_timeout, 32, 0)
+    }
+    /// With room for `replies` to strangers, and SYN cookies unless their key is 0.
+    fn with_cookies(calls: Calls, own: &[u8], mtu: usize, sizes: [usize; 6], user_timeout: u64, replies: usize, key: u64) -> Host {
+        let [a, b, c, d, e, f] = sizes;
+        Host { calls, it: unsafe { (calls.open)(own.as_ptr(), own.len(), mtu, &[a, b, c, d, e, f, replies], user_timeout, key) }, mtu }
     }
     fn receive(&mut self, now: u64, random: u64, packet: &[u8]) -> usize {
         // Exactly as long as the packet, so that a read past its end would be past the allocation's.
@@ -1389,6 +1397,6 @@ fn rules(calls: Calls) {
         ("the table stays fast", test_table_stays_fast),
     ];
     let failed: Vec<&str> =
-        all.iter().chain(strangers::RULES).filter(|(_, run)| std::panic::catch_unwind(|| run(calls)).is_err()).map(|(name, _)| *name).collect();
-    assert!(failed.is_empty(), "{} of {} rules are broken: {failed:#?}", failed.len(), all.len() + strangers::RULES.len());
+        all.iter().chain(strangers::RULES).chain(cookies::RULES).filter(|(_, run)| std::panic::catch_unwind(|| run(calls)).is_err()).map(|(name, _)| *name).collect();
+    assert!(failed.is_empty(), "{} of {} rules are broken: {failed:#?}", failed.len(), all.len() + strangers::RULES.len() + cookies::RULES.len());
 }

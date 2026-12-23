@@ -4,11 +4,13 @@
 
 use crate::connection::{self, Connection, End, family, swapped};
 use crate::datagrams::BindError;
+use crate::heap::Heap;
 use crate::key::{Key, is_unicast};
 use crate::owners;
 use crate::ready::Ready;
 use crate::refusals::{Refusal, Refusals};
 use crate::table::Table;
+use tcp::cookie;
 use tcp::endpoint::{self, Config, Endpoint, Segment};
 use tcp::state;
 use tcp::timer::NEVER;
@@ -18,6 +20,7 @@ use wire::tcp::{self as header, Header};
 ghost { from native.List use get_elem? };
 ghost { from native.List use length };
 ghost { use Rattle.net.specs.Connection as connection_spec };
+ghost { use Rattle.net.specs.Heap as heap_spec };
 ghost { use Rattle.net.specs.Key as key_spec };
 ghost { use Rattle.net.specs.Owners as owners_spec };
 ghost { use Rattle.net.specs.Ready as ready_spec };
@@ -39,6 +42,15 @@ pub struct Listener {
     pub port: u16,
 }
 
+/// SYN cookies: when there is no place for a SYN, its answer has all that has to be known in it, and nothing is kept.
+#[derive(Clone, Copy)]
+pub struct Cookies {
+    /// Nobody else may know it. With `None` there are no cookies, and the half-open connection that began first gives way.
+    pub key: Option<[u64; 2]>,
+    /// No cookie that went out is good any more from then on.
+    pub until: u64,
+}
+
 #[derive(Drop)]
 pub struct Streams {
     /// The most bytes in a packet.
@@ -50,16 +62,19 @@ pub struct Streams {
     pub known: Table,
     pub listening: Table,
     pub ready: Ready,
+    /// Which place goes to the next new connection.
+    pub places: Heap,
     pub refusals: Refusals,
     /// Whether the last packet was a refusal, so that a connection comes before the next.
     pub was_refusal: bool,
     /// Those that are over, until the application hears of it.
     pub over: Ready,
-    /// No connection that isn't in `ready` has anything to send before this.
-    pub wake: u64,
+    /// When each connection has to be asked, if nothing else happens before. It may be too early.
+    pub deadlines: Heap,
     /// The last segment's key, and whose it was.
     pub last: Key,
     pub last_owner: Option<u32>,
+    pub cookies: Cookies,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +84,10 @@ pub enum Event {
     /// A listener has this new one, which isn't open yet. It is the application's once it is established, which comes
     /// with a `Changed`. Before that it can vanish without a word, and its place can go to another.
     Began(usize),
+    /// A listener has this new one from an ACK with a cookie, and it is the application's at once, with the text that came.
+    Opened(usize),
+    /// A listener's, but there is no place for it now. A SYN-ACK with a cookie goes out, and nothing is kept.
+    Invited,
     /// Nobody waits for it. A RST goes out if one is due.
     Unowned,
     /// Every connection is in use, and none gives way.
@@ -95,11 +114,25 @@ pub enum ConnectError {
     NoRoom,
 }
 
+/// Notes how soon this place can go to another. Nothing changes that while the application has the connection.
+#[inline(always)]
+fn settle(places: &mut Heap, was_held: bool, i: u32, it: &Connection)
+    requires { heap_spec.Has places.old i }
+    ensures held { was_held ≡ true → places.new ≡ places.old }
+    ensures other { was_held ≡ false → spec.Settles (length places.old.tree) places.old places.new i it.now }
+{
+    if !was_held {
+        let (rank, time) = it.rank();
+        places.set(i, rank, time);
+    }
+}
+
 impl Streams {
     /// `known` and `listening` have to be empty, and `known` has to have more slots than there are connections.
     pub fn new(
         mtu: usize, config4: Config, config6: Config, connections: Vec<Connection>, listeners: Vec<Listener>, known: Table,
-        listening: Table, ready: Ready, over: Ready,
+        listening: Table, ready: Ready, over: Ready, places: Heap, deadlines: Heap,
+        replies: Vec<Option<Refusal>>, key: Option<[u64; 2]>,
     ) -> Streams
         requires mtu { mtu ≤ 65535 }
         requires configs { spec.FitsIn mtu 20 config4 × spec.FitsIn mtu 40 config6 }
@@ -110,15 +143,21 @@ impl Streams {
         requires room { length connections < length known.slots }
         requires listening { table_spec.Sound listening × ((key : _) (value : ℕ) → ¬ table_spec.Has listening key value) }
         requires ready { ready_spec.Sound (length connections) ready × ready_spec.Sound (length connections) over }
+        requires places { heap_spec.Sound (length connections) places × ((i : ℕ) → i < length connections → heap_spec.key places i ≡ 0) }
+        requires deadlines { heap_spec.Sound (length connections) deadlines }
+        requires replies { (0 < length replies) × (length replies ≤ 1073741824) × ((p : ℕ) → refusals_spec.empty_at replies p) }
         ensures sound { spec.Sound result }
         ensures value { (result.connections ≡ connections) × (result.listeners ≡ listeners) × (result.mtu ≡ mtu) }
         ensures tables { (result.known ≡ known) × (result.listening ≡ listening) }
         ensures configs { (result.config4 ≡ config4) × (result.config6 ≡ config6) }
-        ensures lines { (result.ready ≡ ready) × (result.over ≡ over) × (result.refusals.count ≡ 0) }
+        ensures lines { (result.ready ≡ ready) × (result.over ≡ over) × (result.places ≡ places) × (result.deadlines ≡ deadlines) × (result.refusals.count ≡ 0) }
+        ensures replies { result.refusals.places ≡ replies }
+        ensures cookies { result.cookies ≡ record { key = key; until = 0; } }
     {
         Streams {
-            mtu, config4, config6, connections, listeners, known, listening, ready, refusals: Refusals::new(), was_refusal: false,
-            over, wake: NEVER, last: Key::any(0), last_owner: None,
+            mtu, config4, config6, connections, listeners, known, listening, ready, places, refusals: Refusals::new(replies), was_refusal: false,
+            over, deadlines, last: Key::any(0), last_owner: None,
+            cookies: Cookies { key, until: 0 },
         }
     }
 
@@ -172,25 +211,8 @@ impl Streams {
         ensures some { (i : ℕ) → result ≡ Some i → (c : _) × spec.IsPlace self.now i c }
         ensures full { result ≡ None → spec.NoPlace self.now }
     {
-        let mut spent: Option<usize> = None;
-        let mut until = 0;
-        let mut open: Option<usize> = None;
-        let mut began = 0;
-        for i in 0..self.connections.len() {
-            let it = &self.connections[i];
-            if !it.is_used {
-                return Some(i);
-            }
-            if it.is_new && it.is_known && (open.is_none() || it.began_at < began) {
-                open = Some(i);
-                began = it.began_at;
-            }
-            if it.is_spent() && (spent.is_none() || it.end.timer.at < until) {
-                spent = Some(i);
-                until = it.end.timer.at;
-            }
-        }
-        if spent.is_some() { spent } else { open }
+        let first = self.places.first()?;
+        if first.rank < 3 { Some(first.who as usize) } else { None }
     }
 
     /// Forgets a connection that gives way.
@@ -206,6 +228,7 @@ impl Streams {
         let key = Key::exact(&swapped(&it.addresses), it.remote_port, it.port);
         it.is_used = false;
         it.is_known = false;
+        settle(&mut self.places, false, i as u32, it);
         self.known.remove(&key);
         self.last_owner = None;
     }
@@ -238,6 +261,7 @@ impl Streams {
         it.addresses = *addresses;
         it.port = port;
         it.remote_port = remote_port;
+        settle(&mut self.places, false, i as u32, it);
         self.last_owner = None;
         self.ready.push(i as u32);
     }
@@ -364,11 +388,9 @@ impl Streams {
         let text = &bytes[header.header_len as usize..];
         let key = Key::exact(addresses, header.source_port, header.destination_port);
         let Some(i) = self.locate(&key) else {
-            return self.unknown(now, random, addresses, &key, &header, text.len() as u32);
+            return self.unknown(now, random, addresses, &key, &header, text);
         };
-        let config = family(&self.config4, &self.config6, addresses);
-        self.connections[i as usize].arrives(config, now, &header, text);
-        self.ready.push(i);
+        self.hears(now, i as usize, addresses, &header, text);
         Event::Changed(i as usize)
     }
 
@@ -392,31 +414,43 @@ impl Streams {
         }
         let text = &bytes[header.header_len as usize..];
         let config = family(&self.config4, &self.config6, addresses);
-        if !self.connections[i as usize].arrives_unread(config, now, &header, text, front) {
+        let it = &mut self.connections[i as usize];
+        let was_held = it.is_held();
+        if !it.arrives_unread(config, now, &header, text, front) {
             return Some(Event::Broken);
         }
+        settle(&mut self.places, was_held, i, it);
         self.refusals.pass();
         self.ready.push(i);
         Some(Event::Changed(i as usize))
     }
 
     #[inline(never)]
-    fn unknown(&mut self, now: u64, random: u64, addresses: &Addresses, key: &Key, header: &Header, len: u32) -> Event
+    fn unknown(&mut self, now: u64, random: u64, addresses: &Addresses, key: &Key, header: &Header, text: &[u8]) -> Event
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
         requires key { key.now ≡ key_spec.exact_key addresses.now header.now.source_port header.now.destination_port }
         requires pair { connection_spec.ArePair addresses.now }
         requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Unknown self.old self.new now random addresses.now header.now len result }
+        ensures done { spec.Unknown self.old self.new now random addresses.now header.now text.now result }
         ensures turn { spec.TurnAfter self.old self.new result }
         ensures refusals { spec.LeavesRefusals self.old self.new result }
     {
-        // A listener has no use for an ACK either (RFC 9293, 3.10.7.2), and its sender hears so even if we are full.
+        let len = text.len() as u32;
         let is_unwanted = owners::owner(&self.listening, &owners::destination(addresses), header.destination_port).is_none();
+        if !is_unwanted && header.ack && now < self.cookies.until {
+            return self.returns(now, addresses, key, header, text);
+        }
+        // Without a cookie a listener has no use for an ACK either (RFC 9293, 3.10.7.2), and its sender hears so even if we
+        // are full.
         if header.ack || is_unwanted {
             self.refuse(addresses, header, endpoint::refusal(state::refuse(header, len)));
             return Event::Unowned;
+        }
+        if let Some(secret) = self.cookies.key && let Some(i) = self.crowded() {
+            return self.invite(now, i, &secret, addresses, header, len);
         }
         let Some(i) = self.place() else {
             return Event::Full;
@@ -435,10 +469,113 @@ impl Streams {
         }
     }
 
+    /// If no place is free and none is in TIME-WAIT, one whose room is as large as what a cookie offers.
+    fn crowded(&self) -> Option<usize>
+        requires { spec.Sound self.now }
+        ensures some { (i : ℕ) → result ≡ Some i → (i < length self.now.connections) × spec.IsShort self.now }
+        ensures none { result ≡ None → (length self.now.connections ≡ 0) ⊎ ¬ spec.IsShort self.now }
+    {
+        let first = self.places.first()?;
+        if first.rank >= 2 { Some(first.who as usize) } else { None }
+    }
+
+    /// Answers a SYN with a cookie, which is all that remains of it.
+    fn invite(&mut self, now: u64, i: usize, key: &[u64; 2], addresses: &Addresses, header: &Header, len: u32) -> Event
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires inside { i < length self.old.connections }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Answered self.old self.new now i key.now addresses.now header.now len result }
+    {
+        let config = family(&self.config4, &self.config6, addresses);
+        match cookie::invite(config, now, self.connections[i].incoming.len(), key, addresses, header, len) {
+            Err(refusal) => {
+                self.refuse(addresses, header, refusal);
+                Event::Unowned
+            }
+            Ok(segment) => {
+                self.refuse(addresses, header, Some(segment));
+                self.cookies.until = now + cookie::GOOD;
+                Event::Invited
+            }
+        }
+    }
+
+    /// An ACK for a listener, while cookies that went out may come back.
+    fn returns(&mut self, now: u64, addresses: &Addresses, key: &Key, header: &Header, text: &[u8]) -> Event
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires key { key.now ≡ key_spec.exact_key addresses.now header.now.source_port header.now.destination_port }
+        requires pair { connection_spec.ArePair addresses.now }
+        requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
+        requires until { now < self.old.cookies.until }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Returned self.old self.new now addresses.now header.now text.now result }
+        ensures turn { spec.TurnAfter self.old self.new result }
+        ensures refusals { spec.LeavesRefusals self.old self.new result }
+    {
+        if let Some(event) = self.redeem(now, addresses, key, header, text) {
+            return event;
+        }
+        self.refuse(addresses, header, endpoint::refusal(state::refuse(header, text.len() as u32)));
+        Event::Unowned
+    }
+
+    /// The connection for an ACK with a cookie of ours. `None` if it has none, and then nothing has happened.
+    fn redeem(&mut self, now: u64, addresses: &Addresses, key: &Key, header: &Header, text: &[u8]) -> Option<Event>
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires key { key.now ≡ key_spec.exact_key addresses.now header.now.source_port header.now.destination_port }
+        requires pair { connection_spec.ArePair addresses.now }
+        requires new { (v : ℕ) → ¬ table_spec.Has self.old.known key.now v }
+        requires until { now < self.old.cookies.until }
+        ensures sound { spec.Sound self.new }
+        ensures none { result ≡ None → (self.new ≡ self.old) × spec.HasNoCookie self.old addresses.now header.now now }
+        ensures some { (event : types.streams-Event) → result ≡ Some event → spec.Redeemed self.old self.new now addresses.now header.now text.now event }
+        ensures turn { (event : types.streams-Event) → result ≡ Some event → spec.TurnAfter self.old self.new event }
+        ensures refusals { self.new.refusals ≡ self.old.refusals }
+    {
+        let secret = self.cookies.key?;
+        let first = self.places.first()?;
+        let i = first.who as usize;
+        let config = family(&self.config4, &self.config6, addresses);
+        let size = self.connections[i].incoming.len();
+        if first.rank >= 3 {
+            // It gets no RST: its next segment has the cookie too, and by then there may be a place.
+            return if cookie::is_right(config, now, size, &secret, addresses, header) { Some(Event::Full) } else { None };
+        }
+        let end = cookie::redeem(config, now, size, &secret, addresses, header)?;
+        self.join(now, i, key, end, &swapped(addresses), header.destination_port, header.source_port, true);
+        self.hears(now, i, addresses, header, text);
+        Some(Event::Opened(i))
+    }
+
+    /// A segment for connection `i`.
+    #[inline(always)]
+    fn hears(&mut self, now: u64, i: usize, addresses: &Addresses, header: &Header, text: &[u8])
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires whose { (c : _) × (spec.conn self.old i ≡ Some c) × spec.IsFor c addresses.now header.now.source_port header.now.destination_port }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.HeardBy self.old self.new now i addresses.now header.now text.now }
+        ensures turn { spec.HasTurn self.old self.new i }
+        ensures refusals { self.new.refusals ≡ self.old.refusals }
+    {
+        let config = family(&self.config4, &self.config6, addresses);
+        let it = &mut self.connections[i];
+        let was_held = it.is_held();
+        it.arrives(config, now, header, text);
+        settle(&mut self.places, was_held, i as u32, it);
+        self.ready.push(i as u32);
+    }
+
     #[inline(never)]
     fn refuse(&mut self, addresses: &Addresses, header: &Header, segment: Option<Segment>)
         requires sound { spec.Sound self.old }
-        requires reset { (s : _) → segment ≡ Some s → endpoint_spec.IsReset s }
+        requires reply { (s : _) → segment ≡ Some s → refusals_spec.IsReply s }
         ensures sound { spec.Sound self.new }
         ensures value { self.new ≡ spec.refusing self.old (spec.refused addresses.now header.now segment) }
     {
@@ -451,26 +588,26 @@ impl Streams {
 
     // ---- Going out
 
-    /// Puts every connection whose time has come in line.
+    /// Puts every connection whose time has come in line, by their times.
     #[inline(never)]
     fn wake_up(&mut self, now: u64)
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         ensures sound { spec.Sound self.new }
         ensures wakes { spec.Wakes now self.old self.new }
+        ensures notes { spec.Notes self.old self.new }
     {
-        let mut wake = NEVER;
-        for i in 0..self.connections.len() {
-            if self.connections[i].is_used {
-                let deadline = self.connections[i].deadline();
-                if deadline <= now {
-                    self.ready.push(i as u32);
-                } else if deadline < wake {
-                    wake = deadline;
-                }
+        while let Some(i) = self.deadlines.due(now) {
+            let it = &self.connections[i as usize];
+            let time = if it.is_used { it.deadline() } else { NEVER };
+            // Most often the timer has moved on, or is off.
+            if time > now {
+                self.deadlines.set(i, 0, time);
+            } else {
+                self.deadlines.set(i, 0, NEVER);
+                self.ready.push(i);
             }
         }
-        self.wake = wake;
     }
 
     /// Asks the first in line for a segment.
@@ -482,7 +619,8 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures asks { spec.Asks now self.old self.new out.new result }
-        ensures later { result ≡ None → now < self.old.wake → now < self.new.wake }
+        ensures notes { spec.Notes self.old self.new }
+        ensures later { result ≡ None → now < spec.wake self.old → now < spec.wake self.new }
     {
         let i = self.ready.pop();
         let it = &mut self.connections[i as usize];
@@ -491,10 +629,8 @@ impl Streams {
         }
         let config = family(&self.config4, &self.config6, &it.addresses);
         let Some(segment) = it.next(config, now) else {
-            let deadline = it.deadline();
-            if deadline < self.wake {
-                self.wake = deadline;
-            }
+            let time = it.deadline();
+            self.deadlines.lower(i, time);
             if it.is_known && it.end.is_closed() {
                 it.is_known = false;
                 let key = Key::exact(&swapped(&it.addresses), it.remote_port, it.port);
@@ -506,8 +642,10 @@ impl Streams {
                 self.known.remove(&key);
                 self.last_owner = None;
             }
+            settle(&mut self.places, it.is_held(), i, it);
             return None;
         };
+        settle(&mut self.places, it.is_held(), i, it);
         self.ready.push(i);
         Some(it.put(&segment, out))
     }
@@ -520,7 +658,8 @@ impl Streams {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures serves { spec.Serves now self.old self.new out.new result }
-        ensures later { result ≡ None → now < self.old.wake → now < self.new.wake }
+        ensures notes { spec.Notes self.old self.new }
+        ensures later { result ≡ None → now < spec.wake self.old → now < spec.wake self.new }
     {
         for _n in 0..self.ready.count {
             if let Some(len) = self.ask(now, out) {
@@ -530,7 +669,7 @@ impl Streams {
         None
     }
 
-    /// Sends the RST that has waited longest.
+    /// Sends the reply that has waited longest.
     #[inline(always)]
     fn turn_away(&mut self, out: &mut [u8]) -> Option<usize>
         requires sound { spec.Sound self.old }
@@ -541,10 +680,10 @@ impl Streams {
     {
         let refusal = self.refusals.first()?;
         self.was_refusal = true;
-        Some(connection::put_reset(&refusal.addresses, refusal.port, refusal.remote_port, &refusal.segment, out))
+        Some(connection::put_reply(&refusal.addresses, refusal.port, refusal.remote_port, &refusal.segment, out))
     }
 
-    /// Writes the next segment's packet at the start of `out`, and gives its length. Strangers can cause a RST with each
+    /// Writes the next segment's packet at the start of `out`, and gives its length. Strangers can cause a reply with each
     /// packet, so there is never more than one between two packets of connections that have any.
     #[inline(always)]
     pub fn transmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize>
@@ -554,12 +693,15 @@ impl Streams {
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits now self.old self.new out.new result }
         // So whoever waits for the deadline won't find it again.
-        ensures later { result ≡ None → now < self.new.wake }
+        ensures later { result ≡ None → now < spec.wake self.new }
+        // Nor soon after, unless a timer was set to that.
+        ensures notes { spec.Notes self.old self.new }
     {
         if self.refusals.count != 0 && !self.was_refusal {
             return self.turn_away(out);
         }
-        if self.wake <= now {
+        let wake = self.deadlines.earliest();
+        if wake <= now {
             self.wake_up(now);
         }
         if let Some(len) = self.serve(now, out) {
@@ -591,7 +733,7 @@ impl Streams {
         requires { spec.Sound self.now }
         ensures { spec.IsDeadline self.now result }
     {
-        if self.ready.count != 0 || self.refusals.count != 0 { 0 } else { self.wake }
+        if self.ready.count != 0 || self.refusals.count != 0 { 0 } else { self.deadlines.earliest() }
     }
 
     // ---- For the application
@@ -634,7 +776,10 @@ impl Streams {
         ensures done { spec.Does self.old self.new i spec.CloseIt }
         ensures turn { spec.HasTurn self.old self.new i }
     {
-        self.connections[i].end.close();
+        let it = &mut self.connections[i];
+        let was_held = it.is_held();
+        it.end.close();
+        settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
     }
 
@@ -647,8 +792,10 @@ impl Streams {
         ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
+        let was_held = it.is_held();
         it.end.abort();
         it.ends(End::Aborted);
+        settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
     }
 
@@ -667,11 +814,13 @@ impl Streams {
         let it = &mut self.connections[i];
         if !it.is_known {
             it.is_used = false;
+            settle(&mut self.places, false, i as u32, it);
             return;
         }
         it.end.close();
         it.is_left = true;
         it.leave_at = now.saturating_add(patience);
+        settle(&mut self.places, false, i as u32, it);
         self.ready.push(i as u32);
     }
 }

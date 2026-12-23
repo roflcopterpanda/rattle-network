@@ -5,20 +5,20 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.net.crate.given use
     routes-add-given, routes-impl-Family-has-given, routes-impl-Family-hop-given, routes-impl-Family-is_net_broadcast-given,
-    routes-impl-Family-choose-given, routes-impl-Family-first-given, setup-connections-given, setup-repeat-given, setup-sockets-given,
-    datagrams-impl-Datagrams-free_port-given, streams-impl-Streams-free_port-given, streams-impl-Streams-place-given, streams-impl-Streams-ended-given,
+    routes-impl-Family-choose-given, routes-impl-Family-first-given, setup-connections-given, setup-heap-given, setup-repeat-given, setup-sockets-given,
+    datagrams-impl-Datagrams-free_port-given, streams-impl-Streams-free_port-given, streams-impl-Streams-ended-given,
     refusals-impl-Refusals-first-given, streams-impl-Streams-serve-given, streams-impl-Streams-wake_up-given,
-    table-impl-Table-close-given, table-impl-Table-has_more-given, table-impl-Table-find-given, table-impl-Table-insert-given, table-impl-Table-remove-given
-from Rattle.net.specs.Connection use IsHalfOpen, IsSpent, swapped
+    heap-impl-Heap-rise-given, heap-impl-Heap-sink-given, table-impl-Table-close-given, table-impl-Table-has_more-given, table-impl-Table-find-given, table-impl-Table-insert-given, table-impl-Table-remove-given
+from Rattle.net.specs.Connection use swapped
 from Rattle.net.specs.Datagrams use IsTaken
 from Rattle.net.specs.Lemmas.Lists use Tried
 from Rattle.net.specs.Lemmas.Refusals use Seen
 from Rattle.net.specs.Lemmas.Setup use AreAll, AreFree, AreFresh
-from Rattle.net.specs.Lemmas.Streams use IsFirstOf, Served, Told, Waking
+from Rattle.net.specs.Lemmas.Heap use Counts, Loose, SameKeys, Sunk, dues
+from Rattle.net.specs.Lemmas.Streams use Served, Told, Waking
 from Rattle.net.specs.Lemmas.Table use Closing, Crowded, NoneYet, Passed
 from Rattle.net.specs.Routes use by_route, choose, directly, has, is_net_broadcast, way
-from Rattle.net.specs.Streams use Nobody, began, conn, waits_until
-from Rattle.net.types use connection-Connection as Connection
+from Rattle.net.specs.Streams use Nobody, Notes, wake
 from Rattle.net.types use routes-Choice as Choice
 from Rattle.net.specs.Streams use Sound as Streams-are-sound
 from Rattle.net.specs.Table use Sound
@@ -43,11 +43,13 @@ abbrev pub table-impl-Table-has_more {𝓁} : table-impl-Table-has_more-given {�
 table-impl-Table-has_more = record { loop-i = λ now. NoneYet now.self.now.slots now.from now.i now.at }
 
 abbrev pub streams-impl-Streams-wake_up {𝓁} : streams-impl-Streams-wake_up-given {𝓁, _}
-streams-impl-Streams-wake_up = record { loop-i = λ now. Waking now.args.now now.i now.args.self.old now.self.old.ready now.wake }
+streams-impl-Streams-wake_up = record {
+  loop-self = λ now. Waking now.args.self.old now.self.old.ready now.self.old.deadlines;
+  loop-self-measure = λ now. dues now.self.deadlines now.args.now (length now.args.self.connections) }
 
 abbrev pub streams-impl-Streams-serve {𝓁} : streams-impl-Streams-serve-given {𝓁, _}
 streams-impl-Streams-serve = record { loop-_n = λ now. Streams-are-sound now.self.old × Served now.args.now now._n now.args.self.old now.self.old
-    × (now.args.now < now.args.self.old.wake → now.args.now < now.self.old.wake) }
+    × (now.args.now < wake now.args.self.old → now.args.now < wake now.self.old) × Notes now.args.self.old now.self.old }
 
 abbrev pub datagrams-impl-Datagrams-free_port {𝓁} : datagrams-impl-Datagrams-free_port-given {𝓁, _}
 datagrams-impl-Datagrams-free_port = record { loop-n = λ now. Tried (now.args.random % 16384) now.n (IsTaken now.args.self.now now.args.local.now) }
@@ -58,6 +60,9 @@ streams-impl-Streams-free_port = record { loop-n = λ now. Tried (now.args.rando
 
 abbrev pub setup-repeat {𝓁} : (generics : _) → setup-repeat-given {𝓁, _} generics
 setup-repeat generics = record { loop-all = λ now. AreAll now.args.value now.all × (length now.all ≡ now.for-counter) }
+
+abbrev pub setup-heap {𝓁} : setup-heap-given {𝓁, _}
+setup-heap = record { loop-i = λ now. Counts now.args.rank now.args.time now.tree now.at now.i }
 
 abbrev pub setup-sockets {𝓁} : setup-sockets-given {𝓁, _}
 setup-sockets = record { loop-sizes = λ now. AreFresh now.args.sizes.now now.all × (length now.all ≡ now.for-counter) }
@@ -96,15 +101,20 @@ routes-impl-Family-first = record {
         ≡ choose (drop now.args.from now.self.now.own) near to best);
   loop-i-measure = λ now. length now.self.own - now.i }
 
--- All connections so far are in use, and these are the first of those that give way.
-abbrev pub streams-impl-Streams-place {𝓁} : streams-impl-Streams-place-given {𝓁, _}
-streams-impl-Streams-place = record { loop-i = λ now.
-  ((j : ℕ) (c : Connection) → conn now.self.now j ≡ some c → j < now.i → c.is_used ≡ true)
-    × IsFirstOf IsSpent waits_until now.self.now now.i now.until now.spent
-    × IsFirstOf IsHalfOpen began now.self.now now.i now.began now.open }
-
 abbrev pub streams-impl-Streams-ended {𝓁} : streams-impl-Streams-ended-given {𝓁, _}
 streams-impl-Streams-ended = record { loop-_n = λ now. Told now._n now.args.self.old now.self.old.over }
 
 abbrev pub refusals-impl-Refusals-first {𝓁} : refusals-impl-Refusals-first-given {𝓁, _}
 refusals-impl-Refusals-first = record { loop-i = λ now. Seen now.args.self.old now.i }
+
+abbrev pub heap-impl-Heap-rise {𝓁} : heap-impl-Heap-rise-given {𝓁, _}
+heap-impl-Heap-rise = record {
+  loop-p = λ now. SameKeys (length now.args.self.old.tree) now.args.self.old now.self.old × (now.p < length now.args.self.old.tree)
+      × Loose (length now.args.self.old.tree) now.self.old now.p;
+  loop-p-measure = λ now. now.p }
+
+abbrev pub heap-impl-Heap-sink {𝓁} : heap-impl-Heap-sink-given {𝓁, _}
+heap-impl-Heap-sink = record {
+  loop-left = λ now. SameKeys (length now.args.self.old.tree) now.args.self.old now.self.old × (now.p < length now.args.self.old.tree)
+      × Sunk (length now.args.self.old.tree) now.self.old now.p;
+  loop-left-measure = λ now. length now.self.tree - now.p }

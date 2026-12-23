@@ -4,9 +4,11 @@
 -- listener, and otherwise it may be refused. A connection then does what TCP's contracts say, and all others stay as
 -- they are. So TCP's theorems hold for each connection by itself.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌, ◌/◌
-from Rattle.net.specs.Connection use Goes, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
+from Prim.Native.Nat use ℕ, min, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌, ◌/◌
+from Rattle.net.specs.Connection use Goes, HasRank, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
+from Rattle.net.specs.Heap use earliest, key
+from Rattle.net.specs.Heap use Sound as Heap-is-sound
 from Rattle.net.specs.Key use IsUnicast, destination, exact_key
 from Rattle.net.specs.Owners use Binding, IsFirstFree, Keeps, Owns, unbound
 from Rattle.net.specs.Ready use Waits
@@ -14,17 +16,18 @@ from Rattle.net.specs.Ready use Sound as Ready-is-sound
 from Rattle.net.specs.Refusals use Gives, putting, taking
 from Rattle.net.specs.Refusals use Sound as Refusals-is-sound
 from Rattle.net.specs.Table use Has, IsFull
-from Rattle.tcp.specs.Timer use never
+from Rattle.tcp.specs.Timer use IsNext, never
 from Rattle.net.types use connection-End as End
 from Rattle.net.types.connection-End use Aborted
 from Rattle.net.specs.Table use Sound as Table-is-sound
 from Rattle.net.types use
-    connection-Connection as Connection, datagrams-BindError as BindError, key-Key as Key, ready-Ready as Ready,
+    connection-Connection as Connection, datagrams-BindError as BindError, heap-Heap as Heap, key-Key as Key, ready-Ready as Ready,
     streams-ConnectError as ConnectError, streams-Ending as Ending, streams-Event as Event, streams-Listener as Listener, refusals-Refusal as Refusal, refusals-Refusals as Refusals,
     streams-Streams as Streams, table-Table as Table
 from Rattle.net.types.datagrams-BindError use Full as Is_full, InUse, IsBound, NoPort
 from Rattle.net.types.streams-ConnectError use InUse as In_use, NoAddress, NoPort as No_port, NoRoom
-from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Unowned
+from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Invited, Opened, Unowned
+from Rattle.tcp.specs.Cookie use Invites, Redeems, WasSent, is_cookie, unit
 from Rattle.tcp.specs.Endpoint use Accepts, Declines, Connects, Ends, IsConfig, IsReset, Reads, Writes, refusal_of
 from Rattle.tcp.specs.Receive use Delivers
 from Rattle.tcp.specs.State use Closes, closed, max, refusal
@@ -80,9 +83,30 @@ abbrev pub Sleeps : (wake : ℕ) → Connection → Type 0
 Sleeps wake c = c.end.connection.state ≢ Closed
     → (wake ≤ c.end.timer.at) × (wake ≤ c.end.timer.give_up_at) × (wake ≤ c.end.timer.ack_at) × (wake ≤ c.end.timer.tail_at) × (wake ≤ c.leave_at)
 
--- A connection has its turn, or needs none before `wake`.
-abbrev pub Rests : Ready → (wake i : ℕ) → Connection → Type 0
-Rests r wake i c = ((k : ℕ) × Waits r i k) ⊎ Sleeps wake c
+-- A connection has its turn, or needs none before its time in the heap of deadlines. That may be too early, since a timer
+-- that is set anew most often moves on. So the heap changes only for one that is earlier, and when the time has come.
+abbrev pub Rests : Ready → Heap → (i : ℕ) → Connection → Type 0
+Rests r deadlines i c = ((k : ℕ) × Waits r i k) ⊎ Sleeps (key deadlines i) c
+
+-- A time that the heap may have for a connection: when the first of its timers is due, or when its time since `release` is over.
+abbrev pub MayNote : Connection → ℕ → Type 0
+MayNote c at = (at ≡ never) ⊎ ((c.end.connection.state ≢ Closed) × ((first : ℕ) × IsNext c.end.timer first × ((at ≡ first) ⊎ (at ≡ c.leave_at))))
+
+-- How early a time in the heap may be: it was right when it was noted. `transmit` doesn't come back to one that is over
+-- (`later`), so each time that a timer was set wakes a host once at most. Otherwise a host could be woken again a microsecond
+-- later, and then again.
+abbrev pub Notes : (s s' : Streams) → Type 0
+Notes s s' = (j : ℕ) (c c' : Connection) → conn s j ≡ some c → conn s' j ≡ some c'
+    → (key s'.deadlines j ≡ key s.deadlines j) ⊎ (MayNote c (key s'.deadlines j) ⊎ MayNote c' (key s'.deadlines j))
+
+-- When the first of them has to be asked.
+abbrev pub wake : Streams → ℕ
+wake s = earliest s.deadlines
+
+-- The heap has each place by how soon it can go to another, so the first is the one that `IsPlace` asks for.
+abbrev pub Ranks : Heap → List Connection → Type 0
+Ranks places connections = Heap-is-sound (length connections) places
+    × ((i : ℕ) (c : Connection) → get_elem? connections i ≡ some c → HasRank c (key places i))
 
 abbrev pub LastIsRight : Streams → Type 0
 LastIsRight s = (i : ℕ) → s.last_owner ≡ some i → Has s.known s.last i
@@ -97,8 +121,10 @@ pub record Sound (s : Streams) : Type 0 where
   pub few : length s.listeners ≤ 1073741824
   pub listening : Keeps s.listening (length s.listeners) (listeners_of s)
   pub ready : Ready-is-sound (length s.connections) s.ready
-  -- No connection is forgotten: it has its turn, or none of its timers is due before `wake`.
-  pub rests : (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests s.ready s.wake i c
+  -- No connection is forgotten: it has its turn, or none of its timers is due before its time in the heap.
+  pub deadlines : Heap-is-sound (length s.connections) s.deadlines
+  pub rests : (i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Rests s.ready s.deadlines i c
+  pub places : Ranks s.places s.connections
   pub refusals : Refusals-is-sound s.refusals
   pub over : Ready-is-sound (length s.connections) s.over
   pub last : LastIsRight s
@@ -109,6 +135,8 @@ pub record SameSetup (old new : Streams) : Type 0 where
   pub configs : (new.config4 ≡ old.config4) × (new.config6 ≡ old.config6)
   pub listeners : new.listeners ≡ old.listeners
   pub count : length new.connections ≡ length old.connections
+  -- A cookie that goes out changes this too.
+  pub cookies : new.cookies ≡ old.cookies
 
 -- All connections but one are as they were.
 pub record Others (i : ℕ) (old new : Streams) : Type 0 where
@@ -122,6 +150,7 @@ pub record Changed (old new : Streams) (i : ℕ) (c c' : Connection) : Type 0 wh
   pub mtu : new.mtu ≡ old.mtu
   pub configs : (new.config4 ≡ old.config4) × (new.config6 ≡ old.config6)
   pub listeners : new.listeners ≡ old.listeners
+  pub cookies : new.cookies ≡ old.cookies
 
 -- Whoever is touched gets a turn, and nobody loses one. So `transmit` asks connection `i` before it gives none.
 pub record HasTurn (s s' : Streams) (i : ℕ) : Type 0 where
@@ -131,6 +160,8 @@ pub record HasTurn (s s' : Streams) (i : ℕ) : Type 0 where
 abbrev pub TurnAfter : (s s' : Streams) → Event → Type 0
 TurnAfter s s' (Was_changed i) = HasTurn s s' i
 TurnAfter s s' (Began i) = HasTurn s s' i
+TurnAfter s s' (Opened i) = HasTurn s s' i
+TurnAfter s s' Invited = s'.ready ≡ s.ready
 TurnAfter s s' Broken = s'.ready ≡ s.ready
 TurnAfter s s' Unowned = s'.ready ≡ s.ready
 TurnAfter s s' Full = s'.ready ≡ s.ready
@@ -224,6 +255,47 @@ Joins s s' at i a port remote_port is_new Starts = (c : Connection) × IsPlace s
 abbrev pub NoPlace : Streams → Type 0
 NoPlace s = IsCrowded s × NoneIs IsSpent s × NoneIs IsHalfOpen s
 
+-- ---- SYN cookies
+
+-- No place is free, and none is in TIME-WAIT. Then a SYN is answered with a cookie, if there are any, and never otherwise.
+abbrev pub IsShort : Streams → Type 0
+IsShort s = IsCrowded s × NoneIs IsSpent s
+
+-- `tcp`'s specs/Cookie.antt says which cookies are right. The size of a connection's buffer is hashed too, and here `c` is any
+-- of them: `setup` makes all as large.
+abbrev pub cookie_for : Streams → Connection → (key : List ℕ) → Addresses → Header → (now : ℕ) → Bool
+cookie_for s c key a h now = is_cookie (family s.config4 s.config6 a) (length c.incoming) key a h now
+
+abbrev pub HasCookie : Streams → Addresses → Header → (now : ℕ) → Type 0
+HasCookie s a h now = (now < s.cookies.until) × (key : List ℕ) × (s.cookies.key ≡ some key)
+    × (i : ℕ) × (c : Connection) × (conn s i ≡ some c) × (cookie_for s c key a h now ≡ true)
+
+-- Nothing that went out is good any more, or this isn't one.
+abbrev pub HasNoCookie : Streams → Addresses → Header → (now : ℕ) → Type 0
+HasNoCookie s a h now = (s.cookies.until ≤ now) ⊎ (s.cookies.key ≡ none) ⊎ (length s.connections ≡ 0)
+    ⊎ ((key : List ℕ) × (s.cookies.key ≡ some key) × (i : ℕ) × (c : Connection) × (conn s i ≡ some c) × (cookie_for s c key a h now ≡ false))
+
+-- What `now` a new connection from a cookie is before the ACK arrives there.
+pub record StartsFrom (config : Config) (key : List ℕ) (a : Addresses) (h : Header) (now incoming : ℕ) (e : Endpoint) : Type 0 where
+  pub right : is_cookie config incoming key a h now ≡ true
+  -- We sent it to this client, and not long ago.
+  pub sent : WasSent config incoming key a h now
+  pub redeems : (first : Endpoint) × Redeems config incoming key a h now first e
+
+-- The segment is for connection `i`, which does with it what TCP's contract says.
+abbrev pub HeardBy : (s s' : Streams) → (now i : ℕ) → Addresses → Header → (text : List ℕ) → Type 0
+HeardBy s s' now i a h text = (c : Connection) × (c' : Connection) × (conn s i ≡ some c) × (conn s' i ≡ some c')
+    × IsFor c a h.source_port h.destination_port × Hears (config_of s c) now h text c c' × Others i s s'
+
+-- An ACK with a cookie: the connection that a SYN would have made, and then the ACK arrives there like any other.
+pub record Opens (s s' : Streams) (now i : ℕ) (a : Addresses) (h : Header) (text : List ℕ) : Type 0 where
+  pub soon : now < s.cookies.until
+  pub key : List ℕ
+  pub secret : s.cookies.key ≡ some key
+  pub mid : Streams
+  pub joins : Joins s mid now i (swapped a) h.destination_port h.source_port true (StartsFrom (family s.config4 s.config6 a) key a h now)
+  pub hears : HeardBy mid s' now i a h text
+
 -- A RST may be waiting for the peer. RFC 9293, 3.10.7.1 says when, and there is none for a RST.
 pub record IsRefusalOf (a : Addresses) (h : Header) (r : Refusal) : Type 0 where
   pub addresses : r.addresses ≡ swapped a
@@ -237,11 +309,26 @@ refused a h (some s) =
 abbrev pub reply_to : Header → (len : ℕ) → Option Segment
 reply_to h len = refusal_of (refusal h.ack h.rst h.syn h.fin h.sequence h.acknowledgment len)
 
+-- A SYN was answered with a cookie, and nothing else has changed. `after` is as in `Refuses`.
+pub record Invited_by (s s' : Streams) (now : ℕ) (a : Addresses) (h : Header) (after : Option Refusal → Refusals) : Type 0 where
+  pub listens : (l : ℕ) × ListensTo s a h.destination_port (some l)
+  pub short : IsShort s
+  pub key : List ℕ
+  pub secret : s.cookies.key ≡ some key
+  pub any : (i : ℕ) × (c : Connection) × (conn s i ≡ some c)
+      × (segment : Segment) × Invites (family s.config4 s.config6 a) (length c.incoming) key a h now segment
+      × (s'.refusals ≡ after (refused a h (some segment)))
+  -- As long as it is good, ACKs are looked at.
+  pub cookies : s'.cookies ≡ record { key = some key; until = now + 2 * unit; }
+  pub same : (s'.mtu ≡ s.mtu) × (s'.config4 ≡ s.config4) × (s'.config6 ≡ s.config6) × (s'.connections ≡ s.connections)
+      × (s'.listeners ≡ s.listeners) × (s'.known ≡ s.known) × (s'.listening ≡ s.listening) × (s'.ready ≡ s.ready)
+      × (s'.places ≡ s.places) × (s'.over ≡ s.over) × (s'.deadlines ≡ s.deadlines) × (s'.was_refusal ≡ s.was_refusal)
+
 -- `after` is what the refusals are once the segment has its place there with that RST.
-pub record Refuses (s s' : Streams) (a : Addresses) (h : Header) (len : ℕ) (after : Option Refusal → Refusals) : Type 0 where
+pub record Refuses (s s' : Streams) (now : ℕ) (a : Addresses) (h : Header) (len : ℕ) (after : Option Refusal → Refusals) : Type 0 where
   pub setup : SameSetup s s'
   pub connections : s'.connections ≡ s.connections
-  pub refusal : (((h.ack ≡ true) ⊎ ListensTo s a h.destination_port none) × (s'.refusals ≡ after (refused a h (reply_to h len))))
+  pub refusal : ((ListensTo s a h.destination_port none ⊎ ((h.ack ≡ true) × HasNoCookie s a h now)) × (s'.refusals ≡ after (refused a h (reply_to h len))))
     ⊎ ((h.ack ≡ false) × (l : ℕ) × ListensTo s a h.destination_port (some l) × (r : Option Segment) × Declines h len r × (s'.refusals ≡ after (refused a h r)))
 
 -- A new connection has two numbers that nobody else should know, and each has bits of `random` that nothing else uses: the
@@ -262,6 +349,10 @@ pub record Discards (s s' : Streams) : Type 0 where
   pub same : SameButFree was now
   pub rest : s' ≡ record s { connections = set s.connections i now }
 
+-- A SYN without cookies, or an ACK with one. That gets no RST, so that a later segment can still have the connection.
+abbrev pub HasNoRoom : Streams → (now : ℕ) → Addresses → Header → Type 0
+HasNoRoom s now a h = NoPlace s × (((h.ack ≡ false) × ((s.cookies.key ≡ none) ⊎ (length s.connections ≡ 0))) ⊎ HasCookie s a h now)
+
 abbrev pub Arrived : (s s' : Streams) → (now random : ℕ) → Addresses → (bytes : List ℕ) → Event → Type 0
 Arrived s s' now random a bytes Broken = (decode a bytes ≡ none) × ((s' ≡ s) ⊎ Discards s s')
 Arrived s s' now random a bytes (Was_changed i) =
@@ -272,12 +363,19 @@ Arrived s s' now random a bytes (Began i) =
     × (l : ℕ) × ListensTo s a h.destination_port (some l)
     × Joins s s' now i (swapped a) h.destination_port h.source_port true
         (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) (base_of random) h (Ok e))
+    -- With cookies nobody half-open gives way to a SYN.
+    × ((s.cookies.key ≡ none) ⊎ ¬ IsShort s)
+Arrived s s' now random a bytes (Opened i) =
+    (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
+    × (l : ℕ) × ListensTo s a h.destination_port (some l) × Opens s s' now i a h (drop h.header_len bytes)
+Arrived s s' now random a bytes Invited =
+    (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port × Invited_by s s' now a h (taking s.refusals)
 Arrived s s' now random a bytes Unowned =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
-    × Refuses s s' a h (length bytes - h.header_len) (taking s.refusals)
+    × Refuses s s' now a h (length bytes - h.header_len) (taking s.refusals)
 Arrived s s' now random a bytes Full =
     (h : Header) × (decode a bytes ≡ some h) × Nobody s a h.source_port h.destination_port
-    × (h.ack ≡ false) × NoPlace s × SameSetup s s' × (s'.connections ≡ s.connections)
+    × HasNoRoom s now a h × SameSetup s s' × (s'.connections ≡ s.connections)
 
 -- Each segment whose sum is right takes a place among those that are refused, also one for a connection. So whoever has a
 -- RST to come can't see in it which connections others have.
@@ -285,6 +383,8 @@ abbrev pub TakesPlace : (s s' : Streams) → Event → Type 0
 TakesPlace s s' Broken = s'.refusals ≡ s.refusals
 TakesPlace s s' (Was_changed i) = s'.refusals ≡ taking s.refusals none
 TakesPlace s s' (Began i) = s'.refusals ≡ taking s.refusals none
+TakesPlace s s' (Opened i) = s'.refusals ≡ taking s.refusals none
+TakesPlace s s' Invited = (r : Option Refusal) × (s'.refusals ≡ taking s.refusals r)
 TakesPlace s s' Unowned = (r : Option Refusal) × (s'.refusals ≡ taking s.refusals r)
 TakesPlace s s' Full = s'.refusals ≡ taking s.refusals none
 
@@ -334,18 +434,24 @@ pub record IsQuiet (now : ℕ) (s s' : Streams) : Type 0 where
   pub went : (j k : ℕ) → Waits s.ready j k → HasNothing now s s' j
   pub rests : (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true → HasNothing now s s' j ⊎ Sleeps (now + 1) c
 
--- A RST has its turn after each packet of a connection, or if there is none. So strangers can't take more than every
--- other packet from the connections, however many RSTs they cause.
+-- Whoever has a timer that is due has its turn too: it had nothing, or it is in line now. By `closer` it is then asked within
+-- as many packets of connections as there are places.
+abbrev pub ServesTimers : (now : ℕ) (s s' : Streams) → Type 0
+ServesTimers now s s' = (j : ℕ) (c : Connection) → conn s j ≡ some c → c.is_used ≡ true
+    → Sleeps (now + 1) c ⊎ HasNothing now s s' j ⊎ ((k : ℕ) × (k < length s.connections) × Waits s'.ready j k)
+
+-- A reply has its turn after each packet of a connection, or if there is none. So strangers can't take more than every
+-- other packet from the connections, however many they cause.
 abbrev pub Transmits : (now : ℕ) (s s' : Streams) (out : List ℕ) → Option ℕ → Type 0
 Transmits now s s' out none = IsQuiet now s s' × (s.refusals.count ≡ 0)
 Transmits now s s' out (some len) = (len ≤ s.mtu) × SameSetup s s'
     × (((s.was_refusal ≡ false) × SendsRefusal s s' out len)
-      ⊎ (((s.was_refusal ≡ true) ⊎ (s.refusals.count ≡ 0)) × (s'.was_refusal ≡ false) × (s'.refusals ≡ s.refusals) × Sends now s s' out len)
+      ⊎ (((s.was_refusal ≡ true) ⊎ (s.refusals.count ≡ 0)) × (s'.was_refusal ≡ false) × (s'.refusals ≡ s.refusals) × Sends now s s' out len × ServesTimers now s s')
       ⊎ ((mid : Streams) × IsQuiet now s mid × SendsRefusal mid s' out len))
 
 -- Nothing has to be sent before then, if nothing else happens. It is 0 only if something waits, or a host would spin.
 abbrev pub IsDeadline : Streams → ℕ → Type 0
-IsDeadline s at = ((at ≡ 0) × ((0 < s.refusals.count) ⊎ (0 < s.ready.count))) ⊎ ((at ≡ s.wake) × (s.refusals.count ≡ 0) × (s.ready.count ≡ 0)
+IsDeadline s at = ((at ≡ 0) × ((0 < s.refusals.count) ⊎ (0 < s.ready.count))) ⊎ ((at ≡ wake s) × (s.refusals.count ≡ 0) × (s.ready.count ≡ 0)
     × ((i : ℕ) (c : Connection) → conn s i ≡ some c → c.is_used ≡ true → Sleeps at c))
 
 -- ---- Parts of the calls
@@ -353,13 +459,20 @@ IsDeadline s at = ((at ≡ 0) × ((0 < s.refusals.count) ⊎ (0 < s.ready.count)
 abbrev pub config_for : Streams → Addresses → Config
 config_for s a = family s.config4 s.config6 a
 
+-- Connection `i` is `c` now, and the heap knows how soon its place can go.
+pub record Settles (n : ℕ) (old new : Heap) (i : ℕ) (c : Connection) : Type 0 where
+  pub sound : Heap-is-sound n new
+  pub here : HasRank c (key new i)
+  pub others : (j : ℕ) → j < n → j ≢ i → key new j ≡ key old j
+
 -- Only the memory of the last segment differs, and that it has its place among those that are refused.
 pub record SameButLast (s s' : Streams) : Type 0 where
   pub setup : SameSetup s s'
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
   pub listening : s'.listening ≡ s.listening
-  pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
+  pub ready : (s'.ready ≡ s.ready) × (s'.deadlines ≡ s.deadlines)
+  pub places : s'.places ≡ s.places
   pub refusals : (s'.refusals ≡ taking s.refusals none) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
 
@@ -367,9 +480,11 @@ pub record SameButLast (s s' : Streams) : Type 0 where
 pub record SameButLists (s s' : Streams) : Type 0 where
   pub mtu : s'.mtu ≡ s.mtu
   pub configs : (s'.config4 ≡ s.config4) × (s'.config6 ≡ s.config6)
+  pub cookies : s'.cookies ≡ s.cookies
   pub connections : s'.connections ≡ s.connections
   pub known : s'.known ≡ s.known
-  pub ready : (s'.ready ≡ s.ready) × (s'.wake ≡ s.wake)
+  pub ready : (s'.ready ≡ s.ready) × (s'.deadlines ≡ s.deadlines)
+  pub places : s'.places ≡ s.places
   pub refusals : (s'.refusals ≡ s.refusals) × (s'.was_refusal ≡ s.was_refusal)
   pub over : s'.over ≡ s.over
   pub last : (s'.last ≡ s.last) × (s'.last_owner ≡ s.last_owner)
@@ -378,27 +493,62 @@ abbrev pub refusing : Streams → Option Refusal → Streams
 refusing s r = record s { refusals = putting s.refusals r }
 
 -- What becomes of a segment that is for no connection.
-abbrev pub Unknown : (s s' : Streams) → (now random : ℕ) → Addresses → Header → (len : ℕ) → Event → Type 0
-Unknown s s' now random a h len Broken = ⊥
-Unknown s s' now random a h len (Was_changed i) = ⊥
-Unknown s s' now random a h len (Began i) = (l : ℕ) × ListensTo s a h.destination_port (some l)
+abbrev pub Unknown : (s s' : Streams) → (now random : ℕ) → Addresses → Header → (text : List ℕ) → Event → Type 0
+Unknown s s' now random a h text Broken = ⊥
+Unknown s s' now random a h text (Was_changed i) = ⊥
+Unknown s s' now random a h text (Began i) = (l : ℕ) × ListensTo s a h.destination_port (some l)
     × Joins s s' now i (swapped a) h.destination_port h.source_port true
         (λ incoming e. Accepts (family s.config4 s.config6 a) incoming (iss_of random) (base_of random) h (Ok e))
-Unknown s s' now random a h len Unowned = Refuses s s' a h len (putting s.refusals)
-Unknown s s' now random a h len Full = (h.ack ≡ false) × NoPlace s × SameSetup s s' × (s'.connections ≡ s.connections)
+    × ((s.cookies.key ≡ none) ⊎ ¬ IsShort s)
+Unknown s s' now random a h text (Opened i) = (l : ℕ) × ListensTo s a h.destination_port (some l) × Opens s s' now i a h text
+Unknown s s' now random a h text Invited = Invited_by s s' now a h (putting s.refusals)
+Unknown s s' now random a h text Unowned = Refuses s s' now a h (length text) (putting s.refusals)
+Unknown s s' now random a h text Full = HasNoRoom s now a h × SameSetup s s' × (s'.connections ≡ s.connections)
+
+-- What `invite` does, once there is no place.
+abbrev pub Answered : (s s' : Streams) → (now i : ℕ) → (key : List ℕ) → Addresses → Header → (len : ℕ) → Event → Type 0
+Answered s s' now i key a h len Invited = (c : Connection) × (conn s i ≡ some c) × (segment : Segment)
+    × Invites (family s.config4 s.config6 a) (length c.incoming) key a h now segment
+    × (s' ≡ record s { refusals = putting s.refusals (refused a h (some segment)); cookies = record { key = s.cookies.key; until = now + 2 * unit; } })
+Answered s s' now i key a h len Unowned = (r : Option Segment) × Declines h len r × (s' ≡ refusing s (refused a h r))
+Answered s s' now i key a h len (Was_changed j) = ⊥
+Answered s s' now i key a h len (Began j) = ⊥
+Answered s s' now i key a h len (Opened j) = ⊥
+Answered s s' now i key a h len Full = ⊥
+Answered s s' now i key a h len Broken = ⊥
+
+abbrev pub Redeemed : (s s' : Streams) → (now : ℕ) → Addresses → Header → (text : List ℕ) → Event → Type 0
+Redeemed s s' now a h text (Opened i) = Opens s s' now i a h text
+Redeemed s s' now a h text Full = HasCookie s a h now × NoPlace s × (s' ≡ s)
+Redeemed s s' now a h text Invited = ⊥
+Redeemed s s' now a h text Unowned = ⊥
+Redeemed s s' now a h text (Was_changed j) = ⊥
+Redeemed s s' now a h text (Began j) = ⊥
+Redeemed s s' now a h text Broken = ⊥
+
+abbrev pub Returned : (s s' : Streams) → (now : ℕ) → Addresses → Header → (text : List ℕ) → Event → Type 0
+Returned s s' now a h text (Opened i) = Opens s s' now i a h text
+Returned s s' now a h text Full = HasCookie s a h now × NoPlace s × (s' ≡ s)
+Returned s s' now a h text Unowned = HasNoCookie s a h now × (s' ≡ refusing s (refused a h (reply_to h (length text))))
+Returned s s' now a h text Invited = ⊥
+Returned s s' now a h text (Was_changed j) = ⊥
+Returned s s' now a h text (Began j) = ⊥
+Returned s s' now a h text Broken = ⊥
 
 abbrev pub LeavesRefusals : (s s' : Streams) → Event → Type 0
 LeavesRefusals s s' Unowned = ⊤
 LeavesRefusals s s' Broken = ⊤
 LeavesRefusals s s' (Was_changed i) = ⊤
+LeavesRefusals s s' Invited = ⊤
+LeavesRefusals s s' (Opened i) = s'.refusals ≡ s.refusals
 LeavesRefusals s s' (Began i) = s'.refusals ≡ s.refusals
 LeavesRefusals s s' Full = s'.refusals ≡ s.refusals
 
 -- Everybody keeps the place in line, and some may be behind them.
 pub record Wakes (now : ℕ) (s s' : Streams) : Type 0 where
-  pub same : s' ≡ record s { ready = s'.ready; wake = s'.wake }
+  pub same : s' ≡ record s { ready = s'.ready; deadlines = s'.deadlines }
   pub stay : (j k : ℕ) → Waits s.ready j k → Waits s'.ready j k
-  pub wake : now < s'.wake
+  pub later : now < wake s'
 
 -- The first in line, `i`, was asked.
 pub record Asked (now : ℕ) (s s' : Streams) (i : ℕ) (c c' : Connection) : Type 0 where
@@ -452,10 +602,13 @@ abbrev pub AbortIt : (c c' : Connection) → Type 0
 AbortIt c c' = Ends c.end c'.end (λ old new. new ≡ closed old)
     × (c' ≡ record c { end = c'.end; reason = first_reason c.reason Aborted })
 
--- What is over is free, and anything else has a time at which it is (`Timely`, `forgotten`).
+-- What is over is free. Anything else has all of `patience` to send and to hear what is left, from the last call on, and is over
+-- then (`Timely`, `forgotten`). Until then its place goes to nobody else (`GivesWay`), but for two: one in TIME-WAIT, whose peer
+-- has all, and one that a listener got and whose handshake isn't over. That one gives way whether it was released or not, and
+-- with it any text that was written to it this early.
 abbrev pub Releases : (now patience : ℕ) (c c' : Connection) → Type 0
 Releases now patience c c' = ((c.is_known ≡ false) × (c' ≡ record c { is_used = false }))
-    ⊎ ((c.is_known ≡ true) × Ends c.end c'.end Closes × (c'.leave_at ≤ now + patience)
+    ⊎ ((c.is_known ≡ true) × Ends c.end c'.end Closes × (c'.leave_at ≡ min (now + patience) never)
         × (c' ≡ record c { end = c'.end; is_left = true; leave_at = c'.leave_at }))
 
 -- The next that is over. It was the first of those who are, or nobody before it still is.

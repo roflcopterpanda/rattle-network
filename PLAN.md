@@ -326,15 +326,59 @@ future, a window of nothing or queues of size 0. So what makes something promise
 the end again if it sent. UDP and TCP have a line each and take turns. Proved: everybody in a line is asked after at
 most as many packets of that line as it has others, a connection that is touched gets into line, and none leaves it
 before it has nothing to send. So the packets of others don't cost more with thousands of
-connections. But all timers are looked through when the earliest one is due, and a new connection looks through all
-places for a free one. That is little up to some hundred places (a SYN 0.7 us with 64, a segment 0.4 us) and too much
-with thousands (81 us and 135 us with 16,384), where strangers could keep us busy. It needs a list of free places and a
-heap of deadlines. Until then have at most about 1000 places.
+connections.
+
+**Thousands of connections.** Two heaps (`heap.rt`, proved once) say which place a new connection gets and which timer is
+next. So neither looks through all connections, and both change in as many steps as their number has bits. Nothing is
+allocated after the setup.
+- `places` has each place by who has to give way first: a free one, then the one that has been longest in TIME-WAIT, then
+  the half-open one that began first. Proved: the first is the one that `IsPlace` asks for, and there is none only if nobody gives way
+  (`NoPlace`). Which of the free places comes first isn't promised.
+- `deadlines` has a time for each connection that isn't later than its first timer, so `deadline` is never too late, and at that time
+  the connection has a turn, or had nothing to do (`ServesTimers`). A timer that is set anew most often moves on, and then the
+  heap stays as it is until the old time has come. So `deadline` may be early, but not at will: each time in the heap was a real
+  one when it was noted (`Notes`), and `transmit` leaves none that is over (`later`). So a timer that was set wakes a host once at most.
+  In a test 1000 connections with their text and ACKs lost wake it 8000 times in 30 s, and never for nothing.
+- Measured through the C interface, on a busy machine, per packet:
+
+| Places | 64 | 1024 | 16,384 | 65,536 | 16,384 before |
+|---|---|---|---|---|---|
+| A SYN that takes the oldest half-open place | 0.6 µs | 0.7 µs | 1.3 µs | 1.4 µs | 127 to 153 µs |
+| A segment with a byte | 0.5 µs | 0.6 µs | 1.1 µs | 1.0 µs | 119 to 146 µs |
+
+  What is left of the growth are misses of the cache. `a packet costs no more with thousands of connections` in `strangers.rs`
+  fails with the code before.
+- *One call still grows*: if the timers of n connections are due at the same time, the next `transmit` finds them all, before
+  it gives a packet: 1 ms for 16,384 and 5 ms for 65,536. That is 0.1 µs each, once for each timer that was set.
+- *Memory* is about 0.7 KB for each connection and its two buffers. To open one takes 1 to 2 µs at both hosts together with 16,384
+  of them and with 65,536 (`compare/whole open`).
+- *The tables* have no list for a stranger to make longer, but runs of full slots. In a simulation of 400 random seeds with half-full tables and
+  addresses and ports in a row, a search looked at 1.5 to 2.5 slots on average, with 1000 keys as with 65,536. The worst seed of all
+  had a mean of 226. That isn't proved.
+- *What it costs with few*, against main before the heaps, TCP round trips of 64 bytes. Both sides run the same `compare/whole`, but for
+  the arguments of the setup. Each number is the mean over six places of the code in the program, of the median ratio in shuffled turns.
+  The same program twice differs by 0.1 % with one connection, 0.2 % with 256 and up to 2 % with 1000:
+
+| Connections in use | 1 | 256 | 1000 |
+|---|---|---|---|
+| With a clock near real time | +0.5 % | +1.3 % | +0.5 % |
+| With a clock that goes 16 times too fast | -0.1 % | +3.7 % | +11 % |
+| The same, with the `compare/whole` that main had before | +4.7 % | +5 % | +12 % |
+
+  `compare/whole` moves its clock by a microsecond with each poll, so by about 4 for a round trip that takes 0.25. So timers are due 16 times more often
+  for the work that is done, and each that is due moves in the heap: twice for each round trip with 256 connections, for 61 instructions each.
+  The first row is the same program with a last argument of 1. Before, one look through a few hundred connections served all that were due,
+  which is cheaper than a heap as long as they are few.
+  The last row isn't explained. The code before takes 200 ns for a round trip with the old program and 207 ns with the new one, though the new one adds only
+  about 10 instructions to 4525, and none of them is slow. The code with the heaps takes 208 ns with both, and adds about 60. So main with its old program is 7 ns faster
+  than any other of the four. It isn't where the code or the data lie, which we moved.
+- With 16,384 connections and the fast clock a round trip took 155 µs before, and takes 1 to 1.5 µs. Bulk TCP is the same
+  (-0.6 %, and -1.0 % between two runs of the same program). Both were measured before the last change here.
 
 **What strangers can still do.** The tests in `compare/stack/src/strangers.rs` say what they can't.
-- **SYN floods.** A SYN always finds a place, for the oldest half-open connection gives way. So a client gets through if fewer SYNs
-  than there are places come during its round trip. With more, only far clients are kept out. SYN cookies (RFC 4987, 3.6) would
-  help, and would need the time and a hash in the ISS, and to give up the options that don't fit.
+- **SYN floods.** With SYN cookies (below) they keep nobody out, but they cost: each forged SYN gets a SYN-ACK, which isn't
+  longer than a SYN with the same options. With `cookies: None` the oldest half-open connection gives way instead. Then a client gets
+  through only if fewer SYNs than there are places come during its round trip.
 - **Connections that stand still.** A peer whose window is 0 and who answers the probes has to be kept (MUST-37), and one that is
   silent on an idle connection is only noticed with keep-alive. Without a user timeout, also one that never takes our text.
   Nothing says yet which connection had no progress for longest. An application that wants to end those has to note itself
@@ -342,6 +386,40 @@ heap of deadlines. Until then have at most about 1000 places.
 - **Neighbors.** A packet that we want to send may take the slot of any neighbor. So an application that answers every datagram,
   as an echo server does, lets whoever forges sources on its net push out others.
 - **Guesses by time.** That a place was taken, or a RST had to wait, still changes how long some answers take.
+
+**SYN cookies** (RFC 4987, 3.6; `tcp/src/cookie.rt`). They are used only if no place is free and none is in TIME-WAIT. Below that
+nothing changes. Then our answer to a SYN has all in it that we have to know, and we keep nothing. An ACK that fits no
+connection but a listener makes one if we would have sent that cookie to that client. It takes a place that is free by then,
+or else that of the oldest half-open connection.
+
+- *What is in it.* 29 bits of a keyed hash of both addresses and ports, the client's ISN, the period (67 s), the options that
+  we agreed on and our window's size. Then two bits for one of four sizes of the MSS, and one for the period. It is good for 67 to
+  134 seconds. If the client sends timestamps, the last five bits of ours have its window scale and whether it has SACK, as with
+  Linux, but ours are hashed too.
+- *The hash* is SipHash-2-4, proved to be what its paper says, and tested with the paper's vectors. The hash of our tables
+  (`Key::hash`) isn't fit for that: it is universal, which helps only as long as nobody sees its values.
+- *Proved.* A connection is made only for a cookie that we would have sent to that client within the time (`Redeems`), and it is as if
+  `accept` had taken the SYN and the ACK had come then, with the text that it brought. So all that is proved for connections holds.
+  A SYN that gets a cookie changes no connection and no table. A listener with a free place never sends one. And it has to work:
+  whoever answers a cookie of the last 67 seconds isn't refused (`who-answers-gets-in`).
+- *Not proved.* That nobody can guess the hash. That is an assumption about SipHash, and that the key is random.
+- *What is lost.* The MSS is rounded down to one of four. Without timestamps there is no window scale and no SACK. If the client's
+  ACK and its first text are both lost, or overtaken by more text, then that has another sequence number than the cookie wants,
+  and the client gets a RST. Linux has all that too.
+- *Guesses.* A blind ACK is right once in 2^29. At a million a second that makes a connection every nine minutes on average, as with
+  Linux, whose cookies have 24 bits for the hash and accept four values for the MSS and two of 256 for the time. Such a connection
+  has a forged address, and whoever made it can't read what we answer. But an application mustn't take an address as proof of
+  who it is.
+- *The same ACK again* finds the connection that the first one made. Once that is gone, the ACK makes another one, with its
+  text, while its cookie is good, as with Linux. So whoever can read a client's packets can repeat a short request for two minutes
+  after a flood. A place in TIME-WAIT prevents it while it lasts.
+- *No place.* If all are established, a right cookie gets no answer and changes nothing. The client sends again, and may find a place then.
+  A wrong or old cookie gets the RST that every ACK for a listener gets.
+- *Tested* (`compare/stack/src/cookies.rs`) with 64 places, 100,000 forged SYNs a second, and 40 clients that are 1 and 200 ms away. With as
+  many places for replies as packets come between two rounds of `transmit`, all get in with their first SYN. With 32 places and bursts of 64
+  only 26 do, and with 64 places and bursts of 256 only 9. Without cookies none of the far ones gets in, even at 20,000 a second.
+- *Time tells* whether there were cookies in the last 134 seconds, since only then an ACK for a listener is hashed.
+  An attacker knows that already from a SYN of his own. The hash is compared as one number, so it doesn't tell which bits are wrong.
 
 **UDP.** `Queue` in `udp/src/queue.rt` keeps datagrams in one ring of bytes and one of entries, each in one piece. The
 specification is by the list of datagrams that wait. A datagram that finds no room is dropped whole and counted. One
@@ -354,13 +432,16 @@ the application can write and read in place.
 - Closing a UDP socket drops what it received, and still sends what it had accepted.
 - Connections come from a fixed pool. A listener's connection is the application's once it is established. Until then a new
   SYN can take the place of the one that began first, if no other is free (RFC 4987, 3.4). So a flood of SYNs can delay
-  others, but not lock them out, if a real peer answers before as many new SYNs come as there are places. If all are
-  established, a SYN is dropped, as the peer tries again.
+  others, but not lock them out, if a real peer answers before as many new SYNs come as there are places. That is without SYN
+  cookies. With them nobody gives way for a SYN, but only for an ACK with a cookie. If all are established, a SYN is dropped
+  without cookies, as the peer tries again.
 - `close` is half a close, without a limit, as the peer may send on (RFC 9293, 3.6). `release` is for an application that is
   done: it closes too, and aborts after a time that the caller gives (`PATIENCE` is a minute), whatever the peer does.
+  Until then what is left still goes out, and nobody gets the place, unless the connection is in TIME-WAIT or its handshake isn't
+  over. Proved is the exact time (`Releases`): not later, and not earlier either.
 - `ended` tells the application once of each connection that is over, and why. Its place stays taken until `release`.
-- One RST waits a- 32 RSTs wait at most. Every segment that comes takes a place, also one for a connection, and so a RST is lost after 32
-  others have come, whatever became of those (`others-leave-it`). With a place for RSTs only, whoever forged a segment
+- RSTs and SYN-ACKs with a cookie wait in one queue, with a size from the setup (`REPLIES`, 256). Every segment that comes takes a
+  place, also one for a connection, and so a reply is lost after as many others have come as there are places, whatever became of those (`others-leave-it`). With places for replies only, whoever forged a segment
   right after one of his own saw in his RST whether the other was for a connection, and so found others' ports.
   After a RST a connection has its turn, so strangers get at most every other packet.
 - Free ports come from 49152 to 65535, by RFC 6056's algorithm 1. One is found if there is any.
@@ -378,7 +459,7 @@ the application can write and read in place.
 
 | Requirement | What we do | Why |
 |---|---|---|
-| MUST-8, clock-driven ISN | The caller gives 32 random bits | A place is used again after TIME-WAIT, so an old segment meets a new connection only by a random hit. RFC 6528's clock and hash would need a keyed hash in the proof |
+| MUST-8, clock-driven ISN | The caller gives 32 random bits | A place is used again after TIME-WAIT, so an old segment meets a new connection only by a random hit. RFC 6528's clock and hash could follow, now that there is SipHash |
 | MUST-21 and MUST-24, the user timeout and keep-alive for each connection | One setting of each for each IP version, in the configuration | Nothing here needs it yet. A connection would keep its own `Settings` |
 | MUST-20 (b) and SHLD-9, notices at R1 | None | IP has no use for the advice, as routes are fixed. The application hears only of the end, by `ended` |
 | MUST-20 (c), SHLD-10, SHLD-11, R1 and R2 | R2 is the user timeout, which is off by default, and a caller can set less than 100 s | As smoltcp. Tests need short ones |
@@ -388,7 +469,7 @@ the application can write and read in place.
 | MUST-51 to MUST-53, source routes | Not supported, and IPv4 options are skipped | RFC 7126 has routers drop them, and Linux ignores them by default |
 | RFC 5961, limit on challenge ACKs | One a second for each connection, and old timestamps share it | It is stricter than its 10 in 5 s. A peer in need of an ACK sends again |
 | RFC 9293, 3.10.7.4 | A segment in the window that needs a RST or an ACK can replace a SYN-ACK that waits for its turn | The peer sends its SYN again, or our timer the SYN-ACK |
-| SYN cookies (RFC 4987, 3.6) | None. The oldest half-open connection makes room | Cookies lose window scaling and timestamps, or need a keyed hash of a clock. They are the next step if floods are larger than the pool: `accept` would then run on the ACK |
+| SYN cookies (RFC 4987, 3.6) | Only if there is no place, and never with `cookies: None` | As Linux by default. See above for what is lost |
 
 **What attaches where.** The link layer goes between the driver and `receive`/`transmit`: it needs the next hop of what
 `transmit` wrote, and routes and the ARP cache decide that. A packet whose next hop isn't known yet should wait there

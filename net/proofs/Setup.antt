@@ -1,16 +1,20 @@
 -- SPDX-License-Identifier: MIT
 
+from Rattle.net.specs.Lemmas.Setup use nowhere
+from Rattle.net.crate.needs use setup-interface-new-streams-requires-clause-replies-goal
 from RattleGenerated.Prelude use ThisTarget
 mod Setup ⦃this_target : ThisTarget⦄ where
 
 from Rattle.net.crate.needs use
-    setup-connections-loop-sizes-preserved-goal, setup-repeat-loop-all-preserved-goal, setup-sockets-loop-sizes-preserved-goal
+    setup-connections-loop-sizes-preserved-goal, setup-heap-loop-i-init-goal, setup-heap-loop-i-preserved-goal, setup-heap-new-requires-goal, setup-heap-returns-goal,
+    setup-repeat-loop-all-preserved-goal, setup-sockets-loop-sizes-preserved-goal
 from Rattle.net.specs.Lemmas.Setup use AreAll, AreFree, AreFresh, all-more, free-more, fresh-more
+from Rattle.net.specs.Lemmas.Heap use counts-flat, counts-key, counts-more, counts-none
 from Rattle.net.specs.Lemmas.Lists use next-is
 from native.List use length
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleLanguage.Target use address_space
-from std.Path use ◌≡◌
+from std.Path use subst, sym, ◌≡◌
 
 next-before : (i n m : ℕ) → i < n → n < m → m ≡ 18446744073709551616 → (i + 1) % m ≡ i + 1
 next-before i n m lt small is = rw is (omega (lt, small, is))
@@ -36,3 +40,25 @@ setup-connections-loop-sizes-preserved known =
   let more = free-more known.args.sizes.now known.loop-sizes.all known.borrow-push.new known.new.result known.loop-sizes.for-counter
       known.loop-sizes.invariant known.push.ensures.value record { free = known.new.ensures.value; sizes = grind_qf } in
   rw (next-is known.loop-sizes.for-counter (address_space known.target) (omega (known.loop-sizes-test.is, known.requires.sizes.connections)) known.wide_words.address_space) more
+
+pub setup-heap-loop-i-init {𝓁} : setup-heap-loop-i-init-goal {𝓁}
+setup-heap-loop-i-init known = rw (known.with_capacity-tree.ensures.value, known.with_capacity-at.ensures.value) (counts-none known.args.rank known.args.time)
+
+pub setup-heap-loop-i-preserved {𝓁} : setup-heap-loop-i-preserved-goal {𝓁}
+setup-heap-loop-i-preserved known =
+  rw (next-is known.loop-i.i (address_space known.target) (omega (known.loop-i-test.is, known.requires)) known.wide_words.address_space)
+    (counts-more known.args.rank known.args.time known.loop-i.tree known.borrow-push.new known.loop-i.at known.borrow-push-2.new known.loop-i.i
+      known.loop-i.invariant known.push.ensures.value known.push-2.ensures.value)
+
+pub setup-heap-new-requires {𝓁} : setup-heap-new-requires-goal {𝓁}
+setup-heap-new-requires known =
+  counts-flat known.args.rank known.args.time known.loop-i.tree known.loop-i.at known.loop-i.i (omega (known.loop-i.is-between, known.requires)) known.loop-i.invariant
+
+pub setup-heap-returns {𝓁} : setup-heap-returns-goal {𝓁}
+setup-heap-returns known = grind_qf
+
+pub setup-interface-new-streams-requires-clause-replies {𝓁} : setup-interface-new-streams-requires-clause-replies-goal {𝓁}
+setup-interface-new-streams-requires-clause-replies known =
+  let made = known.repeat.ensures.value in
+  let fits = known.requires.sizes.replies in
+  (rw made.1 fits.0, rw made.1 fits.1, nowhere known.repeat.result made.0)

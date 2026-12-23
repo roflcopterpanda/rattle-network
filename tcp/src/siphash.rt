@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+
+//! SipHash-2-4 (Aumasson and Bernstein, 2012) of seven words. It is made to authenticate short messages: whoever has seen
+//! the hashes of many can't tell that of another without the key.
+
+ghost { use Rattle.tcp.specs.Siphash as spec };
+
+#[derive(Clone, Copy)]
+struct Mill {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+impl Mill {
+    /// SipRound
+    #[inline(always)]
+    fn turn(self) -> Mill
+        ensures { spec.numbers result ≡ spec.turn (spec.numbers self) }
+    {
+        let a = self.a.wrapping_add(self.b);
+        let b = self.b.rotate_left(13) ^ a;
+        let a = a.rotate_left(32);
+        let c = self.c.wrapping_add(self.d);
+        let d = self.d.rotate_left(16) ^ c;
+        let a = a.wrapping_add(d);
+        let d = d.rotate_left(21) ^ a;
+        let c = c.wrapping_add(b);
+        let b = b.rotate_left(17) ^ c;
+        Mill { a, b, c: c.rotate_left(32), d }
+    }
+
+    #[inline(always)]
+    fn take(self, word: u64) -> Mill
+        ensures { spec.numbers result ≡ spec.take_word (spec.numbers self) word }
+    {
+        let it = Mill { d: self.d ^ word, ..self }.turn().turn();
+        Mill { a: it.a ^ word, ..it }
+    }
+}
+
+/// The hash of the 56 bytes of `words`, each with its lowest byte first.
+pub fn siphash(key: &[u64; 2], words: &[u64; 7]) -> u64
+    ensures { result ≡ spec.siphash (key.now) words.now 0 56 }
+{
+    let start = Mill {
+        a: key[0] ^ 8317987319222330741, b: key[1] ^ 7237128888997146477, c: key[0] ^ 7816392313619706465,
+        d: key[1] ^ 8387220255154660723,
+    };
+    let it = start.take(words[0]).take(words[1]).take(words[2]).take(words[3]).take(words[4]).take(words[5]).take(words[6]);
+    // The last word has the length in its highest byte, and what is left of the text.
+    let it = it.take(4035225266123964416);
+    let it = Mill { c: it.c ^ 255, ..it }.turn().turn().turn().turn();
+    it.a ^ it.b ^ it.c ^ it.d
+}
