@@ -3,6 +3,7 @@
 // The least XDP program that gives every frame to the socket of its queue, as bytecode, and its map. For tests only.
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/if_link.h>
 #include <stddef.h>

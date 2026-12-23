@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT
+
+//! Sends each frame back to who sent it, through an AF_XDP socket. `tools/xdp/check.sh` runs it.
+
+#![targets("x86_64-linux")]
+
+use rings::port::{Arrival, Port};
+use rings::{CHUNK, Chunk};
+use xdp::{open, wake};
+
+ghost { use Rattle.rings.specs.Data as ring_spec };
+ghost { use Rattle.rings.specs.Port as spec };
+
+const USAGE: &str = "usage: echo INTERFACE QUEUE MAP SLOTS CHUNKS FRAMES";
+const HEADER: u32 = 14;
+
+/// Exchanges the two Ethernet addresses of a frame.
+fn turn(chunk: &mut Chunk, start: u32)
+    requires fits { start + 14 ≤ 2048 }
+    ensures same_home { chunk.new.home ≡ chunk.old.home }
+    ensures same_index { chunk.new.index ≡ chunk.old.index }
+{
+    let bytes = chunk.bytes_mut();
+    let start = start as usize;
+    for i in 0..6 {
+        let to = bytes[start + i];
+        bytes[start + i] = bytes[start + 6 + i];
+        bytes[start + 6 + i] = to;
+    }
+}
+
+/// What was done so far.
+#[derive(Drop)]
+struct Count {
+    echoed: u64,
+    short: u64,
+    bad: u64,
+    full: u64,
+}
+
+/// Takes all that came. What fits into the ring goes back.
+fn turn_all(port: &mut Port, count: &mut Count)
+    requires { spec.Sound port.old }
+    ensures { spec.Sound port.new }
+{
+    loop {
+        match port.receive() {
+            Arrival::Nothing => return,
+            Arrival::Bad => count.bad = count.bad.wrapping_add(1),
+            Arrival::Frame(frame) => {
+                let mut chunk = frame.chunk;
+                if frame.len < HEADER {
+                    count.short = count.short.wrapping_add(1);
+                    port.release(chunk);
+                    continue;
+                }
+                turn(&mut chunk, frame.start);
+                match port.send(chunk, frame.start, frame.len) {
+                    None => count.echoed = count.echoed.wrapping_add(1),
+                    Some(chunk) => {
+                        count.full = count.full.wrapping_add(1);
+                        port.release(chunk);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn number(text: Option<&String>) -> Option<u32> {
+    text?.parse::<u32>().ok()
+}
+
+#[partial]
+#[unconfined]
+fn serve(port: Port, frames: u64) -> !
+    requires { spec.Sound port }
+{
+    let mut port = port;
+    let mut count = Count { echoed: 0, short: 0, bad: 0, full: 0 };
+    // It never leaves the loop, as a port can't be dropped.
+    loop {
+        port.refill();
+        turn_all(&mut port, &mut count);
+        port.flush();
+        wake(&port);
+        port.reclaim();
+        if count.echoed >= frames {
+            println!("{} echoed, {} too short, {} bad, {} with no room", count.echoed, count.short, count.bad, count.full);
+            std::process::exit(0);
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let words = std::env::args().collect::<Vec<String>>();
+    let (Some(interface), Some(queue), Some(map), Some(slots), Some(chunks), Some(frames)) =
+        (number(words.get(1)), number(words.get(2)), number(words.get(3)), number(words.get(4)), number(words.get(5)), number(words.get(6)))
+    else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let port = match open(interface, queue, map, slots, chunks) {
+        Ok(port) => port,
+        Err(error) => {
+            eprintln!("no AF_XDP socket: error {error}");
+            return 1;
+        }
+    };
+    println!("open");
+    serve(port, frames as u64)
+}
