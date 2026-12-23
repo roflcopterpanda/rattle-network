@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 
-# Checks examples/host on a TAP device against Linux's own stack, and then runs tools/multicast.py. It needs root, ping, ip, curl, nc and python3, and
+# Checks examples/host on a TAP device against Linux's own stack, and then runs tools/multicast.py and tools/tails.py. It needs root, ping, ip, curl, nc and python3, and
 # works in network namespaces of its own, so it changes nothing outside.
 # Usage: tools/interop.sh [bulk], where bulk times instead of checking.
 set -uo pipefail
@@ -377,4 +377,5 @@ sleep 1
 check "gateway: we get a file of 10 MB from behind it" fetch $FAR4 8000 file "$DIR/www/file"
 check "gateway: nobody at the address" no_host 10.2.0.77
 tools/multicast.py || FAILED=1
+check "the end of a message comes soon if its last segments get lost" tools/tails.py ours "$HOST"
 exit $FAILED
