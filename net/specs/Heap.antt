@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: MIT
+
+-- The numbers below `n`, each with a key: its rank and time as one number, since the rank counts first. All that callers
+-- know is `key` and which one is least. Where the numbers are in the tree only matters to `Sound`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.net.types use heap-Entry as Entry, heap-Heap as Heap
+from Rattle.tcp.specs.Timer use never
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub weight : Entry → ℕ
+weight e = e.rank * 2 ^ 64 + e.time
+
+abbrev pub nothing : Entry
+nothing = record { time = never; rank = 0; who = 0 }
+
+abbrev pub node : List Entry → ℕ → Entry
+node tree p = get_or tree p nothing
+
+abbrev pub key : Heap → ℕ → ℕ
+key h i = weight (node h.tree (get_or h.at i 0))
+
+abbrev pub above : ℕ → ℕ
+above p = (p - 1) / 2
+
+-- Each number is at one place in the tree, and `at` says where.
+pub record IsTree (n : ℕ) (h : Heap) : Type 0 where
+  pub small : n ≤ 1073741824
+  pub sizes : (length h.tree ≡ n) × (length h.at ≡ n)
+  pub there : (i : ℕ) → i < n → (get_or h.at i 0 < n) × ((node h.tree (get_or h.at i 0)).who ≡ i)
+  pub back : (p : ℕ) → p < n → ((node h.tree p).who < n) × (get_or h.at (node h.tree p).who 0 ≡ p)
+
+abbrev pub IsOrdered : (n : ℕ) → Heap → Type 0
+IsOrdered n h = (p : ℕ) → 0 < p → p < n → weight (node h.tree (above p)) ≤ weight (node h.tree p)
+
+-- The time of the first, if its rank is 0.
+unfoldable pub top : List Entry → ℕ
+top tree = cond (eqb (node tree 0).rank 0) (node tree 0).time never
+
+pub record Sound (n : ℕ) (h : Heap) : Type 0 where
+  pub tree : IsTree n h
+  pub order : IsOrdered n h
+  pub next : h.next ≡ top h.tree
+
+-- ---- The calls
+
+-- What it takes to change one.
+abbrev pub Has : Heap → ℕ → Type 0
+Has h i = Sound (length h.tree) h × (i < length h.tree)
+
+abbrev pub IsFirst : (n : ℕ) → Heap → Option Entry → Type 0
+IsFirst n h none = n ≡ 0
+IsFirst n h (some e) = (e.who < n) × (e.time < 2 ^ 64) × (key h e.who ≡ weight e) × ((i : ℕ) → i < n → weight e ≤ key h i)
+
+-- No key is less.
+abbrev pub earliest : Heap → ℕ
+earliest h = h.next
+
+pub record Sets (n : ℕ) (old new : Heap) (who weighs : ℕ) : Type 0 where
+  pub sound : Sound n new
+  pub here : key new who ≡ weighs
+  pub others : (i : ℕ) → i < n → i ≢ who → key new i ≡ key old i
+
+pub record Lowers (n : ℕ) (old new : Heap) (who time : ℕ) : Type 0 where
+  pub sound : Sound n new
+  pub here : (key new who ≤ time) × ((key new who ≡ time) ⊎ (key new who ≡ key old who))
+  pub others : (i : ℕ) → i < n → i ≢ who → key new i ≡ key old i
+
+-- It is the earliest, and its time has come.
+pub record IsDue (n : ℕ) (h : Heap) (now who : ℕ) : Type 0 where
+  pub inside : who < n
+  pub due : key h who ≤ now
+  pub first : (i : ℕ) → i < n → key h who ≤ key h i

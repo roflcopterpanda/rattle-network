@@ -3,7 +3,7 @@
 -- One TCP connection in its room, and the packets that carry its segments. What a connection does is TCP's contract, which
 -- holds here for the ring sizes and the configuration that the connection has.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.net.specs.Key use IsAddress, destination, source
 from Rattle.net.specs.Packet use head, head_len
 from Rattle.net.types use connection-Connection as Connection, connection-End as End
@@ -52,6 +52,14 @@ pub record IsSpent (c : Connection) : Type 0 where
 -- The application has it. So it hears of the end, and the room is taken until it lets go.
 abbrev pub is_held : Connection → Bool
 is_held c = not (c.is_new || c.is_left)
+
+-- How soon its place can go to a new connection, for a heap: the less, the sooner. First comes a free one, then one that is
+-- spent, by the end of its wait, and then a half-open one, by its beginning. A place with any other never goes.
+abbrev pub HasRank : Connection → ℕ → Type 0
+HasRank c rank = ((c.is_used ≡ false) × (rank ≡ 0))
+    ⊎ ((c.is_used ≡ true) × IsSpent c × (c.end.timer.at < 2 ^ 64) × (rank ≡ 2 ^ 64 + c.end.timer.at))
+    ⊎ ((c.is_used ≡ true) × ¬ IsSpent c × IsHalfOpen c × (c.began_at < 2 ^ 64) × (rank ≡ 2 * 2 ^ 64 + c.began_at))
+    ⊎ ((c.is_used ≡ true) × ¬ IsSpent c × ¬ IsHalfOpen c × (rank ≡ 3 * 2 ^ 64))
 
 pub record Sound (config : Config) (c : Connection) : Type 0 where
   pub sizes : IsSize (length c.incoming) × IsSize (length c.outgoing)

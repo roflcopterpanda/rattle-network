@@ -88,6 +88,12 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("old segments draw few ACKs", test_repeats_have_a_limit),
     ("somebody else's SYN ends no connect", test_forged_syn_ends_no_connect),
     ("two that connect to each other get one connection", test_simultaneous_open),
+    ("thousands of places give way in their order", test_order_of_places),
+    ("thousands of timers are served in time in a flood", test_timers_in_flood),
+    ("thousands of timers that are due at once each get a turn", test_timers_at_once),
+    ("a packet costs no more with thousands of connections", test_costs_stay),
+    ("a released connection has all of its time", test_release_has_time),
+    ("a host is woken once at most for each timer that was set", test_wakes_are_few),
 ];
 
 /// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
@@ -127,9 +133,9 @@ fn test_syn_acks_end(calls: Calls) {
     assert_eq!((last.0, last.1 & RST), (180, RST), "and one RST, for a peer whose ACK was lost");
     assert_eq!(host.state(0), 99);
     let mut now = 1;
-    connect(&mut host, now, &[10, 0, 0, 2], 50_000);
+    let ours = connect(&mut host, now, &[10, 0, 0, 2], 50_000);
     pass(&mut host, &mut now, 24 * 3600 * 1000);
-    assert_eq!(host.state(0), 0, "SYN-SENT");
+    assert_eq!(host.state(ours), 0, "SYN-SENT");
 }
 
 /// The client `from` connects, and we end the connection first, or the client does, which then never answers our FIN.
@@ -183,29 +189,33 @@ fn test_random(calls: Calls) {
 fn test_time_wait_gives_way(calls: Calls) {
     let mut host = listening(calls, 8);
     let client = [10, 0, 0, 2];
-    // 0 to 2 are in TIME-WAIT, and 1 is still the application's. 3 waits for the client's ACK, and 4 is half-open.
-    assert_eq!(opens_and_ends(&mut host, 10, &client, 1000, true, true), 0);
-    assert_eq!(opens_and_ends(&mut host, 5, &client, 1001, true, false), 1);
-    assert_eq!(opens_and_ends(&mut host, 20, &client, 1002, true, true), 2);
-    assert_eq!(opens_and_ends(&mut host, 30, &client, 1003, false, true), 3);
-    assert_eq!(host.receive(1, 77, &segment(&client, 1004, &HOST, 80, [5, 0], SYN, b"")), BEGAN + 4);
-    assert_eq!([0, 1, 2, 3, 4].map(|i| host.state(i)), [8, 8, 8, 7, 1]);
+    // Which of the free places comes first isn't promised. `first`, `ours` and `later` are in TIME-WAIT, and `ours` is still the
+    // application's. `waits` waits for the client's ACK, and `opens` is half-open.
+    let first = opens_and_ends(&mut host, 10, &client, 1000, true, true);
+    let ours = opens_and_ends(&mut host, 5, &client, 1001, true, false);
+    let later = opens_and_ends(&mut host, 20, &client, 1002, true, true);
+    let waits = opens_and_ends(&mut host, 30, &client, 1003, false, true);
+    let opens = host.receive(1, 77, &segment(&client, 1004, &HOST, 80, [5, 0], SYN, b"")) - BEGAN;
+    let taken = [first, ours, later, waits, opens];
+    assert_eq!(taken.map(|i| host.state(i)), [8, 8, 8, 7, 1]);
     let mut n = 0;
     let mut syn = |host: &mut Host| {
         n += 1;
         host.receive(100, 77, &segment(&[10, 0, 0, 3], n, &HOST, 80, [5, 0], SYN, b""))
     };
-    assert_eq!([(); 3].map(|_| syn(&mut host)), [5, 6, 7].map(|i| BEGAN + i), "free places first");
-    assert_eq!(syn(&mut host), BEGAN, "then the one that has been longest in TIME-WAIT");
-    assert_eq!(connect(&mut host, 101, &client, 50_000), 2, "for our own connections too");
-    assert_eq!(syn(&mut host), BEGAN + 4, "then the oldest half-open one");
+    let mut all: Vec<usize> = [(); 3].map(|_| syn(&mut host) - BEGAN).into_iter().chain(taken).collect();
+    all.sort();
+    assert_eq!(all, [0, 1, 2, 3, 4, 5, 6, 7], "free places first");
+    assert_eq!(syn(&mut host), BEGAN + first, "then the one that has been longest in TIME-WAIT");
+    assert_eq!(connect(&mut host, 101, &client, 50_000), later, "for our own connections too");
+    assert_eq!(syn(&mut host), BEGAN + opens, "then the oldest half-open one");
     for _ in 0..100 {
         let got = syn(&mut host);
-        assert!(got & BEGAN != 0 && ![1, 2, 3].contains(&(got - BEGAN)), "{got}");
+        assert!(got & BEGAN != 0 && ![ours, later, waits].contains(&(got - BEGAN)), "{got}");
     }
-    assert_eq!([1, 2, 3].map(|i| host.state(i)), [8, 0, 7]);
+    assert_eq!([ours, later, waits].map(|i| host.state(i)), [8, 0, 7]);
     let mut text = [0; 9];
-    assert_eq!(unsafe { (calls.read)(host.it, 1, text.as_mut_ptr(), 9) }, 3, "what the application has yet to read");
+    assert_eq!(unsafe { (calls.read)(host.it, ours, text.as_mut_ptr(), 9) }, 3, "what the application has yet to read");
     // A client in a hurry gets all the connections that it wants, and so does everybody else.
     let mut host = listening(calls, 8);
     for k in 0..1000 {
@@ -359,6 +369,180 @@ fn test_repeats_have_a_limit(calls: Calls) {
     host.receive(now, 77, &text(10, b"more"));
     pass(&mut host, &mut now, 1);
     assert_eq!(read(&mut host, 0), b"textmore");
+}
+
+/// The `n`th of many clients.
+fn client(n: usize) -> [u8; 4] {
+    [10, 1 + (n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
+
+/// How soon a place goes to another, by RFC 9293 and README: a free one first, then the one that has been longest in
+/// TIME-WAIT, and then the half-open one that began first.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+enum Place {
+    Free,
+    Waits(u64),
+    Opens(u64),
+    Held,
+}
+
+fn test_order_of_places(calls: Calls) {
+    const COUNT: usize = 4096;
+    let mut host = Host::new(calls, &HOST, 1500, [1, 4, 256, COUNT, 256, 1]);
+    unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) };
+    let mut places = vec![Place::Free; COUNT];
+    let mut random = Random(5);
+    let mut late = 0;
+    for n in 0..5 * COUNT {
+        // Each at a time of its own, but not in order.
+        let now = 1 + n as u64 * 2 + random.next() % 20 * (2 * 5 * COUNT as u64);
+        let least = places.iter().copied().fold(Place::Held, |a, b| if b < a { b } else { a });
+        let got = match random.next() % 8 {
+            0 if n < 3 * COUNT => {
+                let i = opens_and_ends(&mut host, now, &client(n), 1000, true, true);
+                (i, Place::Waits(now))
+            }
+            1 if n < 3 * COUNT && n % 4 == 0 => {
+                let i = connect(&mut host, now, &client(n), 50_000);
+                (i, Place::Held)
+            }
+            _ => {
+                let got = host.receive(now, 77, &segment(&client(n), 1000, &HOST, 80, [5, 0], SYN, b""));
+                assert_ne!(got & BEGAN, 0, "SYN {n} finds no place: {got}");
+                drain(&mut host, now);
+                (got - BEGAN, Place::Opens(now))
+            }
+        };
+        assert_eq!(places[got.0], least, "the place of connection {n}");
+        late += usize::from(matches!(least, Place::Opens(_)));
+        places[got.0] = got.1;
+    }
+    assert!(late > COUNT, "half-open ones had to give way");
+}
+
+/// Half-open connections that began at times of their own, whose SYN-ACKs have to be sent again after a second.
+fn half_open(calls: Calls, count: usize, apart: u64) -> Host {
+    let mut host = Host::new(calls, &HOST, 1500, [1, 4, 256, count, 256, 1]);
+    unsafe { (calls.listen)(host.it, 0, std::ptr::null(), 0, 80) };
+    for n in 0..count {
+        let now = 1 + n as u64 * apart;
+        assert_ne!(host.receive(now, 77, &segment(&client(n), 1000, &HOST, 80, [5, 0], SYN, b"")) & BEGAN, 0);
+        assert_eq!(drain(&mut host, now).len(), 1);
+    }
+    host
+}
+
+fn is_syn_ack(packet: &[u8]) -> bool {
+    inside(packet)[13] == SYN | ACK
+}
+
+/// Each SYN-ACK goes out at its time and none before, in the order of their times, while strangers' packets draw a RST each.
+fn test_timers_in_flood(calls: Calls) {
+    const COUNT: usize = 4096;
+    let mut host = half_open(calls, COUNT, 20);
+    let mut sent = 0;
+    for step in 0..COUNT as u64 + 2 {
+        let now = 1_000_001 + step * 20;
+        for k in 0..2 {
+            host.receive(now, 77, &segment(&client(100_000 + k), 1000, &HOST, 81, [5, 0], SYN, b""));
+        }
+        for packet in drain(&mut host, now).iter().filter(|p| is_syn_ack(p)) {
+            assert_eq!(packet[16..20], client(sent), "the next in time");
+            assert_eq!(sent as u64, step, "at {now}");
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, COUNT);
+}
+
+/// After a pause all are due at once. Then each has its turn within as many packets as there are connections.
+fn test_timers_at_once(calls: Calls) {
+    const COUNT: usize = 4096;
+    let mut host = half_open(calls, COUNT, 20);
+    let mut seen = vec![0; COUNT];
+    for _ in 0..COUNT {
+        let packet = host.transmit(1_500_000).expect("a SYN-ACK that is due");
+        assert!(is_syn_ack(&packet));
+        seen[usize::from(packet[18]) * 256 + usize::from(packet[19])] += 1;
+    }
+    assert!(seen.iter().all(|&n| n == 1), "each once");
+    assert_eq!(host.transmit(1_500_000), None);
+    let next = unsafe { (calls.deadline)(host.it) };
+    assert!(next > 1_500_000 && next <= 3_500_000, "{next}");
+}
+
+/// Looking through all of 16384 places took some hundred times as long as through 64. A cache miss or two is fine.
+fn test_costs_stay(calls: Calls) {
+    let best = |count| (0..3).map(|_| costs(calls, count)).fold([f64::MAX; 3], |a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])]);
+    let (few, many) = (best(64), best(16384));
+    for (what, few, many) in [("a SYN", few[1], many[1]), ("a segment", few[2], many[2])] {
+        assert!(many < few * 12.0 + 1000.0, "{what} takes {few:.0} ns with 64 connections and {many:.0} ns with 16384");
+    }
+}
+
+/// After `release` the text still goes out, again and again if it is lost, and nobody gets the place. When the time is over,
+/// and not before, the connection is aborted.
+fn test_release_has_time(calls: Calls) {
+    let mut host = listening(calls, 4);
+    let i = host.receive(1, 77, &segment(&[10, 0, 0, 2], 1000, &HOST, 80, [5, 0], SYN, b"")) - BEGAN;
+    drain(&mut host, 1);
+    host.receive(1, 77, &segment(&[10, 0, 0, 2], 1000, &HOST, 80, [6, 78], ACK, b""));
+    assert_eq!(unsafe { (calls.write)(host.it, i, b"last words".as_ptr(), 10) }, 10);
+    let (from, end) = (1_000, 1_000 + 20_000_000);
+    // The last look is one microsecond before the end.
+    unsafe { (calls.release)(host.it, from, i, 20_000_000) };
+    let (mut now, mut texts, mut n) = (from, 0, 0);
+    while now < end {
+        now = now.min(end - 1);
+        for packet in drain(&mut host, now) {
+            texts += usize::from(packet.ends_with(b"last words"));
+            assert_eq!(inside(&packet)[13] & RST, 0, "at {now}");
+        }
+        for _ in 0..8 {
+            n += 1;
+            let got = host.receive(now, 77, &segment(&client(n), 1000, &HOST, 80, [5, 0], SYN, b""));
+            assert_ne!(got & BEGAN, 0);
+            assert_ne!(got - BEGAN, i, "at {now}");
+        }
+        assert_ne!(host.state(i), 99, "at {now}");
+        now = if now == end - 1 { end } else { now + 9_999 };
+    }
+    assert!(texts >= 4, "{texts}");
+    let resets = drain(&mut host, end).iter().filter(|p| p[16..20] == [10, 0, 0, 2] && inside(p)[13] & RST != 0).count();
+    assert_eq!((resets, host.state(i)), (1, 99));
+}
+
+/// A deadline may be early, since a timer that is set anew most often moves on. But each time that one is set can wake the host
+/// only once, and with nothing to send the next deadline is later than now.
+fn test_wakes_are_few(calls: Calls) {
+    let count = 1000;
+    let mut host = half_open(calls, count, 1);
+    let (mut set, mut now) = (count, 1000);
+    for round in 0..20u32 {
+        for k in 0..count {
+            now += 7;
+            let bytes = segment(&client(k), 1000, &HOST, 80, [6 + round, 78], ACK, b"x");
+            let i = host.receive(now, 77, &bytes) & 0xffff;
+            unsafe { (calls.write)(host.it, i, b"y".as_ptr(), 1) };
+            set += 2 + drain(&mut host, now).len();
+        }
+    }
+    let (end, mut wakes, mut empty) = (now + 30_000_000, 0, 0);
+    loop {
+        let next = unsafe { (calls.deadline)(host.it) };
+        assert!(next > now, "{next} at {now}");
+        if next > end {
+            break;
+        }
+        now = next;
+        let sent = drain(&mut host, now).len();
+        set += sent;
+        wakes += 1;
+        empty += usize::from(sent == 0);
+    }
+    assert!(wakes >= count, "each of them sends its text again");
+    assert!(empty <= set, "{empty} of {wakes} times the host was woken for nothing, after {set} segments and calls");
+    println!("deadlines: {wakes} in 30 s with {count} connections, and {empty} of them for nothing");
 }
 
 /// What one SYN costs, in ns, when each takes the oldest half-open place, and one segment of an established connection.
@@ -538,5 +722,15 @@ pub fn run() {
     for count in [64, 1024, 16384, 65536] {
         let [others, syns, segments] = costs(calls, count);
         println!("{count:6} places: a refused SYN {others:7.0} ns, a taken one {syns:9.0} ns, a segment with a byte {segments:9.0} ns");
+    }
+    for count in [1024, 16384, 65536] {
+        let mut host = half_open(calls, count, 1);
+        let start = std::time::Instant::now();
+        host.transmit(1_500_000);
+        let first = start.elapsed().as_nanos() as f64 / 1e3;
+        let start = std::time::Instant::now();
+        (1..count).for_each(|_| assert!(host.transmit(1_500_000).is_some()));
+        let rest = start.elapsed().as_nanos() as f64 / count as f64;
+        println!("{count:6} timers due at once: the call that finds them {first:.0} us, each of the others {rest:.0} ns");
     }
 }

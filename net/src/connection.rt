@@ -14,6 +14,7 @@ ghost { from native.Bool use eqb };
 ghost { from native.List use length };
 ghost { from native.List use take };
 ghost { use Rattle.net.specs.Connection as spec };
+ghost { use Rattle.net.specs.Refusals as refusals_spec };
 ghost { use Rattle.net.specs.Packet as packet_spec };
 ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
 ghost { use Rattle.tcp.specs.Send as send_spec };
@@ -101,6 +102,31 @@ impl Connection {
         ensures no { result ≡ false → ¬ spec.IsSpent self.now }
     {
         self.is_left && self.is_known && matches!(self.end.connection.state, State::TimeWait)
+    }
+
+    /// Whether the application has it. So it hears of the end, and nobody else gets the place before it lets go.
+    #[inline(always)]
+    pub fn is_held(&self) -> bool
+        ensures { result ≡ spec.is_held self.now }
+    {
+        // One branch for both, as it is asked for with each packet and each call.
+        !(self.is_new | self.is_left)
+    }
+
+    /// How soon its place can go to another: a rank, and in it a time.
+    #[inline(always)]
+    pub fn rank(&self) -> (u32, u64)
+        ensures { spec.HasRank self.now (result.0 * 2 ^ 64 + result.1) }
+    {
+        if !self.is_used {
+            (0, 0)
+        } else if self.is_spent() {
+            (1, self.end.timer.at)
+        } else if self.is_new && self.is_known {
+            (2, self.began_at)
+        } else {
+            (3, 0)
+        }
     }
 
     /// When `next` may have something to do, if nothing else happens before.
@@ -328,10 +354,10 @@ impl Connection {
     }
 }
 
-/// Writes a RST's packet at the start of `out`, and gives its length.
+/// Writes the packet of a reply without text at the start of `out`, and gives its length.
 #[inline(never)]
-pub fn put_reset(addresses: &Addresses, port: u16, remote_port: u16, segment: &Segment, out: &mut [u8]) -> usize
-    requires reset { endpoint_spec.IsReset segment.now }
+pub fn put_reply(addresses: &Addresses, port: u16, remote_port: u16, segment: &Segment, out: &mut [u8]) -> usize
+    requires reply { refusals_spec.IsReply segment.now }
     requires room { spec.packet_len addresses.now segment.now ≤ length out.old }
     ensures len { result ≡ spec.packet_len addresses.now segment.now }
     ensures packet { spec.PacksEmpty addresses.now port remote_port segment.now (take result out.new) }

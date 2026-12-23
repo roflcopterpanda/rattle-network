@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MIT
+
+//! SYN cookies (RFC 4987, 3.6): how to answer a SYN and keep nothing, and make the connection from the ACK alone.
+//! specs/Cookie.antt says what is in a cookie.
+
+use wire::pseudo::Addresses;
+use wire::tcp::{Header, NO_OPTIONS, Options};
+
+use crate::endpoint::{Answer, Config, Endpoint, Segment, offer, refusal, ticks};
+use crate::siphash::siphash;
+use crate::state::{self, Control};
+
+ghost { use Rattle.tcp.specs.Cookie as spec };
+ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
+ghost { use Rattle.tcp.specs.State as state_spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+
+/// How long cookies have the same time in them, in µs: 67 seconds. One is good for at least that long and at most twice.
+const UNIT: u64 = 67108864;
+/// How long one is good at most, in µs.
+pub const GOOD: u64 = 134217728;
+/// No window scale and no SACK.
+const NOTHING_ASKED: u32 = 30;
+
+/// What is kept of a SYN.
+#[derive(Clone, Copy)]
+struct Kept {
+    /// Of the MSS, in `size`.
+    index: u32,
+    /// Whether there are timestamps.
+    is_stamped: bool,
+    /// The window scale, or 15 for none, and in the last bit whether SACK is permitted.
+    asks: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Cookie {
+    iss: u32,
+    /// What our timestamps count from.
+    base: u32,
+}
+
+/// The first 8 bytes from `at` on.
+#[inline(always)]
+fn eight(a: &[u8; 16], at: usize) -> u64
+    requires { at ≤ 8 }
+    ensures { result ≡ spec.eight a.now at }
+{
+    u64::from_le_bytes([a[at], a[at + 1], a[at + 2], a[at + 3], a[at + 4], a[at + 5], a[at + 6], a[at + 7]])
+}
+
+#[inline(always)]
+fn is_v6(addresses: &Addresses) -> bool
+    ensures { result ≡ spec.is_v6 addresses.now }
+{
+    matches!(addresses, Addresses::V6(..))
+}
+
+fn size(is_v6: bool, index: u32) -> u16
+    ensures { result ≡ spec.size is_v6 index }
+{
+    match index {
+        0 => 48,
+        1 => if is_v6 { 1220 } else { 536 },
+        2 => 1360,
+        _ => if is_v6 { 1440 } else { 1460 },
+    }
+}
+
+fn options_of(header: &Header) -> Options
+    ensures { result ≡ spec.options_of header.now }
+{
+    match header.options {
+        Some(options) => options,
+        None => NO_OPTIONS,
+    }
+}
+
+impl Kept {
+    fn of(config: &Config, is_v6: bool, syn: &Header) -> Kept
+        ensures index { result.index ≡ spec.index_of is_v6 (state_spec.mss_of config.now.usual_mss (spec.options_of syn.now).mss) }
+        ensures stamped { result.is_stamped ≡ spec.is_stamped config.now syn.now }
+        ensures asks { result.asks ≡ spec.asks_of config.now syn.now }
+        ensures small { result.asks < 32 }
+    {
+        let options = options_of(syn);
+        let mss = state::mss_of(config.usual_mss, options.mss);
+        let index = if mss >= size(is_v6, 3) {
+            3
+        } else if mss >= size(is_v6, 2) {
+            2
+        } else if mss >= size(is_v6, 1) {
+            1
+        } else {
+            0
+        };
+        let is_stamped = config.timestamps && options.timestamps.is_some();
+        let asks = if is_stamped {
+            let scale = match options.window_scale {
+                None => 15,
+                Some(scale) => if scale < 14 { scale as u32 } else { 14 },
+            };
+            (config.sack && options.sack_permitted) as u32 + 2 * scale
+        } else {
+            NOTHING_ASKED
+        };
+        Kept { index, is_stamped, asks }
+    }
+}
+
+/// The cookie for a SYN in the unit of time `period`.
+fn cookie(incoming: usize, key: &[u64; 2], addresses: &Addresses, syn: &Header, period: u64, kept: &Kept) -> Cookie
+    requires size { incoming ≤ 1073741824 }
+    requires index { kept.now.index < 4 }
+    requires asks { kept.now.asks < 32 }
+    ensures iss { result.iss ≡ spec.number (spec.hash_of incoming key.now addresses.now syn.now period kept.now.index kept.now.is_stamped kept.now.asks) kept.now.index period }
+    ensures base { result.base ≡ spec.hash_of incoming key.now addresses.now syn.now period kept.now.index kept.now.is_stamped kept.now.asks / 4294967296 }
+{
+    let (a, b, c, d) = match addresses {
+        Addresses::V4(source, destination) => (*source as u64, 0, *destination as u64, 0),
+        Addresses::V6(source, destination) => (eight(source, 0), eight(source, 8), eight(destination, 0), eight(destination, 8)),
+    };
+    let numbers = syn.source_port as u64 + 65536 * syn.destination_port as u64 + 4294967296 * syn.sequence as u64;
+    let what = kept.index as u64 + 4 * kept.is_stamped as u64 + 8 * kept.asks as u64 + 256 * incoming as u64;
+    let hash = siphash(key, &[a, b, c, d, numbers, period, is_v6(addresses) as u64 + 2 * what]);
+    Cookie {
+        iss: (hash % 536870912) as u32 * 8 + 2 * kept.index + (period % 2) as u32,
+        base: (hash / 4294967296) as u32,
+    }
+}
+
+/// The SYN-ACK for a SYN that there is no place for, or what to reply to another segment. Its sender gets a connection with
+/// `redeem`, if it answers in time. `key` has to be random, and nobody else may know it.
+pub fn invite(
+    config: &Config, now: u64, incoming: usize, key: &[u64; 2], addresses: &Addresses, header: &Header, len: u32,
+) -> Result<Segment, Option<Segment>>
+    requires config { endpoint_spec.IsConfig config.now }
+    requires size { endpoint_spec.IsSize incoming }
+    ensures invites { (s : _) → result ≡ Ok s → spec.Invites config.now incoming key.now addresses.now header.now now s }
+    ensures declines { (r : _) → result ≡ Err r → endpoint_spec.Declines header.now len r }
+    // It isn't much longer than the SYN, whose addresses may be somebody else's: 4 bytes with an empty one, and 12 with
+    // one that has its timestamps.
+    ensures short { (s : _) → result ≡ Ok s → endpoint_spec.header_len s ≤ 24 + 20 * state_spec.one (spec.is_stamped config.now header.now) }
+{
+    if header.rst || header.ack || !header.syn || header.options.is_none() {
+        return Err(refusal(state::declined(header, len)));
+    }
+    let kept = Kept::of(config, is_v6(addresses), header);
+    let cookie = cookie(incoming, key, addresses, header, now / UNIT, &kept);
+    let ours = offer(config, incoming as u32);
+    let ticks = ticks(now).wrapping_add(cookie.base);
+    // The last bits say what was asked, and the timestamp is no later than those that follow.
+    let value = ticks.wrapping_sub((ticks % 32 + 32 - kept.asks) % 32);
+    let theirs = match options_of(header).timestamps {
+        Some((value, _)) => value,
+        None => 0,
+    };
+    Ok(Segment {
+        control: Control {
+            sequence: cookie.iss,
+            acknowledgment: header.sequence.wrapping_add(1),
+            syn: true,
+            ack: true,
+            rst: false,
+        },
+        fin: false,
+        window: if incoming < 65535 { incoming as u16 } else { 65535 },
+        mss: Some(config.mss),
+        window_scale: if kept.asks / 2 == 15 { None } else { Some(ours.receive_scale) },
+        timestamps: if kept.is_stamped { Some((value, theirs)) } else { None },
+        sack_permitted: kept.asks % 2 == 1,
+        blocks: 0,
+        edges: [0; 8],
+        offset: 0,
+        count: 0,
+    })
+}
+
+/// The SYN that an ACK belongs to, as far as it is known.
+fn before(config: &Config, is_v6: bool, ack: &Header) -> Header
+    ensures { (a : _) → spec.is_v6 a ≡ is_v6 → result ≡ spec.before config.now a ack.now }
+{
+    let iss = ack.acknowledgment.wrapping_sub(1);
+    let timestamps = if config.timestamps { options_of(ack).timestamps } else { None };
+    let asks = match timestamps {
+        Some((_, echo)) => echo % 32,
+        None => NOTHING_ASKED,
+    };
+    Header {
+        source_port: ack.source_port,
+        destination_port: ack.destination_port,
+        sequence: ack.sequence.wrapping_sub(1),
+        acknowledgment: 0,
+        header_len: 20,
+        cwr: false,
+        ece: false,
+        urg: false,
+        ack: false,
+        psh: false,
+        rst: false,
+        syn: true,
+        fin: false,
+        window: 0,
+        urgent: 0,
+        options: Some(Options {
+            mss: Some(size(is_v6, iss / 2 % 4)),
+            window_scale: if asks / 2 == 15 { None } else { Some((asks / 2) as u8) },
+            sack_permitted: asks % 2 == 1,
+            sack_blocks: 0,
+            sack_edges: [0; 8],
+            timestamps,
+        }),
+    }
+}
+
+/// The cookie in an ACK, if we made it, and not too long ago. `syn` is the SYN before it.
+fn recognize(
+    config: &Config, now: u64, incoming: usize, key: &[u64; 2], addresses: &Addresses, ack: &Header, syn: &Header,
+) -> Option<Cookie>
+    requires size { incoming ≤ 1073741824 }
+    requires syn { syn.now ≡ spec.before config.now addresses.now ack.now }
+    ensures right {
+        (found : _) → result ≡ Some found
+        → (found.iss ≡ spec.less_one ack.now.acknowledgment)
+          × (spec.cookie config.now incoming key.now addresses.now syn.now (spec.period_of now found.iss) ≡ found.iss)
+          × (found.base ≡ spec.base config.now incoming key.now addresses.now syn.now (spec.period_of now found.iss))
+    }
+    ensures wrong {
+        result ≡ None
+        → ¬ (spec.cookie config.now incoming key.now addresses.now syn.now (spec.period_of now (spec.less_one ack.now.acknowledgment)) ≡ spec.less_one ack.now.acknowledgment)
+    }
+{
+    let iss = ack.acknowledgment.wrapping_sub(1);
+    let period = (now / UNIT).saturating_sub((now / UNIT + iss as u64) % 2);
+    let kept = Kept::of(config, is_v6(addresses), syn);
+    let cookie = cookie(incoming, key, addresses, syn, period, &kept);
+    // Both are one word, so this takes as long wherever they differ. No contract can say that.
+    if cookie.iss == iss { Some(cookie) } else { None }
+}
+
+/// Whether an ACK has a cookie that `redeem` takes.
+pub fn is_right(config: &Config, now: u64, incoming: usize, key: &[u64; 2], addresses: &Addresses, header: &Header) -> bool
+    requires { endpoint_spec.IsSize incoming }
+    ensures { result ≡ spec.is_cookie config.now incoming key.now addresses.now header.now now }
+{
+    if !header.ack || header.syn || header.rst {
+        return false;
+    }
+    recognize(config, now, incoming, key, addresses, header, &before(config, is_v6(addresses), header)).is_some()
+}
+
+/// The connection for an ACK that has a cookie which `invite` made for its sender, less than 134 seconds ago. It is in
+/// SYN-RECEIVED, and the ACK with its text has yet to arrive there.
+pub fn redeem(
+    config: &Config, now: u64, incoming: usize, key: &[u64; 2], addresses: &Addresses, header: &Header,
+) -> Option<Endpoint>
+    requires config { endpoint_spec.IsConfig config.now }
+    requires soon { now < timer_spec.latest }
+    requires size { endpoint_spec.IsSize incoming }
+    ensures opens {
+        (e : _) → result ≡ Some e
+        → (spec.is_cookie config.now incoming key.now addresses.now header.now now ≡ true)
+          × ((first : _) × spec.Redeems config.now incoming key.now addresses.now header.now now first e)
+    }
+    ensures sent { (e : _) → result ≡ Some e → spec.WasSent config.now incoming key.now addresses.now header.now now }
+    ensures refuses { result ≡ None → spec.is_cookie config.now incoming key.now addresses.now header.now now ≡ false }
+    ensures must { spec.MustOpen config.now incoming key.now addresses.now header.now now result }
+{
+    if !header.ack || header.syn || header.rst {
+        return None;
+    }
+    let syn = before(config, is_v6(addresses), header);
+    let cookie = recognize(config, now, incoming, key, addresses, header, &syn)?;
+    let Ok(endpoint) = Endpoint::accept(config, now, incoming, cookie.iss, cookie.base, &syn, 0) else {
+        return None;
+    };
+    Some(Endpoint { answer: Answer::Nothing, ..endpoint })
+}

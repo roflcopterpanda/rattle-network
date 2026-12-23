@@ -81,6 +81,14 @@ outside of memory. Make everything with the functions in `net::setup` and `link:
 - A prefix is no longer than its address, and a hop limit isn't 0.
 - `random`, `seed` and the keys are from the system's generator, and checked: with zeros all works, and anybody can guess our
   sequence numbers. Nothing can prove this, so it is in no contract. `drivers/tap` stops if Linux gives none.
+- `cookies` in `net::setup::interface` is a random key for SYN cookies, which are used only when a flood of SYNs has taken all
+  places. With `None` there are none, and the half-open connection that began first gives way to each new SYN.
+- `replies` in `Sizes` has to be at least 1, and should be more than the packets that you give to `receive` between two rounds of
+  `transmit`, where a round goes on until it gives nothing. RSTs and SYN-ACKs with a cookie wait there, and with fewer places the oldest are
+  lost: in a flood, clients that came first in each round get no answer. The default, `REPLIES`, is 256, four times what
+  `drivers/tap` takes at once. A larger one costs about 120 bytes for each, and no time while none waits.
+- Up to 65,536 connections were tested. A packet costs about a microsecond then, and half of that with 64. Each connection takes about 0.7 KB
+  besides its two buffers.
 - The user timeout is off by default. Without one, a peer that keeps answering, or never closes, holds its connection as
   long as it likes. A server needs a user timeout, and a limit of its own for idle connections, which it aborts.
 

@@ -1,0 +1,70 @@
+-- SPDX-License-Identifier: MIT
+
+-- SipHash-2-4, by Aumasson and Bernstein ("SipHash: a fast short-input PRF", 2012). lemmas/Siphash.antt computes the
+-- published test vectors with it.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from Rattle.tcp.types use siphash-Mill as Mill
+from native.List use get_or
+from std.List use [], List, ◌∷◌
+
+-- v0 to v3
+abbrev pub Numbers : Type 0
+Numbers = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub numbers : Mill → Numbers
+numbers m = (m.a, m.b, m.c, m.d)
+
+abbrev pub plus : (a b : ℕ) → ℕ
+plus a b = (a + b) % 18446744073709551616
+
+-- The left and the right column of SipRound, before they mix.
+abbrev pub half : (left a b : ℕ) → ℕ × ℕ
+half left a b = (plus a b, bit_xor (rotate_left 64 b left) (plus a b))
+
+abbrev pub late : ℕ × ℕ → ℕ × ℕ → (left right : ℕ) → Numbers
+late (a, b) (c, d) left right =
+    ( plus (rotate_left 64 a 32) d
+    , bit_xor (rotate_left 64 b right) (plus c b)
+    , rotate_left 64 (plus c b) 32
+    , bit_xor (rotate_left 64 d left) (plus (rotate_left 64 a 32) d)
+    )
+
+abbrev pub turn : Numbers → Numbers
+turn (a, b, c, d) = late (half 13 a b) (half 16 c d) 21 17
+
+abbrev pub turns : ℕ → Numbers → Numbers
+turns zero v = v
+turns (suc n) v = turns n (turn v)
+
+abbrev pub xor_a : ℕ → Numbers → Numbers
+xor_a m (a, b, c, d) = (bit_xor a m, b, c, d)
+
+abbrev pub xor_c : ℕ → Numbers → Numbers
+xor_c m (a, b, c, d) = (a, b, bit_xor c m, d)
+
+abbrev pub xor_d : ℕ → Numbers → Numbers
+xor_d m (a, b, c, d) = (a, b, c, bit_xor d m)
+
+-- Compression: 2 rounds for each word.
+abbrev pub take_word : Numbers → ℕ → Numbers
+take_word v m = xor_a m (turns 2 (xor_d m v))
+
+abbrev pub take_words : Numbers → List ℕ → Numbers
+take_words v [] = v
+take_words v (m ∷ rest) = take_words (take_word v m) rest
+
+-- "somepseudorandomlygeneratedbytes"
+abbrev pub start : (k0 k1 : ℕ) → Numbers
+start k0 k1 =
+    (bit_xor k0 8317987319222330741, bit_xor k1 7237128888997146477, bit_xor k0 7816392313619706465, bit_xor k1 8387220255154660723)
+
+-- Finalization: 4 rounds.
+abbrev pub finish : Numbers → ℕ
+finish (a, b, c, d) = bit_xor (bit_xor (bit_xor a b) c) d
+
+-- Of a text with `len` bytes: `words` has each 8 of them, the lowest first, and `left` the less than 8 that are left.
+abbrev pub siphash : (key words : List ℕ) → (left len : ℕ) → ℕ
+siphash key words left len =
+    finish (turns 4 (xor_c 255 (take_word (take_words (start (get_or key 0 0) (get_or key 1 0)) words) (len % 256 * 72057594037927936 + left))))

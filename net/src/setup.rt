@@ -4,17 +4,20 @@
 
 use crate::connection::Connection;
 use crate::datagrams::Datagrams;
+use crate::heap::{Entry, Heap};
 use crate::interface::Interface;
 use crate::key::Seed;
 use crate::ready::Ready;
 use crate::routes::Routes;
 use crate::streams::{Listener, Streams};
 use crate::table::{Slot, Table};
+use tcp::timer::NEVER;
 use tcp::endpoint::{Config, Endpoint};
 use udp::queue::{Queue, no_entry};
 use udp::socket::Socket;
 
 ghost { from native.List use length };
+ghost { use Rattle.net.specs.Heap as heap_spec };
 ghost { use Rattle.net.specs.Interface as spec };
 ghost { use Rattle.net.specs.Lemmas.Setup as setup_spec };
 ghost { use Rattle.net.specs.Ready as ready_spec };
@@ -34,7 +37,14 @@ pub struct Sizes {
     pub connections: usize,
     pub stream_bytes: usize,
     pub listeners: usize,
+    /// How many of the last segments may have a reply waiting, if it isn't a connection's: a RST, or a SYN-ACK with a cookie.
+    /// If more come between two calls of `transmit`, the oldest are lost. So it should be more than come at once. It has to
+    /// be at least 1, and `REPLIES` is a good number.
+    pub replies: usize,
 }
+
+/// For `Sizes::replies`, if up to 64 packets come between two calls of `transmit`.
+pub const REPLIES: usize = 256;
 
 /// A list of `count` values.
 pub fn repeat<T: Copy>(value: T, count: usize) -> Vec<T>
@@ -61,6 +71,20 @@ fn ready(count: usize) -> Ready
     ensures { ready_spec.Sound count result × (result.count ≡ 0) }
 {
     Ready::new(repeat(false, count), vec![0; count])
+}
+
+/// The numbers below `count`, all with this rank and time.
+pub fn heap(count: usize, rank: u32, time: u64) -> Heap
+    requires { count ≤ 268435456 }
+    ensures { heap_spec.Sound count result × ((i : ℕ) → i < count → heap_spec.key result i ≡ rank * 2 ^ 64 + time) }
+{
+    let mut tree = Vec::with_capacity(count);
+    let mut at = Vec::with_capacity(count);
+    for i in 0..count {
+        tree.push(Entry { time, rank, who: i as u32 });
+        at.push(i as u32);
+    }
+    Heap::new(tree, at)
 }
 
 pub fn queue(entries: usize, bytes: usize) -> Queue
@@ -95,9 +119,10 @@ fn connections(config: &Config, sizes: &Sizes) -> Vec<Connection>
     all
 }
 
-/// The seeds should be hard to guess, so that nobody can choose packets that the tables are slow for.
+/// The seeds should be hard to guess, so that nobody can choose packets that the tables are slow for. `cookies` is the key for
+/// SYN cookies, which has to be random and never told, or `None` for none (`Cookies`).
 pub fn interface(
-    mtu: usize, routes: Routes, config4: Config, config6: Config, seeds: [Seed; 3], sizes: &Sizes,
+    mtu: usize, routes: Routes, config4: Config, config6: Config, seeds: [Seed; 3], cookies: Option<[u64; 2]>, sizes: &Sizes,
 ) -> Interface
     requires mtu { mtu ≤ 65535 }
     requires configs { streams_spec.FitsIn mtu 20 config4 × streams_spec.FitsIn mtu 40 config6 }
@@ -108,6 +133,7 @@ pub fn interface(
     ensures sizes { setup_spec.HasRoom sizes.now result }
     ensures quiet { setup_spec.IsQuiet result }
     ensures configs { (result.streams.config4 ≡ config4) × (result.streams.config6 ≡ config6) }
+    ensures cookies { result.streams.cookies.key ≡ cookies }
     // Each table has a seed of its own.
     ensures seeds { seeds ≡ result.datagrams.table.seed ∷ result.streams.known.seed ∷ result.streams.listening.seed ∷ [] }
 {
@@ -118,7 +144,8 @@ pub fn interface(
     let listeners = repeat(Listener { local: None, port: 0 }, sizes.listeners);
     let streams = Streams::new(
         mtu, config4, config6, connections, listeners, table(second, sizes.connections), table(third, sizes.listeners),
-        ready(sizes.connections), ready(sizes.connections),
+        ready(sizes.connections), ready(sizes.connections), heap(sizes.connections, 0, 0),
+        heap(sizes.connections, 0, NEVER), repeat(None, sizes.replies), cookies,
     );
     Interface::new(mtu, routes, datagrams, streams)
 }

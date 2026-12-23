@@ -675,7 +675,7 @@ static void end(int child) {
 }
 
 // Does what the program asks for until it ends.
-static void serve(const char *name, __u32 queue, int is_native, int child, int filter, int neighbors, int netlink, int signals) {
+static void serve(__u32 queue, int is_native, int child, int filter, int neighbors, int netlink, int signals) {
   enum { CHILD, SIGNALS, FILTER, NEIGHBORS };
   struct pollfd wait[] = {
       [CHILD] = {.fd = child, .events = POLLIN},
@@ -821,7 +821,7 @@ int main(int count, char **words) {
   keep(needed, 0);
   int process = syscall(SYS_pidfd_open, child, 0);
   if (process < 0) fail("the program's number");
-  serve(name, queue, is_native, process, filter[0], neighbors[0], netlink, signals);
+  serve(queue, is_native, process, filter[0], neighbors[0], netlink, signals);
   int status = 1;
   waitpid(child, &status, 0);
   return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
