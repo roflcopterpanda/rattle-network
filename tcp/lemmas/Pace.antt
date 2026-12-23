@@ -2,6 +2,9 @@
 
 -- How `next` changes cwnd and takes the time of a segment, put together from what its pieces do.
 
+from Rattle.tcp.specs.Endpoint use has_fresh
+from Rattle.tcp.specs.Endpoint use IsProbe
+from Rattle.tcp.specs.Lemmas.Endpoint use some-injective
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
@@ -10,6 +13,7 @@ from Rattle.tcp.specs.Endpoint use Awaits, Measures, Nexts, Paces, Sound, Stands
 from Rattle.tcp.specs.Lemmas.Endpoint use Keeps, Paced, Passed, Timed, TimesSyn, still, with_events
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.State use Is, Tcb, one
+from Rattle.tcp.specs.Timer use Measures as MeasuresTrip
 from Rattle.tcp.specs.Timer use SameTiming, is_stale, max_timeout
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
@@ -65,7 +69,7 @@ noted-paces now e b m is notes same = record {
   idle = λ early. (rw notes.same.3 (is.idle early).0, notes.same.4 ∙ (is.idle early).1);
   times_out = λ awaits opened due lives. let x = is.times_out awaits opened due lives in
     (x.0, x.1, stands-then x.0 b.congestion m.congestion x.2 (x.1.same.1.0 ∙ sym is.same.0) stays);
-  used = inr filled;
+  used = inr (inl filled);
   since = since (is_filled b.congestion (flight_of b.connection)) refl b.congestion.is_used refl;
   resumes = λ early busy off on. rw ((is.still early busy).3, is.same.1) at
     (notes.resumes (sym notes.is_used ∙ on) (is.same.0 ∙ off)).0;
@@ -230,14 +234,18 @@ prepared-usual now e early = record {
   either = inl (refl, (refl, refl, refl), refl, λ _ due _. absurd (omega (early, due)));
 }
 
+-- Whether a tail loss probe may follow.
+abbrev pub Permits : Timer → Timer → Type 0
+Permits old new = (new.is_probed ≡ old.is_probed) ⊎ ((new.is_probed ≡ false) × (r : ℕ) × MeasuresTrip old.estimate r new.estimate)
+
 -- What an ACK of `count` new sequence numbers makes of the round trip.
 pub measured : (now count : ℕ) (e x z w : Endpoint) (h : Header) → (x.trip ≡ e.trip) × (x.timer ≡ e.timer)
     → (count ≡ 0 → (z.trip ≡ x.trip) × (z.timer ≡ x.timer))
     → (count ≢ 0 → (z.trip ≡ cond (cond (not e.connection.syn_acked) false (ends_timing x.timer h.acknowledgment))
           (smoothed_with x.trip (min (now - x.timer.timed_at) max_timeout)) x.trip)
         × (z.timer.is_timing ≡ cond (ends_timing x.timer h.acknowledgment) false x.timer.is_timing)
-        × (z.timer.timed_at ≡ x.timer.timed_at) × (z.timer.timed_end ≡ x.timer.timed_end))
-    → (w.trip ≡ z.trip) × SameTiming z.timer w.timer
+        × (z.timer.timed_at ≡ x.timer.timed_at) × (z.timer.timed_end ≡ x.timer.timed_end) × Permits x.timer z.timer)
+    → (w.trip ≡ z.trip) × SameTiming z.timer w.timer × (w.timer.is_probed ≡ z.timer.is_probed) × (w.timer.estimate ≡ z.timer.estimate)
     → (count ≡ 0 → w.connection.unacked ≡ e.connection.unacked) × (count ≢ 0 → w.connection.unacked ≢ e.connection.unacked)
     → Measures now e w h
 measured now count e x z w h was none_ some_ then moves = elim (cases count) [
@@ -248,6 +256,7 @@ measured now count e x z w h was none_ some_ then moves = elim (cases count) [
           trip = grind_qf only (moved, was, is, then.0);
           ends = grind_qf only (moved, was, is, then.1);
           same = (then.1.2 ∙ ap (λ m. m.timed_at) (is.1 ∙ was.1), then.1.1 ∙ ap (λ m. m.timed_end) (is.1 ∙ was.1));
+          probed = inl (then.2 ∙ ap (λ m. m.is_probed) (is.1 ∙ was.1));
         }
     | inr any ↦
         let is = rw was.1 at (some_ any) in
@@ -256,9 +265,68 @@ measured now count e x z w h was none_ some_ then moves = elim (cases count) [
           trip = grind_qf only (moved, was.0, is.0, then.0);
           ends = grind_qf only (moved, is.1, then.1.0);
           same = (then.1.2 ∙ is.2, then.1.1 ∙ is.3);
+          probed = elim is.4 [
+            | inl kept ↦ inl (then.2 ∙ kept)
+            | inr new ↦ inr (moved, then.2 ∙ new.0, new.1, rw then.3 new.2)
+          ];
         }
   ]
   where
     cases : (n : ℕ) → (n ≡ 0) ⊎ (n ≢ 0)
     cases zero = inl refl
     cases (suc n) = inr (λ is. absurd (omega is))
+
+-- ---- Tail loss probes
+
+-- A probe after `next` found nothing to send. `m` is what that left, and the probe leaves the window as it is.
+pub paces-probe : (now : ℕ) (e m e' : Endpoint) → Paces now e m → m.connection ≡ e.connection
+    → m.congestion.is_used ≡ is_filled m.congestion (flight_of m.connection)
+    → SameWindow m.congestion e'.congestion × SameUse m.congestion e'.congestion × (e'.congestion.credit ≡ m.congestion.credit)
+        × (e'.congestion.mss ≡ m.congestion.mss)
+    → e'.timer.is_probed ≡ true → Paces now e e'
+paces-probe now e m e' is alike used same probed = record {
+  narrow = rw same.0.0 is.narrow;
+  still = λ early busy. stands e.congestion (is.still early busy);
+  idle = λ early. (rw same.0.0 (is.idle early).0, same.0.1 ∙ (is.idle early).1);
+  times_out = λ awaits opened due lives. let x = is.times_out awaits opened due lives in (x.0, x.1, stands x.0 x.2);
+  used = inr (inr (probed, grind_qf only (used, same, alike)));
+  since = rw same.1.0 (same.1.1 ∙ is.since);
+  resumes = λ early busy off on. rw same.0.3 (is.resumes early busy off (sym same.1.0 ∙ on));
+}
+  where
+    stands : (x : Congestion) → StandsStill x m.congestion → StandsStill x e'.congestion
+    stands x is = (same.0.0 ∙ is.0, same.0.1 ∙ is.1, same.0.2 ∙ is.2, λ way. same.0.3 ∙ is.3 (rw same.1.0 at way))
+
+pub times-probe : (now : ℕ) (e m e' : Endpoint) (s : Segment) → Times now e m none → m.connection ≡ e.connection → m.send ≡ e.send
+    → IsProbe now m e' s → e'.trip ≡ m.trip
+    → (e'.timer.is_timing ≡ has_fresh m)
+        × (m.timer.is_timing ≡ true → has_fresh m ≡ true → SameTiming m.timer e'.timer)
+        × (m.timer.is_timing ≡ false → has_fresh m ≡ true → (e'.timer.timed_at ≡ now) × (e'.timer.timed_end ≡ e'.connection.next))
+    → Times now e e' (some s)
+times-probe now e m e' s is alike kept_ probes trip takes = go (has_fresh m) refl m.timer.is_timing refl
+  where
+    go : (f : Bool) → has_fresh m ≡ f → (r : Bool) → m.timer.is_timing ≡ r → Times now e e' (some s)
+    go true new true runs = record {
+      trip = trip ∙ is.trip;
+      honest = λ on. elim (is.honest runs) [
+          | inl old ↦ inl (old.0, grind only (old.1, takes.1 runs new))
+          | inr other ↦ absurd (grind_qf only (other.3))
+        ];
+      starts = λ s' is-s some at open_. takes.0 ∙ new;
+      again = λ s' is-s some before. absurd (omega (before, ap (λ s. s.offset) (some-injective is-s), (probes.fresh new).0, ap (λ d. flight_of d) alike));
+      goes_on = λ early _ on. takes.0 ∙ new;
+    }
+    go true new false rests = record {
+      trip = trip ∙ is.trip;
+      honest = λ on. inr ((takes.2 rests new).0, (takes.2 rests new).1, s, refl, inr (probes.some, (probes.fresh new).0 ∙ ap (λ d. flight_of d) alike));
+      starts = λ s' is-s some at open_. takes.0 ∙ new;
+      again = λ s' is-s some before. absurd (omega (before, ap (λ s. s.offset) (some-injective is-s), (probes.fresh new).0, ap (λ d. flight_of d) alike));
+      goes_on = λ early _ on. takes.0 ∙ new;
+    }
+    go false old r runs = record {
+      trip = trip ∙ is.trip;
+      honest = λ on. absurd (grind_qf only (on, takes.0, old));
+      starts = λ s' is-s some at open_. absurd (grind only (at, probes.some, some-injective is-s, probes.last old, alike));
+      again = λ s' is-s some before. takes.0 ∙ old;
+      goes_on = λ early not_again on. absurd (not_again s refl probes.some (grind only (probes.last old, alike, probes.some)));
+    }

@@ -11,11 +11,11 @@
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Cubic use Grows as GrowsCubic, Pauses, Reduces, Resumes, Sound as IsSoundCubic, Starts as StartsCubic, TimesOut as TimesOutCubic
-from Rattle.tcp.specs.Scoreboard use Has, IsHole, IsLostEdge, Marks, Moves, Sound as IsSoundBoard, range, within
+from Rattle.tcp.specs.Scoreboard use Has, IsHole, IsLostEdge, Marks, last_from, Moves, Sound as IsSoundBoard, range, within
 pub from Rattle.tcp.specs.Scoreboard use largest_flight, max, min
-from Rattle.tcp.types use Guarded, Loss, Open, Recovery, congestion-Congestion as Congestion, congestion-Phase as Phase, scoreboard-Scoreboard as Scoreboard
-from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from Rattle.tcp.types use Guarded, Loss, Open, Probed, Recovery, Repeated, congestion-Congestion as Congestion, congestion-Phase as Phase, scoreboard-Scoreboard as Scoreboard
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Path use ◌≡◌
 
@@ -41,6 +41,46 @@ is_recovery Recovery = true
 is_recovery Open = false
 is_recovery Guarded = false
 is_recovery Loss = false
+is_recovery Probed = false
+is_recovery Repeated = false
+
+-- Whether lost segments are sent again.
+abbrev pub is_repairing : Phase → Bool
+is_repairing Recovery = true
+is_repairing Loss = true
+is_repairing Open = false
+is_repairing Guarded = false
+is_repairing Probed = false
+is_repairing Repeated = false
+
+-- ---- Tail loss probes: RFC 8985, 7. `recover` is TLP.end_seq as long as one is in flight, and then 0.
+
+abbrev pub is_probing : Phase → Bool
+is_probing Probed = true
+is_probing Repeated = true
+is_probing Open = false
+is_probing Guarded = false
+is_probing Recovery = false
+is_probing Loss = false
+
+-- TLP.is_retrans, until it is known whether that was needed.
+abbrev pub is_doubtful : Phase → Bool
+is_doubtful Repeated = true
+is_doubtful Probed = false
+is_doubtful Open = false
+is_doubtful Guarded = false
+is_doubtful Recovery = false
+is_doubtful Loss = false
+
+-- 7.4.2: "Upon receiving an ACK that covers some sequence number after TLP.end_seq, the sender should have received any ACKs
+-- for the original segment and TLP probe retransmission segment. [..] The sender should presume that at least one of its data
+-- segments was lost."
+abbrev pub is_repaired : Congestion → (count : ℕ) → Bool
+is_repaired c count = is_doubtful c.phase && ltb c.recover count
+
+-- An ACK of new data grows cwnd, but not in fast recovery, nor if it shows a loss.
+abbrev pub may_grow : Congestion → (count : ℕ) → Bool
+may_grow c count = not (is_recovery c.phase) && not (is_repaired c count)
 
 -- How much isn't in the network any more: what the peer has beyond SND.UNA, what is lost and wasn't sent again, and without
 -- selective acknowledgments a segment for each of the first two duplicate ACKs (RFC 3042).
@@ -77,6 +117,8 @@ pub record Holds (c : Congestion) : Type 0 where
   pub lost : (c.again ≤ c.lost) × (c.lost ≤ c.recover)
   pub calm : c.phase ≡ Open → c.recover ≡ 0
   pub all : c.phase ≡ Loss → c.lost ≡ c.recover
+  -- With a tail loss probe in flight nothing is known to be lost.
+  pub probing : is_probing c.phase ≡ true → c.lost ≡ 0
   pub plain : c.is_sack ≡ false → (c.board.used ≡ 0) × (c.phase ≢ Loss → c.lost ≡ 0)
 
 pub record Sound (c : Congestion) : Type 0 where
@@ -107,6 +149,7 @@ SameWindow old new =
 abbrev pub SameCounts : Congestion → Congestion → Type 0
 SameCounts old new =
     (new.phase ≡ old.phase) × (new.is_repeated ≡ old.is_repeated) × (new.duplicates ≡ old.duplicates) × (new.recover ≡ old.recover)
+    × (new.probed ≡ old.probed)
 
 abbrev pub SameLosses : Congestion → Congestion → Type 0
 SameLosses old new =
@@ -182,21 +225,46 @@ pub record Grows (old : Congestion) (now rtt count : ℕ) (new : Congestion) : T
 abbrev pub first_of : Congestion → (flight : ℕ) → ℕ
 first_of c flight = min (min c.mss flight) (cond (eqb c.board.used 0) flight (range c.board 0).from)
 
+-- "The sender then SHOULD invoke a congestion control response equivalent to a fast recovery", with what was in flight when
+-- the probe was sent.
+pub record Repairs (old new : Congestion) : Type 0 where
+  pub sound : Sound new
+  pub threshold : new.threshold ≡ reduced old.is_cubic (min old.probed old.window) old.mss
+  pub window : (new.window ≡ new.threshold) × (new.counted ≡ 0)
+  pub cubic : Reduces old.cubic new.cubic old.window
+  pub same : Same old new × SameCounts old new × SameLosses old new × SameUse old new
+
+-- A probe was sent. It isn't a loss, so the window stays as it is, and the probe may be beyond it.
+pub record Probes (old : Congestion) (flight : ℕ) (is_new : Bool) (new : Congestion) : Type 0 where
+  pub sound : Sound new
+  pub phase : (new.phase ≡ cond is_new Probed Repeated) × (new.recover ≡ flight) × (new.probed ≡ flight)
+  pub same : Same old new × SameWindow old new × SameLosses old new × SameUse old new × (new.duplicates ≡ old.duplicates)
+      × (new.is_repeated ≡ old.is_repeated)
+
+-- The probe wasn't needed, so there is nothing to answer.
+abbrev pub excused : Congestion → Congestion
+excused c = record c { phase = Open; recover = 0 }
+
 -- After `count` > 0 new sequence numbers, with `flight` left. `resend` is whether to send the segment at SND.UNA again.
 pub record Acknowledges (old : Congestion) (now rtt count flight : ℕ) (new : Congestion) (resend : Bool) : Type 0 where
   pub sound : Sound new
-  pub same : Same old new × (new.threshold ≡ old.threshold) × (new.duplicates ≡ 0) × (new.is_repeated ≡ false) × SameUse old new
+  pub same : Same old new × (new.duplicates ≡ 0) × (new.is_repeated ≡ false) × (new.probed ≡ old.probed) × SameUse old new
+  pub threshold : is_repaired old count ≡ false → new.threshold ≡ old.threshold
   pub recover : new.recover ≡ old.recover - count
   -- Outside of fast recovery the window grows, also while lost segments are sent again, with each ACK if it was used, and
   -- with none if not.
-  pub unused : old.phase ≢ Recovery → old.is_used ≡ false → SameWindow old new
-  pub slow_start : old.phase ≢ Recovery → old.is_used ≡ true → old.window < old.threshold
+  pub unused : may_grow old count ≡ true → old.is_used ≡ false → SameWindow old new
+  pub slow_start : may_grow old count ≡ true → old.is_used ≡ true → old.window < old.threshold
       → (new.window ≡ min (old.window + min count old.mss) largest_window) × (new.counted ≡ old.counted) × (new.cubic ≡ old.cubic)
-  pub avoidance : old.phase ≢ Recovery → old.is_used ≡ true → old.is_cubic ≡ false → old.threshold ≤ old.window
+  pub avoidance : may_grow old count ≡ true → old.is_used ≡ true → old.is_cubic ≡ false → old.threshold ≤ old.window
       → (new.window ≡ cond (ltb (old.counted + count) old.window) old.window (min (old.window + old.mss) largest_window))
         × (new.counted ≡ cond (ltb (old.counted + count) old.window) (old.counted + count) 0)
-  pub curve : old.phase ≢ Recovery → old.is_used ≡ true → old.is_cubic ≡ true → old.threshold ≤ old.window
+  pub curve : may_grow old count ≡ true → old.is_used ≡ true → old.is_cubic ≡ true → old.threshold ≤ old.window
       → GrowsCubic old.cubic new.cubic now rtt old.window count old.mss new.window
+  -- RFC 8985, 7.4.2.
+  pub repaired : is_repaired old count ≡ true
+      → (new.threshold ≡ reduced old.is_cubic (min old.probed old.window) old.mss) × (new.window ≡ new.threshold) × (new.counted ≡ 0)
+        × Reduces old.cubic new.cubic old.window
   -- RFC 6582, 3.2, step 3. Full acknowledgments: cwnd = min (ssthresh, max(FlightSize, SMSS) + SMSS).
   pub full : old.is_sack ≡ false → old.phase ≡ Recovery → old.recover ≤ count
       → (new.window ≡ min old.threshold (max flight old.mss + old.mss)) × (resend ≡ false)
@@ -212,7 +280,8 @@ pub record Acknowledges (old : Congestion) (now rtt count flight : ℕ) (new : C
   -- After a loss, duplicate ACKs count again only once an ACK "covers more than 'recover'" (step 2).
   pub ordinary : old.phase ≡ Open → new.phase ≡ Open
   pub over : old.recover < count → new.phase ≡ Open
-  pub guarded : old.phase ≢ Open → old.recover ≡ count → new.phase ≡ Guarded
+  pub guarded : old.phase ≢ Open → old.phase ≢ Repeated → old.recover ≡ count → new.phase ≡ Guarded
+  pub doubtful : old.phase ≡ Repeated → old.recover ≡ count → new.phase ≡ Repeated
   pub still : count < old.recover → new.phase ≡ old.phase
   -- What the peer has, and what was sent again, stays so.
   pub board : ((old.phase ≡ Open) × (old.board.used ≡ 0) × (new.board ≡ old.board)) ⊎ Moves old.board new.board count
@@ -257,14 +326,14 @@ pub record DetectsAt (edge : ℕ) (old : Congestion) (flight : ℕ) (news : Bool
   pub sound : Sound new
   pub same : Same old new × (new.board ≡ old.board) × SameUse old new
   -- Steps 1, 2 and 4: "If DupAcks >= DupThresh", or "IsLost (HighACK + 1) returns true", fast recovery begins.
-  pub enters : (old.phase ≡ Open) ⊎ (old.phase ≡ Guarded)
+  pub enters : is_repairing old.phase ≡ false
       → (0 < edge) ⊎ ((news ≡ true) × (old.duplicates ≡ 2))
       → Enters old flight (min (max edge (first_of old flight)) flight) new × (resend ≡ true)
   -- Step 3. The rest is as with duplicate ACKs.
-  pub waits : (old.phase ≡ Open) ⊎ (old.phase ≡ Guarded)
+  pub waits : is_repairing old.phase ≡ false
       → edge ≡ 0 → (news ≡ false) ⊎ (old.duplicates < 2)
       → (new.duplicates ≡ old.duplicates + cond news 1 0) × (new.phase ≡ old.phase) × (new.recover ≡ old.recover) × SameWindow old new
-        × (resend ≡ false)
+        × (new.probed ≡ old.probed) × (resend ≡ false)
   -- Step C: what is lost by now goes out again, as far as it was in flight when the loss was noticed. What came later is
   -- another loss, for once this one is recovered from (5.1 leaves it to us).
   pub more : old.phase ≡ Recovery
@@ -275,13 +344,19 @@ pub record DetectsAt (edge : ℕ) (old : Congestion) (flight : ℕ) (news : Bool
       → (new.lost ≡ old.lost) × IsHole new.board old.again new.lost new.again new.hole
         × SameWindow old new × SameCounts old new × (resend ≡ false)
 
+-- RFC 8985, 7.4.1: an ACK with selective acknowledgments that reach the end of the tail loss probe shows that something sent
+-- twice a round trip after all that is before it has arrived. So that is lost, however little is above it. RACK would say the
+-- same, by the time at which each segment was sent.
+abbrev pub lost_for : (edge : ℕ) → Congestion → ℕ
+lost_for edge c = cond (is_probing c.phase && ltb 0 c.recover) (max edge (last_from c.board c.recover)) edge
+
 abbrev pub Detects : (old : Congestion) (flight : ℕ) (news : Bool) (new : Congestion) (resend : Bool) → Type 0
-Detects old flight news new resend = (edge : ℕ) × IsLostEdge old.board old.mss edge × DetectsAt edge old flight news new resend
+Detects old flight news new resend = (edge : ℕ) × IsLostEdge old.board old.mss edge × DetectsAt (lost_for edge old) old flight news new resend
 
 abbrev pub with_board : Congestion → Scoreboard → Congestion
 with_board c b = record {
   is_on = c.is_on; is_cubic = c.is_cubic; is_sack = c.is_sack; phase = c.phase; is_repeated = c.is_repeated; duplicates = c.duplicates;
-  mss = c.mss; window = c.window; threshold = c.threshold; counted = c.counted; recover = c.recover; again = c.again; hole = c.hole;
+  mss = c.mss; window = c.window; threshold = c.threshold; counted = c.counted; recover = c.recover; probed = c.probed; again = c.again; hole = c.hole;
   lost = c.lost; credit = c.credit; is_used = c.is_used; unused_at = c.unused_at; cubic = c.cubic; board = b
 }
 

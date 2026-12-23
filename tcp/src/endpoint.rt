@@ -7,7 +7,7 @@
 //! rings that the caller keeps and passes to each call, and that never change their sizes.
 
 use crate::blocks::{blocks, most};
-use crate::congestion::Congestion;
+use crate::congestion::{Congestion, Phase};
 use crate::receive::Receive;
 use crate::ring;
 use crate::send::Send;
@@ -29,7 +29,7 @@ ghost { use Rattle.tcp.specs.Timer as timer_spec };
 ghost { use Rattle.wire.specs.Checksum as sums };
 ghost { use Rattle.wire.specs.Tcp as tcp_spec };
 ghost { use Rattle.wire.types as tcp_types };
-ghost { from native.Bool use eqb };
+ghost { from native.Bool use eqb, leb };
 
 /// What many connections may share.
 #[derive(Clone, Copy)]
@@ -564,7 +564,8 @@ impl Endpoint {
             self.repeated(header, &out);
         }
         if self.congestion.is_sack && out.heard {
-            self.selective(header);
+            let is_quiet = count == 0 && len == 0 && !header.fin && window == self.connection.send_window;
+            self.selective(header, is_quiet);
         }
         if self.stamps.is_on && self.stamps.acked.wrapping_sub(header.sequence) <= len {
             self.remember(now, header, &out);
@@ -754,6 +755,7 @@ impl Endpoint {
             (self.new.timer.is_timing ≡ cond (spec.ends_timing self.old.timer header.now.acknowledgment) false self.old.timer.is_timing)
               × (self.new.timer.timed_at ≡ self.old.timer.timed_at) × (self.new.timer.timed_end ≡ self.old.timer.timed_end)
         }
+        ensures permits { pace.Permits self.old.timer self.new.timer }
         ensures restarts { self.old.timer.wait ≡ types.timer-Wait.Flight → self.new.timer.at ≡ now + self.new.timer.timeout }
         ensures opening { was_opening ≡ true → self.new.congestion ≡ self.old.congestion }
     {
@@ -815,20 +817,26 @@ impl Endpoint {
 
     /// The peer's selective acknowledgments, of a segment that passed the checks. An old ACK says nothing new.
     #[inline(always)]
-    fn selective(&mut self, header: &Header)
+    fn selective(&mut self, header: &Header, is_quiet: bool)
         requires { congestion_spec.Sound self.old.congestion × parts.HasTcb self.old.connection }
         requires sack { self.old.congestion.is_sack ≡ true }
         ensures repeats { parts.Repeats self.old self.new }
         ensures raises { self.old.resend ≡ true → self.new.resend ≡ true }
-        ensures ignores { ((o : tcp_types.tcp-Options) → parts.IsHeeded self.old.connection header.now o → ⊥) → self.new ≡ self.old }
+        ensures ignores {
+            ((o : tcp_types.tcp-Options) → parts.IsHeeded self.old.connection header.now o → ⊥)
+            → self.new.congestion ≡ spec.spared self.old.congestion self.old.connection header.now is_quiet
+        }
         ensures selects {
             (o : tcp_types.tcp-Options) → parts.IsHeeded self.old.connection header.now o
-            → (resend : _) × congestion_spec.Selects self.old.congestion o.sack_edges o.sack_blocks self.old.connection.unacked
+            → (resend : _) × congestion_spec.Selects (spec.spared self.old.congestion self.old.connection header.now is_quiet) o.sack_edges o.sack_blocks self.old.connection.unacked
                 (spec.flight_of self.old.connection) self.new.congestion resend
               × (resend ≡ true → self.new.resend ≡ true) × (resend ≡ false → self.new.resend ≡ self.old.resend)
         }
         ensures trip { self.new.trip ≡ self.old.trip }
     {
+        if matches!(self.congestion.phase, Phase::Repeated) && self.is_spare(header, is_quiet) {
+            self.congestion.excused();
+        }
         let Some(options) = &header.options else {
             return;
         };
@@ -845,6 +853,24 @@ impl Endpoint {
         if self.congestion.selective(options.sack_edges, options.sack_blocks, self.connection.unacked, flight) {
             self.resend = true;
         }
+    }
+
+    /// Whether the peer had all without the tail loss probe (RFC 8985, 7.4.2).
+    #[inline(never)]
+    fn is_spare(&self, header: &Header, is_quiet: bool) -> bool
+        requires { self.now.congestion.phase ≡ types.congestion-Phase.Repeated }
+        ensures { result ≡ spec.is_spare self.now.congestion self.now.connection header.now is_quiet }
+    {
+        self.congestion.recover == 0
+            && self.connection.syn_acked
+            && header.ack
+            && header.acknowledgment == self.connection.unacked
+            && !header.syn
+            && !header.rst
+            && match &header.options {
+                Some(options) if options.sack_blocks != 0 => options.sack_edges[1] == self.connection.unacked,
+                _ => is_quiet,
+            }
     }
 
     /// Text came that isn't what was expected next. If we have it already, the peer hears of that.
@@ -883,6 +909,7 @@ impl Endpoint {
         ensures paces { (self.new.trip ≡ self.old.trip) × timer_spec.SameTiming self.old.timer self.new.timer }
         ensures timer { timer_spec.Sound config.now.timers self.new.timer }
         ensures repeat { self.new.repeat ≡ self.old.repeat }
+        ensures probed { (self.new.timer.is_probed ≡ self.old.timer.is_probed) × (self.new.timer.estimate ≡ self.old.timer.estimate) }
         ensures replies { spec.Replies config.now now self.old.timer self.new out.now }
         ensures lasts {
             out.now.heard ≡ false → out.now.time_wait ≡ false
@@ -946,7 +973,143 @@ impl Endpoint {
         ensures paces { spec.Paces now self.old self.new }
         ensures times { spec.Times now self.old self.new result }
         ensures done { result ≡ None → spec.IsDone config.now now incoming self.new }
+        ensures watches { spec.IsCalm now self.old → spec.Watches config.now now self.old self.new result }
+        // Only an ACK of something new allows the next one (`Measures`).
+        ensures once { self.old.timer.is_probed ≡ true → self.new.timer.is_probed ≡ true }
+        ensures tail {
+            result ≡ None → self.new.connection.state ≢ types.state-State.Closed
+            → (now < self.new.timer.tail_at) × (self.new.timer.tail_at ≡ spec.tail_for config.now self.new)
+        }
         ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.work config.now now incoming self.new < spec.work config.now now incoming self.old }
+    {
+        let segment = self.step(config, now, incoming);
+        if segment.is_some() || self.is_closed() {
+            return segment;
+        }
+        self.watch(config);
+        if self.timer.tail_at <= now {
+            return Some(self.tail(config, now, incoming));
+        }
+        None
+    }
+
+    /// Sees to when a tail loss probe is due.
+    #[inline(always)]
+    fn watch(&mut self, config: &Config)
+        requires timer { timer_spec.Sound config.now.timers self.old.timer }
+        requires waits { self.old.timer.wait ≡ spec.waits_for self.old }
+        requires open { self.old.connection.state ≢ types.state-State.Closed }
+        ensures {
+            self.new ≡ parts.with_timer self.old
+              (timer_spec.watched config.now.timers self.old.timer (spec.may_probe self.old) (leb (spec.flight_of self.old.connection) self.old.congestion.mss))
+        }
+    {
+        let flight = self.flight();
+        let may = self.congestion.is_sack
+            && matches!(self.timer.wait, Wait::Flight)
+            && flight <= self.connection.send_window
+            && self.connection.syn_acked
+            && matches!(self.congestion.phase, Phase::Open | Phase::Guarded)
+            && self.congestion.lost == 0
+            && !self.resend;
+        self.timer.watch(&config.timers, may, flight <= self.congestion.mss);
+    }
+
+    /// A tail loss probe (RFC 8985, 7.3): new text, and else the last segment again.
+    #[inline(never)]
+    fn tail(&mut self, config: &Config, now: u64, incoming: usize) -> Segment
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires size { incoming ≤ 1073741824 }
+        requires sound { (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
+        requires may { spec.may_probe self.old ≡ true }
+        ensures next {
+            (outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now incoming outgoing self.old t
+            → (t' : state_spec.Tcb) × parts.Unusually config.now incoming outgoing self.old self.new (Some result) t t'
+        }
+        ensures probes { spec.IsProbe now self.old self.new result }
+        ensures same {
+            (self.new.send.len ≡ self.old.send.len) × (self.new.trip ≡ self.old.trip) × (self.new.answer ≡ self.old.answer)
+              × (self.new.resend ≡ self.old.resend) × (self.new.connection.state ≡ self.old.connection.state)
+              × (self.new.connection.syn_acked ≡ self.old.connection.syn_acked)
+        }
+        ensures slows {
+            congestion_spec.SameWindow self.old.congestion self.new.congestion × congestion_spec.SameUse self.old.congestion self.new.congestion
+              × (self.new.congestion.lost ≡ self.old.congestion.lost) × (self.new.congestion.again ≡ self.old.congestion.again)
+              × (self.new.congestion.credit ≡ self.old.congestion.credit) × (self.new.congestion.mss ≡ self.old.congestion.mss)
+        }
+        ensures times {
+            self.new.timer.is_timing ≡ spec.has_fresh self.old
+              × ((self.old.timer.is_timing ≡ true) → spec.has_fresh self.old ≡ true → timer_spec.SameTiming self.old.timer self.new.timer)
+              × ((self.old.timer.is_timing ≡ false) → spec.has_fresh self.old ≡ true
+                → (self.new.timer.timed_at ≡ now) × (self.new.timer.timed_end ≡ self.new.connection.next))
+        }
+        ensures plain { (result.control.syn ≡ false) × (result.control.rst ≡ false) }
+        ensures tells { spec.HasBlocks config.now self.old self.new result }
+        ensures stamps { spec.HasStamps now self.old.stamps self.new.stamps result }
+        ensures grows { spec.GrowsWell config.now incoming self.old.edge self.new.connection result.window }
+        ensures news { spec.is_news config.now incoming self.new.edge self.new.connection ≡ false }
+        ensures acks { (self.new.timer.ack_at ≡ self.old.timer.ack_at) ⊎ (self.new.timer.ack_at ≡ timer_spec.never) }
+    {
+        let (offset, count, fin) = self.last(now);
+        let sequence = self.connection.unacked.wrapping_add(offset);
+        self.segment(config, now, incoming, sequence, offset, count, fin)
+    }
+
+    fn last(&mut self, now: u64) -> (u32, u32, bool)
+        requires soon { now < timer_spec.latest }
+        requires sound { (config : types.endpoint-Config) × (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config incoming outgoing self.old }
+        requires may { spec.may_probe self.old ≡ true }
+        ensures picks { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some result) }
+        ensures probes { parts.Probes now self.old self.new result }
+    {
+        let flight = self.flight();
+        let mss = self.congestion.mss;
+        let available = self.send.len - self.send.sent;
+        let room = self.connection.send_window - flight;
+        let count = min(available, mss);
+        let fin_waits = self.has_closed() && !self.connection.fin_sent;
+        if count <= room && (count != 0 || fin_waits && room != 0) {
+            let fin = fin_waits && count == available && count < room;
+            self.connection.sent(count, fin);
+            self.send.advance(count);
+            self.timer.sent(now, self.connection.next);
+            self.timer.probed_tail(now, true);
+            self.congestion.probed(self.flight(), true);
+            return (flight, count, fin);
+        }
+        let count = min(self.send.sent, mss);
+        self.timer.probed_tail(now, false);
+        self.congestion.probed(flight, false);
+        (self.send.sent - count, count, self.connection.fin_sent)
+    }
+
+    /// The same, but for tail loss probes.
+    #[inline(always)]
+    fn step(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment>
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires size { incoming ≤ 1073741824 }
+        requires sound { (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
+        ensures next {
+            (outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now incoming outgoing self.old t
+            → (t' : state_spec.Tcb) × spec.Nexts config.now incoming outgoing self.old self.new result t t'
+        }
+        ensures len { self.new.send.len ≡ self.old.send.len }
+        ensures urges { spec.Urges config.now now incoming self.old self.new result }
+        ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures stays { spec.IsCalm now self.old → self.new.connection.state ≢ types.state-State.Closed }
+        ensures paces { spec.Paces now self.old self.new }
+        ensures times { spec.Times now self.old self.new result }
+        ensures done { result ≡ None → spec.IsDone config.now now incoming self.new }
+        ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.tasks config.now now incoming self.new < spec.tasks config.now now incoming self.old }
+        ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
+        ensures pauses {
+            result ≡ None → self.new.connection.state ≢ types.state-State.Closed → self.new.connection.syn_acked ≡ true
+            → parts.Paused self.old self.new
+        }
+        ensures waits { result ≡ None → self.new.connection.state ≢ types.state-State.Closed → timer_spec.Sound config.now.timers self.new.timer × (self.new.timer.wait ≡ spec.waits_for self.new) }
+        ensures calmly { spec.IsCalm now self.old → parts.Calmly self.old self.new result }
     {
         if self.is_usual(now) {
             if let Some((offset, count, fin)) = self.fresh(config, now, false) {
@@ -1020,7 +1183,8 @@ impl Endpoint {
         ensures slows { pace.Slows now self.old self.new }
         ensures times { spec.Times now self.old self.new result }
         ensures rests { result ≡ None → parts.HasRested config.now now self.old self.new }
-        ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.work config.now now incoming self.new < spec.work config.now now incoming self.old }
+        ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.tasks config.now now incoming self.new < spec.tasks config.now now incoming self.old }
+        ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
     {
         if let Answer::Refusal(reply) = self.answer {
             self.answer = Answer::Nothing;
@@ -1122,6 +1286,7 @@ impl Endpoint {
             → self.new.timer.ack_at ≡ timer_spec.never
         }
         ensures times { (self.new.trip ≡ self.old.trip) × parts.TimesSyn now self.old self.new result }
+        ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
         ensures timed {
             self.old.answer ≡ types.endpoint-Answer.Syn → self.old.timer.syn_resent ≡ false → self.old.timer.is_timing ≡ false
             → (self.new.timer.is_timing ≡ true) × (self.new.timer.timed_at ≡ now) × (self.new.timer.timed_end ≡ self.old.connection.next)
@@ -1207,6 +1372,7 @@ impl Endpoint {
         ensures picks { parts.Pick config.now self.old self.new result }
         ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
         ensures told { parts.TellsSame self.old self.new }
+        ensures limits { parts.SameLimits self.old.congestion self.new.congestion }
         ensures spends { parts.Spends now self.old self.new result }
         ensures sent { result ≡ None → congestion_spec.is_repeating self.new.congestion ≡ false → spec.HasSent config.now self.new }
         ensures repeated { result ≡ None → congestion_spec.is_repeating self.new.congestion ≡ true → spec.HasRepeated self.new }
@@ -1272,6 +1438,7 @@ impl Endpoint {
         ensures picks { parts.Pick config.now self.old self.new result }
         ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
         ensures told { parts.TellsSame self.old self.new }
+        ensures limits { parts.SameLimits self.old.congestion self.new.congestion }
         ensures spends { parts.Spends now self.old self.new result }
         ensures sent { result ≡ None → spec.HasSent config.now self.new }
         ensures state { self.new.connection.state ≡ self.old.connection.state }
@@ -1281,6 +1448,11 @@ impl Endpoint {
         }
         ensures paced { parts.Paced now self.old self.new }
         ensures timed { parts.Timed now self.old self.new result }
+        ensures behind { (offset count : ℕ) (fin : Bool) → result ≡ Some (offset, count, fin) → offset ≡ spec.flight_of self.old.connection }
+        ensures pauses {
+            result ≡ None → (self.new.timer ≡ self.old.timer) × (self.new.congestion.lost ≡ self.old.congestion.lost)
+              × (self.new.resend ≡ self.old.resend)
+        }
         ensures forced {
             is_forced ≡ true → self.old.connection.unacked ≡ self.old.connection.next → 0 < self.old.connection.send_window
             → 0 < spec.unsent self.old
@@ -1330,6 +1502,7 @@ impl Endpoint {
         ensures paces { (self.new.trip ≡ self.old.trip) × timer_spec.SameTiming self.old.timer self.new.timer }
         ensures news { spec.is_news config.now incoming self.new.edge self.new.connection ≡ false }
         ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) }
+        ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
         requires config { spec.IsConfig config.now }
     {
         let expected = self.connection.expected;

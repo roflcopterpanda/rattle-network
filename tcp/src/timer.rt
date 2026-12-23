@@ -15,6 +15,10 @@ pub const NEVER: u64 = 18446744073709551615;
 const MAX_TIMEOUT: u32 = 60_000_000;
 /// RFC 9293, 3.8.6.2.1: "The override timeout should be in the range 0.1 - 1.0 seconds."
 const OVERRIDE: u64 = 200_000;
+/// How long an ACK may be overdue for all that isn't a delay by the peer: 2 ticks of a 1000 Hz clock, as with Linux.
+const SLACK: u32 = 2_000;
+/// RFC 8985, 7.2: "when there is no SRTT estimate available, the PTO SHOULD be 1 second".
+const UNKNOWN: u32 = 1_000_000;
 /// How many ACKs for old segments go out in a second.
 const REPEATS: u32 = 10;
 /// RFC 9293, 3.8.3, MUST-23: "R2 for a SYN segment MUST be set large enough to provide retransmission of the segment for
@@ -36,6 +40,9 @@ pub struct Settings {
     pub user_timeout: Option<u64>,
     /// Ask a silent peer whether it is there after this long.
     pub keep_alive: Option<u64>,
+    /// Send a tail loss probe (RFC 8985, 7) once an ACK is overdue, on connections with selective acknowledgments. The number
+    /// is how long the peer may delay the ACK of a single segment.
+    pub tail_probe: Option<u32>,
 }
 
 /// What we wait for from the peer.
@@ -117,6 +124,10 @@ pub struct Timer {
     /// Whether the window has opened after it was 0, and nothing new was acknowledged since.
     pub was_shut: bool,
     pub estimate: Estimate,
+    /// When a tail loss probe is due. It is `NEVER` if there is none to send before `at`.
+    pub tail_at: u64,
+    /// Whether one was sent since a round trip was last measured.
+    pub is_probed: bool,
 }
 
 #[inline(always)]
@@ -194,12 +205,15 @@ fn only_window(old: Wait, new: Wait) -> bool
 impl Settings {
     /// smoltcp 0.14.0's: no user timeout, no keep-alive (RFC 9293, MUST-25), and 10 seconds of TIME-WAIT. So a peer that
     /// falls silent keeps its connection until the application ends it, or for a half-open one until its place is needed.
+    /// With selective acknowledgments there are tail loss probes, which smoltcp doesn't have. A peer with Linux delays an ACK
+    /// for 40 ms, or for a round trip if that is longer.
     pub fn usual() -> Settings
         ensures allowed { spec.IsAllowed result }
         ensures { spec.IsUsual result }
     {
         Settings {
             min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 10_000_000, user_timeout: None, keep_alive: None,
+            tail_probe: Some(50_000),
         }
     }
 }
@@ -256,6 +270,8 @@ impl Timer {
             was_shut: false,
             syn_resent: false,
             estimate: Estimate { smoothed: 0, variation: 0, is_measured: false },
+            tail_at: NEVER,
+            is_probed: false,
         }
     }
 
@@ -264,16 +280,16 @@ impl Timer {
     pub fn deadline(&self) -> u64
         ensures { spec.IsNext self.now result }
     {
-        earlier(self.at, earlier(self.give_up_at, self.ack_at))
+        earlier(earlier(self.at, self.tail_at), earlier(self.give_up_at, self.ack_at))
     }
 
-    /// What there is to do at `now`. Ask again once that is done.
+    /// What there is to do at `now`, but for a tail loss probe. Ask again once that is done.
     #[inline(always)]
     pub fn due(&self, now: u64) -> Due
         requires { now < spec.latest }
         ensures { spec.IsDue self.now now result }
     {
-        if now < self.deadline() {
+        if now < earlier(self.at, earlier(self.give_up_at, self.ack_at)) {
             return Due::NotYet;
         }
         if self.give_up_at <= now {
@@ -395,6 +411,7 @@ impl Timer {
         if let Some(took) = took {
             self.estimate.measure(if took < MAX_TIMEOUT as u64 { took as u32 } else { MAX_TIMEOUT });
             self.timeout = self.estimate.timeout(settings.min_timeout);
+            self.is_probed = false;
         } else if self.syn_resent {
             self.timeout = max(settings.min_timeout, 3_000_000);
         }
@@ -450,6 +467,51 @@ impl Timer {
             self.at = now + self.timeout as u64;
         }
         self.is_timing = false;
+    }
+
+    /// Notes when a tail loss probe is due, where `may` is whether there may be one at all, and `is_single` whether no more
+    /// than one segment is in flight. The time counts from when new text was last sent or acknowledged. If the retransmission
+    /// timer is first there is none.
+    #[inline(always)]
+    pub fn watch(&mut self, settings: &Settings, may: bool, is_single: bool)
+        requires sound { spec.Sound settings.now self.old }
+        ensures { self.new ≡ spec.watched settings.now self.old may is_single }
+    {
+        self.tail_at = if may { self.tail(settings, is_single) } else { NEVER };
+    }
+
+    #[inline(never)]
+    fn tail(&self, settings: &Settings, is_single: bool) -> u64
+        requires sound { spec.Sound settings.now self.now }
+        ensures { result ≡ spec.tail_of settings.now self.now true is_single }
+    {
+        let Some(delay) = settings.tail_probe else {
+            return NEVER;
+        };
+        if self.is_probed {
+            return NEVER;
+        }
+        let wait = if self.estimate.is_measured {
+            (self.estimate.smoothed / 4) as u64 + if is_single { delay } else { SLACK } as u64
+        } else {
+            UNKNOWN as u64
+        };
+        let restarted = self.at.saturating_sub(self.timeout as u64);
+        let due = (if self.sent_at < restarted { restarted } else { self.sent_at }).saturating_add(wait);
+        if due < self.at { due } else { NEVER }
+    }
+
+    /// The tail loss probe is sent, and `is_new` says whether it was new text. The retransmission timer starts anew.
+    pub fn probed_tail(&mut self, now: u64, is_new: bool)
+        requires soon { now < spec.latest }
+        ensures { spec.ProbesTail self.old now is_new self.new }
+    {
+        self.at = now + self.timeout as u64;
+        self.tail_at = NEVER;
+        self.is_probed = true;
+        if !is_new {
+            self.is_timing = false;
+        }
     }
 
     /// `Due::Probe` is done.

@@ -25,6 +25,11 @@ pub enum Phase {
     Recovery,
     /// After a timeout, until all that was in flight then is acknowledged.
     Loss,
+    /// A tail loss probe with new text is in flight (RFC 8985, 7), up to `recover`.
+    Probed,
+    /// The same, but the probe was the last segment of the flight again. Once `recover` is 0 it is acknowledged, but we don't
+    /// know yet whether it was needed.
+    Repeated,
 }
 
 #[derive(Clone, Copy)]
@@ -48,8 +53,11 @@ pub struct Congestion {
     pub threshold: u32,
     /// What was acknowledged since `window` last grew in congestion avoidance.
     pub counted: u32,
-    /// Where `recover` of RFC 6582 is: SND.NXT when the loss was noticed. It is 0 once that is acknowledged.
+    /// Where `recover` of RFC 6582 is: SND.NXT when the loss was noticed. It is 0 once that is acknowledged. With a tail
+    /// loss probe it is TLP.end_seq.
     pub recover: u32,
+    /// What was in flight with the last tail loss probe.
+    pub probed: u32,
     /// All that the peer doesn't have before `lost` is lost. Of it, what is before `again` was sent again, or acknowledged,
     /// and what goes next ends at `hole`.
     pub again: u32,
@@ -110,6 +118,7 @@ impl Congestion {
             threshold: LARGEST,
             counted: 0,
             recover: 0,
+            probed: 0,
             again: 0,
             hole: 0,
             lost: 0,
@@ -202,11 +211,12 @@ impl Congestion {
     {
         let is_full = count >= self.recover;
         let is_recovery = matches!(self.phase, Phase::Recovery);
+        let is_repaired = count > self.recover && matches!(self.phase, Phase::Repeated);
         self.board.acknowledged(count);
         if is_full {
             if count > self.recover {
                 self.phase = Phase::Open;
-            } else if !matches!(self.phase, Phase::Open) {
+            } else if !matches!(self.phase, Phase::Open | Phase::Repeated) {
                 self.phase = Phase::Guarded;
             }
             self.recover = 0;
@@ -221,6 +231,10 @@ impl Congestion {
             }
         }
         self.seek();
+        if is_repaired {
+            self.repaired();
+            return false;
+        }
         if !is_recovery {
             if self.is_used {
                 self.grow(now, rtt, count);
@@ -241,6 +255,41 @@ impl Congestion {
         let deflated = self.window.saturating_sub(count);
         self.window = max(self.mss, if count >= self.mss { deflated + self.mss } else { deflated });
         true
+    }
+
+    /// The tail loss probe was needed, so something was lost, although fast recovery had nothing to do. RFC 8985, 7.4.2: "The
+    /// sender then SHOULD invoke a congestion control response equivalent to a fast recovery."
+    fn repaired(&mut self)
+        requires sound { spec.Sound self.old }
+        ensures { spec.Repairs self.old self.new }
+    {
+        self.threshold = self.reduced(min(min(self.probed, self.window), LARGEST));
+        self.cubic.reduced(self.window);
+        self.window = self.threshold;
+        self.counted = 0;
+    }
+
+    /// A tail loss probe was sent. `flight` is with it, and `is_new` whether it was new text.
+    pub fn probed(&mut self, flight: u32, is_new: bool)
+        requires sound { spec.Sound self.old }
+        requires some { flight ≤ spec.largest_flight }
+        requires calm { (self.old.lost ≡ 0) × (self.old.is_sack ≡ true) }
+        ensures { spec.Probes self.old flight is_new self.new }
+    {
+        self.phase = if is_new { Phase::Probed } else { Phase::Repeated };
+        self.recover = flight;
+        self.probed = flight;
+    }
+
+    /// The peer has got the last segment twice, so the tail loss probe wasn't needed.
+    pub fn excused(&mut self)
+        requires sound { spec.Sound self.old }
+        requires repeated { self.old.phase ≡ types.congestion-Phase.Repeated }
+        ensures value { self.new ≡ spec.excused self.old }
+        ensures sound { spec.Sound self.new }
+    {
+        self.phase = Phase::Open;
+        self.recover = 0;
     }
 
     #[inline(always)]
@@ -376,7 +425,11 @@ impl Congestion {
         requires some { flight ≤ spec.largest_flight }
         ensures { spec.Detects self.old flight news self.new result }
     {
-        let edge = self.board.lost(self.mss);
+        let mut edge = self.board.lost(self.mss);
+        if self.recover != 0 && matches!(self.phase, Phase::Probed | Phase::Repeated) {
+            // An answer to the tail loss probe: what was sent before it is long overdue.
+            edge = max(edge, self.board.last(self.recover));
+        }
         match self.phase {
             Phase::Recovery => self.lost = max(self.lost, min(edge, self.recover)),
             Phase::Loss => {}

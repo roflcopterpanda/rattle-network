@@ -6,7 +6,7 @@ from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌�
 from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Timer use
     Acknowledges, Challenges, Hears, IsAllowed, IsRunning, KeepsAlive, Measures, Probes, Receives, Resends, Sends, Sound, Starts, StartsFor,
-    OpensFor, ResendsEarly, WaitsFor, answered, max, most_tries, opening, tries_at, override, distance, latest, max_timeout, min, never, with_ack_at
+    OpensFor, ProbesTail, ResendsEarly, WaitsFor, answered, watched, max, most_tries, opening, tries_at, override, distance, latest, max_timeout, min, never, with_ack_at
 from Rattle.tcp.types use
     Flight, Idle, Shut, Small,
     timer-Estimate as Estimate, timer-Settings as Settings, timer-Timer as Timer, timer-Wait as Wait
@@ -37,6 +37,9 @@ pub data History (s : Settings) : (t : Timer) (last first : ℕ) → Type 0 wher
       → History s t last first → ResendsEarly t now t' → History s t' now first
   probes : {t t' : Timer} {last first : ℕ} (now : ℕ) → last ≤ now → now < latest → t.wait ≡ Shut
       → History s t last first → Probes s t now t' → History s t' now first
+  watches : {t : Timer} {last first : ℕ} (may is_single : Bool) → History s t last first → History s (watched s t may is_single) last first
+  probes_tail : {t t' : Timer} {last first : ℕ} (now : ℕ) (is_new : Bool) → last ≤ now → now < latest → t.wait ≡ Flight
+      → History s t last first → ProbesTail t now is_new t' → History s t' now first
   keeps_alive : {t t' : Timer} {last first : ℕ} (now : ℕ) → last ≤ now → now < latest → t.wait ≡ Idle
       → History s t last first → KeepsAlive s t now t' → History s t' now first
   receives : {t t' : Timer} {last first : ℕ} (now len mss : ℕ) → last ≤ now → now < latest
@@ -69,6 +72,8 @@ kept s good (hears now later soon before it) = let known = kept s good before in
 kept s good (resends now syn later soon flies before it) = let known = kept s good before in grind
 kept s good (resends_early now later soon before it) = let known = kept s good before in let sound = it.sound s known.sound in grind
 kept s good (probes now later soon shut before it) = let known = kept s good before in grind
+kept s good (watches may is_single before) = let known = kept s good before in grind
+kept s good (probes_tail now is_new later soon flies before it) = let known = kept s good before in let sound = it.sound s known.sound in grind
 kept s good (keeps_alive now later soon idle before it) = let known = kept s good before in let sound = it.sound idle in grind
 kept s good (receives now len mss later soon before it) = let known = kept s good before in grind
 kept s good (challenges now later soon before it) = let known = kept s good before in grind

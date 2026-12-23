@@ -8,12 +8,14 @@
 --
 -- The application's stream and the peer's are functions from positions to bytes, as in Send.antt and Receive.antt.
 
+from Rattle.tcp.specs.Congestion use excused
+from Rattle.tcp.specs.Congestion use is_doubtful
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Blocks use Reports, most_in
 from Rattle.tcp.specs.Congestion use Repeats as RepeatsCongestion
-from Rattle.tcp.specs.Congestion use Acknowledges, IsWithin, Selects, initial_window, is_filled, is_repeating, limit
+from Rattle.tcp.specs.Congestion use Acknowledges, IsWithin, Selects, initial_window, is_filled, is_probing, is_repairing, is_repeating, limit
 from Rattle.tcp.specs.Congestion use TimesOut as TimesOutCongestion
 from Rattle.tcp.specs.Cubic use Resumes
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
@@ -23,11 +25,12 @@ from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, agree, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
-from Rattle.tcp.specs.Timer use IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, counted, is_owed
+from Rattle.tcp.specs.Timer use Measures as MeasuresTrip
+from Rattle.tcp.specs.Timer use tail_of, is_flight, IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, counted, is_owed
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
     Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, Idle, LastAck, Later, Linger, NoReply, Nothing,
-    Open, Recovery, Refusal, Reset, ResetAck, Shut, Small, SynAck, SynReceived, SynSent, TimeWait,
+    Open, Probed, Recovery, Repeated, Refusal, Reset, ResetAck, Shut, Small, SynAck, SynReceived, SynSent, TimeWait,
     endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
     endpoint-Stamps as Stamps, congestion-Congestion as Congestion, timer-Wait as Wait, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State, receive-Run as Run, state-Terms as Terms
 use Rattle.tcp.types as types
@@ -299,6 +302,9 @@ pub record Measures (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
   -- That segment's time is taken once, and an ACK for what is before it leaves it.
   pub ends : e'.timer.is_timing ≡ cond (has_moved e e' && ends_timing e.timer h.acknowledgment) false e.timer.is_timing
   pub same : (e'.timer.timed_at ≡ e.timer.timed_at) × (e'.timer.timed_end ≡ e.timer.timed_end)
+  -- RFC 8985, 7.3: the next tail loss probe has to wait for a round trip that something new shows.
+  pub probed : (e'.timer.is_probed ≡ e.timer.is_probed)
+      ⊎ ((has_moved e e' ≡ true) × (e'.timer.is_probed ≡ false) × (r : ℕ) × MeasuresTrip e.timer.estimate r e'.timer.estimate)
 
 -- What an ACK of `count` sequence numbers makes of congestion control, before its selective acknowledgments.
 pub record IsAcked (now rtt count flight : ℕ) (old new : Congestion) (resend : Bool) : Type 0 where
@@ -306,6 +312,25 @@ pub record IsAcked (now rtt count flight : ℕ) (old new : Congestion) (resend :
   -- Without SACK it may be a duplicate ACK.
   pub none : count ≡ 0 → old.is_sack ≡ true → new ≡ old
   pub repeated : count ≡ 0 → old.is_sack ≡ false → (new ≡ old) ⊎ ((is_third : Bool) × RepeatsCongestion old flight new is_third)
+
+-- RFC 8985, 7.4.2, on whether an ACK for SND.UNA shows that a tail loss probe came twice, once all of it is acknowledged:
+-- it "carries a DSACK option" for the probe, whose end that is, or, for a peer without DSACK, it is `quiet`: a second ACK, with
+-- "no SACK option [and] no window update", nor anything else.
+abbrev pub says_twice : Option Options → (una : ℕ) → (quiet : Bool) → Bool
+says_twice none una quiet = quiet
+says_twice (some o) una quiet = cond (eqb o.sack_blocks 0) quiet (eqb (get_or o.sack_edges 1 0) una)
+
+abbrev pub is_spare : Congestion → Connection → Header → (quiet : Bool) → Bool
+is_spare g d h quiet =
+    is_doubtful g.phase && (eqb g.recover 0 && (d.syn_acked && (h.ack && (eqb h.acknowledgment d.unacked
+      && (not h.syn && (not h.rst && says_twice h.options d.unacked quiet))))))
+
+-- Then nothing was lost, and cwnd stays.
+abbrev pub spared : Congestion → Connection → Header → (quiet : Bool) → Congestion
+spared g d h quiet = cond (is_spare g d h quiet) (excused g) g
+
+abbrev pub is_quiet : (e : Endpoint) → (d : Connection) → Header → (count len : ℕ) → Bool
+is_quiet e d h count len = eqb count 0 && (eqb len 0 && (not h.fin && eqb d.send_window e.connection.send_window))
 
 -- When to send the segment at SND.UNA again before its timer says so.
 pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
@@ -321,9 +346,10 @@ pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out :
       × (0 < count → early ≡ true → e'.resend ≡ true)
       × ((o : Options) → e.congestion.is_sack ≡ true → IsSelective e'.connection h o out
         → (resend : Bool)
-          × Selects x o.sack_edges o.sack_blocks e'.connection.unacked (flight_of e'.connection) e'.congestion resend
+          × Selects (spared x e'.connection h (is_quiet e e'.connection h count len)) o.sack_edges o.sack_blocks e'.connection.unacked (flight_of e'.connection) e'.congestion resend
           × (resend ≡ true → e'.resend ≡ true))
-      × (((o : Options) → e.congestion.is_sack ≡ true → IsSelective e'.connection h o out → ⊥) → e'.congestion ≡ x)
+      × (((o : Options) → e.congestion.is_sack ≡ true → IsSelective e'.connection h o out → ⊥)
+        → e'.congestion ≡ cond (out.heard && e.congestion.is_sack) (spared x e'.connection h (is_quiet e e'.connection h count len)) x)
 
 -- Text at `sequence` came, which isn't what was expected next, and `runs` waited before it. RFC 2883, 4.1 and 4.2, tells of
 -- what came once more: all of it that is before RCV.NXT, or all of the segment if a run has it. What only in part lies in a
@@ -667,7 +693,9 @@ pub record Paces (now : ℕ) (e e' : Endpoint) : Type 0 where
   pub times_out : Awaits e Flight → e.connection.syn_acked ≡ true → e.timer.at ≤ now → now < e.timer.give_up_at
     → (x : Congestion) × TimesOutCongestion e.congestion (flight_of e.connection) x × StandsStill x e'.congestion
   -- RFC 9438, 5.8: whether cwnd is used is looked at only here, and `IsDone` says when at the latest.
-  pub used : (e'.congestion.is_used ≡ e.congestion.is_used) ⊎ (e'.congestion.is_used ≡ is_filled e'.congestion (flight_of e'.connection))
+  -- What a tail loss probe takes doesn't count before that.
+  pub used : (e'.congestion.is_used ≡ e.congestion.is_used) ⊎ ((e'.congestion.is_used ≡ is_filled e'.congestion (flight_of e'.connection))
+      ⊎ ((e'.timer.is_probed ≡ true) × (e'.congestion.is_used ≡ is_filled e'.congestion (flight_of e.connection))))
   -- CUBIC's time stands still in between.
   pub since : e'.congestion.unused_at ≡ cond (e.congestion.is_used && cond e'.congestion.is_used false true) now e.congestion.unused_at
   pub resumes : now < e.timer.at → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false)
@@ -694,6 +722,61 @@ pub record HasSent (c : Config) (e : Endpoint) : Type 0 where
 -- The same for what was lost. It goes out in full segments, but for the last before what the peer has.
 abbrev pub HasRepeated : Endpoint → Type 0
 HasRepeated e = reach e < e.congestion.again + max 1 (min (min e.send.sent e.congestion.hole - e.congestion.again) e.congestion.mss)
+
+-- ---- Tail loss probes: RFC 8985, 7
+
+-- Whether a probe may come next, if nothing else happens. Its time is `tail_of`.
+-- 7.2: not "in fast recovery, RTO recovery". The RFC also has none while "segments have been SACKed", since RACK's
+-- reordering timer sees to that. We have none, so then a probe is what gets recovery to start.
+-- Nor is there one with a window of 0, which has probes of its own, or with a part of the flight beyond the window.
+abbrev pub may_probe : Endpoint → Bool
+may_probe e =
+    e.congestion.is_sack && (is_flight e.timer.wait && (ltb 0 (flight_of e.connection)
+      && (leb (flight_of e.connection) e.connection.send_window && (e.connection.syn_acked
+        && (cond (is_closed_state e.connection.state) false (cond (is_time_wait e.connection.state) false true)
+          && (cond (is_repairing e.congestion.phase) false (cond (is_probing e.congestion.phase) false true)
+            && (eqb e.congestion.lost 0 && cond e.resend false true)))))))
+
+-- When it is due. It is `never` if there is none.
+abbrev pub tail_for : Config → Endpoint → ℕ
+tail_for c e = tail_of c.timers e.timer (may_probe e) (leb (flight_of e.connection) e.congestion.mss)
+
+-- Whether there is new text or a FIN for it, "and the receive window allows" it whole: no silly segment, and no part of one.
+abbrev pub has_fresh : Endpoint → Bool
+has_fresh e =
+    leb (min (e.send.len - e.send.sent) e.congestion.mss) (e.connection.send_window - flight_of e.connection)
+      && (ltb 0 (min (e.send.len - e.send.sent) e.congestion.mss)
+        || has_fin e.connection && ltb 0 (e.connection.send_window - flight_of e.connection))
+
+-- 7.3: "the sender SHOULD transmit a previously unsent data segment, if one exists and the receive window allows". "If such an
+-- unsent segment is not available, then the sender SHOULD retransmit the highest-sequence segment sent so far". cwnd
+-- doesn't count for it: "one outstanding loss probe can be sent even if the congestion window is fully used" (9.3).
+pub record IsProbe (now : ℕ) (e e' : Endpoint) (s : Segment) : Type 0 where
+  pub some : 0 < s.count + one s.fin
+  pub fresh : has_fresh e ≡ true → (s.offset ≡ flight_of e.connection) × (s.count ≡ min (e.send.len - e.send.sent) e.congestion.mss)
+      × (e'.send.sent ≡ e.send.sent + s.count)
+  -- We don't know where the last segment began, so its last bytes go, as many as a segment takes.
+  pub last : has_fresh e ≡ false → (e'.connection ≡ e.connection) × (e'.send ≡ e.send) × (s.offset + s.count ≡ e.send.sent)
+      × (s.offset + s.count + one s.fin ≡ flight_of e.connection)
+      × (s.count ≡ min e.send.sent e.congestion.mss) × (s.fin ≡ e.connection.fin_sent)
+  -- "The sender MUST re-arm the RTO timer". Neither RTO nor the time to give up knows of the probe.
+  pub timer : (e'.timer.at ≡ now + e.timer.timeout) × (e'.timer.timeout ≡ e.timer.timeout) × (e'.timer.wait ≡ Flight)
+      × (e.timer.wait ≡ Flight → e'.timer.give_up_at ≡ e.timer.give_up_at)
+  -- There is no other until a round trip is measured, nor before this one is acknowledged.
+  pub one_ : (e'.timer.is_probed ≡ true) × (e'.congestion.phase ≡ cond (has_fresh e) Probed Repeated)
+      × (e'.congestion.recover ≡ flight_of e'.connection) × (e'.congestion.probed ≡ flight_of e'.connection)
+
+-- What `next` does about it if it has nothing else to do first (`IsCalm`).
+pub record Watches (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+  -- It isn't done as long as a probe is overdue.
+  pub sends : result ≡ none → now < tail_for c e
+  -- New text goes first, and then the time starts anew. All other text is a probe, and there is none that isn't due.
+  -- (If something else was waited for, the time was set only now.)
+  pub probes : (s : Segment) → result ≡ some s → 0 < s.count + one s.fin
+    → ((s.offset ≡ flight_of e.connection) × (e'.timer.is_probed ≡ e.timer.is_probed))
+      ⊎ (((tail_for c e ≤ now) ⊎ (e.timer.wait ≢ Flight)) × (e.timer.is_probed ≡ false) × IsProbe now e e' s)
+  -- An ACK that goes before it doesn't put it off.
+  pub acks : (s : Segment) → result ≡ some s → s.count + one s.fin ≡ 0 → e.timer.wait ≡ Flight → tail_for c e' ≡ tail_for c e
 
 -- What a header can say of `room` free bytes.
 abbrev pub sayable : (room scale : ℕ) → ℕ
@@ -732,11 +815,15 @@ unrepeated g = g.lost - g.again
 abbrev pub spend : Endpoint → ℕ
 spend e = one e.resend + unrepeated e.congestion + unsent e
 
-abbrev pub work : Config → (now incoming : ℕ) → Endpoint → ℕ
-work c now incoming e =
+abbrev pub tasks : Config → (now incoming : ℕ) → Endpoint → ℕ
+tasks c now incoming e =
     cond (is_closed_state e.connection.state) (one (is_refusal e.answer))
       (1 + one (is_pending e.answer) + spend e + cond (is_due e.timer now) (flight_of e.connection + 2) 0
         + one (leb e.timer.ack_at now) + one (is_news c incoming e.edge e.connection))
+
+-- With a tail loss probe.
+abbrev pub work : Config → (now incoming : ℕ) → Endpoint → ℕ
+work c now incoming e = tasks c now incoming e + cond e.timer.is_probed 0 1
 
 -- RFC 7323, 3.2 and 4.3: a segment without a SYN echoes TS.Recent, and its ACK is the new Last.ACK.sent.
 pub record HasStamps (now : ℕ) (old new : Stamps) (s : Segment) : Type 0 where
@@ -793,10 +880,12 @@ pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : O
   -- RFC 9293, 3.7.4 and 3.8.6.2.1: new text waits, unless it fills a segment or half of the largest window so far, or it
   -- is all that there is, with nothing in flight or without Nagle's algorithm, or the FIN is behind it, or it has waited
   -- for the override timeout, or the window opened a little when a probe was due. A probe of a window of 0 is another matter.
+  -- And all that waits goes with a tail loss probe, since it is of more use than what was sent already.
   pub small : 0 < e.connection.send_window → (s : Segment) → result ≡ some s
     → e.send.sent < e'.send.sent → s.fin ≡ false
     → (s.count ≡ e.congestion.mss) ⊎ (e.connection.max_send_window / 2 ≤ s.count)
-      ⊎ (((s.offset ≡ 0) ⊎ (c.nagle ≡ false)) × (e'.send.sent ≡ e'.send.len)) ⊎ (((e.timer.wait ≡ Small) ⊎ (e.timer.wait ≡ Shut)) × (e.timer.at ≤ now))
+      ⊎ (((s.offset ≡ 0) ⊎ (c.nagle ≡ false)) × (e'.send.sent ≡ e'.send.len)) ⊎ ((((e.timer.wait ≡ Small) ⊎ (e.timer.wait ≡ Shut)) × (e.timer.at ≤ now))
+        ⊎ ((e.timer.is_probed ≡ false) × (e'.timer.is_probed ≡ true) × (e'.send.sent ≡ e'.send.len)))
   pub idle : result ≡ none → (e'.send ≡ e.send) × (e'.stamps ≡ e.stamps) × (e'.edge ≡ e.edge)
   pub stamps : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasStamps now e.stamps e'.stamps s
   pub blocks : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasBlocks c e e' s
