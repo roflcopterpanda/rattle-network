@@ -1,0 +1,314 @@
+-- SPDX-License-Identifier: MIT
+
+-- The contract in specs/Kernel.antt can be met, so it contradicts nothing. `opens_met` makes both halves of all four
+-- rings from plain memory: ours, which `Opens` promises, and the kernel's. Nothing is assumed here.
+from RattleGenerated.Prelude use ThisTarget
+mod Met {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.core.specs.Lemmas.Unsafe.Memory {𝓁} use rooms, rooms_split
+from Rattle.core.specs.Threads.Atomic use shared_by
+from Rattle.core.specs.Threads.AtomicWord use a_u32, u32_kind, word_type
+from Rattle.core.specs.Unsafe.Addresses use at_address
+from Rattle.core.specs.Unsafe.Memory use element, room_at
+use Rattle.core.types {𝓁} as core_types
+from Rattle.rings.crate.proofs.Index {𝓁} use starts
+from Rattle.rings.crate.proofs.Methods {𝓁} use index_twice
+from Rattle.rings.specs.Data use
+    Kind, Setup, State, blanks, completed, fill, is_wide, received, sending, setup_at, unused, width
+from Rattle.rings.specs.Index {𝓁} use cells_of, passing_on, has_read, has_written, origin, stands_at
+from Rattle.rings.specs.Kernel {𝓁} use Opened, Opens, Rows, chunks_from, new_side, opened_value, parts_of
+from Rattle.rings.specs.Ring {𝓁} use Parts, is_empty, is_free, is_index, passes, run, side, slot_of, word
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Ghost use variable
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use Changes, Piece, Splits, becomes, half, in_halves, whole
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use View
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Builtin {𝓁} use Scalar
+from RattleOwnership.Formula {𝓁} use Formula, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model, nil, number, pair
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.References use HasBlock, pointer_model
+from RattleOwnership.Values use IsPlace
+from RattleSep.Assertion {𝓁} use seen_nothing
+from RattleSep.Ghost {𝓁} use named_change, named_split
+from RattleSep.Script {𝓁} use both_twice
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, alone, along, assoc, assoc', comm, rotate, first, forget, itself, mono, ⊆_refl, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use basic, begin, by, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Rules.Borrows {𝓁} use ghost
+from RattleTypes.Rules.Loans {𝓁} use new_variable
+from RattleTypes.Rules.Words {𝓁} use IsAtomic
+from native.List use length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- ---- The slots
+
+  element_plus : (p : Pointer) (a b sum : ℕ)
+      → a + b ≡ sum
+      → element word (element word p a) b ≡ element word p sum
+  unfolding RattleOwnership.Values.layout_for RattleOwnership.Values.layout_if_any
+  element_plus p a b sum is_sum = λ i. at_address p (same i)
+    where
+      same : p.address + a * 8 + b * 8 ≡ p.address + sum * 8
+      same = omega
+
+  at_first : (p : Pointer) (kind : Kind) → p ≡ element word p (0 * width kind)
+  unfolding RattleOwnership.Values.layout_for RattleOwnership.Values.layout_if_any
+  at_first p kind = λ i. at_address p (same i)
+    where
+      same : p.address ≡ p.address + 0 * width kind * 8
+      same = grind
+
+  a_slot : (b : Bool) (e : Pointer) (s : ℕ)
+      → rooms word (element word e (s * cond b 2 1)) (cond b 2 1)
+        ⊢ mean (room_at word (element word e (s * cond b 2 1 + 0))
+          ⋆ cond b (room_at word (element word e (s * cond b 2 1 + 1))) ftrue)
+  a_slot false e s = mono (along (λ p. mean (room_at word p)) (ap (element word e) (no_more (s * 1)))) itself
+    where
+      no_more : (n : ℕ) → n ≡ n + 0
+      no_more n = omega
+  a_slot true e s =
+      rooms_split word (element word e (s * 2)) 1 1
+      ⨾ mono (only ⨾ along (λ p. mean (room_at word p)) (ap (element word e) (no_more (s * 2))))
+        (only ⨾ along (λ p. mean (room_at word p)) (element_plus e (s * 2) 1 (s * 2 + 1) refl))
+    where
+      no_more : (n : ℕ) → n ≡ n + 0
+      no_more n = omega
+
+      only : {p : Pointer} → rooms word p 1 ⊢ mean (room_at word p)
+      only = first _
+
+  in_place : (s slots : ℕ) → s < slots → s ≡ s % slots
+  in_place s slots less = grind
+
+  slots_from : (r : Setup) (z : Parts) (s n : ℕ)
+      → s + n ≤ r.slots
+      → rooms word (element word z.entries (s * width r.kind)) (n * width r.kind) ⊢ mean (run r z false s (blanks n))
+  slots_from r z s zero _ = forget
+  slots_from r z s (suc n) fits =
+      let w = width r.kind in
+      along (rooms word (element word z.entries (s * w))) (one_more n w)
+      ⨾ rooms_split word (element word z.entries (s * w)) w (n * w)
+      ⨾ mono
+        (a_slot (is_wide r.kind) z.entries s
+          ⨾ along (λ (i : ℕ). mean (is_empty r z i)) (in_place s r.slots omega))
+        (along (λ p. rooms word p (n * w)) (element_plus z.entries (s * w) w (suc s * w) (one_after s w))
+          ⨾ slots_from r z (suc s) n omega)
+    where
+      one_more : (n w : ℕ) → suc n * w ≡ w + n * w
+      one_more n w = grind
+
+      one_after : (s w : ℕ) → s * w + w ≡ suc s * w
+      one_after s w = grind
+
+  -- ---- The names
+
+  abbrev whole_cells : ℕ → ℕ → Piece Model
+  whole_cells zero _ = some (whole, pair (number 0) (pair (number 0) (number 0)))
+  whole_cells (suc _) _ = some (whole, number 0)
+
+  new_standing :
+      emp ⇛ exists λ (γ : ℕ). mean (stands_at γ (origin 0)) ∗ mean (stands_at γ (origin 0))
+  unfolding variable
+  new_standing = by do
+    begin [ "nothing" ]
+    update [] [ "name" ] (ghost _ (new_variable nil))
+    γ ← obtain "name" itself
+    update [ "name" ] [ "name" ] (basic (named_change _ γ _ whole_cells changed))
+    finish [ "name" ] (named_split _ γ whole_cells (cells_of (origin 0)) (cells_of (origin 0)) halves ⨾ choosing _ γ itself)
+    where
+      halves : (j k : ℕ) → Splits (whole_cells j k) (cells_of (origin 0) j k) (cells_of (origin 0) j k)
+      halves zero _ = in_halves
+      halves (suc _) _ = in_halves
+
+      changed : (j k : ℕ) → Changes (some (whole, nil)) (whole_cells j k)
+      changed zero _ = becomes
+      changed (suc _) _ = becomes
+
+  writes_none : (γ : ℕ) → mean (stands_at γ (origin 0)) ⊢ mean (has_written γ 0)
+  writes_none γ =
+      add_emp ⨾ mono seen_nothing itself ⨾ choosing _ (origin 0, refl, (λ _. false), tt, ⊆_refl) itself
+
+  reads_none : (γ : ℕ) → mean (stands_at γ (origin 0)) ⊢ mean (has_read γ 0 0)
+  reads_none γ =
+      add_emp ⨾ mono seen_nothing itself ⨾ choosing _ (origin 0, refl, refl, (λ _. false), tt) itself
+
+  -- ---- Both sides at once
+
+  abbrev atomic_type : Concrete
+  atomic_type = concrete_of (core_types.sync-atomic-plain-Atomic-name (Scalar (Ty.int u32)))
+
+  blanks_length : (n : ℕ) → length (blanks n) ≡ n
+  blanks_length zero = refl
+  blanks_length (suc n) = ap suc (blanks_length n)
+
+  abbrev pub zero_word : Pointer → Assertion
+  zero_word p = points word_type whole p (a_u32 0)
+
+  an_index : (r : Setup) (z : Parts) (p : Pointer) (b : Bool) (w q : ℕ)
+      → IsPlace atomic_type p
+      → mean (shared_by ⦃kind = u32_kind⦄ (passing_on (passes r z b) w q p) [] p) ⊢ mean (is_index r z p b w q)
+  an_index r z p b w q is_place = give is_place
+
+  -- The four names from the other side.
+  abbrev pub turned : ℕ × ℕ × ℕ × ℕ → ℕ × ℕ × ℕ × ℕ
+  turned n = (n.2, n.3, n.0, n.1)
+
+  -- The writer of the entries is one side, and their reader the other.
+  pub made : (at : Rows) (base : Pointer) (home : Model) (chunks slots : ℕ) (kind : Kind) (σ : Token)
+      → IsAtomic word_type
+      → IsPlace atomic_type at.producer
+      → IsPlace atomic_type at.consumer
+      → let r = setup_at home chunks slots kind true in
+        let r' = setup_at home chunks slots kind false in
+        zero_word at.producer
+          ∗ zero_word at.consumer
+          ∗ rooms word at.entries (slots * width kind)
+          ∗ alive σ
+        ⇛ (exists λ (n : ℕ × ℕ × ℕ × ℕ).
+            mean (side (parts_of at base r n) (unused r)) ∗ mean (side (parts_of at base r' (turned n)) (unused r')))
+          ∗ alive σ
+  made at base home chunks slots kind σ atomic is_producer is_consumer = by do
+    begin [ "producer", "consumer", "rooms", "alive" ]
+    let r = setup_at home chunks slots kind true
+    let r' = setup_at home chunks slots kind false
+    update [] [ "names" ] new_standing
+    a ← obtain "names" itself
+    have [ "names" ] [ "a1", "a2" ] itself
+    update [] [ "names" ] new_standing
+    b ← obtain "names" itself
+    have [ "names" ] [ "b1", "b2" ] itself
+    update [] [ "names" ] new_standing
+    c ← obtain "names" itself
+    have [ "names" ] [ "c1", "c2" ] itself
+    update [] [ "names" ] new_standing
+    d ← obtain "names" itself
+    have [ "names" ] [ "d1", "d2" ] itself
+    let n : ℕ × ℕ × ℕ × ℕ = (a, b, c, d)
+    let z = parts_of at base r n
+    let given_on = passes r z true
+    let given_back = passes r z false
+    have [ "a1", "b1" ] [ "ab" ] itself
+    have [ "c1", "d1" ] [ "cd" ] itself
+    update [ "producer", "ab", "alive" ] [ "producer", "alive" ]
+        (starts given_on a b at.producer atomic 0 σ)
+    update [ "consumer", "cd", "alive" ] [ "consumer", "alive" ]
+        (starts given_back c d at.consumer atomic 0 σ)
+    have [ "producer" ] [ "producer", "producer'" ] (index_twice at.producer _)
+    have [ "consumer" ] [ "consumer", "consumer'" ] (index_twice at.consumer _)
+    have [ "rooms" ] [ "slots" ] (
+        along (λ p. rooms word p (slots * width kind)) (at_first at.entries kind) ⨾ slots_from r z 0 slots omega)
+    have [ "producer'", "consumer'", "c2", "b2" ] [ "theirs" ] (
+        rotate _ _ _
+        ⨾ mono (an_index r z at.consumer false c d is_consumer)
+          (mono (an_index r z at.producer true a b is_producer) (mono (writes_none c) (reads_none b ⨾ alone ⨾ mono itself both_empty))))
+    have [ "producer", "consumer", "a2", "d2", "slots" ] [ "ours" ] (
+        mono (an_index r z at.producer true a b is_producer)
+          (mono (an_index r z at.consumer false c d is_consumer)
+            (mono (writes_none a)
+              (mono (reads_none d ⨾ along (λ i. mean (has_read d i 0)) (nothing_read slots)) (alone ⨾ comm _ _)))))
+    finish [ "ours", "theirs", "alive" ] (assoc' _ _ _ ⨾ mono (choosing _ n itself) itself)
+    where
+      both_empty : emp ⊢ mean (ftrue ⋆ ftrue)
+      both_empty = add_emp
+
+      nothing_read : (slots : ℕ) → 0 ≡ 0 + 0 + length (blanks slots) - slots
+      nothing_read slots = let e = blanks_length slots in omega
+
+  -- ---- The whole contract
+
+  -- Memory for one ring, as an allocator gives it: two words that are 0, and room.
+  pub record AreWords (at : Rows) : Type 0 where
+    pub producer : IsPlace atomic_type at.producer
+    pub consumer : IsPlace atomic_type at.consumer
+
+  abbrev pub memory_for : Rows → (slots : ℕ) → Kind → Assertion
+  memory_for at slots kind =
+      zero_word at.producer ∗ zero_word at.consumer ∗ rooms word at.entries (slots * width kind)
+
+  one_ring : (at : Rows) (base : Pointer) (home : Model) (chunks slots : ℕ) (kind : Kind) (we_write : Bool) (σ : Token)
+      → IsAtomic word_type
+      → AreWords at
+      → memory_for at slots kind ∗ alive σ
+        ⇛ (mean (new_side at base (setup_at home chunks slots kind we_write))
+            ∗ mean (new_side at base (setup_at home chunks slots kind (not we_write))))
+          ∗ alive σ
+  one_ring at base home chunks slots kind we_write σ atomic words = by do
+    begin [ "memory", "alive" ]
+    have [ "memory" ] [ "producer", "consumer", "rooms" ] itself
+    update [ "producer", "consumer", "rooms", "alive" ] [ "both", "alive" ]
+        (made at base home chunks slots kind σ atomic words.producer words.consumer)
+    n ← obtain "both" itself
+    finish [ "both", "alive" ] (mono (by_side we_write n) itself)
+    where
+      new : Bool → Assertion
+      new b = mean (new_side at base (setup_at home chunks slots kind b))
+
+      by_side : (b : Bool) (n : ℕ × ℕ × ℕ × ℕ)
+          → mean (side (parts_of at base (setup_at home chunks slots kind true) n) (unused (setup_at home chunks slots kind true)))
+              ∗ mean (side (parts_of at base (setup_at home chunks slots kind false) (turned n))
+                (unused (setup_at home chunks slots kind false)))
+            ⊢ new b ∗ new (not b)
+      by_side true n = mono (choosing _ n itself) (choosing _ (turned n) itself)
+      by_side false n = comm _ _ ⨾ mono (choosing _ (turned n) itself) (choosing _ n itself)
+
+  -- What the kernel keeps: the other side of each of the four rings.
+  abbrev pub kernel_has : Opened → (chunks slots : ℕ) → Formula
+  kernel_has o chunks slots =
+      let at = setup_at (pointer_model o.buffers) chunks slots in
+      new_side o.fill o.buffers (at fill false)
+      ⋆ new_side o.received o.buffers (at received true)
+      ⋆ new_side o.sending o.buffers (at sending false)
+      ⋆ new_side o.completed o.buffers (at completed true)
+
+  -- Plain memory becomes what `Opens` promises, and beside it the kernel's half. So the axiom contradicts nothing: a
+  -- function that allocates this memory can have the contract.
+  pub opens_met : (o : Opened) (chunks slots : ℕ) (σ : Token)
+      → IsAtomic word_type
+      → HasBlock o.buffers
+      → o.status ≡ 0
+      → AreWords o.fill × AreWords o.received × AreWords o.sending × AreWords o.completed
+      → (memory_for o.fill slots fill
+            ∗ memory_for o.received slots received
+            ∗ memory_for o.sending slots sending
+            ∗ memory_for o.completed slots completed
+            ∗ mean (chunks_from o.buffers 0 chunks))
+          ∗ alive σ
+        ⇛ (mean (Opens chunks slots (opened_value o)) ∗ mean (kernel_has o chunks slots)) ∗ alive σ
+  unfolding RattleAssertions.Derived.◌or◌
+  opens_met o chunks slots σ atomic has is_open words = by do
+    begin [ "memory", "alive" ]
+    let base = o.buffers
+    let home = pointer_model base
+    have [ "memory" ] [ "a", "b", "c", "d", "chunks" ] itself
+    update [ "a", "alive" ] [ "a", "alive" ] (one_ring o.fill base home chunks slots fill true σ atomic words.0)
+    update [ "b", "alive" ] [ "b", "alive" ] (one_ring o.received base home chunks slots received false σ atomic words.1)
+    update [ "c", "alive" ] [ "c", "alive" ] (one_ring o.sending base home chunks slots sending true σ atomic words.2)
+    update [ "d", "alive" ] [ "d", "alive" ] (one_ring o.completed base home chunks slots completed false σ atomic words.3)
+    have [ "a" ] [ "a", "a'" ] itself
+    have [ "b" ] [ "b", "b'" ] itself
+    have [ "c" ] [ "c", "c'" ] itself
+    have [ "d" ] [ "d", "d'" ] itself
+    have [ "a", "b", "c", "d", "chunks" ] [ "ours" ] (
+        give (has, is_open) ⨾ choosing _ false itself ⨾ choosing _ (o, refl) itself)
+    finish [ "ours", "a'", "b'", "c'", "d'", "alive" ] (regroup)
+    where
+      regroup : {A B C D E F : Assertion} → A ∗ (B ∗ (C ∗ (D ∗ (E ∗ F)))) ⊢ (A ∗ (B ∗ (C ∗ (D ∗ E)))) ∗ F
+      regroup = mono itself (mono itself (mono itself (assoc' _ _ _) ⨾ assoc' _ _ _) ⨾ assoc' _ _ _) ⨾ assoc' _ _ _
