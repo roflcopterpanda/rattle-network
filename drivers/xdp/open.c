@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 // Opens an AF_XDP socket, with its buffers and its four rings, and hands over our half of each. What it promises is in
-// specs/Kernel.antt, and no proof checks that. So this file keeps to what makes that true:
+// rings/specs/Kernel.antt, and no proof checks that. So this file keeps to what makes that true:
 // - The memory is new, only this process has it, and it is never unmapped, closed or given to a child.
 // - The chunks are aligned, there is no shared memory between sockets, and no metadata is asked for.
 // - Each call opens another socket, so two calls share nothing.
@@ -35,7 +35,7 @@ struct ring {
 };
 
 struct opened {
-  int32_t status;  // 0, or a negative error number
+  uint32_t status;  // 0, or a negative error number
   int32_t socket;
   uint8_t *buffers;
   struct ring fill, received, sending, completed;
@@ -63,7 +63,7 @@ static int map_ring(int fd, int option, uint32_t slots, uint64_t entry, const st
 
 static int prepare(int fd, uint32_t interface, uint32_t queue, uint32_t flags, int32_t map, uint32_t slots,
                    uint32_t chunks, struct opened *it) {
-  // Two wide, so that no two slots or indices are alike modulo 2^32.
+  // Linux rounds the number of slots up to a power of two. This doesn't leave it anything to round.
   if (!slots || slots > MOST_SLOTS || (slots & (slots - 1)) || !chunks || chunks > MOST_CHUNKS) return -EINVAL;
   if (flags & ~(uint32_t)(XDP_COPY | XDP_ZEROCOPY)) return -EINVAL;
 
@@ -112,10 +112,10 @@ struct opened xdp_open(uint32_t interface, uint32_t queue, uint32_t flags, int32
   it.socket = -1;
   int fd = socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0);
   if (fd < 0) {
-    it.status = -errno;
+    it.status = errno;
     return it;
   }
-  it.status = prepare(fd, interface, queue, flags, map, slots, chunks, &it);
+  it.status = -prepare(fd, interface, queue, flags, map, slots, chunks, &it);
   if (it.status) {
     close(fd);
     return it;

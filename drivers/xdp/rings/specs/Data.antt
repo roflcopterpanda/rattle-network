@@ -141,6 +141,22 @@ later_of (_ ∷ rest) = rest
 abbrev pub next_word : State → ℕ
 next_word s = (s.done + length s.prepared) % s.setup.slots * width s.setup.kind
 
+-- ---- A new ring
+
+abbrev pub blanks : ℕ → List Packet
+blanks zero = []
+blanks (suc n) = blank ∷ blanks n
+
+-- Nothing went through it. Its slots are the writer's.
+abbrev pub unused : Setup → State
+unused r = record { setup = r; done = 0; prepared = []; waiting = cond r.produces (blanks r.slots) []; looks = 0 }
+
+abbrev pub setup_at : (home : Model) (chunks slots : ℕ) → Kind → (produces : Bool) → Setup
+setup_at home chunks slots kind produces =
+    record { home = home; chunks = chunks; kind = kind; slots = slots; produces = produces }
+
+-- ---- What one side does
+
 -- x is what this side made of the next slot, or found there.
 abbrev pub prepares : State → Packet → State
 prepares s x = record s { prepared = s.prepared ++ [ x ]; waiting = later_of s.waiting }
@@ -153,3 +169,33 @@ Looked old new result =
     × length new.prepared + length new.waiting ≤ old.setup.slots
     × lead old.setup ≤ reach new
     × (result ≡ (reach new - lead old.setup) % 4294967296)
+
+-- ---- What the C function returns
+
+pub record Hand : Type 0 where
+  pub home : Model
+  pub chunks : ℕ
+  pub slots : ℕ
+  -- Whether it succeeded.
+  pub is_open : Bool
+
+abbrev pub hand_of : Model → Hand
+hand_of m = record {
+  home = left_of m;
+  chunks = number_of (left_of (right_of m));
+  slots = number_of (left_of (right_of (right_of m)));
+  is_open = flag_of (number_of (right_of (right_of (right_of m))));
+}
+
+-- The chunks from `next` on, which nobody has taken yet.
+pub record Fresh : Type 0 where
+  pub home : Model
+  pub next : ℕ
+  pub chunks : ℕ
+
+abbrev pub fresh_of : Model → Fresh
+fresh_of m = record {
+  home = left_of m;
+  next = number_of (left_of (right_of m));
+  chunks = number_of (right_of (right_of m));
+}
