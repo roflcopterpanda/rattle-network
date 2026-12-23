@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: MIT
+
+-- Which frames of the station's don't go out, and whom they ask for.
+mod Hops where
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.link.types use neighbors-Hop as Hop
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at
+from Rattle.wire.types use arp-Packet as Packet
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+use Rattle.wire.specs.Arp as arp
+
+-- ARP, or a question or an answer of neighbor discovery.
+abbrev pub is_talk : (frame : List ℕ) → Bool
+is_talk f = eqb (u16_at f 12) 2054
+    || (eqb (u16_at f 12) 34525 && eqb (u8_at f 20) 58 && (eqb (u8_at f 54) 135 || eqb (u8_at f 54) 136))
+
+abbrev pub asked_by_arp : Option Packet → Option Hop
+asked_by_arp none = none
+asked_by_arp (some it) = cond (eqb it.operation 1) (some (record { is_v6 = false; address = it.target })) none
+
+abbrev pub question : (frame : List ℕ) → Option Hop
+question f = cond (eqb (u8_at f 12) 8) (asked_by_arp (arp.decode (drop 14 f)))
+    (cond (eqb (u8_at f 54) 135 && leb 78 (length f)) (some (record { is_v6 = true; address = of_big_endian (take 16 (drop 62 f)) })) none)

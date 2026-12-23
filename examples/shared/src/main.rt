@@ -20,7 +20,7 @@
 
 use commands::{MTU, address, command, routes, show, start};
 use line::filter::{Filter, NONE};
-use line::line::Line;
+use line::line::{Line, fits};
 use line::linux::Linux;
 use multicast::station::Station;
 use netlink::follow::No;
@@ -438,7 +438,8 @@ fn run(line: Line, station: Station, own: String) -> !
                 }
             }
         }
-        let count = line.receive(&mut it);
+        let now = line.now();
+        let count = line.receive(now, &mut it);
         for _ in 0..64 {
             if !echo(&mut it) {
                 break;
@@ -447,7 +448,8 @@ fn run(line: Line, station: Station, own: String) -> !
         let now = line.now();
         serve_all(&line.linux, &mut it, now, &mut tasks, &mut buffer, &pattern, &mut out);
         show(&mut it, &mut out);
-        line.send(&mut it);
+        let now = line.now();
+        line.send(now, &mut it);
         if !out.is_empty() {
             black_box(stdout.write_all(out.as_bytes()).is_ok());
             black_box(stdout.flush().is_ok());
@@ -487,6 +489,10 @@ fn main() -> u8 {
         return 1;
     };
     let station = start(routes, [0; 6], own4, own6, true, true);
+    if !fits(&station) {
+        eprintln!("the MTU is too large");
+        return 1;
+    }
     // Linux frees a queue a moment after the process ended that had it.
     let mut tries = 0;
     let port = loop {
@@ -502,5 +508,5 @@ fn main() -> u8 {
             }
         }
     };
-    run(Line::new(port, linux, Filter::new(filter), [asks4, asks6]), station, String::from(arg(8)))
+    run(Line::new(port, linux, Filter::new(filter), [asks4, asks6], &station), station, String::from(arg(8)))
 }

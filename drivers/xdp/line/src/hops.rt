@@ -10,36 +10,42 @@ use wire::arp;
 use wire::ethernet;
 use wire::icmp;
 
-/// Whether a frame of ours is one of ARP or of neighbor discovery. None of these goes out.
-pub fn is_talk(frame: &[u8]) -> bool {
-    let kind = [frame.get(12).copied().unwrap_or(0), frame.get(13).copied().unwrap_or(0)];
-    match u16::from_be_bytes(kind) {
-        ethernet::ARP => true,
-        ethernet::IPV6 => frame.get(20).copied() == Some(icmp::V6) && match frame.get(54) {
-            Some(kind) => *kind == icmp::NEIGHBOR_SOLICITATION || *kind == icmp::NEIGHBOR_ADVERTISEMENT,
-            None => false,
-        },
-        _ => false,
-    }
+ghost { use Rattle.line.specs.Hops as spec };
+ghost { from Rattle.wire.specs.Ipv4 use u8_at };
+
+fn byte(frame: &[u8], i: usize) -> u8
+    ensures { result ≡ u8_at frame.now i }
+{
+    if i < frame.len() { frame[i] } else { 0 }
 }
 
-fn address(bytes: &[u8]) -> Option<u128> {
-    let mut all: [u8; 16] = [0; 16];
-    if bytes.len() != 16 {
-        return None;
+/// Whether a frame of ours is one of ARP or of neighbor discovery. None of these goes out.
+pub fn is_talk(frame: &[u8]) -> bool
+    ensures { result ≡ spec.is_talk frame.now }
+{
+    let kind = byte(frame, 12) as u16 * 256 + byte(frame, 13) as u16;
+    if kind == ethernet::ARP {
+        return true;
     }
-    all.copy_from_slice(bytes);
-    Some(u128::from_be_bytes(all))
+    if kind != ethernet::IPV6 || byte(frame, 20) != icmp::V6 {
+        return false;
+    }
+    let kind = byte(frame, 54);
+    kind == icmp::NEIGHBOR_SOLICITATION || kind == icmp::NEIGHBOR_ADVERTISEMENT
 }
 
 /// Whom a frame that `is_talk` looks for.
-pub fn question(frame: &[u8]) -> Option<Hop> {
-    if frame.get(12).copied() == Some(8) {
+pub fn question(frame: &[u8]) -> Option<Hop>
+    ensures { result ≡ spec.question frame.now }
+{
+    if byte(frame, 12) == 8 {
         let it = arp::parse(frame.get(14..)?)?;
         return if it.operation == arp::REQUEST { Some(Hop { is_v6: false, address: it.target as u128 }) } else { None };
     }
-    if frame.get(54).copied() != Some(icmp::NEIGHBOR_SOLICITATION) {
+    if byte(frame, 54) != icmp::NEIGHBOR_SOLICITATION {
         return None;
     }
-    Some(Hop { is_v6: true, address: address(frame.get(62..78)?)? })
+    let mut address: [u8; 16] = [0; 16];
+    address.copy_from_slice(frame.get(62..78)?);
+    Some(Hop { is_v6: true, address: u128::from_be_bytes(address) })
 }

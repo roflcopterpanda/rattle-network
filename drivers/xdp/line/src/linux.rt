@@ -15,7 +15,6 @@ use wire::pseudo::{Address, Addresses};
 
 ghost { use Rattle.line.specs.Linux as spec };
 ghost { use Rattle.multicast.specs.Station as station_spec };
-ghost { use Rattle.net.specs.Routes as routes_spec };
 ghost { use Rattle.netlink.specs.Follow as follow_spec };
 
 /// Linux makes no datagram of a table's longer than this (`netlink_dump` takes 32 KiB at most).
@@ -24,6 +23,8 @@ const LARGEST: usize = 65536;
 const PLACES: usize = 64;
 /// How many messages are sent or read at a time, before frames have their turn.
 const BATCH: u32 = 64;
+/// So often it asks and listens in turn.
+const ROUNDS: u32 = 8;
 const MSG_DONTWAIT: u32 = 0x40;
 const ENOBUFS: isize = -105;
 
@@ -49,7 +50,9 @@ enum Datagram {
 }
 
 /// The address of a netlink socket: AF_NETLINK, two bytes of nothing, and the number.
-fn number(address: &[u8]) -> Option<u32> {
+fn number(address: &[u8]) -> Option<u32>
+    ensures { result ≡ spec.number address.now }
+{
     let [16, 0, _, _, a, b, c, d] = *address.first_chunk::<8>()? else {
         return None;
     };
@@ -69,16 +72,6 @@ fn own(station: &Station, to: &Address) -> Option<Hop> {
         Addresses::V4(own, _) => Hop { is_v6: false, address: own as u128 },
         Addresses::V6(own, _) => Hop { is_v6: true, address: u128::from_be_bytes(own) },
     })
-}
-
-/// Gives the station Linux's routes, in place of all that it had.
-fn give(station: &mut Station, four: Vec<Option<net::routes::Route>>, six: Vec<Option<net::routes::Route>>)
-    requires station { station_spec.Sound station.old }
-    requires four { routes_spec.AreRoutes 32 four }
-    requires six { routes_spec.AreRoutes 128 six }
-    ensures { station_spec.Sound station.new }
-{
-    station.link.host.ip.routes.replace(four, six);
 }
 
 impl Linux {
@@ -101,7 +94,8 @@ impl Linux {
     #[unconfined]
     fn read(&mut self) -> Datagram
         requires { spec.Sound self.old }
-        ensures { spec.Sound self.new }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Reads self.old self.new result }
     {
         let mut address: [u8; 128] = [0; 128];
         let mut len: [u8; 4] = [128, 0, 0, 0];
@@ -119,47 +113,165 @@ impl Linux {
         if (size as usize) < self.buffer.len() { Datagram::Whole(size as usize) } else { Datagram::Lost }
     }
 
-    /// Whether there was anything to ask.
+    /// Sends a request, and says whether Linux took it.
+    #[unconfined]
+    fn send(&mut self, now: u64, bytes: &[u8]) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Sends self.old self.new now bytes.now result }
+    {
+        if linux::sendto(self.socket, bytes, MSG_DONTWAIT, None, 0) < 0 {
+            self.follow.lose(now);
+            return false;
+        }
+        true
+    }
+
+    /// Whether there was anything to ask, and Linux took it.
     #[unconfined]
     fn ask(&mut self, now: u64) -> bool
         requires { spec.Sound self.old }
-        ensures { spec.Sound self.new }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Asks self.old self.new now result }
     {
-        for i in 0..BATCH {
+        let mut count = 0;
+        while count < BATCH {
             let Some(bytes) = self.follow.request(now) else {
-                return i != 0;
+                return count != 0;
             };
-            if linux::sendto(self.socket, &bytes, MSG_DONTWAIT, None, 0) < 0 {
-                self.follow.lose(now);
+            if !self.send(now, &bytes) {
                 return false;
             }
+            count += 1;
         }
         true
+    }
+
+    fn hear(&mut self, now: u64, size: usize)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Heeds self.old self.new now (spec.whole size) }
+    {
+        let size = if size < self.buffer.len() { size } else { self.buffer.len() };
+        self.follow.hear(now, &self.buffer[..size]);
+    }
+
+    fn heed(&mut self, now: u64, datagram: &Datagram)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Heeds self.old self.new now datagram.now }
+    {
+        match datagram {
+            Datagram::Nothing => self.follow.catch_up(now),
+            Datagram::Lost => {
+                self.losses = self.losses.wrapping_add(1);
+                self.follow.lose(now);
+            }
+            Datagram::Stranger => self.strangers = self.strangers.wrapping_add(1),
+            Datagram::Whole(size) => self.hear(now, *size),
+        }
+    }
+
+    /// Whether there was a datagram.
+    #[unconfined]
+    fn listen_once(&mut self, now: u64) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Listens1 self.old self.new now result }
+    {
+        let datagram = self.read();
+        self.heed(now, &datagram);
+        match datagram {
+            Datagram::Nothing => false,
+            Datagram::Lost | Datagram::Stranger | Datagram::Whole(_) => true,
+        }
     }
 
     /// Whether there was anything to hear.
     #[unconfined]
     fn listen(&mut self, now: u64) -> bool
         requires { spec.Sound self.old }
-        ensures { spec.Sound self.new }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Listens self.old self.new now result }
     {
-        for i in 0..BATCH {
-            match self.read() {
-                Datagram::Nothing => {
-                    self.follow.catch_up(now);
-                    return i != 0;
-                }
-                Datagram::Lost => {
-                    self.losses = self.losses.wrapping_add(1);
-                    self.follow.lose(now);
-                }
-                Datagram::Stranger => self.strangers = self.strangers.wrapping_add(1),
-                Datagram::Whole(size) => if let Some(bytes) = self.buffer.get(..size) {
-                    self.follow.hear(now, bytes);
-                },
+        let mut count = 0;
+        while count < BATCH {
+            if !self.listen_once(now) {
+                return count != 0;
             }
+            count += 1;
         }
         true
+    }
+
+    #[unconfined]
+    fn talk_once(&mut self, now: u64) -> bool
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Talks1 self.old self.new now result }
+    {
+        let has_asked = self.ask(now);
+        if self.listen(now) { true } else { has_asked }
+    }
+
+    /// Most answers are there at once, and some of them have us ask the next thing.
+    #[unconfined]
+    fn talk(&mut self, now: u64)
+        requires { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Talks self.old self.new now }
+    {
+        let mut count = 0;
+        while count < ROUNDS && self.talk_once(now) {
+            count += 1;
+        }
+    }
+
+    /// Gives the station one piece of news about a neighbor, if there is any.
+    fn pass_once(&mut self, now: u64, station: &mut Station) -> bool
+        requires sound { spec.Sound self.old }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+        ensures done { spec.PassesIf self.old self.new station.old station.new now result }
+    {
+        let Some((hop, mac)) = self.follow.news() else {
+            return false;
+        };
+        match mac {
+            Some(mac) => black_box(station.link.tell(now, &hop, &mac)),
+            None => black_box(station.link.forget(&hop)),
+        };
+        true
+    }
+
+    fn pass(&mut self, now: u64, station: &mut Station)
+        requires sound { spec.Sound self.old }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+        ensures done { spec.Passes self.old self.new station.old station.new now }
+    {
+        let mut count = 0;
+        while count < BATCH && self.pass_once(now, station) {
+            count += 1;
+        }
+    }
+
+    fn pass_routes(&mut self, station: &mut Station)
+        requires sound { spec.Sound self.old }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+        ensures done { spec.Routes-given self.old self.new station.old station.new }
+    {
+        let Some((four, six)) = self.follow.routes() else {
+            return;
+        };
+        station.link.host.ip.routes.replace(four, six);
+        if let Some(mac) = self.follow.now.mac {
+            station.link.mac = mac;
+        }
     }
 
     /// Asks and listens, and gives the station what is new.
@@ -169,42 +281,27 @@ impl Linux {
         requires station { station_spec.Sound station.old }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.Follows self.old self.new station.old station.new now }
     {
         self.is_asked = false;
-        // Most answers are there at once, and some of them have us ask the next thing.
-        for _ in 0..8 {
-            let has_asked = self.ask(now);
-            if !self.listen(now) && !has_asked {
-                break;
-            }
-        }
-        for _ in 0..PLACES {
-            let Some((hop, mac)) = self.follow.news() else {
-                break;
-            };
-            match mac {
-                Some(mac) => black_box(station.link.tell(now, &hop, &mac)),
-                None => black_box(station.link.forget(&hop)),
-            };
-        }
-        if let Some((four, six)) = self.follow.routes() {
-            give(station, four, six);
-            if let Some(mac) = self.follow.now.mac {
-                station.link.mac = mac;
-            }
-        }
+        self.talk(now);
+        self.pass(now, station);
+        self.pass_routes(station);
     }
 
     /// The station looks for `hop`. The next `follow` asks Linux.
     pub fn want(&mut self, now: u64, hop: &Hop)
         requires { spec.Sound self.old }
-        ensures { spec.Sound self.new }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Want self.old self.new now hop.now }
     {
         self.follow.want(now, hop);
         self.is_asked = true;
     }
 
-    pub fn is_asked(&self) -> bool {
+    pub fn is_asked(&self) -> bool
+        ensures { result ≡ self.now.is_asked }
+    {
         self.is_asked
     }
 

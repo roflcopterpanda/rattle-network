@@ -5,7 +5,7 @@
 //! Between any two of them, all that was put into `sending` was told to the kernel, and the kernel was called since. This
 //! is `Sound`'s last part. All of them keep it and nothing outside can touch the rings, so no caller has to remember it.
 //!
-//! What goes out: each entry that is put into `sending` names just the bytes that the station wrote for that frame (`Puts`
+//! What goes out: each entry that is put into `sending` names just the bytes that the station wrote for that frame (`Goes`
 //! in `specs/Line.antt`). A chunk has had other connections' frames, and nothing of those can go with it.
 //!
 //! What becomes of a frame:
@@ -20,13 +20,14 @@ use crate::linux::Linux;
 use crate::wake::{Woken, wake};
 use multicast::station::Station;
 use random::Pool;
-use rings::CHUNK;
+use rings::{CHUNK, Chunk};
 use rings::port::{Arrival, Port};
 use std::hint::black_box;
 use std::os;
 use std::time::Instant;
 
 ghost { from native.List use length };
+ghost { from std.Bool use false, true };
 ghost { use Rattle.line.specs.Line as spec };
 ghost { use Rattle.line.specs.Linux as linux_spec };
 ghost { use Rattle.multicast.specs.Station as station_spec };
@@ -90,6 +91,14 @@ enum Step {
     Stuck,
 }
 
+/// Whether each frame of the station's fits into a chunk.
+pub fn fits(station: &Station) -> bool
+    ensures yes { result ≡ true → spec.Fits station.now }
+    ensures no { result ≡ false → ¬ spec.Fits station.now }
+{
+    station.link.host.ip.mtu <= CHUNK - 14 && station.groups.mtu <= CHUNK - 14
+}
+
 /// How long to sleep, if at all: until the station has something to do, unless it couldn't send it anyway.
 fn nap(now: u64, until: u64, is_behind: bool, is_stuck: bool) -> Option<u64>
     ensures { spec.Naps now until is_behind is_stuck result }
@@ -131,11 +140,13 @@ fn timespec(micros: u64) -> [u8; 16]
 }
 
 impl Line {
+    /// `fits` says whether this station may use it.
     #[unconfined]
-    pub fn new(port: Port, linux: Linux, filter: Filter, questions: [u32; 2]) -> Line
+    pub fn new(port: Port, linux: Linux, filter: Filter, questions: [u32; 2], station: &Station) -> Line
         requires sound { port_spec.Sound port }
         requires enough { 256 < length port.free }
         requires linux { linux_spec.Sound linux }
+        requires fits { spec.Fits station.now }
         ensures sound { spec.Sound result }
         ensures reserve { 256 ≤ length result.port.free }
     {
@@ -165,23 +176,37 @@ impl Line {
         (self.start.elapsed().as_micros() % (1 << 62)) as u64
     }
 
-    /// Gives the station a batch of the frames that have come, and says how many.
+    /// Gives the station a batch of the frames that have come, and says how many. `now` is what `now` says.
     #[unconfined]
-    pub fn receive(&mut self, station: &mut Station) -> u32
+    pub fn receive(&mut self, now: u64, station: &mut Station) -> u32
         requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.Receives self.old self.new station.old station.new now result }
     {
-        let now = self.now();
         self.port.reclaim();
         self.port.refill(RESERVE);
         self.hear(now, station);
+        let count = self.take_all(now, station);
+        self.port.refill(RESERVE);
+        count
+    }
+
+    #[unconfined]
+    fn take_all(&mut self, now: u64, station: &mut Station) -> u32
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+        ensures done { spec.TakesAll self.old self.new station.old station.new now result }
+    {
         let mut count = 0;
         while count < BATCH && self.take(now, station) {
             count += 1;
         }
-        self.port.refill(RESERVE);
         count
     }
 
@@ -194,6 +219,7 @@ impl Line {
         requires station { station_spec.Sound station.old }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.Takes self.old self.new station.old station.new now result }
     {
         match self.port.receive() {
             Arrival::Nothing => return false,
@@ -218,13 +244,16 @@ impl Line {
         requires station { station_spec.Sound station.old }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.Hears self.old self.new station.old station.new now }
     {
         if now < self.heard {
             return;
         }
         self.heard = now + HEARING;
+        let [a, b] = self.questions;
         self.follow(now, station);
-        self.hear_routers(now, station);
+        self.hear_routers(now, a, station);
+        self.hear_routers(now, b, station);
     }
 
     /// Has the station learn what Linux knows of routes and neighbors. `receive` does it often enough, once it runs.
@@ -234,27 +263,26 @@ impl Line {
         requires station { station_spec.Sound station.old }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.Follows self.old self.new station.old station.new now }
     {
         self.linux.follow(now, station);
     }
 
     #[unconfined]
-    fn hear_routers(&mut self, now: u64, station: &mut Station)
+    fn hear_routers(&mut self, now: u64, socket: u32, station: &mut Station)
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.HearsRouters self.old self.new station.old station.new now socket }
     {
-        for socket in self.questions {
-            if socket == NONE {
-                continue;
-            }
-            for _ in 0..BATCH {
-                if !self.hear_one(now, socket, station) {
-                    break;
-                }
-            }
+        if socket == NONE {
+            return;
+        }
+        let mut count = 0;
+        while count < BATCH && self.hear_one(now, socket, station) {
+            count += 1;
         }
     }
 
@@ -265,37 +293,51 @@ impl Line {
         requires station { station_spec.Sound station.old }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.HearsOne self.old self.new station.old station.new now socket result }
     {
         let len = os::linux::read(socket, &mut self.buffer);
         if len <= 0 {
             return false;
         }
-        if let Some(frame) = self.buffer.get(..len as usize) {
-            black_box(station.receive(now, now, self.pool.next(), frame));
-        }
+        // Linux never says more than there is room for.
+        let len = if (len as usize) < self.buffer.len() { len as usize } else { self.buffer.len() };
+        black_box(station.receive(now, now, self.pool.next(), &self.buffer[..len]));
         true
     }
 
     /// Lets the station write a batch of frames into chunks, and has the kernel send them. The filter learns first of
     /// groups that were joined or left, so that it is ready when a report goes out.
     #[unconfined]
-    pub fn send(&mut self, station: &mut Station)
+    pub fn send(&mut self, now: u64, station: &mut Station)
         requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.SendsAll self.old self.new station.old station.new now }
     {
-        let now = self.now();
         let is_told = self.filter.follow(station);
         self.port.reclaim();
         self.is_stuck = !is_told;
-        let mut count = 0;
-        while count < BATCH && self.goes_on(now, station) {
-            count += 1;
-        }
+        self.write_all(now, station);
         self.push();
         if self.linux.is_asked() {
             self.follow(now, station);
+        }
+    }
+
+    #[unconfined]
+    fn write_all(&mut self, now: u64, station: &mut Station)
+        requires loose { spec.Loose self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures loose { spec.Loose self.new }
+        ensures station { station_spec.Sound station.new }
+        ensures done { spec.WritesAll self.old self.new station.old station.new now }
+    {
+        let mut count = 0;
+        while count < BATCH && self.goes_on(now, station) {
+            count += 1;
         }
     }
 
@@ -308,6 +350,7 @@ impl Line {
         requires station { station_spec.Sound station.old }
         ensures loose { spec.Loose self.new }
         ensures station { station_spec.Sound station.new }
+        ensures done { spec.GoesOn self.old self.new station.old station.new now result }
     {
         match self.write(now, station) {
             Step::Done => true,
@@ -321,15 +364,16 @@ impl Line {
 
     /// Has the station write its next frame into a chunk.
     #[unconfined]
+    #[inline(always)]
     fn write(&mut self, now: u64, station: &mut Station) -> Step
         requires loose { spec.Loose self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
         ensures loose { spec.Loose self.new }
-        ensures kept { spec.Keeps self.old self.new station.old station.new now result }
+        ensures done { spec.Writes self.old self.new station.old station.new now result }
         ensures station { station_spec.Sound station.new }
     {
-        if station.link.host.ip.mtu > CHUNK - 14 || station.groups.mtu > CHUNK - 14 {
+        if !fits(station) {
             // No chunk will ever do.
             self.counts.lost = self.counts.lost.wrapping_add(1);
             return Step::Nothing;
@@ -340,6 +384,23 @@ impl Line {
         let Some(chunk) = self.port.blank() else {
             return Step::Stuck;
         };
+        self.write_into(now, station, chunk)
+    }
+
+    /// The same with a chunk, once there is room.
+    #[unconfined]
+    #[inline(always)]
+    fn write_into(&mut self, now: u64, station: &mut Station, chunk: Chunk) -> Step
+        requires loose { spec.Loose self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        requires fits { spec.Fits station.old }
+        requires room { 0 < length self.old.port.sending.ring.waiting }
+        requires ours { port_spec.Ours self.old.port chunk }
+        ensures loose { spec.Loose self.new }
+        ensures done { spec.WritesInto self.old self.new station.old station.new now result }
+        ensures station { station_spec.Sound station.new }
+    {
         let mut chunk = chunk;
         let random = self.pool.next();
         let bytes = chunk.bytes_mut();
@@ -362,13 +423,11 @@ impl Line {
             return Step::Done;
         }
         self.is_due = true;
-        if let Some(chunk) = self.port.send(chunk, 0, len as u32) {
-            // This never happens, as `has_room` said that there is some.
-            self.counts.lost = self.counts.lost.wrapping_add(1);
-            self.port.release(chunk);
-            return Step::Done;
-        }
         self.counts.sent = self.counts.sent.wrapping_add(1);
+        if let Some(chunk) = self.port.send(chunk, 0, len as u32) {
+            // This never happens, as there is room, and the contract says so.
+            self.port.release(chunk);
+        }
         Step::Done
     }
 
@@ -376,7 +435,8 @@ impl Line {
     #[unconfined]
     fn push(&mut self)
         requires { spec.Loose self.old }
-        ensures { spec.Sound self.new }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Pushes self.old self.new }
     {
         if self.is_due {
             self.port.flush();

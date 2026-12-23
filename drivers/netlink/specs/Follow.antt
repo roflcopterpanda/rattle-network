@@ -35,6 +35,7 @@ from std.Option use Option, none, some
 from std.Path use ◌≡◌
 use Rattle.netlink.specs.Ask as ask
 use Rattle.netlink.specs.Choice as choice
+use Rattle.netlink.specs.Message as message
 use Rattle.netlink.specs.Wanted as wanted
 use Rattle.netlink.specs.Words as words
 
@@ -200,6 +201,17 @@ Hears old new now head body =
 pub record Waits (old new : Follow) : Type 0 where
   pub due : old.is_due ≡ true → new.is_due ≡ true
   pub kept : old.is_due ≡ true → new.now ≡ old.now
+
+-- What was heard when so much of the datagram is left: each message in turn.
+pub data HasHeard (start : Follow) (now : ℕ) (bytes : List ℕ) : Follow → (rest : List ℕ) → Type 0 where
+  begins : HasHeard start now bytes start bytes
+  goes_on : (mid new : Follow) (rest : List ℕ) (head : Head) (body next : List ℕ) → HasHeard start now bytes mid rest
+    → message.split rest ≡ some (head, body, next) → Hears mid new now head body → HasHeard start now bytes new next
+
+-- All of it, or up to where it makes no sense. That counts as a loss.
+abbrev pub HearsAll : (old new : Follow) (now : ℕ) → List ℕ → Type 0
+HearsAll old new now bytes = (mid : Follow) × (rest : List ℕ) × HasHeard old now bytes mid rest
+    × (((rest ≡ []) × (new ≡ mid)) ⊎ ((0 < length rest) × (message.split rest ≡ none) × Loses mid new now))
 
 -- ---- Requests
 
