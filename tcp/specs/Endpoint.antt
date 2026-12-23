@@ -25,8 +25,7 @@ from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, agree, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use closed as closed_tcb
-from Rattle.tcp.specs.Timer use Measures as MeasuresTrip
-from Rattle.tcp.specs.Timer use tail_of, is_flight, IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, counted, is_owed
+from Rattle.tcp.specs.Timer use tail_of, is_flight, IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, Learns, counted, is_owed
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
     Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, Idle, LastAck, Later, Linger, NoReply, Nothing,
@@ -203,10 +202,13 @@ taken_from s now (some (value, echo)) = with_recent s now value
 abbrev pub taken : Stamps → (now : ℕ) → Header → Outcome → Stamps
 taken s now h out = cond (is_credible out) (elim h.options [ none ↦ s | some o ↦ taken_from s now o.timestamps ]) s
 
--- RFC 7323, 4.3: TS.Recent is the timestamp of a segment that spans Last.ACK.sent, and stays with any other.
-abbrev pub remembered : Stamps → (now : ℕ) → Header → (len : ℕ) → Outcome → Stamps
-remembered s now h len out =
-    cond (s.is_on && cond (ltb len ((s.acked + 4294967296 - h.sequence) % 4294967296)) false true) (taken s now h out) s
+-- RFC 7323, 4.3: "If SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent, then SEG.TSval is copied to TS.Recent; otherwise, it
+-- is ignored". A segment that ends before Last.ACK.sent counts as well. It came again since our ACK was lost, and the ACK that
+-- it draws takes all of the text at once, so with an older timestamp the peer would take its own timeout for a round trip.
+-- But nothing comes from further back than `room`, the length of the ring, which is all that a peer may have under way.
+abbrev pub remembered : Stamps → (now : ℕ) → Header → (room : ℕ) → Outcome → Stamps
+remembered s now h room out =
+    cond (s.is_on && cond (ltb room ((s.acked + 4294967296 - h.sequence) % 4294967296)) false true) (taken s now h out) s
 
 -- RFC 7323, 3.2: "Once TSopt has been successfully negotiated, that is both <SYN> and <SYN,ACK> contain TSopt, the TSopt
 -- MUST be sent in every non-<RST> segment". The SYN's value is the first TS.Recent.
@@ -292,19 +294,38 @@ has_moved e e' = cond (eqb e'.connection.unacked e.connection.unacked) false tru
 abbrev pub smoothed_with : (trip took : ℕ) → ℕ
 smoothed_with trip took = cond (eqb trip 0) (8 * took) ((7 * trip + 8 * took + 7) / 8)
 
+-- How long ago the timestamp was ours that the peer echoes, in microseconds. One from the future shows nothing.
+abbrev pub age_from : (base now : ℕ) → Option (ℕ × ℕ) → Option ℕ
+age_from base now none = none
+age_from base now (some (value, echo)) =
+    let age : ℕ = (now / 1024 + base + 4294967296 - echo) % 4294967296 in cond (ltb age 2147483648) (some (age * 1024)) none
+
+abbrev pub age_of : Stamps → (now : ℕ) → Header → Option ℕ
+age_of s now h = elim h.options [ none ↦ none | some o ↦ age_from s.base now o.timestamps ]
+
+-- The round trip that an ACK of something new shows: the timed segment's, once its end is acknowledged. While none is timed,
+-- which is so after anything was sent again, the timestamp shows it with every such ACK. "RTT samples MUST NOT be made using
+-- segments that were retransmitted (and thus for which it is ambiguous whether the reply was for the first instance of the
+-- packet or a later instance)", but for "when TCP timestamps are used" (RFC 6298, 3).
+abbrev pub shown : Timer → Stamps → (now : ℕ) → Header → Option ℕ
+shown m s now h = cond m.is_timing (cond (ends_timing m h.acknowledgment) (some (now - m.timed_at)) none)
+    (cond s.is_on (age_of s now h) none)
+
 -- `trip` comes from our own clock alone: it is the time from when we sent a segment, once, until its ACK came (`Times` says
 -- when `timed_at` is set). The timestamp that a peer echoes says what the peer likes, and goes only into RTO, where a wrong
 -- one harms nobody else. With no measurement, `trip` is 0, and CUBIC aims at where its curve is now and not at where it is a
 -- round trip later. The handshake doesn't count, since a SYN-ACK may go out twice without a timeout.
-pub record Measures (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
+pub record Measures (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
   pub trip : e'.trip ≡ cond (e.connection.syn_acked && (has_moved e e' && ends_timing e.timer h.acknowledgment))
       (smoothed_with e.trip (min (now - e.timer.timed_at) max_timeout)) e.trip
   -- That segment's time is taken once, and an ACK for what is before it leaves it.
   pub ends : e'.timer.is_timing ≡ cond (has_moved e e' && ends_timing e.timer h.acknowledgment) false e.timer.is_timing
   pub same : (e'.timer.timed_at ≡ e.timer.timed_at) × (e'.timer.timed_end ≡ e.timer.timed_end)
-  -- RFC 8985, 7.3: the next tail loss probe has to wait for a round trip that something new shows.
-  pub probed : (e'.timer.is_probed ≡ e.timer.is_probed)
-      ⊎ ((has_moved e e' ≡ true) × (e'.timer.is_probed ≡ false) × (r : ℕ) × MeasuresTrip e.timer.estimate r e'.timer.estimate)
+  -- RTO, and whether the next tail loss probe may follow (RFC 8985, 7.3), by the round trip that this shows. It ends any
+  -- back-off, and nothing else does: without one, RTO stays as it was (Karn). The path may have become longer than RTO was,
+  -- and then all would go out twice for ever.
+  pub learns : has_moved e e' ≡ true → Learns c.timers e.timer e'.timer (shown e.timer e'.stamps now h)
+  pub keeps : has_moved e e' ≡ false → SameRtt e.timer e'.timer × (e'.timer.is_probed ≡ e.timer.is_probed)
 
 -- What an ACK of `count` sequence numbers makes of congestion control, before its selective acknowledgments.
 pub record IsAcked (now rtt count flight : ℕ) (old new : Congestion) (resend : Bool) : Type 0 where
@@ -386,12 +407,12 @@ pub record IsOpened (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) : Ty
   pub stamps : e'.stamps ≡ learned (with_acked e.stamps e'.connection.expected) now e'.connection.terms.timestamps h
   pub edge : e'.edge ≡ (e'.connection.expected + min e'.connection.receive_window 65535) % 4294967296
 
-pub record Answers (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
+pub record Answers (c : Config) (now incoming : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   pub replies : Replies c now e.timer e' out
-  pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h len out
+  pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h incoming out
   pub dropped : is_credible out ≡ false → out.closed ≡ false → Lasts e e'
   pub opens : e.connection.state ≡ SynSent → e'.connection.state ≢ SynSent → e'.connection.state ≢ Closed → IsOpened c now e e' h
-  pub measures : Measures now e e' h
+  pub measures : Measures c now e e' h
   pub hastens : e.connection.state ≢ SynSent → Hastens now e e' h len out
   -- RFC 6298, 5.3: "when an ACK is received that acknowledges new data, restart the retransmission timer so that it will
   -- expire after RTO seconds (for the current value of RTO)".
@@ -418,19 +439,19 @@ pub record Drops (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
 
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
 -- segment before that.
-pub data Advances (c : Config) (now : ℕ) (e e' : Endpoint) (t : Tcb) (h : Header) (len seq ack : ℕ) (t' : Tcb) (n : Notices) : Type 0 where
-  drops : Drops now e e' h → t' ≡ t → n ≡ quiet → Advances c now e e' t h len seq ack t' n
+pub data Advances (c : Config) (now incoming : ℕ) (e e' : Endpoint) (t : Tcb) (h : Header) (len seq ack : ℕ) (t' : Tcb) (n : Notices) : Type 0 where
+  drops : Drops now e e' h → t' ≡ t → n ≡ quiet → Advances c now incoming e e' t h len seq ack t' n
   steps : (u : Tcb) (out : Outcome) (filled : ℕ) → is_outdated e.stamps now h ≡ false → Step t (segment h len seq ack) u out → Fills filled u t'
     → n ≡ record {
         readable = n.readable; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed;
         reset = out.reset; closed = out.closed;
       }
-    → Answers c now e e' h len out → Advances c now e e' t h len seq ack t' n
+    → Answers c now incoming e e' h len out → Advances c now incoming e e' t h len seq ack t' n
 
 pub record Arrived (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
     (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb) : Type 0 where
   pub sound : Sound c incoming outgoing e' t'
-  pub does : Advances c now e e' t h (length text) seq ack t' n
+  pub does : Advances c now incoming e e' t h (length text) seq ack t' n
   pub size : length ring' ≡ length ring
   pub readable : t.state ≢ SynSent → e'.receive.len ≡ e.receive.len + n.readable
   -- Nothing can be read before the peer's SYN, and nothing more once the connection is closed.

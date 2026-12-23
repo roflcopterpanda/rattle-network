@@ -1409,7 +1409,7 @@ pub arrived : (c : Config) (now incoming outgoing : ℕ) (e x z w : Endpoint) (r
     → Sound c incoming outgoing e t → Step t (segment h (length text) seq ack) u out
     → Stored c incoming e x ring ring' t (segment h (length text) seq ack) text out more u v
     → count ≡ v.una - t.una → Counts c outgoing x z count out.acked
-    → Keeps z w → IsSoundTimer c.timers w.timer → is_outdated e.stamps now h ≡ false → Answers c now e w h (length text) out
+    → Keeps z w → IsSoundTimer c.timers w.timer → is_outdated e.stamps now h ≡ false → Answers c now incoming e w h (length text) out
     → Arrived c now incoming outgoing e w ring ring' h text (record {
         readable = more; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed; reset = out.reset;
         closed = out.closed;
@@ -1608,7 +1608,7 @@ pub arrives : (c : Config) (now incoming outgoing : ℕ) (e x z w : Endpoint) (r
     → Settles c incoming outgoing e x ring ring' h text out more
     → (count + e.connection.unacked) % 4294967296 ≡ x.connection.unacked % 4294967296 → count < 4294967296
     → Counts c outgoing x z count out.acked → Keeps z w → IsSoundTimer c.timers w.timer
-    → is_outdated e.stamps now h ≡ false → Answers c now e w h (length text) out
+    → is_outdated e.stamps now h ≡ false → Answers c now incoming e w h (length text) out
     → (t : Tcb) → Sound c incoming outgoing e t → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
     → (t' : Tcb) × Arrived c now incoming outgoing e w ring ring' h text (record {
         readable = more; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed; reset = out.reset;
@@ -1707,20 +1707,24 @@ span : (acked sequence w : ℕ) → (w + sequence) % 4294967296 ≡ acked % 4294
     → sequence < 4294967296 → w ≡ (acked + 4294967296 - sequence) % 4294967296
 span acked sequence w low fits small small_too = omega
 
-pub remembers-it : (s : Stamps) (now : ℕ) (h : Header) (len w : ℕ) (out : Outcome) → s.is_on ≡ true
-    → (w + h.sequence) % 4294967296 ≡ s.acked % 4294967296 → w < 4294967296 → w ≤ len → s.acked < 4294967296
-    → h.sequence < 4294967296 → taken s now h out ≡ remembered s now h len out
-remembers-it s now h len w out on low fits within small small_too =
+pub remembers-it : (s : Stamps) (now : ℕ) (h : Header) (room w : ℕ) (out : Outcome) → s.is_on ≡ true
+    → (w + h.sequence) % 4294967296 ≡ s.acked % 4294967296 → w < 4294967296 → w ≤ room → s.acked < 4294967296
+    → h.sequence < 4294967296 → taken s now h out ≡ remembered s now h room out
+remembers-it s now h room w out on low fits within small small_too =
   grind only (span s.acked h.sequence w low fits small small_too, on, within)
 
-pub keeps-it : (s : Stamps) (now : ℕ) (h : Header) (len w : ℕ) (out : Outcome)
-    → (w + h.sequence) % 4294967296 ≡ s.acked % 4294967296 → w < 4294967296 → len < w → s.acked < 4294967296
-    → h.sequence < 4294967296 → s ≡ remembered s now h len out
-keeps-it s now h len w out low fits beyond small small_too =
+pub keeps-it : (s : Stamps) (now : ℕ) (h : Header) (room w : ℕ) (out : Outcome)
+    → (w + h.sequence) % 4294967296 ≡ s.acked % 4294967296 → w < 4294967296 → room < w → s.acked < 4294967296
+    → h.sequence < 4294967296 → s ≡ remembered s now h room out
+keeps-it s now h room w out low fits beyond small small_too =
   grind only (span s.acked h.sequence w low fits small small_too, beyond)
 
-pub keeps-it-off : (s : Stamps) (now : ℕ) (h : Header) (len : ℕ) (out : Outcome) → s.is_on ≡ false → s ≡ remembered s now h len out
-keeps-it-off s now h len out off = grind only (off)
+pub keeps-it-off : (s : Stamps) (now : ℕ) (h : Header) (room : ℕ) (out : Outcome) → s.is_on ≡ false → s ≡ remembered s now h room out
+keeps-it-off s now h room out off = grind only (off)
+
+pub still-on : (s : Stamps) (now : ℕ) (h : Header) (room : ℕ) (out : Outcome)
+    → ((remembered s now h room out).is_on ≡ s.is_on) × ((remembered s now h room out).base ≡ s.base)
+still-on s now h room out = grind
 
 pub counts-connection : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count acked : ℕ) → Counts c outgoing x z count acked
     → z.connection ≡ x.connection
@@ -1807,9 +1811,9 @@ opened-by t g t' out valid (finished passes has state ok ends does is) = λ begu
 opened-by t g t' out valid (proceeds passes has right ok u lives does receives ignores told) = λ begun lives. grind
 
 -- A SYN's timestamp is remembered once, even if the SYN has text.
-pub learned-again : (s : Stamps) (now : ℕ) (agreed : Bool) (h : Header) (len : ℕ) (out : Outcome)
-    → remembered (learned s now agreed h) now h len out ≡ learned s now agreed h
-learned-again s now agreed h len out = grind
+pub learned-again : (s : Stamps) (now : ℕ) (agreed : Bool) (h : Header) (room : ℕ) (out : Outcome)
+    → remembered (learned s now agreed h) now h room out ≡ learned s now agreed h
+learned-again s now agreed h room out = grind
 
 pub starts-over : (c : Config) (incoming : ℕ) (e e' first : Endpoint) → IsSize incoming → e.connection.state ≡ SynReceived
     → Connects c incoming e.connection.unacked e.stamps.base first → IsOffer c incoming first.connection.terms → Untouched c first

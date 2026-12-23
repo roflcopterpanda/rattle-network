@@ -57,8 +57,8 @@ pub record Speaker (c : Config) (incoming outgoing iss : ℕ) (w : World) : Type
   pub ours : (stream : ℕ → ℕ) → Extends iss w.written stream → Speaks stream w.endpoint w.outgoing w.tcb
   pub honest : (p : Packet) → IsIn p w.sent → IsHonest iss w.written p
 
-advances-text : {c : Config} {now len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb) → Valid t
-    → Advances c now e e' t h len seq ack t' n → (text_at t + n.acked ≡ text_at t') × (t'.iss ≡ t.iss)
+advances-text : {c : Config} {now incoming len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb) → Valid t
+    → Advances c now incoming e e' t h len seq ack t' n → (text_at t + n.acked ≡ text_at t') × (t'.iss ≡ t.iss)
 advances-text t t' valid (drops old same_t is) = grind only (same_t, is)
 advances-text t t' valid (steps u out filled current step fills is answers) =
   let does = texts t _ u out valid step in
@@ -249,14 +249,14 @@ opens-syn t g u out (wrong_ack passes has state wrong same_t is) new lives here_
 opens-syn t g u out (finished passes has state ok ends does is) new lives here_ = grind
 opens-syn t g u out (proceeds passes has right ok u' lives' does receives ignores told) new lives here_ = grind
 
-advances-syn : {c : Config} {now len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb)
-    → Advances c now e e' t h len seq ack t' n → t.state ≡ SynSent → t'.state ≢ SynSent → t'.state ≢ Closed → h.syn ≡ true
+advances-syn : {c : Config} {now incoming len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb)
+    → Advances c now incoming e e' t h len seq ack t' n → t.state ≡ SynSent → t'.state ≢ SynSent → t'.state ≢ Closed → h.syn ≡ true
 advances-syn t t' (drops old same_t is) new lives here_ = absurd (grind only (same_t, new, lives))
 advances-syn t t' (steps u out filled current step fills is answers) new lives here_ =
   opens-syn t _ u out step new (grind only (fills, lives)) (grind only (fills, here_))
 
-advances-old : {c : Config} {now len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb) → Valid t
-    → Advances c now e e' t h len seq ack t' n → t.state ≢ SynSent → t'.state ≢ SynSent
+advances-old : {c : Config} {now incoming len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb) → Valid t
+    → Advances c now incoming e e' t h len seq ack t' n → t.state ≢ SynSent → t'.state ≢ SynSent
 advances-old t t' valid (drops old_ same_t is) old = rw same_t old
 advances-old t t' valid (steps u out filled current step fills is answers) old =
   let does = moved t _ u out (valid, old) step in
