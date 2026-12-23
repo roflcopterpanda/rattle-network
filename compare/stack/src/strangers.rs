@@ -92,6 +92,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("thousands of timers are served in time in a flood", test_timers_in_flood),
     ("thousands of timers that are due at once each get a turn", test_timers_at_once),
     ("a packet costs no more with thousands of connections", test_costs_stay),
+    ("a released connection has all of its time", test_release_has_time),
 ];
 
 /// SYNs from invented addresses take all places. We can still connect: the oldest of them gives way, as it does for the next
@@ -131,9 +132,9 @@ fn test_syn_acks_end(calls: Calls) {
     assert_eq!((last.0, last.1 & RST), (180, RST), "and one RST, for a peer whose ACK was lost");
     assert_eq!(host.state(0), 99);
     let mut now = 1;
-    connect(&mut host, now, &[10, 0, 0, 2], 50_000);
+    let ours = connect(&mut host, now, &[10, 0, 0, 2], 50_000);
     pass(&mut host, &mut now, 24 * 3600 * 1000);
-    assert_eq!(host.state(0), 0, "SYN-SENT");
+    assert_eq!(host.state(ours), 0, "SYN-SENT");
 }
 
 /// The client `from` connects, and we end the connection first, or the client does, which then never answers our FIN.
@@ -187,29 +188,33 @@ fn test_random(calls: Calls) {
 fn test_time_wait_gives_way(calls: Calls) {
     let mut host = listening(calls, 8);
     let client = [10, 0, 0, 2];
-    // 0 to 2 are in TIME-WAIT, and 1 is still the application's. 3 waits for the client's ACK, and 4 is half-open.
-    assert_eq!(opens_and_ends(&mut host, 10, &client, 1000, true, true), 0);
-    assert_eq!(opens_and_ends(&mut host, 5, &client, 1001, true, false), 1);
-    assert_eq!(opens_and_ends(&mut host, 20, &client, 1002, true, true), 2);
-    assert_eq!(opens_and_ends(&mut host, 30, &client, 1003, false, true), 3);
-    assert_eq!(host.receive(1, 77, &segment(&client, 1004, &HOST, 80, [5, 0], SYN, b"")), BEGAN + 4);
-    assert_eq!([0, 1, 2, 3, 4].map(|i| host.state(i)), [8, 8, 8, 7, 1]);
+    // Which of the free places comes first isn't promised. `first`, `ours` and `later` are in TIME-WAIT, and `ours` is still the
+    // application's. `waits` waits for the client's ACK, and `opens` is half-open.
+    let first = opens_and_ends(&mut host, 10, &client, 1000, true, true);
+    let ours = opens_and_ends(&mut host, 5, &client, 1001, true, false);
+    let later = opens_and_ends(&mut host, 20, &client, 1002, true, true);
+    let waits = opens_and_ends(&mut host, 30, &client, 1003, false, true);
+    let opens = host.receive(1, 77, &segment(&client, 1004, &HOST, 80, [5, 0], SYN, b"")) - BEGAN;
+    let taken = [first, ours, later, waits, opens];
+    assert_eq!(taken.map(|i| host.state(i)), [8, 8, 8, 7, 1]);
     let mut n = 0;
     let mut syn = |host: &mut Host| {
         n += 1;
         host.receive(100, 77, &segment(&[10, 0, 0, 3], n, &HOST, 80, [5, 0], SYN, b""))
     };
-    assert_eq!([(); 3].map(|_| syn(&mut host)), [5, 6, 7].map(|i| BEGAN + i), "free places first");
-    assert_eq!(syn(&mut host), BEGAN, "then the one that has been longest in TIME-WAIT");
-    assert_eq!(connect(&mut host, 101, &client, 50_000), 2, "for our own connections too");
-    assert_eq!(syn(&mut host), BEGAN + 4, "then the oldest half-open one");
+    let mut all: Vec<usize> = [(); 3].map(|_| syn(&mut host) - BEGAN).into_iter().chain(taken).collect();
+    all.sort();
+    assert_eq!(all, [0, 1, 2, 3, 4, 5, 6, 7], "free places first");
+    assert_eq!(syn(&mut host), BEGAN + first, "then the one that has been longest in TIME-WAIT");
+    assert_eq!(connect(&mut host, 101, &client, 50_000), later, "for our own connections too");
+    assert_eq!(syn(&mut host), BEGAN + opens, "then the oldest half-open one");
     for _ in 0..100 {
         let got = syn(&mut host);
-        assert!(got & BEGAN != 0 && ![1, 2, 3].contains(&(got - BEGAN)), "{got}");
+        assert!(got & BEGAN != 0 && ![ours, later, waits].contains(&(got - BEGAN)), "{got}");
     }
-    assert_eq!([1, 2, 3].map(|i| host.state(i)), [8, 0, 7]);
+    assert_eq!([ours, later, waits].map(|i| host.state(i)), [8, 0, 7]);
     let mut text = [0; 9];
-    assert_eq!(unsafe { (calls.read)(host.it, 1, text.as_mut_ptr(), 9) }, 3, "what the application has yet to read");
+    assert_eq!(unsafe { (calls.read)(host.it, ours, text.as_mut_ptr(), 9) }, 3, "what the application has yet to read");
     // A client in a hurry gets all the connections that it wants, and so does everybody else.
     let mut host = listening(calls, 8);
     for k in 0..1000 {
@@ -474,6 +479,38 @@ fn test_costs_stay(calls: Calls) {
     }
 }
 
+/// After `release` the text still goes out, again and again if it is lost, and nobody gets the place. When the time is over,
+/// and not before, the connection is aborted.
+fn test_release_has_time(calls: Calls) {
+    let mut host = listening(calls, 4);
+    let i = host.receive(1, 77, &segment(&[10, 0, 0, 2], 1000, &HOST, 80, [5, 0], SYN, b"")) - BEGAN;
+    drain(&mut host, 1);
+    host.receive(1, 77, &segment(&[10, 0, 0, 2], 1000, &HOST, 80, [6, 78], ACK, b""));
+    assert_eq!(unsafe { (calls.write)(host.it, i, b"last words".as_ptr(), 10) }, 10);
+    let (from, end) = (1_000, 1_000 + 20_000_000);
+    // The last look is one microsecond before the end.
+    unsafe { (calls.release)(host.it, from, i, 20_000_000) };
+    let (mut now, mut texts, mut n) = (from, 0, 0);
+    while now < end {
+        now = now.min(end - 1);
+        for packet in drain(&mut host, now) {
+            texts += usize::from(packet.ends_with(b"last words"));
+            assert_eq!(inside(&packet)[13] & RST, 0, "at {now}");
+        }
+        for _ in 0..8 {
+            n += 1;
+            let got = host.receive(now, 77, &segment(&client(n), 1000, &HOST, 80, [5, 0], SYN, b""));
+            assert_ne!(got & BEGAN, 0);
+            assert_ne!(got - BEGAN, i, "at {now}");
+        }
+        assert_ne!(host.state(i), 99, "at {now}");
+        now = if now == end - 1 { end } else { now + 9_999 };
+    }
+    assert!(texts >= 4, "{texts}");
+    let resets = drain(&mut host, end).iter().filter(|p| p[16..20] == [10, 0, 0, 2] && inside(p)[13] & RST != 0).count();
+    assert_eq!((resets, host.state(i)), (1, 99));
+}
+
 /// What one SYN costs, in ns, when each takes the oldest half-open place, and one segment of an established connection.
 fn costs(calls: Calls, count: usize) -> [f64; 3] {
     let mut host = Host::new(calls, &HOST, 1500, [1, 4, 4096, count, 64, 1]);
@@ -651,5 +688,15 @@ pub fn run() {
     for count in [64, 1024, 16384, 65536] {
         let [others, syns, segments] = costs(calls, count);
         println!("{count:6} places: a refused SYN {others:7.0} ns, a taken one {syns:9.0} ns, a segment with a byte {segments:9.0} ns");
+    }
+    for count in [1024, 16384, 65536] {
+        let mut host = half_open(calls, count, 1);
+        let start = std::time::Instant::now();
+        host.transmit(1_500_000);
+        let first = start.elapsed().as_nanos() as f64 / 1e3;
+        let start = std::time::Instant::now();
+        (1..count).for_each(|_| assert!(host.transmit(1_500_000).is_some()));
+        let rest = start.elapsed().as_nanos() as f64 / count as f64;
+        println!("{count:6} timers due at once: the call that finds them {first:.0} us, each of the others {rest:.0} ns");
     }
 }
