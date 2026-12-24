@@ -2,7 +2,8 @@
 
 -- What the steps inside of endpoint.rt promise each other, and what follows from the state machine's rules for them.
 
-from Rattle.tcp.specs.Timer use WaitsFor
+from Rattle.tcp.specs.Timer use Acknowledges, WaitsFor
+from Rattle.tcp.specs.Endpoint use Moves
 from Rattle.tcp.specs.Endpoint use IsProbe
 from Rattle.tcp.specs.Endpoint use Watches
 from Rattle.tcp.specs.Endpoint use may_probe
@@ -1410,7 +1411,7 @@ pub arrived : (c : Config) (now incoming outgoing : ℕ) (e x z w : Endpoint) (r
     → Sound c incoming outgoing e t → Step t (segment h (length text) seq ack) u out
     → Stored c incoming e x ring ring' t (segment h (length text) seq ack) text out more u v
     → count ≡ v.una - t.una → Counts c outgoing x z count out.acked
-    → Keeps z w → IsSoundTimer c.timers w.timer → is_outdated e.stamps now h ≡ false → Answers c now incoming e w h (length text) out
+    → Keeps z w → IsSoundTimer c.timers w.timer → is_outdated e.stamps now h ≡ false → Answers c now incoming e w h (length text) more out
     → Arrived c now incoming outgoing e w ring ring' h text (record {
         readable = more; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed; reset = out.reset;
         closed = out.closed;
@@ -1609,7 +1610,7 @@ pub arrives : (c : Config) (now incoming outgoing : ℕ) (e x z w : Endpoint) (r
     → Settles c incoming outgoing e x ring ring' h text out more
     → (count + e.connection.unacked) % 4294967296 ≡ x.connection.unacked % 4294967296 → count < 4294967296
     → Counts c outgoing x z count out.acked → Keeps z w → IsSoundTimer c.timers w.timer
-    → is_outdated e.stamps now h ≡ false → Answers c now incoming e w h (length text) out
+    → is_outdated e.stamps now h ≡ false → Answers c now incoming e w h (length text) more out
     → (t : Tcb) → Sound c incoming outgoing e t → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
     → (t' : Tcb) × Arrived c now incoming outgoing e w ring ring' h text (record {
         readable = more; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed; reset = out.reset;
@@ -1692,6 +1693,17 @@ replied c now m m' e told out is acks challenges waits quiet_ = record {
   limit = λ reply. rw (acks, challenges) at is.limit reply; at_once = is.at_once;
   again = λ reply silent. rw challenges at is.again reply silent; enough = λ reply silent. rw (acks, challenges) at is.enough reply silent; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
   sooner = rw acks at is.sooner; syn = is.syn; reset = is.reset; linger = is.linger;
+}
+
+-- What the ACK does to the timers comes before that. Which text came twice isn't their matter.
+pub moves-all : (c : Config) (now : ℕ) (m m' : Timer) (is_new : Bool) (h : Header) (readable : ℕ) (e : Endpoint) (told : Option (ℕ × ℕ)) (out : Outcome)
+    → Moves c now m false h readable e out
+    → (is_new ≡ true → (echoed : Option ℕ) × Acknowledges c.timers m' now h.acknowledgment echoed m) → (is_new ≡ false → m ≡ m')
+    → Moves c now m' is_new h readable (record e { repeat = told }) out
+moves-all c now m m' is_new h readable e told out is new old = record {
+  l = m; m = is.m; n = is.n; acknowledged = new; not_acknowledged = old;
+  heard = λ yes. rw (is.not_acknowledged refl) at is.heard yes; unheard = λ no_. is.unheard no_ ∙ is.not_acknowledged refl;
+  owes = is.owes; lingers = is.lingers; goes_on = is.goes_on;
 }
 
 pub counts-same : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count acked : ℕ) → Counts c outgoing x z count acked

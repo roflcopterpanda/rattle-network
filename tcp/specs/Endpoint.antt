@@ -25,6 +25,8 @@ from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, agree, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use Closes, aborts_with, closed as closed_tcb
+from Rattle.tcp.specs.Timer use Repeats as RepeatsTimer
+from Rattle.tcp.specs.Timer use Acknowledges as AcknowledgesTimer, Challenges, Hears, Receives, StartsFor, hurried
 from Rattle.tcp.specs.Timer use tail_of, is_flight, IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, Learns, counted, is_owed
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
@@ -264,6 +266,35 @@ pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Ou
   pub heard : out.heard ≡ true → m.wait ≡ Idle → out.time_wait ≡ false
     → (e.timer.at ≡ after now c.timers.keep_alive) × (e.timer.give_up_at ≡ never)
 
+-- What a reply makes of the timers, event by event. `m` are those from before, `readable` is how much text came in order, and
+-- `is_urgent` whether that filled a gap or left one. What isn't here draws no ACK and moves no deadline: two hosts that answer
+-- each other's ACKs never end, and a limit that never lets go keeps an ACK from who needs it.
+abbrev pub Owes : (c : Config) (now readable : ℕ) (is_urgent heard : Bool) → Reply → (m n : Timer) → Type 0
+Owes c now readable is_urgent heard NoReply m n = n ≡ m
+Owes c now readable is_urgent heard types.state-Reply.Syn m n = n ≡ m
+Owes c now readable is_urgent heard SynAck m n = n ≡ m
+Owes c now readable is_urgent heard (Reset sequence) m n = n ≡ m
+Owes c now readable is_urgent heard (ResetAck acknowledgment) m n = n ≡ m
+Owes c now readable is_urgent heard Later m n =
+    (r : Timer) × Receives c.timers m now readable c.mss r × (n ≡ cond is_urgent (hurried r now) r)
+Owes c now readable is_urgent true Ack m n = n ≡ hurried m now
+Owes c now readable is_urgent false Ack m n = (r : Timer) × (may : Bool) × RepeatsTimer m now r may × (n ≡ cond may (hurried r now) r)
+Owes c now readable is_urgent heard Challenge m n = (r : Timer) × (may : Bool) × Challenges m now r may × (n ≡ cond may (hurried r now) r)
+
+-- What a segment does to the timers, and nothing else does anything to them. `l` are those after its ACK, `m` once the peer
+-- was heard, and `n` with what the reply asks for.
+pub record Moves (c : Config) (now : ℕ) (old : Timer) (is_new : Bool) (h : Header) (readable : ℕ) (e' : Endpoint) (out : Outcome) : Type 0 where
+  pub l : Timer
+  pub m : Timer
+  pub n : Timer
+  pub acknowledged : is_new ≡ true → (echoed : Option ℕ) × AcknowledgesTimer c.timers old now h.acknowledgment echoed l
+  pub not_acknowledged : is_new ≡ false → l ≡ old
+  pub heard : out.heard ≡ true → Hears c.timers l now m
+  pub unheard : out.heard ≡ false → m ≡ l
+  pub owes : Owes c now readable (e'.receive.has_runs || not (eqb readable out.part.keep)) out.heard out.reply m n
+  -- RFC 9293, 3.10.7.4: "restart the 2 MSL timeout".
+  pub lingers : out.time_wait ≡ true → StartsFor c.timers n now Linger e'.timer
+  pub goes_on : out.time_wait ≡ false → e'.timer ≡ n
 
 -- A duplicate ACK by RFC 5681, 2: nothing new in it, while something is in flight. `d` is the connection after it.
 pub record IsDuplicate (e : Endpoint) (d : Connection) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
@@ -407,8 +438,10 @@ pub record IsOpened (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) : Ty
   pub stamps : e'.stamps ≡ learned (with_acked e.stamps e'.connection.expected) now e'.connection.terms.timestamps h
   pub edge : e'.edge ≡ (e'.connection.expected + min e'.connection.receive_window 65535) % 4294967296
 
-pub record Answers (c : Config) (now incoming : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
+pub record Answers (c : Config) (now incoming : ℕ) (e e' : Endpoint) (h : Header) (len readable : ℕ) (out : Outcome) : Type 0 where
   pub replies : Replies c now e.timer e' out
+  -- A peer that acknowledges nothing new puts nothing off, but for a window that stays 0 (`Hears`).
+  pub moves : Moves c now e.timer (has_moved e e') h readable e' out
   pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h incoming (is_credible out)
   pub dropped : is_credible out ≡ false → out.closed ≡ false → Lasts e e'
   pub opens : e.connection.state ≡ SynSent → e'.connection.state ≢ SynSent → e'.connection.state ≢ Closed → IsOpened c now e e' h
@@ -435,6 +468,8 @@ pub record Drops (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
   pub silent : has_times h ≡ false → e' ≡ e
   pub limit : now < e.timer.limits.challenge_at → e' ≡ e
   pub asks : has_times h ≡ true → e.timer.limits.challenge_at ≤ now → e'.timer.ack_at ≤ now
+  pub limits : has_times h ≡ true → e.timer.limits.challenge_at ≤ now
+    → (m : Timer) × Challenges e.timer now m true × (e'.timer ≡ hurried m now)
   pub lasts : Lasts e e'
 
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
@@ -446,7 +481,7 @@ pub data Advances (c : Config) (now incoming : ℕ) (e e' : Endpoint) (t : Tcb) 
         readable = n.readable; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed;
         reset = out.reset; closed = out.closed;
       }
-    → Answers c now incoming e e' h len out → Advances c now incoming e e' t h len seq ack t' n
+    → Answers c now incoming e e' h len n.readable out → Advances c now incoming e e' t h len seq ack t' n
 
 pub record Arrived (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
     (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb) : Type 0 where
