@@ -61,7 +61,7 @@ Bazel, and the unofficial registry [Rattle on Legs](https://rattle.onle.gs), whi
 `MODULE.bazel`:
 
 ```starlark
-bazel_dep(name = "rattle_network", version = "0.1.0")
+bazel_dep(name = "rattle_network", version = "0.2.0")
 bazel_dep(name = "rattle")
 local_path_override(module_name = "rattle", path = "../rattle/rattle")   # with its compiler, see Building
 ```
