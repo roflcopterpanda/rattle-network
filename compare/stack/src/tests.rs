@@ -546,6 +546,38 @@ fn sockets(calls: Calls) {
     }
 }
 
+/// Where nothing may go, whether by UDP, with the text at once or later, or by TCP.
+fn destinations(calls: Calls) {
+    let v4 = |a: [u8; 4]| a.to_vec();
+    let v6 = |start: &[u8], end: &[u8]| [start, &vec![0; 16 - start.len() - end.len()], end].concat();
+    let mut both = [false, true].map(|v6| Host::new(calls, &address(v6, 1), 1500, [1, 8, 256, 4, 64, 0]));
+    let mut goes = |to: &[u8]| {
+        let host = &mut both[usize::from(to.len() == 16)];
+        host.bind(0, &[], LOCAL);
+        let sent = [false, true].map(|in_place| host.send(0, to, REMOTE, b"x", in_place));
+        let opened = unsafe { (calls.connect)(host.it, 1, to.as_ptr(), to.len(), LOCAL, REMOTE, 7) } != NONE;
+        let mut out = 0;
+        while let Some(packet) = host.transmit(1) {
+            assert!(packet.windows(to.len()).any(|part| part == to));
+            out += 1;
+        }
+        assert_eq!(out, sent.iter().filter(|&&status| status == 0).count() + usize::from(opened));
+        (sent, opened)
+    };
+    const NOWHERE: ([u32; 2], bool) = ([2, 2], false);
+    // This network, the loopback nets, and IPv4 addresses that are written as IPv6 ones.
+    for to in [[0, 0, 0, 0], [0, 0, 0, 1], [0, 255, 255, 255], [127, 0, 0, 0], [127, 0, 0, 1], [127, 255, 255, 255]] {
+        assert_eq!(goes(&v4(to)), NOWHERE, "{to:?}");
+    }
+    for end in [&[0][..], &[1], &[255, 255, 0, 0, 0, 0], &[255, 255, 10, 0, 0, 9], &[255, 255, 255, 255, 255, 255]] {
+        assert_eq!(goes(&v6(&[], end)), NOWHERE, "{end:?}");
+    }
+    // Their neighbors are right ones.
+    for to in [v4([1, 0, 0, 0]), v4([126, 255, 255, 255]), v4([128, 0, 0, 0]), v6(&[], &[2]), v6(&[], &[1, 0, 0, 0, 0, 0, 0]), v6(&[], &[255, 254, 255, 255, 255, 255])] {
+        assert_eq!(goes(&to), ([0, 0], true), "{to:?}");
+    }
+}
+
 fn most_header(v6: bool) -> usize {
     if v6 { 48 } else { 28 }
 }
@@ -1115,6 +1147,7 @@ pub fn run() {
     buffers(calls);
     println!("smoltcp's scenarios for packet buffers pass");
     sockets(calls);
+    destinations(calls);
     println!("smoltcp's scenarios for UDP sockets pass");
     random_buffers(calls);
     random_packets(calls);

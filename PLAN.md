@@ -635,12 +635,13 @@ MTU than ours isn't found, so lower the MTU by hand there until M6 does it safel
   solicited-node ones, which only neighbor discovery uses.
 - We don't look whether somebody else has our address already, and don't tell anybody that we came. Both are for M8.
 - A packet that no route leads to is dropped and counted (`lost`). So a datagram is lost and a connection times out,
-  and `send` and `connect` only refuse if we have no address of the version.
+  and `send` and `connect` only refuse if we have no address of the version, or if nothing may be sent there.
 - The source address is the one whose net has the next hop, by RFC 6724's rules for the scope and the longest prefix,
   but whole prefixes only. Its other rules are about things that we don't have.
 - The old form of a broadcast address, with zeros for the host, is an address like others.
 - Short frames aren't padded to 60 bytes. Linux and network cards do that.
-- Packets to our own addresses go out to the network. There is no loopback.
+- There is no loopback. Packets to our own addresses go out to the network. What never leaves a host is refused: 0.0.0.0/8, 127.0.0.0/8
+  (RFC 1122, 3.2.1.3), `::`, `::1`, and ::ffff:0:0/96, which are IPv4 addresses in IPv6's form.
 
 **Differences from smoltcp 0.14.0** that random frames show: smoltcp answers ARP and echo requests from or to a directed broadcast
 address, takes frames to any group, and says that it doesn't know a protocol or an option. It learns from any ARP packet

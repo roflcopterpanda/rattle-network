@@ -324,6 +324,26 @@ static void packets(uint32_t is_ethernet) {
     rn_free(b);
 }
 
+/* What can't be sent is refused at once, and nothing comes of it. */
+static void is_nowhere(rn_stack *s, const rn_address *to) {
+    IS(rn_udp_send(s, 0, to, 9, (const uint8_t *)"x", 1), RN_UNREACHABLE);
+    IS(rn_tcp_connect(s, clock_now, to, 0, 9).status, RN_UNREACHABLE);
+    IS(rn_transmit(s, clock_now, packet, sizeof packet), 0);
+    CHECK(rn_deadline(s) == UINT64_MAX);
+}
+
+static void destinations(uint32_t is_ethernet) {
+    rn_stack *a = host(1, is_ethernet);
+    rn_address zero = four(0, 0, 0, 0), none = {6, {0}}, gate = four(10, 0, 0, 2), gate6 = {6, {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}};
+    IS(rn_add_route(a, &zero, 0, &gate), RN_OK);
+    IS(rn_add_route(a, &none, 0, &gate6), RN_OK);
+    IS(rn_udp_bind(a, 0, NULL, 5000), 5000);
+    /* This network, the loopback nets, and an IPv4 address that is written as an IPv6 one. */
+    rn_address inner[] = {zero, four(0, 1, 2, 3), four(127, 0, 0, 1), none, {6, {[15] = 1}}, {6, {[10] = 255, 255, 10, 0, 0, 9}}};
+    for (size_t i = 0; i < sizeof inner / sizeof *inner; i++) is_nowhere(a, &inner[i]);
+    rn_free(a);
+}
+
 static void groups(void) {
     rn_stack *a = host(1, 1), *b = host(2, 1);
     rn_address group = four(239, 1, 2, 3), ssm = four(232, 1, 2, 3), one = four(10, 0, 0, 1), five = {5, {1}};
@@ -621,6 +641,7 @@ int main(void) {
     addresses();
     for (uint32_t is_ethernet = 0; is_ethernet < 2; is_ethernet++) {
         packets(is_ethernet);
+        destinations(is_ethernet);
         connections(is_ethernet);
     }
     groups();

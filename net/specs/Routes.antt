@@ -170,10 +170,20 @@ abbrev pub both6 : Option ℕ → (peer : List ℕ) → Option Addresses
 both6 none peer = none
 both6 (some own) peer = some (Both6 (big_endian 16 own) peer)
 
--- From our address to the peer's, unless one of the two is missing.
+-- What never leaves a host. For 0/8 it holds that it "MUST NOT be sent, except as a source address", and for 127/8 that
+-- "addresses of this form MUST NOT appear outside a host" (RFC 1122, 3.2.1.3). The same goes for `::` and `::1` (RFC 4291,
+-- 2.5.2 and 2.5.3). ::ffff:0:0/96 stands for an IPv4 address in a program (RFC 4291, 2.5.5.2), and no host has one of these.
+abbrev pub is_inner : Address → Bool
+is_inner (V4 a) = eqb (a / 16777216) 0 || eqb (a / 16777216) 127
+is_inner (V6 a) = leb (of_big_endian a) 1 || eqb (of_big_endian a / 4294967296) 65535
+
+abbrev pub both : Routes → Address → Option Addresses
+both r (V4 peer) = both4 (source r.four peer) peer
+both r (V6 peer) = both6 (source r.six (of_big_endian peer)) peer
+
+-- From our address to the peer's. There are none if we have no address of its version, or nothing may be sent to it.
 abbrev pub addresses_to : Routes → Address → Option Addresses
-addresses_to r (V4 peer) = cond (eqb peer 0) none (both4 (source r.four peer) peer)
-addresses_to r (V6 peer) = cond (eqb (of_big_endian peer) 0) none (both6 (source r.six (of_big_endian peer)) peer)
+addresses_to r to = cond (is_inner to) none (both r to)
 
 -- ---- Changing a table
 

@@ -4,7 +4,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod Tcp ⦃this_target : ThisTarget⦄ where
 
 from Rattle.ffi.crate.needs use
-    tcp-id_in-returns-goal, tcp-impl-Stack-connect-returns-clause-done-goal, tcp-impl-Stack-open-returns-in-Err-clause-done-goal,
+    tcp-id_in-returns-goal, tcp-impl-Stack-connect-returns-clause-done-goal, tcp-impl-Stack-open-returns-clause-done-goal,
+    tcp-impl-Stack-open-returns-in-Err-clause-done-goal,
     tcp-impl-Stack-open-returns-then-i-len-clause-done-goal, tcp-impl-Stack-accept-loop-self-preserved-goal, tcp-impl-Stack-accept-returns-goal,
     tcp-impl-Stack-accept-returns-then-may_accept-goal,
     tcp-impl-Stack-may_accept-returns-else-get-2-goal, tcp-impl-Stack-may_accept-returns-else-get-goal
@@ -72,6 +73,23 @@ tcp-impl-Stack-open-returns-then-i-len-clause-done known =
   rw known.end-self (inr (it.from, i, grind only (known.len.ensures.value, known.if-i-len.is)
     , subst (λ r. Connected (ip s).streams known.borrow-connect.new.streams s.now it.from known.args.port known.args.remote_port r (Ok i)) known.next-random.ensures.value it.opens
     , refl, refl, known.next-random.ensures.moves))
+
+pub tcp-impl-Stack-open-returns-clause-done {𝓁} : tcp-impl-Stack-open-returns-clause-done-goal {𝓁}
+tcp-impl-Stack-open-returns-clause-done known =
+  let s = known.args.self.old in
+  let i = known.in-Ok.field-0 in
+  let to = known.args.to.now in
+  let a = addresses_to (routes s) to in
+  let it = opened (ip s) known.borrow-connect.new s.now to a known.args.port known.args.remote_port known.next-random.result i
+        (subst (Opens (ip s) known.borrow-connect.new s.now to a known.args.port known.args.remote_port known.next-random.result) known.in-Ok.is known.connect.ensures.done) in
+  rw known.end-self (it.from, it.from_is, record
+    { i = i
+    ; opens = subst (λ r. Connected (ip s).streams known.borrow-connect.new.streams s.now it.from known.args.port known.args.remote_port r (Ok i)) known.next-random.ensures.value it.opens
+    ; gives = known.give.ensures.value
+    ; setup = it.setup
+    ; random = known.next-random.ensures.moves
+    ; station = refl
+    ; rest = (refl, refl, refl) })
 
 pub tcp-impl-Stack-connect-returns-clause-done {𝓁} : tcp-impl-Stack-connect-returns-clause-done-goal {𝓁}
 tcp-impl-Stack-connect-returns-clause-done known early some_port =

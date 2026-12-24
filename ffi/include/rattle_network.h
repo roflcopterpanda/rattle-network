@@ -42,7 +42,7 @@ enum {
     RN_PORT = -13,         /* The port is 0. */
     RN_IN_USE = -14,       /* It is taken already, or no port is free. */
     RN_NOT_BOUND = -15,    /* The socket has no port. */
-    RN_UNREACHABLE = -16,  /* We have no address of its version, or it can't be a peer: it is ours or a group. */
+    RN_UNREACHABLE = -16,  /* We have no address of its version, or nothing can be sent there, as to 127.0.0.1. For TCP also: it is ours or a group. */
     RN_TOO_LONG = -17,     /* The datagram is too long for UDP. */
     RN_FULL = -18,         /* There is no room now. */
     RN_NOTHING = -19,      /* There is nothing to take. */
