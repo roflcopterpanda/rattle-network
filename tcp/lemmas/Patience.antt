@@ -1,0 +1,317 @@
+-- SPDX-License-Identifier: MIT
+
+-- With a user timeout, a peer that acknowledges nothing new while its window is open loses its connection in time, whatever it sends and
+-- whatever our application does meanwhile. This is by the contracts of endpoint.rt alone.
+--
+-- A window of 0 is another matter: RFC 9293, 3.8.6.1, has us keep a connection whose peer answers the probes.
+
+mod Patience where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from Rattle.tcp.specs.Endpoint use
+    Advances, Answers, Arrived, Drops, Ends, IsDone, Moves, Nexts, Owes, Reads, Sending, Sound, StartsOver, Turns, Winds, Writes, drops, gives_up,
+    has_moved, is_closed_state, same, sends, steps, waited, waits_for
+from Rattle.tcp.specs.State use
+    Closes, Fills, Is, Step, Tcb, Valid, closed, is_time_wait, one, segment,
+    closed-refuses, sent-wrong_ack, sent-reset, sent-reset_without_ack, sent-malformed, sent-synchronized, sent-other, not_acceptable, late-ack, late-finished,
+    exact_reset, inexact_reset, exact_malformed, inexact_malformed, unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds
+from Rattle.tcp.specs.State use Segment as Arrival
+from Rattle.tcp.specs.Timer use Acknowledges, Hears, IsNext, WaitsFor, after, ends_of, rung
+from Rattle.tcp.types use
+    Ack, Challenge, Closed, Flight, Later, NoReply, Reset, ResetAck, SynAck, SynReceived, TimeWait,
+    endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment, state-Outcome as Outcome,
+    state-Reply as Reply, state-State as State, timer-Settings as Settings, timer-Timer as Timer
+use Rattle.tcp.types as types
+from Rattle.wire.types use tcp-Header as Header
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Something is in flight, by the numbers.
+abbrev pub IsBusy : Endpoint → Type 0
+IsBusy e = e.connection.unacked ≢ e.connection.next
+
+abbrev pub IsOpen : Endpoint → Type 0
+IsOpen e = (e.connection.syn_acked && eqb e.connection.send_window 0) ≡ false
+
+-- What the contract of `next` says that matters here.
+pub record Asked (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) (result : Option Segment) (t t' : Tcb) : Type 0 where
+  pub nexts : Nexts c incoming outgoing e e' result t t'
+  pub winds : e'.connection.state ≢ Closed → Winds c now e e' result
+  pub done : result ≡ none → IsDone c now incoming e'
+
+-- All that can happen while the peer acknowledges nothing new and leaves its window open.
+pub data Passes (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t t' : Tcb) : Type 0 where
+  hears : (now seq ack : ℕ) (ring ring' : List ℕ) (h : Header) (text : List ℕ) (n : Notices)
+    → Arrived c now incoming outgoing e e' ring ring' h text n t seq ack t' → e'.connection.unacked ≡ e.connection.unacked → IsOpen e'
+    → Passes c incoming outgoing e e' t t'
+  asks : (now : ℕ) (result : Option Segment) → Asked c now incoming outgoing e e' result t t' → Passes c incoming outgoing e e' t t'
+  writes : (ring ring' text : List ℕ) (count : ℕ) → length ring ≡ outgoing → Writes e e' ring ring' text count → t' ≡ t
+    → Passes c incoming outgoing e e' t t'
+  reads : (count : ℕ) → Reads incoming e e' count → Sound c incoming outgoing e' t' → (t'.una ≡ t.una) × (t'.nxt ≡ t.nxt) × (t'.iss ≡ t.iss)
+      × (t'.wnd ≡ t.wnd) × (t'.state ≡ t.state)
+    → Passes c incoming outgoing e e' t t'
+  closes : Ends e e' Closes → Sound c incoming outgoing e' t' → Closes t t' → Passes c incoming outgoing e e' t t'
+  starts_over : e.connection.state ≡ SynReceived → StartsOver c incoming e e' → Sound c incoming outgoing e' t' → IsOpen e'
+    → e'.connection.unacked ≡ e.connection.unacked → e'.connection.next ≡ e.connection.next → e'.connection.state ≢ Closed
+    → Passes c incoming outgoing e e' t t'
+
+pub data History (c : Config) (incoming outgoing : ℕ) : (e e' : Endpoint) (t t' : Tcb) → Type 0 where
+  begins : {e : Endpoint} {t : Tcb} → History c incoming outgoing e e t t
+  then_ : {e m e' : Endpoint} {t u t' : Tcb} → History c incoming outgoing e m t u → Passes c incoming outgoing m e' u t'
+    → History c incoming outgoing e e' t t'
+
+-- What is waited for, until `end`.
+pub record Waits (end : ℕ) (e : Endpoint) : Type 0 where
+  pub lives : e.connection.state ≢ Closed
+  pub busy : IsBusy e
+  pub open_ : IsOpen e
+  pub wait : e.timer.wait ≡ Flight
+  pub give_up_at : e.timer.give_up_at ≡ end
+
+abbrev pub WaitsOrOver : (end : ℕ) → Endpoint → Type 0
+WaitsOrOver end e = (e.connection.state ≡ Closed) ⊎ Waits end e
+
+-- ---- The state machine
+
+lingers : (t : Tcb) (g : Arrival) (u : Tcb) (out : Outcome) → Valid t → Step t g u out → (u.nxt ≡ t.nxt) × (out.time_wait ≡ true → u.state ≡ TimeWait)
+lingers t g t' out valid (closed-refuses state same_t is) = grind
+lingers t g t' out valid (sent-wrong_ack state has wrong same_t is) = grind
+lingers t g t' out valid (sent-reset state has right rst same_t is) = grind
+lingers t g t' out valid (sent-reset_without_ack state has rst same_t is) = grind
+lingers t g t' out valid (sent-malformed state right rst is_syn bad same_t is) = grind
+lingers t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
+lingers t g t' out valid (sent-other state right rst no_syn same_t is) = grind
+lingers t g t' out valid (not_acceptable sync out_of not_late no_rst same_t is) = grind
+lingers t g t' out valid (late-ack sync_l is_late_ lives_l does is) = grind
+lingers t g t' out valid (late-finished sync_l is_late_ state closed_l does is) = grind
+lingers t g t' out valid (exact_reset sync rst next same_t is) = grind
+lingers t g t' out valid (inexact_reset sync ok rst next same_t is) = grind
+lingers t g t' out valid (exact_malformed passes bad next same_t is) = grind
+lingers t g t' out valid (inexact_malformed passes bad next same_t is) = grind
+lingers t g t' out valid (unexpected_syn passes good is_syn same_t is) = grind
+lingers t g t' out valid (no_ack passes no_flag same_t is) = grind
+lingers t g t' out valid (received-wrong_ack passes has state wrong same_t is) = grind
+lingers t g t' out valid (wrong_ack passes has state wrong same_t is) = grind
+lingers t g t' out valid (finished passes has state ok ends does is) = grind
+lingers t g t' out valid (proceeds passes has right ok u lives does receives ignores told) = grind
+
+-- In TIME-WAIT all is acknowledged.
+not-lingering : (e : Endpoint) (t : Tcb) → Is e.connection t → IsBusy e → e.connection.state ≢ TimeWait
+not-lingering e t is busy state = busy (sym is.una ∙ ap (λ n. n % 4294967296) (grind only (is.valid.suits, is.state, state)) ∙ is.nxt)
+
+waits-flight : (e : Endpoint) → IsBusy e → IsOpen e → e.connection.state ≢ TimeWait → waits_for e ≡ Flight
+waits-flight e busy open_ state = grind
+
+-- ---- A segment
+
+owes-same : (c : Config) (now readable : ℕ) (is_urgent heard : Bool) (reply : Reply) (m n : Timer) → Owes c now readable is_urgent heard reply m n
+    → (n.wait ≡ m.wait) × (n.give_up_at ≡ m.give_up_at)
+owes-same c now readable is_urgent heard NoReply m n is = grind
+owes-same c now readable is_urgent heard types.state-Reply.Syn m n is = grind
+owes-same c now readable is_urgent heard SynAck m n is = grind
+owes-same c now readable is_urgent heard (Reset sequence) m n is = grind
+owes-same c now readable is_urgent heard (ResetAck acknowledgment) m n is = grind
+owes-same c now readable is_urgent heard Later m n (r, receives, is) = let s = receives.same in grind
+owes-same c now readable is_urgent true Ack m n is = grind
+owes-same c now readable is_urgent false Ack m n (r, may, repeats, is) = let s = repeats.same in grind
+owes-same c now readable is_urgent heard Challenge m n (r, may, asks_, is) = let s = asks_.same in grind
+
+flag : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+flag true = inl refl
+flag false = inr refl
+
+heard-same : (s : Settings) (l m : Timer) (now : ℕ) (heard : Bool) → l.wait ≡ Flight → (heard ≡ true → Hears s l now m) → (heard ≡ false → m ≡ l) → m ≡ l
+heard-same s l m now heard wait hears_ not_heard = elim (flag heard) [
+    | inl was ↦ (hears_ was).other (grind only (wait)) (grind only (wait))
+    | inr wasn't ↦ not_heard wasn't
+  ]
+
+moves-same : (c : Config) (now : ℕ) (old : Timer) (h : Header) (readable : ℕ) (e' : Endpoint) (out : Outcome) → old.wait ≡ Flight
+    → Moves c now old false h readable e' out → out.time_wait ≡ false → (e'.timer.wait ≡ Flight) × (e'.timer.give_up_at ≡ old.give_up_at)
+moves-same c now old h readable e' out wait is stays =
+  let l_is = is.not_acknowledged refl in
+  let m_is : is.m ≡ old = heard-same c.timers is.l is.m now out.heard (ap (λ t. t.wait) l_is ∙ wait) is.heard is.unheard ∙ l_is in
+  let n_is = owes-same c now readable _ out.heard out.reply is.m is.n is.owes in
+  let end = is.goes_on stays in
+  ( ap (λ t. t.wait) end ∙ n_is.0 ∙ ap (λ t. t.wait) m_is ∙ wait
+  , ap (λ t. t.give_up_at) end ∙ n_is.1 ∙ ap (λ t. t.give_up_at) m_is
+  )
+
+over-or-not : (s : State) → (s ≡ Closed) ⊎ (s ≢ Closed)
+over-or-not s = grind
+
+after-segment : (c : Config) (now incoming outgoing seq ack end : ℕ) (e e' : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ) (n : Notices)
+      (t t' : Tcb)
+    → Sound c incoming outgoing e t → Arrived c now incoming outgoing e e' ring ring' h text n t seq ack t'
+    → e'.connection.unacked ≡ e.connection.unacked → IsOpen e' → Waits end e → e'.connection.state ≢ Closed → Waits end e'
+after-segment c now incoming outgoing seq ack end e e' ring ring' h text n t t' was arrived none_new open_ waits lives = elim arrived.does [
+    | drops old same_t _ ↦ record {
+        lives = lives;
+        busy = busy (ap (λ t. t.nxt) same_t);
+        open_ = open_;
+        wait = old.lasts.waits.0.0 ∙ waits.wait;
+        give_up_at = old.lasts.waits.0.2 ∙ waits.give_up_at;
+      }
+    | steps u out filled current step fills _ answers ↦
+        let machine = lingers t _ u out was.is.valid step in
+        let busy' = busy (grind only (fills, machine.0)) in
+        let stays : out.time_wait ≡ false = elim (flag out.time_wait) [
+            | inl again ↦ absurd (not-lingering e' t' arrived.sound.is busy' (grind only (arrived.sound.is.state, fills, machine.1 again)))
+            | inr not_yet ↦ not_yet
+          ] in
+        let moves = moves-same c now e.timer h n.readable e' out waits.wait
+          (subst (λ b. Moves c now e.timer b h n.readable e' out) (grind only (none_new)) answers.moves) stays in
+        record { lives = lives; busy = busy'; open_ = open_; wait = moves.0; give_up_at = moves.1 ∙ waits.give_up_at }
+  ]
+  where
+    busy : t'.nxt ≡ t.nxt → IsBusy e'
+    busy same_nxt same_ = waits.busy (sym none_new ∙ same_ ∙ sym arrived.sound.is.nxt ∙ ap (λ n. n % 4294967296) same_nxt ∙ was.is.nxt)
+
+-- ---- What else happens
+
+-- What is acknowledged and the window stay, and more may be in flight.
+kept-busy : (e e' : Endpoint) (t t' : Tcb) → Is e.connection t → Is e'.connection t' → (t'.una ≡ t.una) × (t.nxt ≤ t'.nxt) × (t'.iss ≡ t.iss) × (t'.wnd ≡ t.wnd)
+    → IsBusy e → IsOpen e → IsBusy e' × IsOpen e'
+kept-busy e e' t t' is is' same_t busy open_ =
+  let more : t.una < t.nxt = grind only (is.una, is.nxt, is.valid.sent, busy) in
+  ( λ same_. absurd (omega (is'.una, is'.nxt, same_, is'.valid.in_flight, more, same_t.0, same_t.1))
+  , grind only (open_, is.wnd, is'.wnd, is.syn_acked, is'.syn_acked, same_t)
+  )
+
+sending-keeps : (t t' : Tcb) → Sending t t' → (t'.una ≡ t.una) × (t.nxt ≤ t'.nxt) × (t'.iss ≡ t.iss) × (t'.wnd ≡ t.wnd) × (t.state ≡ Closed → t'.state ≡ Closed)
+sending-keeps t t' (same is) = grind only (is)
+sending-keeps t t' (sends count fin may does) = grind only (does)
+sending-keeps t t' (gives_up is) = grind only (is)
+sending-keeps t t' (waited state is) = grind only (is)
+
+rung-same : (s : Settings) (m : Timer) (now : ℕ) (syn : Bool) → m.wait ≡ Flight → ((rung s m now syn).wait ≡ Flight) × ((rung s m now syn).give_up_at ≡ m.give_up_at)
+rung-same s m now syn wait = grind
+
+rung-wait : (s : Settings) (m : Timer) (now : ℕ) (syn : Bool) → (rung s m now syn).wait ≡ m.wait
+rung-wait s m now syn = grind
+
+after-next : (c : Config) (now incoming outgoing end : ℕ) (e e' : Endpoint) (result : Option Segment) (t t' : Tcb)
+    → Sound c incoming outgoing e t → Asked c now incoming outgoing e e' result t t' → Waits end e → e'.connection.state ≢ Closed → Waits end e'
+after-next c now incoming outgoing end e e' result t t' was asked waits lives =
+  let sends_ = sending-keeps t t' asked.nexts.does in
+  let numbers = kept-busy e e' t t' was.is asked.nexts.sound.is (sends_.0, sends_.1, sends_.2, sends_.3) waits.busy waits.open_ in
+  let timer : (e'.timer.wait ≡ Flight) × (e'.timer.give_up_at ≡ e.timer.give_up_at) = elim (asked.winds lives) [
+      | inl refused ↦ (ap (λ t. t.wait) refused.1 ∙ waits.wait, ap (λ t. t.give_up_at) refused.1)
+      | inr (m, how, turns) ↦
+          let m_is : m ≡ e.timer = elim how [
+              | inl early ↦ early.1
+              | inr waits_ ↦ waits_.goes_on (waits.wait ∙ sym (waits-flight e waits.busy waits.open_ (not-lingering e t was.is waits.busy)))
+            ] in
+          let rung_ = rung-same c.timers m now (not e.connection.syn_acked) (ap (λ t. t.wait) m_is ∙ waits.wait) in
+          (turns.rest.0 ∙ rung_.0, turns.rest.1 ∙ rung_.1 ∙ ap (λ t. t.give_up_at) m_is)
+    ] in
+  record { lives = lives; busy = numbers.0; open_ = numbers.1; wait = timer.0; give_up_at = timer.1 ∙ waits.give_up_at }
+
+sound-after : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t t' : Tcb) → Sound c incoming outgoing e t → Passes c incoming outgoing e e' t t'
+    → Sound c incoming outgoing e' t'
+sound-after c incoming outgoing e e' t t' was (hears now seq ack ring ring' h text n arrived none_new open_) = arrived.sound
+sound-after c incoming outgoing e e' t t' was (asks now result asked) = asked.nexts.sound
+sound-after c incoming outgoing e e' t t' was (writes ring ring' text count size is same_t) =
+  rw same_t (subst (λ n. Sound c incoming n e' t) size (is.sound c incoming t (subst (λ n. Sound c incoming n e t) (sym size) was)))
+sound-after c incoming outgoing e e' t t' was (reads count is sound same_t) = sound
+sound-after c incoming outgoing e e' t t' was (closes is sound does) = sound
+sound-after c incoming outgoing e e' t t' was (starts_over state is sound open_ una nxt lives) = sound
+
+one-step : (c : Config) (incoming outgoing end : ℕ) (e e' : Endpoint) (t t' : Tcb) → Sound c incoming outgoing e t → Passes c incoming outgoing e e' t t'
+    → Waits end e → e'.connection.state ≢ Closed → Waits end e'
+one-step c incoming outgoing end e e' t t' was (hears now seq ack ring ring' h text n arrived none_new open_) waits lives =
+  after-segment c now incoming outgoing seq ack end e e' ring ring' h text n t t' was arrived none_new open_ waits lives
+one-step c incoming outgoing end e e' t t' was (asks now result asked) waits lives = after-next c now incoming outgoing end e e' result t t' was asked waits lives
+one-step c incoming outgoing end e e' t t' was (writes ring ring' text count size is same_t) waits lives =
+  let sound = sound-after c incoming outgoing e e' t t' was (writes ring ring' text count size is same_t) in
+  let numbers = kept-busy e e' t t' was.is sound.is (grind only (same_t)) waits.busy waits.open_ in
+  record { lives = lives; busy = numbers.0; open_ = numbers.1; wait = ap (λ t. t.wait) is.pace.0 ∙ waits.wait
+         ; give_up_at = ap (λ t. t.give_up_at) is.pace.0 ∙ waits.give_up_at }
+one-step c incoming outgoing end e e' t t' was (reads count is sound same_t) waits lives =
+  let numbers = kept-busy e e' t t' was.is sound.is (grind only (same_t)) waits.busy waits.open_ in
+  record { lives = lives; busy = numbers.0; open_ = numbers.1; wait = ap (λ t. t.wait) is.pace.0 ∙ waits.wait
+         ; give_up_at = ap (λ t. t.give_up_at) is.pace.0 ∙ waits.give_up_at }
+one-step c incoming outgoing end e e' t t' was (closes is sound does) waits lives =
+  let numbers = kept-busy e e' t t' was.is sound.is (grind only (does)) waits.busy waits.open_ in
+  record { lives = lives; busy = numbers.0; open_ = numbers.1; wait = ap (λ t. t.wait) is.pace.0 ∙ waits.wait
+         ; give_up_at = ap (λ t. t.give_up_at) is.pace.0 ∙ waits.give_up_at }
+one-step c incoming outgoing end e e' t t' was (starts_over state is sound open_ una nxt alive) waits lives =
+  let timer : e'.timer ≡ e.timer = ap (λ e. e.timer) is.opened.2 in
+  record { lives = lives; busy = λ same_. waits.busy (sym una ∙ same_ ∙ nxt); open_ = open_; wait = ap (λ t. t.wait) timer ∙ waits.wait
+         ; give_up_at = ap (λ t. t.give_up_at) timer ∙ waits.give_up_at }
+
+stays-over : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t t' : Tcb) → Sound c incoming outgoing e t → Passes c incoming outgoing e e' t t'
+    → e.connection.state ≡ Closed → e'.connection.state ≡ Closed
+stays-over c incoming outgoing e e' t t' was (hears now seq ack ring ring' h text n arrived none_new open_) over =
+  arrived.sound.is.state ∙ (arrived.over (sym was.is.state ∙ over)).0
+stays-over c incoming outgoing e e' t t' was (asks now result asked) over =
+  asked.nexts.sound.is.state ∙ (sending-keeps t t' asked.nexts.does).4 (sym was.is.state ∙ over)
+stays-over c incoming outgoing e e' t t' was (writes ring ring' text count size is same_t) over =
+  (sound-after c incoming outgoing e e' t t' was (writes ring ring' text count size is same_t)).is.state ∙ ap (λ t. t.state) same_t ∙ sym was.is.state ∙ over
+stays-over c incoming outgoing e e' t t' was (reads count is sound same_t) over = sound.is.state ∙ same_t.4 ∙ sym was.is.state ∙ over
+stays-over c incoming outgoing e e' t t' was (closes is sound does) over = grind only (sound.is.state, does, was.is.state, over)
+stays-over c incoming outgoing e e' t t' was (starts_over state is sound open_ una nxt lives) over = absurd (grind only (state, over))
+
+-- ---- The whole
+
+-- `end` doesn't move, whatever happens.
+pub still-waits : (c : Config) (incoming outgoing end : ℕ) (e e' : Endpoint) (t t' : Tcb) → Sound c incoming outgoing e t → Waits end e
+    → History c incoming outgoing e e' t t' → Sound c incoming outgoing e' t' × WaitsOrOver end e'
+still-waits c incoming outgoing end e _ t _ was waits begins = (was, inr waits)
+still-waits c incoming outgoing end e e' t t' was waits (then_ {m = m} {u = u} before passes) =
+  let (sound, now_is) = still-waits c incoming outgoing end e m t u was waits before in
+  ( sound-after c incoming outgoing m e' u t' sound passes
+  , elim now_is [
+      | inl over ↦ inl (stays-over c incoming outgoing m e' u t' sound passes over)
+      | inr still_ ↦ elim (over-or-not e'.connection.state) [
+          | inl over ↦ inl over
+          | inr lives ↦ inr (one-step c incoming outgoing end m e' u t' sound passes still_ lives)
+        ]
+    ]
+  )
+
+-- Once `next` has nothing more to send at a time that isn't before `end`, the connection is over.
+pub gives-up : (c : Config) (incoming outgoing end now : ℕ) (e m e' : Endpoint) (t u t' : Tcb) → Sound c incoming outgoing e t → Waits end e
+    → History c incoming outgoing e m t u → Asked c now incoming outgoing m e' none u t' → end ≤ now → e'.connection.state ≡ Closed
+gives-up c incoming outgoing end now e m e' t u t' was waits before asked late =
+  elim (still-waits c incoming outgoing end e e' t t' was waits (then_ before (asks now none asked))).1 [
+    | inl over ↦ over
+    | inr still_ ↦ absurd (omega ((asked.done refl).waits still_.lives, still_.give_up_at, late))
+  ]
+
+-- And `deadline` asks for that call by then.
+pub in-time : (end deadline : ℕ) (e : Endpoint) → Waits end e → IsNext e.timer deadline → deadline ≤ end
+in-time end deadline e waits is = omega (is.first, waits.give_up_at)
+
+-- What `end` is: the user timeout from the last ACK of something new on,
+pub since-ack : (c : Config) (now readable : ℕ) (old : Timer) (h : Header) (e' : Endpoint) (out : Outcome) → old.wait ≡ Flight
+    → Moves c now old true h readable e' out → out.time_wait ≡ false → e'.timer.give_up_at ≡ after now c.timers.user_timeout
+since-ack c now readable old h e' out wait is stays =
+  let (_, acks) = is.acknowledged refl in
+  let m_is : is.m ≡ is.l = heard-same c.timers is.l is.m now out.heard (acks.same.0 ∙ wait) is.heard is.unheard in
+  ap (λ t. t.give_up_at) (is.goes_on stays) ∙ (owes-same c now readable _ out.heard out.reply is.m is.n is.owes).1 ∙ ap (λ t. t.give_up_at) m_is
+    ∙ (acks.flight wait).1
+
+-- or from the call of `next` that found something in flight and began to wait for it. If text waited for a window before, its time goes on
+-- (`ends_of`).
+pub since-start : (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) (t t' : Tcb)
+    → Asked c now incoming outgoing e e' none t t' → e'.connection.state ≢ Closed → e.timer.wait ≢ Flight → e'.timer.wait ≡ Flight
+    → e'.timer.give_up_at ≡ ends_of c.timers e.timer now Flight
+since-start c now incoming outgoing e e' t t' asked lives other flight = elim (asked.winds lives) [
+    | inl refused ↦ absurd (grind_qf only (refused.3))
+    | inr (m, how, turns) ↦
+        let rung_wait = rung-wait c.timers m now (not e.connection.syn_acked) in
+        let m_wait : m.wait ≡ Flight = sym rung_wait ∙ sym turns.rest.0 ∙ flight in
+        elim how [
+          | inl early ↦ absurd (other (sym (ap (λ t. t.wait) early.1) ∙ m_wait))
+          | inr waits ↦
+              let for_flight : waits_for e ≡ Flight = sym waits.wait ∙ m_wait in
+              let starts = waits.starts (λ same_. other (same_ ∙ for_flight)) in
+              turns.rest.1 ∙ (rung-same c.timers m now (not e.connection.syn_acked) m_wait).1 ∙ starts.give_up_at ∙ ap (ends_of c.timers e.timer now) for_flight
+        ]
+  ]
