@@ -166,13 +166,13 @@ impl Connection {
         ensures sound { spec.Sound config.now self.new }
         ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
     {
-        if self.end.is_our_answer(header) {
+        if self.end.goes_back(header, !self.is_new) {
             self.starts_over(config, now);
         }
         self.takes(config, now, header, text);
     }
 
-    /// The SYN that came was somebody else's, and now comes the answer to ours.
+    /// The SYN that came was somebody else's, or may have been: now comes the answer to ours, or a RST that shows no more.
     #[inline(never)]
     fn starts_over(&mut self, config: &Config, now: u64)
         requires config { endpoint_spec.IsConfig config.now }
@@ -195,7 +195,7 @@ impl Connection {
         requires short { length text.now ≤ 65535 }
         requires sound { spec.Sound config.now self.old }
         requires used { self.old.is_used ≡ true }
-        requires ready { endpoint_spec.is_our_answer self.old.end header.now ≡ false }
+        requires ready { endpoint_spec.goes_back (not self.old.is_new) self.old.end header.now ≡ false }
         ensures sound { spec.Sound config.now self.new }
         ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
     {
@@ -223,7 +223,7 @@ impl Connection {
         ensures hears { result ≡ true → spec.Hears config.now now header.now text.now self.old self.new }
         ensures refuses { result ≡ false → spec.SameButFree self.old self.new }
     {
-        if header.syn {
+        if header.syn || header.rst || header.options.is_none() {
             // It isn't text that comes next.
             if !checksum::is_right(front, checksum::sum(text)) {
                 return false;

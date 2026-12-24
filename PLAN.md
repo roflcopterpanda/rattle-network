@@ -234,8 +234,14 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
 - Malformed options reset a connection only at exactly RCV.NXT, like a RST. Elsewhere in the window they get a challenge ACK.
 - A SYN in SYN-RECEIVED gets a challenge ACK, and never sends a passive connection back to LISTEN. But a SYN-ACK that has our
   ISS is the answer to our SYN, and the SYN that came before it was maybe somebody else's. So it is taken as in SYN-SENT, with its
-  own number, options and window (`is_our_answer`). Peers that open simultaneously notice nothing of this. A forged SYN
-  can still end an attempt of ours whose own SYN was lost: the listener answers our SYN-ACK with a RST.
+  own number, options and window (`is_our_answer`). Peers that open simultaneously notice nothing of this.
+- A RST in SYN-RECEIVED, or malformed options, end a listener's connection as RFC 9293 has it, but not an attempt of our own, unless
+  they have the right ACK (`goes_back`). The RFC says "connection refused" there. But whoever forged the SYN before it knows
+  the number that such a RST needs. So we go back to SYN-SENT, with the same ISS. The timers go on: our SYN goes out again when it
+  would have, and the attempt ends when it would have. A peer that is gone answers that SYN with a RST that has our number. This
+  also helps if our own SYN was lost after a stranger's came: the listener answers our SYN-ACK with a RST, and gets our next SYN. What
+  remains: each forged SYN gets a SYN-ACK, as at any port that listens, and an attempt that has been closed (FIN-WAIT-1) ends by an
+  exact RST like any other.
 - A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - Which window counts isn't decided by SND.WL1 and SND.WL2 alone, as 3.10.7.4 has it. A new ACK always brings its window.

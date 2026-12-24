@@ -87,6 +87,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("a window that opens and shuts holds no connection", test_window_play),
     ("old segments draw few ACKs", test_repeats_have_a_limit),
     ("somebody else's SYN ends no connect", test_forged_syn_ends_no_connect),
+    ("somebody else's RST ends no connect", test_forged_rst_ends_no_connect),
     ("two that connect to each other get one connection", test_simultaneous_open),
     ("thousands of places give way in their order", test_order_of_places),
     ("thousands of timers are served in time in a flood", test_timers_in_flood),
@@ -663,6 +664,90 @@ fn test_forged_syn_ends_no_connect(calls: Calls) {
         let told = drain(&mut host, 220_010);
         assert_eq!((told.len(), told[0].len(), told[0][20 + 20 + 12 + 2..][..2].to_vec()), (1, 20 + 32 + 12, vec![5, 10]), "SACK");
     }
+}
+
+/// A segment with a timestamp option that is too short.
+fn malformed(from: &[u8], from_port: u16, to: &[u8], port: u16, numbers: [u32; 2], flags: u8) -> Vec<u8> {
+    let mut head = [from_port, port].map(u16::to_be_bytes).concat();
+    head.extend(numbers.map(u32::to_be_bytes).concat());
+    head.extend([0x60, flags, 0x10, 0, 0, 0, 0, 0, 8, 3, 0, 1]);
+    ip(from, to, 6, &[], &sealed(from, to, 6, head, 16))
+}
+
+/// The SYN's sender knows the next number too, so what has only that ends no attempt of ours. A server that refuses us or is
+/// gone still does, and so does time. Nothing that is forged makes us send more SYNs, or go on for longer.
+fn test_forged_rst_ends_no_connect(calls: Calls) {
+    let (server, us) = ([10, 0, 0, 2], [10, 0, 0, 3]);
+    let new = |own: &[u8]| Host::new(calls, own, 1500, [1, 4, 4096, 4, 4096, 1]);
+    let enders = [
+        segment(&server, 80, &us, 50_000, [8, 0], RST, b""),
+        segment(&server, 80, &us, 50_000, [8, 1234], RST + ACK, b""),
+        malformed(&server, 80, &us, 50_000, [8, 0], 0),
+        malformed(&server, 80, &us, 50_000, [8, 1234], ACK),
+    ];
+    let forged = segment(&server, 80, &us, 50_000, [7, 0], SYN, b"");
+    for ender in &enders {
+        let (mut other, mut host) = (new(&server), new(&us));
+        assert_eq!(unsafe { (calls.listen)(other.it, 0, std::ptr::null(), 0, 80) }, 0);
+        let i = connect(&mut host, 1, &server, 50_000);
+        let syn = drain(&mut host, 1);
+        for now in 2..5 {
+            host.receive(now, 77, &forged);
+            drain(&mut host, now);
+            host.receive(now, 77, ender);
+            drain(&mut host, now);
+        }
+        other.receive(10, 99, &syn[0]);
+        for packet in drain(&mut other, 10) {
+            host.receive(10, 77, &packet);
+        }
+        assert_eq!(host.state(i), 2, "the server's own answer counts");
+    }
+    // Our own SYN is lost. The listener answers our SYN-ACK with a RST, and then our next SYN. A host that doesn't listen
+    // refuses that.
+    for listens in [true, false] {
+        let (mut other, mut host) = (new(&server), new(&us));
+        if listens {
+            assert_eq!(unsafe { (calls.listen)(other.it, 0, std::ptr::null(), 0, 80) }, 0);
+        }
+        let i = connect(&mut host, 1, &server, 50_000);
+        assert_eq!(drain(&mut host, 1).len(), 1);
+        host.receive(2, 77, &forged);
+        for now in (10..3_000_000).step_by(10_000) {
+            for packet in drain(&mut host, now) {
+                other.receive(now, 99, &packet);
+            }
+            for packet in drain(&mut other, now) {
+                host.receive(now, 77, &packet);
+            }
+        }
+        assert_eq!(host.state(i), if listens { 2 } else { 9 }, "the server listens: {listens}");
+    }
+    // Nobody answers but the stranger, 100 times a second.
+    let attempt = |is_attacked: bool| {
+        let mut host = new(&us);
+        let i = connect(&mut host, 1, &server, 50_000);
+        let (mut syns, mut others, mut end) = (vec![], 0, 0);
+        for now in (1..400_000_000).step_by(10_000) {
+            if is_attacked && host.state(i) == 1 {
+                host.receive(now, 77, &forged);
+                others += drain(&mut host, now).iter().filter(|p| p[33] == SYN + ACK).count();
+                host.receive(now, 77, &enders[now as usize / 10_000 % 4]);
+            }
+            for packet in drain(&mut host, now) {
+                if packet[33] == SYN {
+                    syns.push(now);
+                }
+            }
+            if host.state(i) == 1 {
+                end = now;
+            }
+        }
+        (syns, end, others)
+    };
+    let (alone, attacked) = (attempt(false), attempt(true));
+    assert_eq!((&alone.0, alone.1), (&attacked.0, attacked.1), "the same SYNs, and the same end");
+    assert!(alone.0.len() > 3 && attacked.2 as u64 <= attacked.1 / 10_000 + 1, "a SYN-ACK at most for each forged SYN: {}", attacked.2);
 }
 
 /// Both connect to each other (RFC 9293, 3.5), and any of the first 8 packets are lost.

@@ -337,13 +337,21 @@ impl Endpoint {
         }
     }
 
-    /// Whether a segment is the answer to our SYN, although another SYN came before it.
+    /// Whether a segment in SYN-RECEIVED shows that the SYN before it was somebody else's, or may have been. It does if it is the
+    /// answer to our own SYN. An attempt of our own (`is_ours`) doesn't end by a RST that has only that SYN's number: whoever
+    /// forged the one can forge the other.
     #[inline(always)]
-    pub fn is_our_answer(&self, header: &Header) -> bool
-        ensures { result ≡ spec.is_our_answer self.now header.now }
+    pub fn goes_back(&self, header: &Header, is_ours: bool) -> bool
+        ensures { result ≡ spec.goes_back is_ours self.now header.now }
     {
-        header.syn && header.ack && !header.rst && header.options.is_some()
-            && matches!(self.connection.state, State::SynReceived) && header.acknowledgment == self.connection.next
+        if !matches!(self.connection.state, State::SynReceived) {
+            return false;
+        }
+        let is_right = header.ack && header.acknowledgment == self.connection.next;
+        if header.rst || header.options.is_none() {
+            return is_ours && header.sequence == self.connection.expected && !is_right;
+        }
+        header.syn && is_right
     }
 
     /// Goes back to SYN-SENT, with the same ISS and all that the application has written.

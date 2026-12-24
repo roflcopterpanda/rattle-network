@@ -5,7 +5,7 @@ mod Connection ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.net.crate.needs use
-    connection-impl-Connection-takes-returns-clause-sound-goal, connection-impl-Connection-starts_over-returns-clause-sound-goal, connection-impl-Connection-arrives_unread-returns-clause-hears-goal,
+    connection-impl-Connection-takes-returns-clause-sound-goal, connection-impl-Connection-starts_over-returns-clause-sound-goal, connection-impl-Connection-arrives-returns-clause-hears-goal, connection-impl-Connection-arrives_unread-returns-clause-hears-goal,
     connection-impl-Connection-arrives_unread-returns-clause-sound-goal,
     connection-impl-Connection-next_rarely-next-segment-requires-clause-sound-goal,
     connection-impl-Connection-next-returns-then-is_usual-clause-next-goal,
@@ -21,9 +21,13 @@ from Rattle.net.specs.Lemmas.Connection use over-is, over-not
 from Rattle.net.specs.Lemmas.Connection use fronted
 from Rattle.net.specs.Lemmas.Packet use put
 from Rattle.net.specs.Packet use head
-from Rattle.tcp.specs.Endpoint use Nexts, Sending, StartsOver, Urges, gives_up, same, sends, waited
-from Rattle.tcp.types.state-State use Closed
-from RattleGenerated.Prelude use false, ◌⊎◌
+from Rattle.net.specs.Connection use Hears
+from Rattle.net.types use connection-Connection as Connection
+from Rattle.tcp.specs.Endpoint use Nexts, Sending, StartsOver, Urges, gives_up, goes_back, same, sends, waited
+from Rattle.tcp.types use endpoint-Endpoint as Endpoint
+from Rattle.tcp.types.state-State use Closed, SynSent
+from Rattle.wire.types use tcp-Header as Header
+from RattleGenerated.Prelude use false, not, true, ◌⊎◌
 from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
 from Rattle.tcp.specs.State use Tcb
 from Rattle.tcp.specs.Lemmas.Machine use near
@@ -31,7 +35,7 @@ from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
 from Rattle.wire.specs.Tcp use Encodes, encode, option_bytes
 from Prim.Native.Nat use ◌<◌
 from native.List use drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop
-from std.Bool use cond
+from std.Bool use Bool, cond
 from std.List use List, [], ◌++◌, append_assoc
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -336,6 +340,33 @@ connection-put_reply-returns-clause-packet known =
         (grind_qf only (known.end-out, known.end-rest, known.end-front, known.split_at_mut-front.ensures.writes_back))
         whole refl front refl ip_len enc_len
     }
+
+pub connection-impl-Connection-arrives-returns-clause-hears {𝓁} : connection-impl-Connection-arrives-returns-clause-hears-goal {𝓁}
+connection-impl-Connection-arrives-returns-clause-hears known =
+  let old = known.args.self.old in
+  let h = known.args.header.now in
+  let heard = known.takes.ensures.hears in
+  elim known.if-goes_back.branch [
+    | inr way ↦ subst (λ c. Hears known.args.config.now known.args.now h known.args.text.now c known.args.self.new) way.self-is heard
+    | inl way ↦
+        let mid = way.borrow-starts_over.new in
+        let is : known.if-goes_back.self ≡ record old { end = mid.end } = way.self-is ∙ way.starts_over.ensures.same in
+        let all = subst (λ c. Hears known.args.config.now known.args.now h known.args.text.now c known.args.self.new) is heard in
+        let (from, meets, n, new, reason, step) = all.step in
+        let from_is : from ≡ mid.end = elim meets [
+            | inl (back, _) ↦ absurd (never-back (not old.is_new) mid.end h way.starts_over.ensures.ready back)
+            | inr (_, is) ↦ is ] in
+        record
+          { owner = record { used = all.owner.used; addresses = all.owner.addresses; ports = all.owner.ports; began = all.owner.began; sizes = all.owner.sizes }
+          ; known = all.known
+          ; holder = record { left = all.holder.left; until = all.holder.until }
+          ; outgoing = all.outgoing
+          ; step = (from, inl (sym known.goes_back.ensures.value ∙ way.if-goes_back.is, rw from_is way.starts_over.ensures.does), n, new, reason, step)
+          }
+  ]
+  where
+    never-back : (is_ours : Bool) (e : Endpoint) (h : Header) → e.connection.state ≡ SynSent → goes_back is_ours e h ≡ true → ⊥
+    never-back is_ours e h is back = grind
 
 pub connection-impl-Connection-starts_over-returns-clause-sound {𝓁} : connection-impl-Connection-starts_over-returns-clause-sound-goal {𝓁}
 connection-impl-Connection-starts_over-returns-clause-sound known =

@@ -1050,6 +1050,20 @@ abbrev pub is_our_answer : Endpoint → Header → Bool
 is_our_answer e h = h.syn && (h.ack && (not h.rst && (is_some h.options && (is_syn_received e.connection.state
     && eqb h.acknowledgment e.connection.next))))
 
+-- What would end a connection in SYN-RECEIVED: a RST or malformed options at exactly the next number. But the SYN before it may be
+-- somebody else's, and who sent that knows the next number. Only the right ACK shows that the sender got our SYN.
+abbrev pub is_doubtful_end : Endpoint → Header → Bool
+is_doubtful_end e h = is_syn_received e.connection.state && ((h.rst || not (is_some h.options)) && (eqb h.sequence e.connection.expected
+    && not (h.ack && eqb h.acknowledgment e.connection.next)))
+
+-- When we go back to SYN-SENT before we look at a segment. An attempt of our own (`is_ours`) doesn't end by a doubtful end. RFC 9293
+-- closes it (3.10.7.4: "the connection was refused"), but our SYN then goes out again when its timer says so, and a peer that has
+-- no connection answers that with a RST that has our number. The timers go on, so the attempt ends no later and sends no more SYNs.
+-- That also helps if our own SYN was lost: the peer knows nothing of it and answers our SYN-ACK with a RST, and gets a new SYN.
+-- A listener's half-open connection ends by any exact RST: who never sent the SYN has no other way to say so.
+abbrev pub goes_back : (is_ours : Bool) → Endpoint → Header → Bool
+goes_back is_ours e h = is_our_answer e h || (is_ours && is_doubtful_end e h)
+
 -- `e'` is as OPEN made it, with the same ISS. It keeps what the application has written, and the timer: a handshake ends no
 -- later for this.
 pub record StartsOver (c : Config) (incoming : ℕ) (e e' : Endpoint) : Type 0 where
@@ -1062,8 +1076,8 @@ pub record StartsOver (c : Config) (incoming : ℕ) (e e' : Endpoint) : Type 0 w
         × ((stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t → Speaks stream e' ring t')
 
 -- What a segment comes to.
-abbrev pub Meets : (c : Config) (incoming : ℕ) (h : Header) (e e' : Endpoint) → Type 0
-Meets c incoming h e e' = ((is_our_answer e h ≡ true) × StartsOver c incoming e e') ⊎ ((is_our_answer e h ≡ false) × (e' ≡ e))
+abbrev pub Meets : (c : Config) (incoming : ℕ) (is_ours : Bool) (h : Header) (e e' : Endpoint) → Type 0
+Meets c incoming is_ours h e e' = ((goes_back is_ours e h ≡ true) × StartsOver c incoming e e') ⊎ ((goes_back is_ours e h ≡ false) × (e' ≡ e))
 
 -- ---- The wire
 
