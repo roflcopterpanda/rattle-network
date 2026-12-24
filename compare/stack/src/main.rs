@@ -9,6 +9,7 @@
 mod fragments;
 #[cfg(feature = "frames")]
 mod frames;
+mod mix;
 mod tests;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -105,6 +106,10 @@ struct Pair {
     v6: bool,
     mtu: usize,
     now: i64,
+    /// The clock goes on by a microsecond with every poll, or if this is set with every 16th.
+    is_slow: bool,
+    /// Where the UDP sockets begin in the handles.
+    datagrams: usize,
 }
 
 impl Pair {
@@ -118,7 +123,7 @@ impl Pair {
             let handles = (0..count).map(|_| socket(&mut sockets)).collect();
             (iface, sockets, handles)
         });
-        Pair { wires, hosts, v6, mtu, now: 0 }
+        Pair { wires, hosts, v6, mtu, now: 0, is_slow: false, datagrams: 0 }
     }
 
     fn tcp(&mut self, side: usize, i: usize) -> &mut tcp::Socket<'static> {
@@ -128,7 +133,7 @@ impl Pair {
 
     fn udp(&mut self, side: usize, i: usize) -> &mut udp::Socket<'static> {
         let (_, sockets, handles) = &mut self.hosts[side];
-        sockets.get_mut(handles[i])
+        sockets.get_mut(handles[self.datagrams + i])
     }
 
     fn connected(v6: bool, mtu: usize, buffer: usize, count: usize) -> Pair {
@@ -193,7 +198,8 @@ impl Hosts for Pair {
         let [a, b] = &mut self.wires;
         let (from, to) = if side == 0 { (a, b) } else { (b, a) };
         let (iface, sockets, _) = &mut self.hosts[side];
-        iface.poll(Instant::from_micros(self.now), &mut Port { from, to, mtu: self.mtu }, sockets);
+        let now = if self.is_slow { self.now / 16 } else { self.now };
+        iface.poll(Instant::from_micros(now), &mut Port { from, to, mtu: self.mtu }, sockets);
     }
     #[inline(always)]
     fn write(&mut self, side: usize, i: usize, text: &[u8]) {
@@ -403,7 +409,8 @@ fn sum_up(mut all: Vec<f64>, is_rate: bool) -> String {
     format!("{:7.1} {:7.1}", all[0], all[all.len() / 2])
 }
 
-/// What to time: the IP version, the MTU, each buffer's size, the bytes a message, and the number of sockets.
+/// What to time: the IP version, the MTU, each buffer's size, the bytes a message (or the seed of mixed traffic), and the number
+/// of sockets.
 #[derive(Clone, Copy)]
 struct Case {
     kind: &'static str,
@@ -420,6 +427,7 @@ impl Case {
             "bulk" => bulk(pair, self.buffer, self.count),
             "tcp" => tcp_trips(pair, self.len, self.count),
             "udp" => udp_trips(pair, self.len, self.count),
+            "mix" | "mix-udp" | "mix-both" => mix::run(pair, self),
             _ => udp_rate(pair, self.len, self.count),
         }
     }
@@ -429,6 +437,9 @@ impl Case {
     }
 
     fn smoltcp(self) -> f64 {
+        if self.kind.starts_with("mix") {
+            return self.run(mix::pair(self));
+        }
         self.run(if self.is_udp() { Pair::bound(self.v6, self.count) } else { Pair::connected(self.v6, self.mtu, self.buffer, self.count) })
     }
 
@@ -453,7 +464,7 @@ impl Case {
     /// From what `one` was given.
     fn read(args: &[String]) -> Case {
         let n = |i: usize| args[i].parse::<usize>().unwrap();
-        let kind = ["bulk", "tcp", "udp", "rate"].into_iter().find(|kind| *kind == args[0]).unwrap();
+        let kind = ["bulk", "tcp", "udp", "rate", "mix", "mix-udp", "mix-both"].into_iter().find(|kind| *kind == args[0]).unwrap();
         Case { kind, v6: n(1) == 6, mtu: n(2), buffer: n(3), len: n(4), count: n(5) }
     }
 
@@ -539,5 +550,17 @@ fn main() {
         let udp = Case { kind: "udp", buffer: 1 << 18, len: 18, ..tcp };
         compare(format!("IPv4 UDP round trip,   18 bytes, {count:3} sockets, ns"), udp, calls);
         compare(format!("IPv4 UDP one way,   18 bytes, {count:3} sockets, million/s"), Case { kind: "rate", ..udp }, calls);
+    }
+    // Only our proved program has these.
+    if std::env::var("RATTLE_WHOLE").is_err() || HEADER != 0 {
+        return;
+    }
+    for count in [1, 256, 1000, 10_000] {
+        for (kind, name) in [("mix", "TCP"), ("mix-udp", "UDP"), ("mix-both", "TCP and UDP")] {
+            if kind == "mix" || count <= 256 {
+                let case = Case { kind, v6: false, mtu: 1500, buffer: mix::buffer(count), len: mix::SEED, count };
+                compare(format!("IPv4 {name}, mixed, {count:5} sockets, ns a message"), case, None);
+            }
+        }
     }
 }

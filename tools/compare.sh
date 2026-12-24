@@ -4,7 +4,8 @@
 # Tests and times the wire crate, as Rattle compiles it, against smoltcp. It proves nothing.
 # Usage: tools/compare.sh [test|bench|loss|backoff|stack|whole|ethernet|multicast]. loss gives the goodput on a simulated link that
 # loses segments, backoff how long a talk takes if ACKs or text get lost, and the last four time whole stacks. In whole and
-# ethernet our side is a proved program, and ethernet's hosts pass Ethernet frames instead of IP packets. It needs Rattle's compiler (see README.md), Bazel and rustup.
+# ethernet our side is a proved program, and ethernet's hosts pass Ethernet frames instead of IP packets. After stack, whole or ethernet comes a part of the names of
+# the rows to time, such as mixed for whole's mixed traffic. It needs Rattle's compiler (see README.md), Bazel and rustup.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ "${1:-}" = whole ] || [ "${1:-}" = ethernet ]; then

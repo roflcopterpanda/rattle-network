@@ -539,6 +539,31 @@ best of all / the middle one of the three medians. There is no run of 256 connec
 | 256 connections: TCP round trip, 64 bytes, µs | 13.8 / 14.0 | 0.27 / 0.27 |  |  |
 | 256 sockets: UDP round trip, 18 bytes, ns | 4633 / 4707 | 200 / 207 |  |  |
 
+**Mixed traffic.** The rows above repeat one pattern, which the branch predictor learns, and with few connections all of it stays in the
+L1 cache. `compare/whole mix` passes a fixed random sequence of 262,144 messages instead (`tools/compare.sh whole mixed`): the
+connection, the direction and the size are random, with 1, 64 or 300 bytes and one message in 18 of 1400, 179 bytes on average. A
+quarter of the steps have 2 to 8 messages on their way at once. `mix-udp` does the same with datagrams, and `mix-both` with a quarter of
+them. The sequence is made before the clock starts, and a first pass that isn't timed compares every byte, at both
+stacks. Buffers are 8 KiB, and 4 KiB with 10,000 connections, which are 160 MB. The clock goes on by 1 µs in 16 polls. ns a message, one way,
+over IPv4, best / median of 11 rounds, 24 December 2026:
+
+| Mixed traffic | smoltcp | ours |
+|---|---|---|
+| TCP, 1 connection | 157 / 159 | 108 / 112 |
+| TCP, 256 connections | 5201 / 5285 | 226 / 261 |
+| TCP, 1000 connections | 22,102 / 26,681 | 292 / 324 |
+| TCP, 10,000 connections | 395,533 / 461,571 | 776 / 991 |
+| UDP, 1 socket | 140 / 154 | 90 / 99 |
+| UDP, 256 sockets | 1598 / 1657 | 143 / 163 |
+| TCP and UDP, 1 of each | 182 / 184 | 137 / 139 |
+| TCP and UDP, 256 of each | 6483 / 6665 | 247 / 256 |
+
+smoltcp looks through all of its sockets in every poll. So it got the best of 3 passes with 256 sockets and not of 12, and with
+1000 and 10,000 connections one pass over the first 65,536 and 4096 messages. Ours always gets 12 whole passes. From 256 connections on, its time
+depends on where the system puts the memory, and on the machine's neighbors: in another 11 rounds the middle half was 110 to 117 ns
+with one connection, 222 to 249 with 256, 295 to 400 with 1000, and 883 to 1200 with 10,000. So compare two versions in turns,
+with many rounds.
+
 **Our round trips got slower since 22 December**, while smoltcp's hardly changed: one of TCP with 64 bytes over IPv4 took 181 / 182 ns
 then, and one of UDP over IPv6 109 / 115. Over Ethernet (section 9) it is more. It may be another machine now, as smoltcp's bulk
 rates are higher than then, so only old and new code side by side can say how much of it is ours. Section 9 has that.

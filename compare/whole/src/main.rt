@@ -556,6 +556,19 @@ fn mix(world: &mut World, messages: &[u32]) -> u64
     best.saturating_mul(1000) / MESSAGES as u64
 }
 
+/// Mixed traffic from the start. It is on its own to leave the code of the others as it was.
+#[unconfined]
+#[inline(never)]
+fn mixed(case: &Case, is_udp: bool, is_both: bool) -> u64
+    requires mtu { (1280 ≤ case.now.mtu) × (case.now.mtu ≤ 65535) }
+    requires buffer { (0 < case.now.buffer) × (case.now.buffer ≤ 1073741824) }
+    requires count { (case.now.count ≤ 65536) × (0 < case.now.busy) }
+{
+    let messages = sequence(case, is_udp, is_both);
+    let mut world = World::new(case, if is_udp || is_both { case.count } else { 0 }, if is_udp { 0 } else { case.count });
+    mix(&mut world, &messages)
+}
+
 #[unconfined]
 fn number(at: usize) -> usize {
     match std::env::args().nth(at) {
@@ -576,12 +589,7 @@ fn main() {
         return;
     }
     if is_mix {
-        let is_udp = kind == "mix-udp";
-        let is_both = kind == "mix-both";
-        let messages = sequence(&case, is_udp, is_both);
-        let mut world = World::new(&case, if is_udp || is_both { case.count } else { 0 }, if is_udp { 0 } else { case.count });
-        let result = mix(&mut world, &messages);
-        println!("{result}");
+        println!("{}", mixed(&case, kind == "mix-udp", kind == "mix-both"));
         return;
     }
     let is_udp = kind == "udp" || kind == "rate";

@@ -81,6 +81,7 @@ bazel run //compare/sending               # time writing packets in a proved pro
 (cd compare && cargo run --release --bin buffers)   # the same with smoltcp's, or `--bin sending`
 tools/compare.sh loss                     # goodput and tail loss on a simulated link that loses segments
 tools/compare.sh whole                    # time whole stacks: ours in a proved program, against smoltcp's
+tools/compare.sh whole mixed              # only mixed traffic: up to 10,000 connections, in no order
 tools/compare.sh ethernet                 # and over Ethernet, with ARP and neighbor discovery
 tools/compare.sh multicast                # time groups: ours in a proved program, against smoltcp's
 tools/compare.sh stack                    # the same with ours unproved, and in one program
