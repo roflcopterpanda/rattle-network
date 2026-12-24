@@ -9,7 +9,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
 from Rattle.tcp.specs.Congestion use Notes, SameUse, SameWindow, TimesOut, initial_window, is_filled
-from Rattle.tcp.specs.Endpoint use Awaits, Measures, Nexts, Paces, Sound, StandsStill, Times, ends_timing, flight_of, has_moved, shown, smoothed_with, waits_for
+from Rattle.tcp.specs.Endpoint use Awaits, Measures, Nexts, NoResend, Paces, Sound, StandsStill, Times, ends_timing, flight_of, has_moved, shown, smoothed_with, waits_for
 from Rattle.tcp.specs.Lemmas.Endpoint use Keeps, Paced, Passed, Timed, TimesSyn, still, with_events
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.State use Is, Tcb, one
@@ -31,8 +31,8 @@ with_congestion e g = with_events e g e.timer e.trip e.edge e.answer e.resend e.
 pub record Slows (now : ℕ) (e e' : Endpoint) : Type 0 where
   pub same : SameUse e.congestion e'.congestion
   pub narrow : e'.congestion.window ≤ e.congestion.window
-  pub still : now < e.timer.at → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false) → SameWindow e.congestion e'.congestion
-  pub idle : now < e.timer.at → (min (initial_window e.congestion.mss) e.congestion.window ≤ e'.congestion.window)
+  pub still : NoResend now e → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false) → SameWindow e.congestion e'.congestion
+  pub idle : NoResend now e → (min (initial_window e.congestion.mss) e.congestion.window ≤ e'.congestion.window)
       × (e'.congestion.threshold ≡ e.congestion.threshold)
   pub times_out : Awaits e Flight → e.connection.syn_acked ≡ true → e.timer.at ≤ now → now < e.timer.give_up_at
     → (x : Congestion) × TimesOut e.congestion (flight_of e.connection) x × SameWindow x e'.congestion
@@ -137,12 +137,16 @@ pub record Prepared (now : ℕ) (e d : Endpoint) : Type 0 where
   pub same : (d.connection ≡ e.connection) × (d.trip ≡ e.trip)
   pub either : ((d.congestion ≡ e.congestion) × SameTiming e.timer d.timer × (is_stale d.timer now ≡ is_stale e.timer now)
         × (Awaits e Flight → e.timer.at ≤ now → now < e.timer.give_up_at → ⊥))
-      ⊎ ((e.timer.at ≤ now) × (d.timer.is_timing ≡ false) × TimesOut e.congestion (flight_of e.connection) d.congestion)
+      ⊎ ((e.timer.at ≤ now) × (waits_for e ≡ Flight) × (d.timer.is_timing ≡ false) × TimesOut e.congestion (flight_of e.connection) d.congestion)
 
 pub flies : (e : Endpoint) (t : Tcb) → Is e.connection t → waits_for e ≡ Flight → flight_of e.connection ≢ 0
 flies e t is waits zero_ =
   let same : e.connection.unacked ≡ e.connection.next = grind only (is, zero_) in
   absurd (grind_qf only (waits, same))
+
+not-calm : (now : ℕ) (e : Endpoint) → NoResend now e → e.timer.at ≤ now → waits_for e ≡ Flight → ⊥
+not-calm now e (inl early) due is = omega (early, due)
+not-calm now e (inr other) due is = other is
 
 pub prepared-slows : (now : ℕ) (e d b : Endpoint) (t : Tcb) → Is e.connection t → IsSoundCongestion e.congestion → Prepared now e d → Paced now d b → Slows now e b
 prepared-slows now e d b t here sound is paced = elim is.either [
@@ -154,11 +158,11 @@ prepared-slows now e d b t here sound is paced = elim is.either [
         times_out = λ awaits _ due lives. absurd (calm.3 awaits due lives);
       }
     | inr late ↦ record {
-        same = (paced.same.0.0 ∙ late.2.same.1.0, paced.same.0.1 ∙ late.2.same.1.1);
-        narrow = omega (paced.narrow, late.2.window, sound.holds.window);
-        still = λ early _. absurd (omega (early, late.0));
-        idle = λ early. absurd (omega (early, late.0));
-        times_out = λ awaits _ _ _. (d.congestion, late.2, paced.still (inl (rw is.same.0 (flies e t here awaits.waits.1))));
+        same = (paced.same.0.0 ∙ late.3.same.1.0, paced.same.0.1 ∙ late.3.same.1.1);
+        narrow = omega (paced.narrow, late.3.window, sound.holds.window);
+        still = λ calm _. absurd (not-calm now e calm late.0 late.1);
+        idle = λ calm. absurd (not-calm now e calm late.0 late.1);
+        times_out = λ awaits _ _ _. (d.congestion, late.3, paced.still (inl (rw is.same.0 (flies e t here awaits.waits.1))));
       }
   ]
 
@@ -170,7 +174,7 @@ times-text now e d b m offset count fin s is timed same trip alike text = record
   honest = λ on. elim (timed.honest (sym same.0 ∙ on)) [
       | inl old ↦ elim is.either [
           | inl calm ↦ inl (sym calm.1.0 ∙ old.0, (same.0 ∙ old.1.0 ∙ calm.1.0, same.1 ∙ old.1.1 ∙ calm.1.1, same.2 ∙ old.1.2 ∙ calm.1.2))
-          | inr late ↦ absurd (grind_qf only (late.1, old.0))
+          | inr late ↦ absurd (grind_qf only (late.2, old.0))
         ]
       | inr new ↦ inr (same.2 ∙ new.0, same.1 ∙ new.1 ∙ ap (λ d. d.next) (sym alike), s, refl,
           inr (rw (text.1, text.2) some_.1, text.0 ∙ grind_qf only (new.4) ∙ flight))

@@ -205,7 +205,7 @@ and what the options agreed on. SND.WL2, ISS and IRS are only in the spec, since
 | `ring` (done) | Copies to and from the caller's ring of bytes, for `send` and `receive` | Each byte lands where a read finds it, and no other changes |
 | `send` (done) | The send buffer, and what an ACK frees, by `seq::acked`. The caller says how much to send next | SND.UNA ≤ SND.NXT, both inside the buffer. Every segment carries the application's bytes for its sequence numbers |
 | `receive` (done) | The receive buffer and reassembly, with a fixed number of gaps. `seq::part` says what to copy and where | P6: what the application gets is a prefix of the peer's stream (`gets-prefix`). P7: nothing is stored beyond the window, whose end never moves back |
-| `timer` (done) | RTO (RFC 6298), zero-window probes, delayed ACKs, TIME-WAIT, keep-alive, the user timeout, and a limit on challenge ACKs | P9: while anything is in flight, or waits for a window, a timer runs and expires within a minute (`kept` in `tcp/lemmas/Timer.antt`). RTO stays between its bounds, and no text waits 500 ms for its ACK |
+| `timer` (done) | RTO (RFC 6298), zero-window probes, delayed ACKs, TIME-WAIT, keep-alive, the user timeout, and a limit on challenge ACKs | P9: while anything is in flight, or waits for a window, a timer runs and expires within a minute (`kept` in `tcp/lemmas/Timer.antt`). What a segment and `next` may do to it is in `Moves` and `Winds` in `tcp/specs/Endpoint.antt`. RTO stays between its bounds, and no text waits 500 ms for its ACK |
 | `congestion` (done) | Slow start, congestion avoidance (Reno's or CUBIC's), fast retransmit, NewReno's fast recovery or RFC 6675's with SACK, or none of its limits. What to send again after a timeout | Each rule of RFC 5681 and 6582 as they give it. It never widens what the peer's window allows, and cwnd is never less than one segment |
 | `endpoint` (done) | The steps, which call the others: what to send and when, silly windows and Nagle's algorithm, duplicate ACKs, timestamps and PAWS | `Sound` in `tcp/specs/Endpoint.antt` ties the parts' numbers together and holds after every step. P5, P6, P7 and P9 for a whole endpoint, and `delivered` in `tcp/lemmas/Network.antt` for two of them |
 
@@ -269,7 +269,8 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
   ACKs of both have that number, and the connection stood still for ever. smoltcp goes back with SND.NXT, so its ACKs come from
   further before. Such a one counts only while we have sent beyond the peer's window, and only if it acknowledges all of it. The answer to an
   ACK that is new goes out at once. All others, so also those to keep-alives, are among the 10 a second for old segments. Two of ours
-  don't answer each other's for ever (`no-echo` in `lemmas/Machine.antt`).
+  don't answer each other's for ever: the answer to a late ACK isn't late itself (`no-echo` in `lemmas/Machine.antt`), and an ACK that
+  asks for nothing gets none (`Owes` in `specs/Endpoint.antt`).
 - A FIN behind a gap isn't remembered, so the peer sends it again. smoltcp does the same.
 
 **Where `timer` and `congestion` had to choose.**
@@ -282,7 +283,8 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
   all day would get neither a retransmission nor a probe.
 - The user timeout counts from the last time that the peer acknowledged something new, or that text began to wait. While
   the window stays 0, each answer also counts, since the connection has to stay open then (RFC 9293, 3.8.6.1, MUST-37). A
-  window that opened, took nothing and shut again doesn't count any more. An idle connection has no user timeout.
+  window that opened, took nothing and shut again doesn't count any more. An idle connection has no user timeout. That nothing else
+  moves it while the window is open, and that `next` ends the connection then, is proved (`gives-up` in `lemmas/Patience.antt`).
 - With a user timeout, a handshake ends after it or after 180 s, whichever is longer (RFC 9293, 3.8.3 wants at least 180 s
   for a SYN). Without one ours goes on, and one that a peer began ends after 180 s, with 8 SYN-ACKs at most
   (`no-more-tries`), or before that if a listener needs its place.
@@ -1577,9 +1579,9 @@ proofs isn't covered for every program (sections 13 and 14).
 
 | | |
 |---|---|
-| Proved | It gives our application no text that is out of order or has a gap, and no more than there is room for. One endpoint's state isn't touched by another's segments. Whoever has something to send is asked after a bounded number of packets, whatever the others do. With a user timeout, a peer that acknowledges nothing new loses its connection, and one that we released has the caller's patience, no more and no less, before it is aborted, if the caller calls `transmit` when `deadline` says. If both sides are ours, what one reads is a prefix of what the other wrote (`tcp/lemmas/Network.antt`) |
+| Proved | It gives our application no text that is out of order or has a gap, and no more than there is room for. One endpoint's state isn't touched by another's segments. Whoever has something to send is asked after a bounded number of packets, whatever the others do. With a user timeout, a peer that acknowledges nothing new while its window is open loses its connection once that is over, whatever else it sends (`gives-up` in `tcp/lemmas/Patience.antt`), and one that we released has the caller's patience, no more and no less, before it is aborted, if the caller calls `transmit` when `deadline` says. If both sides are ours, what one reads is a prefix of what the other wrote (`tcp/lemmas/Network.antt`) |
 | Tested | Windows that open and shut to gain time, floods of old segments, many connections that the peer ends (`strangers.rs`) |
-| Not covered | **Without a user timeout, which is the default, it can hold a connection for ever.** With one, it still can if it goes on taking a little, or if nothing waits to be sent. Nothing limits how many connections one address has. The application has to end these. What the text does to the application is the application's own matter |
+| Not covered | **Without a user timeout, which is the default, it can hold a connection for ever.** With one, it still can if it goes on taking a little, if its window is 0 and it answers the probes (section 8), or if nothing waits to be sent. Nothing limits how many connections one address has. The application has to end these. What the text does to the application is the application's own matter |
 
 **4. A program on the same machine.**
 
