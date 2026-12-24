@@ -257,8 +257,8 @@ impl Stack {
         Ok(Connection(it.id))
     }
 
-    /// `None` is for all our addresses. 0.0.0.0 and :: aren't, and give `Error::Address`. At an address that isn't ours nothing
-    /// comes until it is added.
+    /// `None` is for all our addresses. 0.0.0.0 and :: aren't, and give `Error::Address`, as do 127.0.0.1, ::1 and
+    /// ::ffff:a.b.c.d. At another address that isn't ours nothing comes until it is added.
     pub fn listen(&mut self, listener: u32, local: Option<IpAddr>, port: u16) -> Result<(), Error> {
         let local = local.map(sys::Address::from);
         done(unsafe { sys::rn_tcp_listen(self.get(), listener, local.as_ref().map_or(null(), |it| it), port) })
@@ -317,8 +317,8 @@ impl Stack {
         Some(((it.id != 0).then_some(Connection(it.id)), end(it.reason)?))
     }
 
-    /// `None` is for all our addresses. 0.0.0.0 and :: aren't, and give `Error::Address`. For an address that is neither ours nor a
-    /// broadcast address, nothing comes and nothing can be sent until it is added. Gives the port, which is a free one if `port` is 0.
+    /// `None` is for all our addresses. 0.0.0.0 and :: aren't, and give `Error::Address`, as do 127.0.0.1, ::1 and
+    /// ::ffff:a.b.c.d. For another address that is neither ours nor a broadcast address, nothing comes and nothing can be sent until it is added. Gives the port, which is a free one if `port` is 0.
     pub fn bind(&mut self, socket: u32, local: Option<IpAddr>, port: u16) -> Result<u16, Error> {
         let local = local.map(sys::Address::from);
         let it = unsafe { sys::rn_udp_bind(self.get(), socket, local.as_ref().map_or(null(), |it| it), port) };

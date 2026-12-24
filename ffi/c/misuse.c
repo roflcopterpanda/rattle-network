@@ -387,14 +387,23 @@ static void sources(void) {
     rn_free(a);
 }
 
-/* 0.0.0.0 and :: are no addresses, and NULL is for all of ours. One that isn't ours yet hears nothing until it is. */
-static void unspecified(void) {
+/* 0.0.0.0, 127.0.0.1, ::, ::1 and ::ffff:a.b.c.d are for no packet, and NULL is for all of ours. One that isn't ours yet hears nothing until it is. */
+static void inner(void) {
     rn_stack *a = host(1, 0), *b = host(2, 0);
-    rn_address zero[] = {four(0, 0, 0, 0), {6, {0}}}, later = four(10, 0, 0, 7), from = four(10, 0, 0, 2);
-    for (int i = 0; i < 2; i++) {
-        IS(rn_udp_bind(a, 0, &zero[i], 9), RN_ADDRESS);
-        IS(rn_udp_bind(a, 0, &zero[i], 0), RN_ADDRESS);
-        IS(rn_tcp_listen(a, 0, &zero[i], 9), RN_ADDRESS);
+    rn_address none[] = {four(0, 0, 0, 0), four(0, 1, 2, 3), four(127, 0, 0, 1), four(127, 255, 255, 255), {6, {0}}, {6, {[15] = 1}},
+                         {6, {[10] = 0xff, 0xff, 10, 0, 0, 1}}, {6, {[10] = 0xff, 0xff, 127, 0, 0, 1}}};
+    rn_address near[] = {four(1, 0, 0, 0), four(126, 0, 0, 1), four(128, 0, 0, 1), {6, {[15] = 2}}, {6, {[9] = 1, 0xff, 0xff, 10, 0, 0, 1}}};
+    rn_address later = four(10, 0, 0, 7), from = four(10, 0, 0, 2);
+    for (size_t i = 0; i < sizeof none / sizeof *none; i++) {
+        IS(rn_udp_bind(a, 0, &none[i], 9), RN_ADDRESS);
+        IS(rn_udp_bind(a, 0, &none[i], 0), RN_ADDRESS);
+        IS(rn_tcp_listen(a, 0, &none[i], 9), RN_ADDRESS);
+    }
+    for (size_t i = 0; i < sizeof near / sizeof *near; i++) {
+        IS(rn_udp_bind(a, 0, &near[i], 9), 9);
+        IS(rn_udp_unbind(a, 0), RN_OK);
+        IS(rn_tcp_listen(a, 0, &near[i], 9), RN_OK);
+        IS(rn_tcp_unlisten(a, 0), RN_OK);
     }
     IS(rn_udp_bind(a, 0, NULL, 9), 9);
     IS(rn_tcp_listen(a, 0, NULL, 9), RN_OK);
@@ -792,7 +801,7 @@ int main(void) {
         connections(is_ethernet);
     }
     sources();
-    unspecified();
+    inner();
     groups();
     cookies();
     rn_settings s = usual();

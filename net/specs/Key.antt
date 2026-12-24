@@ -9,8 +9,9 @@ from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addres
 from Rattle.wire.types.pseudo-Address use V4, V6
 from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
 from RattleGenerated.Prelude use eqb, ◌≢◌
+from native.Bool use leb
 from native.List use get_or
-from std.Bool use Bool, false
+from std.Bool use Bool, false, ◌||◌
 from std.List use List
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -60,8 +61,14 @@ abbrev pub IsUnicast : Address → Type 0
 IsUnicast (V4 a) = (a / 2 ^ 24 ≢ 0) × (a / 2 ^ 24 ≢ 127) × (a / 2 ^ 24 < 224)
 IsUnicast (V6 a) = (1 < of_big_endian a) × (of_big_endian a / 2 ^ 120 ≢ 255) × (of_big_endian a / 2 ^ 32 ≢ 65535)
 
--- 0.0.0.0 and ::.
-abbrev pub is_unspecified : Option Address → Bool
-is_unspecified none = false
-is_unspecified (some (V4 a)) = eqb a 0
-is_unspecified (some (V6 a)) = eqb (of_big_endian a) 0
+-- What never leaves a host. For 0/8 it holds that it "MUST NOT be sent, except as a source address", and for 127/8 that
+-- "addresses of this form MUST NOT appear outside a host" (RFC 1122, 3.2.1.3). The same goes for `::` and `::1` (RFC 4291,
+-- 2.5.2 and 2.5.3). ::ffff:0:0/96 stands for an IPv4 address in a program (RFC 4291, 2.5.5.2), and no host has one of these.
+abbrev pub is_inner : Address → Bool
+is_inner (V4 a) = eqb (a / 16777216) 0 || eqb (a / 16777216) 127
+is_inner (V6 a) = leb (of_big_endian a) 1 || eqb (of_big_endian a / 4294967296) 65535
+
+-- No packet is ever for one of these, so no socket is bound to it.
+abbrev pub is_for_nobody : Option Address → Bool
+is_for_nobody none = false
+is_for_nobody (some a) = is_inner a

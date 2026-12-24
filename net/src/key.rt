@@ -25,14 +25,30 @@ pub fn is_unicast(address: &Address) -> bool
     }
 }
 
-/// Whether `local` is 0.0.0.0 or ::, which many write for all addresses. No packet is for it, so nothing binds to it. `None` is
-/// for all.
-pub fn is_unspecified(local: &Option<Address>) -> bool
-    ensures { result ≡ spec.is_unspecified local.now }
+/// Whether the address never leaves a host: 0/8, 127/8, ::, ::1, and ::ffff:0:0/96, which has IPv4 addresses.
+#[inline(always)]
+pub fn is_inner(to: &Address) -> bool
+    ensures { result ≡ spec.is_inner to.now }
+{
+    match to {
+        Address::V4(a) => {
+            let net = *a / 16777216;
+            net == 0 || net == 127
+        }
+        Address::V6(a) => {
+            let number = u128::from_be_bytes(*a);
+            number <= 1 || number / 4294967296 == 65535
+        }
+    }
+}
+
+/// Whether no packet can ever be for `local`, so that nothing binds to it. Many write 0.0.0.0 or :: for all addresses, but `None`
+/// is that.
+pub fn is_for_nobody(local: &Option<Address>) -> bool
+    ensures { result ≡ spec.is_for_nobody local.now }
 {
     match local {
-        Some(Address::V4(a)) => *a == 0,
-        Some(Address::V6(a)) => u128::from_be_bytes(*a) == 0,
+        Some(a) => is_inner(a),
         None => false,
     }
 }
