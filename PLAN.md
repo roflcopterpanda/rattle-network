@@ -840,7 +840,7 @@ It is made for who receives market data: many groups, one or a few sockets, smal
   once, if there is any, or else of one whose leave then isn't told at all. Routers go on sending that one until they ask for it in vain.
 - **What was joined or left is told before all answers** (`ReportsAll`), with the next `transmit` that isn't a datagram's turn.
 - **No group waits for ever** (`within` in `lemmas/Turns.antt`). With n slots, a change is told by one of the next 2n reports, whatever is asked
-  meanwhile. That holds for `clear` too: it is as so many calls of `leave`, one after the other (`LeaveInTurn`). An answer that is due is told by one of the next 2n reports that aren't about changes. IPv4 and IPv6 take turns, and each report goes
+  meanwhile. That holds for `clear` too: it is as so many calls of `leave`, one after the other (`LeaveInTurn`), and it is never silent when a group's last member goes (`clear-tells`). An answer that is due is told by one of the next 2n reports that aren't about changes. IPv4 and IPv6 take turns, and each report goes
   on behind the last group told.
 - **A question about a group that we are in is answered before its time is up** (`lemmas/Owed.antt`), if `transmit` is called when `deadline`
   says so, and then again until it has nothing: one call is one packet, and with a thousand groups and an old router the answer is a thousand

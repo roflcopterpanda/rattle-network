@@ -3,7 +3,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.multicast.specs.Address use is_silent
 from Rattle.multicast.specs.Group use
-    Clash, Clears, Differs, Fits, Has, IsAny, IsIdle, IsTold, FindsSocket, Knows, Leaves, Left, Lists, Meet, Notes, SameButReports, SameReports, SameSetup, Sound, LeaveInTurn,
+    Clash, Clears, Differs, Fits, Has, IsAny, IsIdle, IsTold, FindsSocket, Knows, Leaves, Left, Lists, Meet, Notes, SameButReports, SameReports, SameSetup, Sound, LeaveInTurn, TellsOf,
     change_of, member, merged, never, no_member
 from Rattle.multicast.specs.Group.LeaveInTurn use done, step
 from Rattle.multicast.types use group-Change as Change, group-Group as Group, group-Member as Member
@@ -362,3 +362,33 @@ leaves-one old new now m false (_, none_there) h = absurd (none_there h)
 
 pub finds-one : (g : Group) (socket : ℕ) (r : Option Member) (m : Member) → r ≡ some m → FindsSocket g socket r → Has g m × (m.socket ≡ socket)
 finds-one g socket r m is f = subst (FindsSocket g socket) is f
+
+-- ---- `clear` is never silent
+
+told-twice : (old new : Group) (now : ℕ) → is_silent old.address ≡ false → IsAny old → ¬ IsAny new → (what : Option Change) → Differs old new what
+    → TellsOf old new now what → new.left ≡ 2
+told-twice old new now loud any not_any none (same, _) t = absurd (not_any (same.0 any))
+told-twice old new now loud any not_any (some c) d (_, tells) = (tells loud).twice
+
+-- One step tells it, and there is no second one.
+steps : (now socket : ℕ) (old new : Group) → old.count ≡ 1 → ((m : Member) → Has old m → m.source ≡ none) → is_silent old.address ≡ false
+    → LeaveInTurn now socket old new → (new ≡ old) ⊎ ((new.count ≡ 0) × (new.left ≡ 2))
+steps now socket old new one all loud (done _) = inl refl
+steps now socket old new one all loud (step _ mid _ m turns is l) = elim (steps now socket old mid one all loud turns) [
+    | inr (nobody, _) ↦ (let less = l.less in absurd (omega (less, nobody)))
+    | inl same ↦
+        let less = l.less in
+        let nobody : new.count ≡ 0 = omega (less, ap (λ g. g.count) same, one) in
+        let not_any : ¬ IsAny new = λ any. (let lt = any.has.inside in absurd (omega (lt, nobody))) in
+        let source = all m (subst (λ g. Has g m) same l.was) in
+        let any : IsAny mid = record { socket = m.socket; has = subst (λ s. Has mid record { socket = m.socket; source = s }) source l.was } in
+        inr (nobody, told-twice mid new now (ap (λ g. is_silent g.address) same ∙ loud) any not_any l.told.what l.told.differs l.told.tells)
+  ]
+
+-- If its last member goes with `clear`, a report is sent twice, for all groups of which anything is told.
+pub clear-tells : (old new : Group) (now : ℕ) (m : Member) → old.count ≡ 1 → Has old m → ((x : Member) → Has old x → x.source ≡ none)
+    → is_silent old.address ≡ false → Clears old new now m.socket → new.left ≡ 2
+clear-tells old new now m one was all loud c = elim (steps now m.socket old new one all loud c.told) [
+    | inl same ↦ absurd (((c.has m).0 (subst (λ g. Has g m) (sym same) was)).1 refl)
+    | inr (_, two) ↦ two
+  ]
