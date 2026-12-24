@@ -31,32 +31,30 @@ impl Pool {
         Pool { bytes: [0; POOL], used: POOL }
     }
 
-    /// A number of eight bytes that were never given before. Without them it doesn't return.
+    /// Makes sure that there are `count` numbers for `next`, or says what Linux answered instead of random bytes. Nothing else fills
+    /// the pool. The caller ends the program then (`ends`), and not this, as nothing can be said about IO where a program may end.
     #[unconfined]
-    pub fn next(&mut self) -> u64
-        ensures { spec.Draws self.old self.new result }
+    pub fn stock(&mut self, count: usize) -> Result<(), isize>
+        requires { count ≤ 512 }
+        ensures done { result ≡ Ok _ → spec.Stocks self.old self.new count }
+        ensures io { result ≡ Ok _ → spec.Refills self.old self.new count io.old io.new }
     {
-        match self.draw() {
-            Ok(random) => random,
-            Err(got) => ends(got),
-        }
-    }
-
-    /// The same, or what Linux answered instead. This has the contract about where the bytes are from. `next` can't have it, as
-    /// nothing can be said about IO where a program may end.
-    #[unconfined]
-    fn draw(&mut self) -> Result<u64, isize>
-        ensures done { (random : ℕ) → result ≡ Ok random → spec.Draws self.old self.new random }
-        ensures io { (random : ℕ) → result ≡ Ok random → spec.Refills self.old self.new io.old io.new }
-    {
-        if self.used > POOL - 8 {
+        if self.used > POOL - 8 * count {
             fill(&mut self.bytes)?;
             self.used = 0;
         }
+        Ok(())
+    }
+
+    /// A number of eight bytes that were never given before.
+    pub fn next(&mut self) -> u64
+        requires { self.old.used + 8 ≤ 4096 }
+        ensures { spec.Draws self.old self.new result }
+    {
         let mut random: [u8; 8] = [0; 8];
         random.copy_from_slice(&self.bytes[self.used..self.used + 8]);
         self.used += 8;
-        Ok(u64::from_le_bytes(random))
+        u64::from_le_bytes(random)
     }
 }
 
@@ -81,20 +79,30 @@ fn fill(bytes: &mut [u8]) -> Result<(), isize>
     Ok(())
 }
 
+/// The end of the program, if Linux gives no random bytes.
 #[unconfined]
-fn ends(got: isize) -> !
+pub fn ends(got: isize) -> !
 {
     eprintln!("Linux gives no random bytes: getrandom returned {got}");
     std::process::exit(1)
 }
 
-/// Bits that nobody can guess, for the first sequence number and the port of a connection.
+/// Bits that nobody can guess, or what Linux answered instead.
+#[unconfined]
+pub fn number() -> Result<u64, isize>
+    ensures io { (random : ℕ) → result ≡ Ok random → spec.IsFetched random io.old io.new }
+{
+    let mut bytes: [u8; 8] = [0; 8];
+    fill(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// The same, for the first sequence number and the port of a connection. Without them it doesn't return.
 #[unconfined]
 pub fn random() -> u64
 {
-    let mut bytes: [u8; 8] = [0; 8];
-    if let Err(got) = fill(&mut bytes) {
-        ends(got);
+    match number() {
+        Ok(random) => random,
+        Err(got) => ends(got),
     }
-    u64::from_le_bytes(bytes)
 }

@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MIT
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from Rattle.random.types use Pool
 from Rattle.std.specs.System.Io use Exchange
@@ -34,13 +34,19 @@ pub data Fetches (size : ℕ) (before : List Exchange) : (after : List Exchange)
 abbrev pub eight : (bytes : List ℕ) (from : ℕ) → ℕ
 eight bytes from = of_little_endian (drop from (take (from + 8) bytes))
 
--- The next eight bytes, if there are so many, and those aren't used again. Otherwise the first of a new batch.
+-- The next eight bytes, and those aren't used again.
 abbrev pub Draws : (old new : Pool) (random : ℕ) → Type 0
-Draws old new random =
-    ((old.used + 8 ≤ 4096) × (random ≡ eight old.bytes old.used) × (new ≡ record old { used = old.used + 8 }))
-    ⊎ ((4096 < old.used + 8) × (random ≡ eight new.bytes 0) × (new.used ≡ 8))
+Draws old new random = (random ≡ eight old.bytes old.used) × (new ≡ record old { used = old.used + 8 })
 
--- A new batch is Linux's, and it is only asked for one if the last is used up.
-abbrev pub Refills : (old new : Pool) (before after : List Exchange) → Type 0
-Refills old new before after =
-    ((old.used + 8 ≤ 4096) × (after ≡ before)) ⊎ ((4096 < old.used + 8) × Fetches 4096 before after new.bytes)
+-- There are `count` numbers. If there weren't, the rest of the bytes is given up for a new batch.
+abbrev pub Stocks : (old new : Pool) (count : ℕ) → Type 0
+Stocks old new count = ((old.used + 8 * count ≤ 4096) × (new ≡ old)) ⊎ ((4096 < old.used + 8 * count) × (new.used ≡ 0))
+
+-- A new batch is Linux's, and it is only asked for one if the last doesn't suffice.
+abbrev pub Refills : (old new : Pool) (count : ℕ) (before after : List Exchange) → Type 0
+Refills old new count before after =
+    ((old.used + 8 * count ≤ 4096) × (after ≡ before)) ⊎ ((4096 < old.used + 8 * count) × Fetches 4096 before after new.bytes)
+
+-- One number, straight from Linux.
+abbrev pub IsFetched : (random : ℕ) (before after : List Exchange) → Type 0
+IsFetched random before after = (bytes : List ℕ) × Fetches 8 before after bytes × (random ≡ of_little_endian bytes)

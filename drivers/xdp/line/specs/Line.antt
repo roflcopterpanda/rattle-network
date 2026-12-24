@@ -23,7 +23,8 @@ from Rattle.multicast.specs.Round use AllDrawn
 from Rattle.multicast.specs.Station use IsDeadline, Transmits
 from Rattle.multicast.specs.Station use Receives as Station-receives
 from Rattle.multicast.types use station-Got as Got, station-Station as Station
-from Rattle.random.specs.Pool use Draws
+from Rattle.random.specs.Pool use Draws, Stocks
+from Rattle.random.types use Pool
 from Rattle.rings.specs.Data use Chunk
 from Rattle.rings.specs.Port use Arrival, Flushes, Lends, MakesRoom, Port, Reclaims, Refills, Sends, Starves, Unsent, with_free
 from Rattle.rings.specs.Port use Receives as Port-receives
@@ -169,8 +170,14 @@ next n = (n + 1) % 18446744073709551616
 abbrev pub Follows : (old new : Line) (s s' : Station) (now : ℕ) → Type 0
 Follows old new s s' now = Linux-follows old.linux new.linux s s' now × (new ≡ record old { linux = new.linux })
 
--- Each frame that the station gets, and each that it is asked for, has a random number of its own: the next of the pool, whose
--- bytes Linux gave (`drivers/random/specs/Pool.antt`). It starts connections with it, so nobody may guess it.
+-- Each frame that the station gets, and each that it is asked for, has a random number of its own: the next of the pool. It starts
+-- connections with it, so nobody may guess it. Only `Pool::stock` can fill the pool, and its bytes are Linux's (`Refills` in
+-- `drivers/random/specs/Pool.antt`). `receive` and `send` call it first, for as many numbers as they may need.
+abbrev pub HasNumbers : Line → (count : ℕ) → Type 0
+HasNumbers l count = l.pool.used + 8 * count ≤ 4096
+
+abbrev pub Spends : (count : ℕ) (old new : Line) → Type 0
+Spends count old new = new.pool.used ≤ old.pool.used + 8 * count
 
 -- The station gets just the frame: the bytes from `start` on, `len` of them, of the chunk that the entry names.
 abbrev pub TakesAs : (old new : Line) (mid : Port) (s s' : Station) (now : ℕ) → Arrival → (result : Bool) → Type 0
@@ -229,6 +236,8 @@ Hears old new s s' now =
       × HearsRouters a b t u now (get_or old.questions 0 0) × HearsRouters b new u s' now (get_or old.questions 1 0))
 
 pub record Receives (old new : Line) (s s' : Station) (now count : ℕ) : Type 0 where
+  pub stocked : Pool
+  pub stocks : Stocks old.pool stocked 192
   -- What was sent is free again, and the kernel gets chunks for what comes.
   pub freed : Port
   pub filled : Port
@@ -237,7 +246,7 @@ pub record Receives (old new : Line) (s s' : Station) (now count : ℕ) : Type 0
   -- Linux's news, and the routers' questions.
   pub heard : Line
   pub knows : Station
-  pub hears : Hears (record old { port = filled }) heard s knows now
+  pub hears : Hears (record old { port = filled; pool = stocked }) heard s knows now
   -- The frames.
   pub last : Line
   pub takes : TakesAll heard last knows s' now count
@@ -355,10 +364,12 @@ pub record SendsAll (old new : Line) (s s' : Station) (now : ℕ) : Type 0 where
   pub tells : Filter-follows old.filter filter s is_told
   pub freed : Port
   pub reclaims : Reclaims old.port freed
+  pub stocked : Pool
+  pub stocks : Stocks old.pool stocked 64
   -- The frames.
   pub last : Line
   pub u : Station
-  pub writes : WritesAll (record old { filter = filter; port = freed; is_stuck = not is_told }) last s u now
+  pub writes : WritesAll (record old { filter = filter; port = freed; is_stuck = not is_told; pool = stocked }) last s u now
   pub pushed : Line
   pub pushes : Pushes last pushed
   -- If the station looks for somebody, Linux hears of it at once.

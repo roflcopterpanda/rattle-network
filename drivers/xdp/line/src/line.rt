@@ -217,6 +217,10 @@ impl Line {
         ensures station { station_spec.Sound station.new }
         ensures done { spec.Receives self.old self.new station.old station.new now result }
     {
+        // One for each frame, and for each question that a packet socket has.
+        if let Err(got) = self.pool.stock(3 * BATCH as usize) {
+            random::ends(got);
+        }
         self.port.reclaim();
         self.port.refill(RESERVE);
         self.hear(now, station);
@@ -227,6 +231,7 @@ impl Line {
 
     #[unconfined]
     fn take_all(&mut self, now: u64, station: &mut Station) -> u32
+        requires numbers { spec.HasNumbers self.old 64 }
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
@@ -245,9 +250,11 @@ impl Line {
     #[unconfined]
     #[inline(always)]
     fn take(&mut self, now: u64, station: &mut Station) -> bool
+        requires numbers { spec.HasNumbers self.old 1 }
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
+        ensures spends { spec.Spends 1 self.old self.new }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
         ensures done { spec.Takes self.old self.new station.old station.new now result }
@@ -273,9 +280,11 @@ impl Line {
     /// Gives the station the routers' questions, which Linux gets too, and what Linux knows of routes and neighbors.
     #[unconfined]
     fn hear(&mut self, now: u64, station: &mut Station)
+        requires numbers { spec.HasNumbers self.old 128 }
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
+        ensures spends { spec.Spends 128 self.old self.new }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
         ensures done { spec.Hears self.old self.new station.old station.new now }
@@ -304,9 +313,11 @@ impl Line {
 
     #[unconfined]
     fn hear_routers(&mut self, now: u64, socket: u32, station: &mut Station)
+        requires numbers { spec.HasNumbers self.old 64 }
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
+        ensures spends { spec.Spends 64 self.old self.new }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
         ensures done { spec.HearsRouters self.old self.new station.old station.new now socket }
@@ -322,9 +333,11 @@ impl Line {
 
     #[unconfined]
     fn hear_one(&mut self, now: u64, socket: u32, station: &mut Station) -> bool
+        requires numbers { spec.HasNumbers self.old 1 }
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
+        ensures spends { spec.Spends 1 self.old self.new }
         ensures sound { spec.Sound self.new }
         ensures station { station_spec.Sound station.new }
         ensures done { spec.HearsOne self.old self.new station.old station.new now socket result }
@@ -350,6 +363,9 @@ impl Line {
         ensures station { station_spec.Sound station.new }
         ensures done { spec.SendsAll self.old self.new station.old station.new now }
     {
+        if let Err(got) = self.pool.stock(BATCH as usize) {
+            random::ends(got);
+        }
         let is_told = self.filter.follow(station);
         self.port.reclaim();
         self.is_stuck = !is_told;
@@ -362,6 +378,7 @@ impl Line {
 
     #[unconfined]
     fn write_all(&mut self, now: u64, station: &mut Station)
+        requires numbers { spec.HasNumbers self.old 64 }
         requires loose { spec.Loose self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
@@ -379,9 +396,11 @@ impl Line {
     #[unconfined]
     #[inline(always)]
     fn goes_on(&mut self, now: u64, station: &mut Station) -> bool
+        requires numbers { spec.HasNumbers self.old 1 }
         requires loose { spec.Loose self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
+        ensures spends { spec.Spends 1 self.old self.new }
         ensures loose { spec.Loose self.new }
         ensures station { station_spec.Sound station.new }
         ensures done { spec.GoesOn self.old self.new station.old station.new now result }
@@ -400,9 +419,11 @@ impl Line {
     #[unconfined]
     #[inline(always)]
     fn write(&mut self, now: u64, station: &mut Station) -> Step
+        requires numbers { spec.HasNumbers self.old 1 }
         requires loose { spec.Loose self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
+        ensures spends { spec.Spends 1 self.old self.new }
         ensures loose { spec.Loose self.new }
         ensures done { spec.Writes self.old self.new station.old station.new now result }
         ensures station { station_spec.Sound station.new }
@@ -425,12 +446,14 @@ impl Line {
     #[unconfined]
     #[inline(always)]
     fn write_into(&mut self, now: u64, station: &mut Station, chunk: Chunk) -> Step
+        requires numbers { spec.HasNumbers self.old 1 }
         requires loose { spec.Loose self.old }
         requires soon { now < timer_spec.latest }
         requires station { station_spec.Sound station.old }
         requires fits { spec.Fits station.old }
         requires room { 0 < length self.old.port.sending.ring.waiting }
         requires ours { port_spec.Ours self.old.port chunk }
+        ensures spends { spec.Spends 1 self.old self.new }
         ensures loose { spec.Loose self.new }
         ensures done { spec.WritesInto self.old self.new chunk station.old station.new now result }
         ensures station { station_spec.Sound station.new }

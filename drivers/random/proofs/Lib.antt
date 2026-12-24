@@ -7,56 +7,38 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌, ◌<◌
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from Rattle.random.crate.needs use
-    fill-io-loop-done-init-goal, fill-io-loop-done-preserved-goal, fill-io-returns-goal, impl-Pool-draw-io-returns-goal,
-    impl-Pool-draw-returns-clause-done-goal
-from Rattle.random.specs.Pool use Draws, Fetches, eight, given, nothing_yet, one_more
-from Rattle.random.types use Pool
+    fill-io-loop-done-init-goal, fill-io-loop-done-preserved-goal, fill-io-returns-goal, impl-Pool-next-returns-goal, impl-Pool-stock-io-returns-goal,
+    number-io-returns-goal
+from Rattle.random.specs.Pool use Fetches, given, nothing_yet, one_more
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from RattleIntegers.Integer use negsuc, pos, ℤ, positive_part
 from native.List use drop, length, length-drop, length-take, take
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
-draws : (old : Pool) (bytes : List ℕ) (used random : ℕ) → random ≡ eight bytes used
-    → ((4088 < old.used) × (used ≡ 0)) ⊎ ((old.used ≤ 4088) × (bytes ≡ old.bytes) × (used ≡ old.used))
-    → Draws old (record { bytes = bytes; used = used + 8 }) random
-draws old bytes used random value way = elim way [
-    | inl (late, first) ↦ inr (omega late, value ∙ ap (eight bytes) first, omega first)
-    | inr (early, same, on) ↦ inl (omega early, value ∙ ap₂ eight same on, ap₂ (λ b u. record { bytes = b; used = u + 8 }) same on)
-  ]
+pub impl-Pool-next-returns {𝓁} : impl-Pool-next-returns-goal {𝓁}
+impl-Pool-next-returns known =
+  let old = known.args.self.old in
+  let text : known.index.result.now ≡ drop old.used (take (old.used + 8) old.bytes) = known.index.ensures.value in
+  (known.from_le_bytes.ensures.value.0 ∙ ap of_little_endian (known.copy_from_slice.ensures.value ∙ text), known.end-self)
 
-pub impl-Pool-draw-returns-clause-done {𝓁} : impl-Pool-draw-returns-clause-done-goal {𝓁}
-impl-Pool-draw-returns-clause-done known = λ random is.
-  let bytes = known.if-used.self-bytes in
-  let used = known.if-used.self-used in
-  let text : known.index.result.now ≡ drop used (take (used + 8) bytes) = known.index.ensures.value in
-  let value : random ≡ eight bytes used =
-      sym (grind_qf only (is)) ∙ known.from_le_bytes.ensures.value.0 ∙ ap of_little_endian (known.copy_from_slice.ensures.value ∙ text) in
-  rw known.end-self (draws known.args.self.old bytes used random value (elim known.if-used.branch [
-    | inl way ↦ inl (omega way.if-used.is, way.self-used-is)
-    | inr way ↦ inr (omega way.if-used.is, way.self-bytes-is, way.self-used-is)
-  ]))
+pub impl-Pool-stock-io-returns {𝓁} : impl-Pool-stock-io-returns-goal {𝓁}
+impl-Pool-stock-io-returns known = record {
+  plain = record { done = λ _. rw known.end-self (elim known.if-used-count.branch [
+    | inl way ↦ inr (omega way.if-used-count.is, way.self-used-is)
+    | inr way ↦ inl (omega way.if-used-count.is, grind_qf only (way.self-bytes-is, way.self-used-is))
+  ]) };
+  io = λ _. rw known.end-self (elim known.if-used-count.branch [
+    | inl way ↦ inr (omega way.if-used-count.is, rw way.self-bytes-is (rw way.io-is
+        (subst (λ size. Fetches size known.io.old way.fill.io way.borrow-fill.new) known.ranges.self-bytes-length
+          (way.fill.ensures.io (grind_qf only (way.in_ok-fill.is))))))
+    | inr way ↦ inl (omega way.if-used-count.is, way.io-is)
+  ]);
+}
 
-pub impl-Pool-draw-io-returns {𝓁} : impl-Pool-draw-io-returns-goal {𝓁}
-impl-Pool-draw-io-returns known =
-  let bytes = known.if-used.self-bytes in
-  let used = known.if-used.self-used in
-  record {
-    plain = record { done = λ random is.
-      let text : known.index.result.now ≡ drop used (take (used + 8) bytes) = known.index.ensures.value in
-      let value : random ≡ eight bytes used =
-          sym (grind_qf only (is)) ∙ known.from_le_bytes.ensures.value.0 ∙ ap of_little_endian (known.copy_from_slice.ensures.value ∙ text) in
-      rw known.end-self (draws known.args.self.old bytes used random value (elim known.if-used.branch [
-        | inl way ↦ inl (omega way.if-used.is, way.self-used-is)
-        | inr way ↦ inr (omega way.if-used.is, way.self-bytes-is, way.self-used-is)
-      ])) };
-    io = λ random is. rw known.end-self (elim known.if-used.branch [
-      | inl way ↦ inr (omega way.if-used.is, rw way.self-bytes-is (rw way.io-is
-          (subst (λ size. Fetches size known.io.old way.fill.io way.borrow-fill.new) known.ranges.self-bytes-length
-            (way.fill.ensures.io (grind_qf only (way.in_ok-fill.is))))))
-      | inr way ↦ inl (omega way.if-used.is, way.io-is)
-    ]);
-  }
+pub number-io-returns {𝓁} : number-io-returns-goal {𝓁}
+unfolding native.List.replicate
+number-io-returns known = record { plain = record {}; io = λ random is. (known.borrow-fill.new, known.fill.ensures.io (grind_qf only (known.in_ok-fill.is)), sym (grind_qf only (is)) ∙ known.from_le_bytes.ensures.value.0) }
 
 pub fill-io-loop-done-init {𝓁} : fill-io-loop-done-init-goal {𝓁}
 fill-io-loop-done-init known = nothing_yet
