@@ -432,7 +432,11 @@ or else that of the oldest half-open connection.
 - *What remains of that.* There are 8 such places for each connection that there can be, and 256 more, of 8 bytes each. A cookie that is
   used takes the place of the one before it. With 1000 connections, and 100 that begin with a cookie in a second, one is forgotten after
   80 seconds on average, and 67 to 134 would be enough. A flood of SYNs or of wrong ACKs takes none of these places: only a client that
-  answers a cookie does. Whoever has many real addresses can have them forgotten sooner, but also take all connections. A client is
+  answers a cookie does. One host with a real address is enough to have
+  them forgotten sooner, since its ports lead to all places: about as many handshakes as there are places, 8256 with 1000 connections, and it has to
+  finish them within the time of the cookie that it wants forgotten, during a flood. It gains only that a second connection with the same ISS is possible again
+  for another client whose RST was lost. If the address alone chose among a few places, a host could make us forget only its own. But then all clients behind
+  one proxy or NAT would share these few, and forget each other's in a fraction of a second without any attack. A client is
   refused by mistake if its cookie is the last one at its place, which is as likely as to guess one. Then its next SYN gets another.
 - *No place.* If all are established, a right cookie gets no answer and changes nothing. The client sends again, and may find a place then.
   A wrong or old cookie gets the RST that every ACK for a listener gets.
@@ -676,8 +680,8 @@ MTU than ours isn't found, so lower the MTU by hand there until M6 does it safel
   (RFC 1122, 3.2.1.3), `::`, `::1`, and ::ffff:0:0/96, which are IPv4 addresses in IPv6's form. A packet that says it comes from there is
   dropped too, by UDP, TCP, ICMP, groups and neighbor discovery (`IsUnicast`, `is_single`, `can_answer`): we never send there, so no answer
   would arrive. Only a host without an address yet asks from `::` or 0.0.0.0, and is answered where the RFCs want it.
-- Nothing binds to 0.0.0.0 or `::` (`Unspecified`). Many write these for all addresses, but `None` is that, as it is for both versions, and a
-  socket that is bound to `::` would hear nothing. An address that isn't ours can be bound to: it hears nothing and can't send until the address is added.
+- Nothing binds to one of these either (`BindError::Inner`), as it would hear nothing. Many write 0.0.0.0 or `::` for all addresses, but
+  `None` is that, as it is for both versions. Any other address that isn't ours can be bound to: it hears nothing and can't send until the address is added.
 
 **Differences from smoltcp 0.14.0** that random frames show: smoltcp answers ARP and echo requests from or to a directed broadcast
 address, takes frames to any group, and says that it doesn't know a protocol or an option. It learns from any ARP packet
@@ -1253,9 +1257,11 @@ a state between two steps, that no clause spoke of. They are refused too:
 - An entry names just the bytes that the station wrote for that frame (`PutsFrame`). A chunk has had other connections' frames before, and none of
   it goes out. The stack's contracts say what each of these bytes is.
 - Each frame that the station gets, and each that it is asked for, has a random number of its own (`Draws`): the next eight bytes of a pool of 4096, which
-  is filled with what `getrandom` gave and nothing else (`Refills` in `drivers/random/specs/Pool.antt`). A constant, one number for two frames, and one that is
-  drawn and not used are refused. That Linux's bytes are hard to guess is trusted. `Refills` is about `draw`. `next` calls it and ends the
-  program if Linux gives nothing, and rattle+ has no contract about IO for what may do that. So `next` promises only `Draws`.
+  only `Pool::stock` fills, with what `getrandom` gave and nothing else (`Refills` in `drivers/random/specs/Pool.antt`). `next` can't be called with an empty
+  pool, so `receive` and `send` call `stock` first (`Receives.stocks`, `SendsAll.stocks`). A constant, one number for two frames, one that is drawn and
+  not used, and a pool that is never filled are refused. That Linux's bytes are hard to guess is trusted. If Linux gives none, the program ends. rattle+ has no
+  contract about IO for what may do that, so what `receive` and `send` say is that the pool was stocked, and only `stock` says with what. The fields
+  of the pool are private, so a caller can't fill it with something else, but another function in `drivers/random` could.
 - `wait` says when the device has gone away. It asks each second, also while something else wakes it all the time, as Linux wakes nobody then. The chunks in the rings are lost, and the
   process has to end.
 
