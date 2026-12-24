@@ -254,12 +254,13 @@ impl Connection {
         };
     }
 
-    /// 3.10.5: the user gives the connection up. Returns what to tell the peer.
+    /// 3.10.5: the user gives the connection up. Returns what to tell the peer. In CLOSING and LAST-ACK it says so too, as our
+    /// text and FIN may still wait there.
     pub fn abort(&mut self) -> Reply
         ensures { spec.Becomes self.old self.new (λ old new. new ≡ spec.closed old) }
         ensures tells { result ≡ spec.aborts_with self.old.state self.old.next }
     {
-        let told = is_told(self.state) && !matches!(self.state, State::SynSent);
+        let told = !matches!(self.state, State::SynSent | State::TimeWait | State::Closed);
         self.state = State::Closed;
         if told { Reply::Reset(self.next) } else { Reply::NoReply }
     }

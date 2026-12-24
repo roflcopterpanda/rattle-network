@@ -13,7 +13,7 @@
 //!   drops any old ACK, and all that comes with it.
 //! * [syn_received_rst] A listener is no connection, so there is none that goes back to LISTEN: ours is closed.
 //! * [syn_received_ack_too_low] and others: `Reset` has no window, and smoltcp's has 0.
-//! * [established_abort] A RST has no ACK, by 3.10.5.
+//! * [established_abort] A RST has no ACK, by 3.10.5. We also send it in CLOSING and LAST-ACK, where our FIN may still wait.
 //! * A segment with a hole before it gets an ACK whatever it has, and so does text that lies outside of the window.
 //! * smoltcp has no challenge ACK for a RST inside of the window that isn't exact: it resets the connection.
 //! * A segment without an ACK that is outside of the window gets an ACK. smoltcp drops it.
@@ -735,7 +735,8 @@ fn closing(m: &Machine) {
         let (mut closed, mut aborted, next) = (s, s, s.out[13].wrapping_sub(m.local));
         closed.close();
         assert_eq!(closed.state(), state);
-        assert_eq!(aborted.abort(), if told { Reset(next) } else { Nothing });
+        // The last RFC has no RST in CLOSING and LAST-ACK, but our FIN may not be out yet.
+        assert_eq!(aborted.abort(), if state == TimeWait { Nothing } else { Reset(next) });
         assert_eq!(aborted.state(), Closed);
         gets!(s, { seq: expected, flags: RST }, Nothing);
         assert_eq!((s.state(), s.is_closed(), s.is_reset()), (Closed, true, told));

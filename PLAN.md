@@ -253,6 +253,8 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
   out, and then the FIN (`holds_close`). Meanwhile nothing more is taken. A RST, the user timeout, `release`'s patience or an abort end it
   as they end any attempt, with their own reason. In SYN-RECEIVED of our own attempt it waits too, also without text, so that the way back to
   SYN-SENT stays open. If nothing was written, closing in SYN-SENT ends the attempt at once, and the reason is `Aborted`.
+- An abort sends its RST in CLOSING and LAST-ACK too. RFC 9293, 3.10.5, has none there, as its FIN has gone out before it enters them. Ours
+  are entered when the user closes, while the text and the FIN may still wait for the peer's window.
 - A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - Which window counts isn't decided by SND.WL1 and SND.WL2 alone, as 3.10.7.4 has it. A new ACK always brings its window.

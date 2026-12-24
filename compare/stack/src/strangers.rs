@@ -89,6 +89,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("somebody else's SYN ends no connect", test_forged_syn_ends_no_connect),
     ("somebody else's RST ends no connect", test_forged_rst_ends_no_connect),
     ("what was written before the peer's answer goes out after close", test_close_before_the_answer),
+    ("a peer hears of an abort in every state but TIME-WAIT", test_abort_is_told),
     ("two that connect to each other get one connection", test_simultaneous_open),
     ("thousands of places give way in their order", test_order_of_places),
     ("thousands of timers are served in time in a flood", test_timers_in_flood),
@@ -776,6 +777,62 @@ fn test_forged_rst_ends_no_connect(calls: Calls) {
         assert!(attacked.3 > 1000, "the stranger got in");
         assert_eq!((&alone.0, alone.1), (&attacked.0, attacked.1), "the same SYNs, and the same end");
         assert!(attacked.2 <= attacked.3, "{} packets for {} forged ones", attacked.2, attacked.3);
+    }
+}
+
+/// `abort`, and a `release` whose patience is over, send one RST where the peer still has a connection, whether our text and FIN
+/// have gone out or wait for the window. Without it the peer would wait for them for ever.
+fn test_abort_is_told(calls: Calls) {
+    let client = [10, 5, 5, 1];
+    // How far the peer is: it sent nothing more, it sent its FIN, both sent theirs at once, or it also has our FIN and we wait.
+    for (peer, is_written, window, is_closed, way) in
+        (0..96).map(|n| (n % 4, n / 4 % 2 == 1, [0, 4096][n / 8 % 2], n / 16 % 2 == 1, n / 32))
+    {
+        let mut host = listening(calls, 4);
+        let from_peer = |numbers, flags| {
+            let packet = segment(&client, 1000, &HOST, 80, numbers, flags, b"");
+            let mut head = inside(&packet).to_vec();
+            head[14..18].copy_from_slice(&[u16::to_be_bytes(window), [0, 0]].concat());
+            ip(&client, &HOST, 6, &[], &sealed(&client, &HOST, 6, head, 16))
+        };
+        host.receive(1, 77, &segment(&client, 1000, &HOST, 80, [5, 0], SYN, b""));
+        drain(&mut host, 1);
+        host.receive(1, 77, &from_peer([6, 78], ACK));
+        let end = |host: &mut Host, how: u32| unsafe { (calls.end)(host.it, 0, how) };
+        if is_written && peer != 3 {
+            assert_eq!(unsafe { (calls.write)(host.it, 0, b"answer".as_ptr(), 6) }, 6);
+        }
+        if peer >= 2 {
+            end(&mut host, 0);
+            drain(&mut host, 1);
+        }
+        if peer >= 1 {
+            host.receive(1, 77, &from_peer([6, if peer == 3 { 79 } else { 78 }], ACK | FIN));
+            drain(&mut host, 1);
+        }
+        if is_closed {
+            end(&mut host, 0);
+        }
+        let state = host.state(0);
+        match way {
+            0 => _ = end(&mut host, 1),
+            1 => unsafe { (calls.release)(host.it, 1, 0, 0) },
+            _ => unsafe { (calls.release)(host.it, 1, 0, 1000) },
+        }
+        let mut sent = vec![];
+        for now in [1, 1000, 1001, 1002, 5_000_000] {
+            sent.extend(drain(&mut host, now));
+        }
+        let case = format!("peer: {peer}, written: {is_written}, window: {window}, closed: {is_closed}, way: {way}, state {state}");
+        let flags = |packet: &Vec<u8>| inside(packet)[13];
+        let resets: Vec<_> = sent.iter().filter(|packet| flags(packet) & RST != 0).collect();
+        if state == 8 {
+            assert_eq!(resets.len(), 0, "{case}");
+            continue;
+        }
+        assert_eq!(resets.len(), 1, "{case}");
+        // Nothing comes after it.
+        assert_eq!(flags(sent.last().unwrap()), RST, "{case}");
     }
 }
 
