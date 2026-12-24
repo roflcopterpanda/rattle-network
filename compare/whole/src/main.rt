@@ -7,6 +7,14 @@
 //! (all, if it is left out). The clock goes on by a microsecond with every poll, so for a round trip by about 4, which is much
 //! faster than real time, and timers are due more often. With a last argument of 1 it is 16 times slower. It prints thousandths of Gbit/s, ns a round trip, ns a round trip and millions of datagrams a
 //! second. `open` prints thousandths of a ns for each of so many new connections, at both hosts together.
+//!
+//! `mix`, `mix-udp` and `mix-both` print thousandths of a ns a message of mixed traffic, over TCP, UDP, or a quarter of it UDP. Each
+//! step picks connections, directions and sizes by a fixed random sequence, so neither the branch predictor nor the L1 cache
+//! holds what comes next. The bytes a message are the sequence's seed here, as the sizes come from it. The clock is the slow one:
+//! else the timers for ACKs would go off for nearly every message of 10,000 connections, though they speak every few ms.
+//! `compare/stack` makes the same sequence for smoltcp.
+//! Buffers of 8 KiB always hold what is on its way. 4 KiB are enough for 256 connections or more, and need 160 MB for 10,000,
+//! as there are two at each end. One connection fills them, which counts as `lost`.
 
 #![targets("x86_64-linux")]
 
@@ -26,6 +34,9 @@ ghost { use Rattle.tcp.specs.Endpoint as endpoint_spec };
 
 const SLOTS: usize = 256;
 const LATEST: u64 = 1 << 62;
+/// The messages in a sequence of mixed traffic, and how often it is timed.
+const MESSAGES: usize = 1 << 18;
+const PASSES: usize = 12;
 
 /// Packets on their way in one direction.
 #[derive(Drop)]
@@ -233,6 +244,24 @@ impl World {
     }
 }
 
+/// Like `World::poll`, but with one copy of the code for both hosts, as a real program has it.
+#[unconfined]
+#[inline(never)]
+fn turn(world: &mut World, is_server: bool)
+    requires { spec.Sound world.old.client × spec.Sound world.old.server }
+    ensures { spec.Sound world.new.client × spec.Sound world.new.server }
+{
+    world.polls = world.polls.wrapping_add(1);
+    world.now = if world.is_slow { world.polls / 16 } else { world.polls };
+    let now = world.now;
+    let (it, from, to) = if is_server {
+        (&mut world.server, &mut world.out, &mut world.back)
+    } else {
+        (&mut world.client, &mut world.back, &mut world.out)
+    };
+    poll(it, now, from, to);
+}
+
 #[inline(always)]
 fn write(it: &mut Interface, i: usize, text: &[u8]) -> usize
     requires { spec.Sound it.old }
@@ -387,6 +416,146 @@ fn rate(world: &mut World, case: &Case) -> u64
     320_000_000_000 / best.max(1)
 }
 
+/// The next of a row of random numbers (xorshift64*).
+fn random(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545f4914f6cdd1d)
+}
+
+/// Mixed traffic: a message in each number. Its socket is in bits 0 to 15, its length in 16 to 26. Bit 27 is set if the
+/// server sends it, 28 if it is a datagram, and 29 if it is the last of its step.
+///
+/// Three of four steps have one message, and the others 2 to 8, which are on their way at once. Of 16 messages 5 have
+/// 1 byte, 6 have 64, 4 have 300, and one has 1400, but only one such in a step, so that a small buffer holds it all.
+#[unconfined]
+fn sequence(case: &Case, is_udp: bool, is_both: bool) -> Vec<u32>
+    requires some { 0 < case.now.busy }
+{
+    let mut state = (case.len as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 0xbf58476d1ce4e5b9;
+    let mut all: Vec<u32> = Vec::new();
+    let mut left: u64 = 0;
+    let mut has_long = false;
+    for i in 0..MESSAGES {
+        let r = random(&mut state);
+        if left == 0 {
+            left = if r % 4 != 0 { 1 } else { 2 + (r >> 2) % 7 };
+            has_long = false;
+        }
+        left -= 1;
+        let len: u32 = match (r >> 8) % 16 {
+            0..=4 => 1,
+            5..=10 => 64,
+            11..=14 => 300,
+            _ => if has_long { 64 } else { 1400 },
+        };
+        has_long = has_long || len == 1400;
+        let socket = ((r >> 32) % case.busy as u64 % 65536) as u32;
+        let is_datagram = is_udp || is_both && (r >> 13) % 4 == 0;
+        let is_last = left == 0 || i == MESSAGES - 1;
+        all.push(socket | len << 16 | (((r >> 12) % 2) as u32) << 27 | (is_datagram as u32) << 28 | (is_last as u32) << 29);
+    }
+    all
+}
+
+/// Copies a datagram, or up to `len` bytes of a stream, to `into`, and gives how many came.
+#[inline(always)]
+fn accept(it: &mut Interface, is_datagram: bool, i: usize, len: usize, into: &mut [u8]) -> usize
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if is_datagram {
+        take(it, i, into)
+    } else if let Some(into) = into.get_mut(..len) {
+        read(it, i, into)
+    } else {
+        0
+    }
+}
+
+/// Passes all messages of a sequence, and says if each came with all of its bytes. If `is_checked` it compares them too.
+#[unconfined]
+#[inline(never)]
+fn pass(world: &mut World, messages: &[u32], text: &[u8], into: &mut [u8], is_checked: bool) -> bool
+    requires { spec.Sound world.old.client × spec.Sound world.old.server }
+    ensures { spec.Sound world.new.client × spec.Sound world.new.server }
+{
+    let mut at: usize = 0;
+    let mut is_right = true;
+    while at < messages.len() {
+        let start = at;
+        let mut sides: u32 = 0;
+        while let Some(&message) = messages.get(at) {
+            let is_server = message >> 27 & 1 != 0;
+            let i = message as usize % 65536;
+            let len = (message >> 16) as usize % 2048;
+            sides |= 1 << (message >> 27 & 1);
+            // Texts start at different places, so that one that comes in another's place is seen.
+            if let Some(text) = text.get(at % 256..at % 256 + len) {
+                let host = world.host(is_server);
+                if message >> 28 & 1 != 0 {
+                    send(host, i, is_server, text);
+                } else {
+                    write(host, i, text);
+                }
+            }
+            at += 1;
+            if message >> 29 & 1 != 0 {
+                break;
+            }
+        }
+        // Who sends goes first. If both do, the first gets its turn again to receive.
+        let is_server = sides == 2;
+        turn(world, is_server);
+        turn(world, !is_server);
+        if sides == 3 {
+            turn(world, is_server);
+        }
+        for k in start..at {
+            let Some(&message) = messages.get(k) else {
+                return false;
+            };
+            let is_server = message >> 27 & 1 != 0;
+            let i = message as usize % 65536;
+            let len = (message >> 16) as usize % 2048;
+            let count = accept(world.host(!is_server), message >> 28 & 1 != 0, i, len, into);
+            is_right = is_right && count == len;
+            if is_checked {
+                is_right = is_right && into.get(..len) == text.get(k % 256..k % 256 + len);
+            }
+        }
+    }
+    is_right
+}
+
+/// Thousandths of a nanosecond for a message of mixed traffic. A first pass, which isn't timed, compares all bytes.
+#[unconfined]
+fn mix(world: &mut World, messages: &[u32]) -> u64
+    requires { spec.Sound world.old.client × spec.Sound world.old.server }
+    ensures { spec.Sound world.new.client × spec.Sound world.new.server }
+{
+    let mut text: Vec<u8> = vec![0; 2048];
+    for (i, byte) in text.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    let mut into: Vec<u8> = vec![0; 2048];
+    let mut best: u64 = u64::MAX;
+    for n in 0..PASSES + 1 {
+        let start = Instant::now();
+        if !pass(world, messages, &text, &mut into, n == 0) {
+            println!("lost");
+            return 0;
+        }
+        if n != 0 {
+            best = best.min(since(start));
+        }
+    }
+    best.saturating_mul(1000) / MESSAGES as u64
+}
+
 #[unconfined]
 fn number(at: usize) -> usize {
     match std::env::args().nth(at) {
@@ -398,10 +567,21 @@ fn number(at: usize) -> usize {
 #[unconfined]
 fn main() {
     let kind = std::env::args().nth(1).unwrap_or(String::new());
-    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6), busy: number(7), is_slow: number(8) != 0 };
+    let is_mix = kind == "mix" || kind == "mix-udp" || kind == "mix-both";
+    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6), busy: number(7), is_slow: number(8) != 0 || is_mix };
     let case = Case { busy: if case.busy == 0 { case.count } else { case.busy }, ..case };
     if case.mtu < 1280 || case.mtu > 65535 || case.buffer == 0 || case.buffer > 1073741824 || case.count == 0 || case.count > 65536 || case.busy == 0 || case.busy > case.count {
         println!("usage: whole (bulk | tcp | udp | rate | open) (4 | 6) MTU BUFFER LENGTH SOCKETS [BUSY [1]]");
+        println!("       whole (mix | mix-udp | mix-both) (4 | 6) MTU BUFFER SEED SOCKETS [BUSY]");
+        return;
+    }
+    if is_mix {
+        let is_udp = kind == "mix-udp";
+        let is_both = kind == "mix-both";
+        let messages = sequence(&case, is_udp, is_both);
+        let mut world = World::new(&case, if is_udp || is_both { case.count } else { 0 }, if is_udp { 0 } else { case.count });
+        let result = mix(&mut world, &messages);
+        println!("{result}");
         return;
     }
     let is_udp = kind == "udp" || kind == "rate";
