@@ -4,13 +4,14 @@
 
 from Rattle.tcp.specs.Timer use Acknowledges, WaitsFor, SameAck, SameRtt, KeepsAlive, StartsFor, rung, rung_by
 from Rattle.tcp.specs.Timer use Probes as ProbesShut, Resends as ResendsTimer
+from Rattle.tcp.specs.Endpoint use HasStamps, Leaves
 from Rattle.tcp.specs.Endpoint use Moves, Turns
 from Rattle.tcp.specs.Endpoint use IsProbe
 from Rattle.tcp.specs.Endpoint use Watches
 from Rattle.tcp.specs.Endpoint use may_probe
 from Rattle.tcp.specs.Timer use latest
 from Rattle.tcp.specs.Timer use watched
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Lemmas.Congestion use small-board
 from Rattle.tcp.specs.Lemmas.Machine use near
@@ -76,13 +77,56 @@ tells-earlier c e m e' s alike is =
   let has : has_to_tell m ≡ has_to_tell e = rw (alike.0, alike.1, alike.2) refl in
   record {
     usual = is.usual;
-    silent = λ none. is.silent (has ∙ none);
+    silent = λ none. let it = is.silent (has ∙ none) in (it.0, it.1 ∙ alike.1);
     text = λ some_ tells. let it = is.text some_ (has ∙ tells) in rw (alike.1, alike.4) at it;
     tells = λ empty tells. let it = is.tells empty (has ∙ tells) in rw (alike.0, alike.1, alike.3) at it;
   }
 
 pub tells-both : (e m n : Endpoint) → TellsSame e m → TellsSame m n → TellsSame e n
 tells-both e m n one_ two = (two.0 ∙ one_.0, two.1 ∙ one_.1, two.2 ∙ one_.2, two.3 ∙ one_.3, two.4 ∙ one_.4, two.5 ∙ one_.5)
+
+-- What `next` does to `e` before it makes the segment, as far as `Leaves` asks.
+pub record Stays (e b : Endpoint) : Type 0 where
+  pub answer : (b.answer ≡ e.answer) ⊎ (b.answer ≡ types.endpoint-Answer.Nothing)
+  pub resend : b.resend ≡ true → e.resend ≡ true
+  pub repeat : b.repeat ≡ e.repeat
+  pub stamps : (b.stamps.is_on ≡ e.stamps.is_on) × (b.stamps.base ≡ e.stamps.base)
+      × (b.stamps.recent ≡ e.stamps.recent) × (b.stamps.recent_at ≡ e.stamps.recent_at)
+  pub lives : b.connection.state ≢ Closed
+
+told-blocks : (c : Config) (b e' : Endpoint) (s : Segment) → HasBlocks c b e' s → (e'.repeat ≡ b.repeat) ⊎ ((e'.repeat ≡ none) × (s.blocks ≢ 0))
+told-blocks c b e' s is = go (has_to_tell b) refl (s.count + one s.fin) refl (s.blocks) refl
+  where
+    go : (tells : Bool) → has_to_tell b ≡ tells → (n : ℕ) → s.count + one s.fin ≡ n → (blocks : ℕ) → s.blocks ≡ blocks
+      → (e'.repeat ≡ b.repeat) ⊎ ((e'.repeat ≡ none) × (s.blocks ≢ 0))
+    go false no_ n size blocks some_ = inl (is.silent no_).1
+    go true yes_ (suc n) size blocks some_ = inl (is.text (omega (size)) yes_).2
+    go true yes_ zero size zero none_ = inl ((is.tells size yes_).1 ∙ rw none_ refl)
+    go true yes_ zero size (suc m) some_ = inr ((is.tells size yes_).1 ∙ rw some_ grind, omega (some_))
+
+pub leaves-text : (c : Config) (now : ℕ) (e b e' : Endpoint) (s : Segment) → Stays e b → HasBlocks c b e' s → HasStamps now b.stamps e'.stamps s
+    → (e'.answer ≡ b.answer) × (e'.resend ≡ b.resend) → e'.connection.state ≡ b.connection.state → (s.control.syn ≡ false) × (s.control.rst ≡ false)
+    → Leaves now e e' (some s)
+leaves-text c now e b e' s stays blocks stamps notes state plain = record {
+  answer = rw (sym notes.0) at stays.answer;
+  resend = λ is. stays.resend (sym notes.1 ∙ is);
+  repeat = elim (told-blocks c b e' s blocks) [
+      | inl same_ ↦ inl (same_ ∙ stays.repeat)
+      | inr told ↦ inr (told.0, s, refl, told.1)
+    ];
+  stamps = (stamps.same.0 ∙ stays.stamps.0, stamps.same.1 ∙ stays.stamps.1, stamps.same.2 ∙ stays.stamps.2, stamps.same.3 ∙ stays.stamps.3);
+  edge = λ o is kind. absurd (grind only (is, plain, kind));
+  ends = λ over. absurd (stays.lives (sym state ∙ over));
+}
+
+pub leaves-none : (now : ℕ) (e b : Endpoint) → Leaves now e b none → b.connection.state ≢ Closed → Stays e b
+leaves-none now e b is lives = record {
+  answer = is.answer;
+  resend = is.resend;
+  repeat = elim is.repeat [ inl same_ ↦ same_ | inr told ↦ absurd (grind only (told.2)) ];
+  stamps = is.stamps;
+  lives = lives;
+}
 
 -- What the first segments leave alone if they aren't the peer's SYN.
 abbrev pub KeepsBuffers : Endpoint → Endpoint → Type 0
@@ -529,6 +573,7 @@ pub consumed : (incoming : ℕ) (e : Endpoint) (d : Connection) (r : Receive) (c
     → Reads incoming e (with_received e d r) count
 consumed incoming e d r count took few becomes = record {
   pace = (refl, refl, refl);
+  rest = refl;
   sound = λ c outgoing t s.
     let after = becomes t s.is in
     (after.0, consumed-sound c incoming outgoing e d r count t after.0 s took few after.1 after.2, after.2,
