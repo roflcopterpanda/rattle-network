@@ -102,15 +102,20 @@ station-impl-Station-send-returns-clause-done known =
   let way_is : way old.host.ip.routes (take n out) ≡ known.way.result =
       rw packet_is (rw (sym known.transmit-len.ensures.setup.1) (sym known.way.ensures.value)) in
   let header : IsTo old known.args.out.new known.match-way.to = rw known.end-out known.put_header.ensures.value.header in
-  let carries : Carries known.args.now old known.args.out.new (take n out) =
-    elim known.match-way.branch [ inl it ↦ inl (way_is ∙ it.in-Everyone.is, subst (IsTo old known.args.out.new) it.to-is header)
+  let carries : Carries known.args.now old known.args.self.new known.args.out.new (take n out) =
+    elim known.match-way.branch [ inl it ↦ inl (way_is ∙ it.in-Everyone.is, subst (IsTo old known.args.out.new) it.to-is header, rw (ap (λ s. s.neighbors) known.end-self) it.self-neighbors-is)
     | inr it ↦ inr (it.in-Via.field-0, it.in-Via.field-1, it.in-Some-resolve.field-0, way_is ∙ it.in-Via.is
         , subst (Knows old.neighbors known.args.now it.in-Via.field-0) it.in-Some-resolve.is it.resolve-mac.ensures.known
-        , subst (IsTo old known.args.out.new) it.to-is header) ] in
+        , subst (IsTo old known.args.out.new) it.to-is header
+        , ( let ours : it.is_ours.result ≡ not (is_answer (take n out)) = rw packet_is (grind_qf only (it.is_ours.is, it.is_answer.ensures.value)) in
+            let either = (let is : it.after-if-is_ours-in-Via.value ≡ (it.is_ours.result || it.in-Via.field-1) = grind in is ∙ ap (λ o. o || it.in-Via.field-1) ours) in
+            rw (ap (λ s. s.neighbors) known.end-self) (rw it.self-neighbors-is
+              (subst (λ o. Wants old.neighbors it.borrow-resolve.new known.args.now o it.in-Via.field-1 it.in-Via.field-0) either it.resolve-mac.ensures.done)) )
+        , rw (ap (λ s. s.neighbors) known.end-self) (rw it.self-neighbors-is it.resolve-mac.ensures.guards)) ] in
   ( rw known.end-self (record { mac = refl; answers = refl; released = refl; had = refl })
   , n, refl
   , rw rest (rw known.end-self sends)
-  , subst (λ p. Carries known.args.now old known.args.out.new (take n p)) (sym rest) carries
+  , subst (λ p. Carries known.args.now old known.args.self.new known.args.out.new (take n p)) (sym rest) carries
   , ap (λ s. s.waiting) known.end-self
   , ap (λ s. s.lost) known.end-self )
 

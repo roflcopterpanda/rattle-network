@@ -327,12 +327,6 @@ pub record PutsHeader (out out' to from : List ℕ) : Type 0 where
 abbrev pub IsTo : (s : Station) → (out mac : List ℕ) → Type 0
 IsTo s out mac = take 14 out ≡ ethernet.encode record { destination = mac; source = s.mac; ether_type = ether_type (drop 14 out) }
 
--- A broadcast goes to all, and any other packet only to the address that is known now for its next hop.
-abbrev pub Carries : (now : ℕ) (s : Station) (out packet : List ℕ) → Type 0
-Carries now s out packet =
-    ((way s.host.ip.routes packet ≡ Everyone) × IsTo s out all_stations)
-    ⊎ ((next : Hop) × (is_gate : Bool) × (mac : List ℕ) × (way s.host.ip.routes packet ≡ Via next is_gate) × Knows s.neighbors now next (some mac) × IsTo s out mac)
-
 pub record SameButHostAndNeighbors (s s' : Station) : Type 0 where
   pub mac : s'.mac ≡ s.mac
   pub answers : s'.answers ≡ s.answers
@@ -363,6 +357,14 @@ abbrev pub is_answer : (packet : List ℕ) → Bool
 is_answer packet = cond (leb 28 (length packet) && eqb (u8_at packet 0 / 16) 4) (is_answer4 packet)
     (cond (leb 48 (length packet) && eqb (u8_at packet 0 / 16) 6) (is_answer6 packet) false)
 
+-- A broadcast goes to all, and any other packet only to the address that is known now for its next hop. That one may be asked for
+-- again before his address is out of date (`Wants`), and all else that we know of neighbors stays.
+abbrev pub Carries : (now : ℕ) (s s' : Station) (out packet : List ℕ) → Type 0
+Carries now s s' out packet =
+    ((way s.host.ip.routes packet ≡ Everyone) × IsTo s out all_stations × (s'.neighbors ≡ s.neighbors))
+    ⊎ ((next : Hop) × (is_gate : Bool) × (mac : List ℕ) × (way s.host.ip.routes packet ≡ Via next is_gate) × Knows s.neighbors now next (some mac) × IsTo s out mac
+      × Wants s.neighbors s'.neighbors now (not (is_answer packet) || is_gate) is_gate next × Guards s.neighbors s'.neighbors now is_gate next)
+
 -- A packet that can't go now: nobody is known for its next hop, who is then asked for, or it has none.
 abbrev pub Holds : (now : ℕ) (s s' : Station) (packet : List ℕ) → Type 0
 Holds now s s' packet =
@@ -384,7 +386,7 @@ Sends now s s' out Again = (IsQuiet now s s' × (0 < s.answers.count))
     ⊎ (SameButHostAndNeighbors s s' × (out' : List ℕ) × (len : ℕ)
       × Host-transmits now s.host s'.host out' (some len) × Holds now s s' (take len out'))
 Sends now s s' out (Frame n) = SameButHostAndNeighbors s s' × (len : ℕ) × (n ≡ 14 + len)
-    × Host-transmits now s.host s'.host (drop 14 out) (some len) × Carries now s out (take len (drop 14 out))
+    × Host-transmits now s.host s'.host (drop 14 out) (some len) × Carries now s s' out (take len (drop 14 out))
     × (s'.waiting ≡ s.waiting) × (s'.lost ≡ s.lost)
 
 -- Only a frame that is longer than `out` is lost.
