@@ -831,8 +831,9 @@ It is made for who receives market data: many groups, one or a few sockets, smal
   | it was sent neither to us, nor to all systems, nor to a group that we are in | 9776, 4.1.12; 9777, 5.1.15 |
   | its source can't be a host: a group, a broadcast address, loopback, or ourselves. 0.0.0.0 is accepted for IPv4, since switches use it | none, see below |
   | it is a general one for IPv4 and was sent to a group | 9776, 9.1 ("SHOULD") |
+  | it is a general one for IPv4, was sent to our own address, and we reach its source only by a router, or not at all | against 9776, 4.1.12: see below |
 
-  One to our own unicast address is accepted, as both RFCs demand, and some switches send them (`alone` in `lemmas/Station.antt`).
+  Any other to our own unicast address is accepted, as both RFCs demand, and some switches send them (`alone` in `lemmas/Station.antt`).
 - **Hostile messages.** No packet changes who is in a group, or takes a slot. Others' reports do nothing. However many
   questions come, a group is told of at most once in 100 ms, but for its own changes.
 - Strangers' fragments take no room: a fragment is kept only if some socket wants its source and group.
@@ -866,18 +867,20 @@ It is made for who receives market data: many groups, one or a few sockets, smal
   our own sockets in the group.
 - **A datagram for a group that is longer than the MTU isn't sent** (`TooLong`). Joining works for up to 65,507 bytes.
 - **An old question to one of our own addresses changes no mode.** RFC 9776 (4.1.12) says that "a system MUST accept and process any Query whose
-  IP Destination Address field contains any of the addresses (unicast or multicast) assigned to the interface". We answer it, but as
+  IP Destination Address field contains any of the addresses (unicast or multicast) assigned to the interface". We answer it if its source is on our link, but as
   IGMPv3 or MLDv2, and that is less than the RFC wants. A TTL of 1 doesn't show that a packet is from the link: who is n routers away sends it with n + 1.
   So otherwise anybody on the internet could keep us from naming sources for minutes, with 28 bytes. The price: a switch that knows only IGMPv2 and asks
   each station at its own address can't read our answers, and cuts us off. RFC 2236 (9) has such questions go to 224.0.0.1, so it would break that RFC.
 - **A question whose source can't be a host is ignored,** which no RFC says. Sources outside our nets are accepted, since such queriers exist, and
-  to ignore one would cut us off.
+  to ignore one would cut us off. But a question about all groups that they, or 0.0.0.0, send to our own IPv4 address is ignored, for it could come from
+  anywhere, and the answer is long.
 - **The pause before a change is told again is at least 100 ms.** The RFC wants a time "chosen at random from the range (0, [Unsolicited Report Interval])", but
   two reports that follow each other at once are lost together.
 - **A leave may stay untold** if more than 32 groups are left and others joined in a full table before a `transmit`. The new groups count more. Call
   `transmit` after 32, or ask for more `Sizes::groups` than you need.
-- **One question of 52 bytes can draw 1.1 MB of reports** if we are in 1000 IPv6 groups with 64 sources each, and again after 100 ms. It has to come from the
-  link, and it costs that link more than us. A pause that grows with the size of the answer would help, but a right router might ask again within it.
+- **One question of 52 bytes can draw 1.1 MB of reports** if we are in 1000 IPv6 groups with 64 sources each, and again after 100 ms. With MLD it has to come
+  from the link. With IGMP it has to go to 224.0.0.1, which no router forwards, or its source has to be on our link: somebody elsewhere has to forge
+  that, and routers should let nothing in from outside that says it is from inside. It costs our link more than us. A pause that grows with the size of the answer would help, but a right router might ask again within it.
 - **Four small fragments can push out a feed's datagram** if `parts` is 4: the one that began first makes room. They have to be for a group that we are in, and from a source
   that a socket wants, so name sources, or ask for more `parts`. The port doesn't count, for only the first fragment has it.
 - Unicast to a port that only a socket in `groups` has gets "port unreachable", since such sockets only get what goes to a group. For both, bind

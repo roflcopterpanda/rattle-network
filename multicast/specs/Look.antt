@@ -10,7 +10,7 @@ from Rattle.multicast.types use interface-Interface as Interface, look-Asked as 
 from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data as Datagram, Other, Unjoined
 from Rattle.net.specs.Key use IsUnicast, destination
 from Rattle.net.specs.Packet use opened, payload
-from Rattle.net.specs.Routes use is_broadcast, is_ours
+from Rattle.net.specs.Routes use hop, is_broadcast, is_ours
 from Rattle.net.types use packet-Opened as Opened, routes-Routes as Routes
 from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.specs.Alert use is_in4, message6
@@ -21,7 +21,7 @@ from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
 from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌, ◌↔◌
 from native.Bool use eqb
 from native.List use drop, length, take
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -50,6 +50,26 @@ is_all (V6 to) = eqb (of_big_endian to) 338963523518870617245727861364146307073
 -- these proxy queries" (RFC 4541, 2.1.1).
 abbrev pub CanAsk : Routes → Address → Type 0
 CanAsk r from = (IsUnicast from ⊎ (from ≡ V4 0)) × (is_broadcast r from ≡ false) × (is_ours r from ≡ false)
+
+-- Whom we reach without a router.
+abbrev pub is_itself : (hop : Option ℕ) → ℕ → Bool
+is_itself none address = false
+is_itself (some next) address = eqb next address
+
+abbrev pub is_near : Routes → Address → Bool
+is_near r (V4 a) = is_itself (hop r.four a) a
+is_near r (V6 a) = is_itself (hop r.six (of_big_endian a)) (of_big_endian a)
+
+abbrev pub is_about_all : Option Address → Bool
+is_about_all none = true
+is_about_all (some group) = false
+
+-- A question of IPv4 about all groups that didn't go to all systems went to an address of ours, so it may come from anywhere.
+-- The answer can be thousands of times as long, on our own link. So it has to come from somebody on the link. That is less than RFC 9776,
+-- 4.1.12, wants, but a router loses nothing: "General Queries are sent with an IP destination address of 224.0.0.1" (4.1.12
+-- too). One about a single group draws one record, and one of MLD has a source on the link.
+abbrev pub is_heard : Routes → (from : Address) → Asked → Bool
+is_heard r from q = q.is_v6 || q.is_to_all || not (is_about_all q.group) || is_near r from
 
 abbrev pub in_group : (is_joined : Bool) → Option Address → Address → Bool
 in_group is_joined none (V4 to) = false
@@ -132,6 +152,9 @@ pub data IsIgnored (n : Interface) (r : Routes) (packet : List ℕ) (o : Opened)
   -- "Hosts SHOULD ignore v1, v2, or v3 General Queries sent to a multicast address other than 224.0.0.1" (RFC 9776, 9.1).
   is_general : (s d : ℕ) (q : Query) → o.addresses ≡ Both4 s d → membership.decode o.addresses (payload packet o) ≡ some q
     → group_of q ≡ none → is_ours r (V4 d) ≡ false → is_all (V4 d) ≡ false → IsIgnored n r packet o
+  -- It is about all groups, went to our own address, and comes from beyond a router (`is_heard`).
+  is_from_afar : (s d : ℕ) (q : Query) → o.addresses ≡ Both4 s d → membership.decode o.addresses (payload packet o) ≡ some q
+    → group_of q ≡ none → is_all (V4 d) ≡ false → is_near r (V4 s) ≡ false → IsIgnored n r packet o
   is_from_nobody : ¬ CanAsk r (source o.addresses) → IsIgnored n r packet o
 
 -- ---- Datagrams
@@ -170,6 +193,7 @@ pub record IsQuestion (n : Interface) (r : Routes) (packet : List ℕ) (q : Aske
   pub protocol : opened_as.protocol ≢ 17
   pub is : asked (is_ours r (destination opened_as.addresses)) is_joined packet opened_as ≡ some q
   pub from : CanAsk r (source opened_as.addresses)
+  pub heard : is_heard r (source opened_as.addresses) q ≡ true
 
 -- Why a packet is none of these.
 pub data IsOther (n : Interface) (r : Routes) (packet : List ℕ) : Type 0 where

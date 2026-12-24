@@ -44,8 +44,9 @@ fn igmp(from: IpAddress, to: IpAddress, alert: bool, body: &[u8]) -> Vec<u8> {
 
 // ---- Strangers
 
-/// Somebody who isn't on the link sends one packet to our own address, so that its TTL is 1 when it comes. It is answered, and
-/// changes nothing: only what went to 224.0.0.1 or ff02::1 is surely from the link, for no router forwards that.
+/// Somebody sends one packet to our own address, so that its TTL is 1 when it comes. A question about all groups is answered if
+/// its source is on our net, and changes nothing: only what went to 224.0.0.1 or ff02::1 is surely from the link, for no router
+/// forwards that.
 fn far(calls: Calls) {
     let stranger = IpAddress::v4(203, 0, 113, 7);
     for (six, body) in [(false, vec![0x11, 0, 0, 0, 0, 0, 0, 0]), (false, vec![0x11, 10, 0, 0, 0, 0, 0, 0]), (true, vec![])] {
@@ -65,7 +66,7 @@ fn far(calls: Calls) {
             it[at..at + 2].copy_from_slice(&((check & 0xffff) as u16 + (check >> 16) as u16).to_be_bytes());
             it
         } else {
-            igmp(stranger, v4(10, 0, 1), true, &body)
+            igmp(v4(10, 0, 7), v4(10, 0, 1), true, &body)
         };
         world.ours.receive(world.now, &question);
         world.wait(20 * SECOND);
@@ -79,6 +80,25 @@ fn far(calls: Calls) {
         world.ours.leave(world.now, 0, group, Some(source));
         world.wait(5 * SECOND);
         assert!(world.sent.len() == 2 && world.sent.iter().all(|it| it.1.kind < 100), "far: {:?}", world.sent);
+    }
+    // Who isn't on our net, or doesn't say who it is, hears of one group, but not of all by one question to our own address.
+    for from in [stranger, v4(0, 0, 0), v4(10, 0, 7)] {
+        for (is_general, group) in [(true, [0; 4]), (false, bytes(&group4(1)).try_into().unwrap())] {
+            for old in [false, true] {
+                let mut world = World::new(calls, false, true, 4);
+                assert_eq!(world.ours.join(world.now, 0, group4(1), None), 0);
+                world.wait(5 * SECOND);
+                world.sent.clear();
+                let mut body = [&[0x11, 10, 0, 0][..], &group].concat();
+                if !old {
+                    body.extend([2, 125, 0, 0]);
+                }
+                world.ours.receive(world.now, &igmp(from, v4(10, 0, 1), true, &body));
+                world.wait(2 * SECOND);
+                let is_heard = !is_general || from == v4(10, 0, 7);
+                assert_eq!(world.sent.len(), usize::from(is_heard), "far: from {from} to us, about all: {is_general}, old: {old}");
+            }
+        }
     }
     // 0.0.0.0 is a switch, and queriers may have addresses of other nets.
     for (from, is_heard) in [
@@ -97,7 +117,7 @@ fn far(calls: Calls) {
             assert_eq!(kinds, if !is_heard { vec![] } else if old { vec![101] } else { vec![2] }, "far: from {from}, old: {old}");
         }
     }
-    println!("ok    groups: an old question to our own address changes no mode, and one from nobody does nothing");
+    println!("ok    groups: an old question to our own address changes no mode, and one from nobody, or from afar about all groups, does nothing");
 }
 
 // ---- Silence

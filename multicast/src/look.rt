@@ -53,7 +53,8 @@ pub enum Seen {
     Unjoined,
     /// Its length or checksum is wrong.
     Broken,
-    /// A fragment, another protocol, a source that can't be one, a report of others, or a question that isn't right or that no host can have sent.
+    /// A fragment, another protocol, a source that can't be one, a report of others, or a question that isn't right, that no host can have sent,
+    /// or that is about all groups and came to our own address by a router.
     Other,
 }
 
@@ -147,6 +148,26 @@ fn can_ask(routes: &Routes, from: &Address) -> bool
     !routes.is_broadcast(from) && !routes.is_ours(from)
 }
 
+/// Whether we answer a question from there. `spec.is_heard` says why.
+fn is_heard(routes: &Routes, from: &Address, q: &Asked) -> bool
+    ensures { result ≡ spec.is_heard routes.now from.now q.now }
+{
+    if q.is_v6 || q.is_to_all || q.group.is_some() {
+        return true;
+    }
+    let (hop, from) = match from {
+        Address::V4(from) => (routes.four.hop(*from as u128), *from as u128),
+        Address::V6(from) => {
+            let from = u128::from_be_bytes(*from);
+            (routes.six.hop(from), from)
+        }
+    };
+    match hop {
+        Some(hop) => hop == from,
+        None => false,
+    }
+}
+
 /// Reads a question, if it is one that we may answer.
 #[inline(never)]
 fn asked(packet: &[u8], it: &Opened, at: &Place) -> Option<Asked>
@@ -188,7 +209,11 @@ impl Interface {
         let Some(asked) = asked(packet, it, &Place { to, is_to_us, is_joined }) else {
             return Seen::Other;
         };
-        if !can_ask(routes, &source(&it.addresses)) {
+        let from = source(&it.addresses);
+        if !can_ask(routes, &from) {
+            return Seen::Other;
+        }
+        if !is_heard(routes, &from, &asked) {
             return Seen::Other;
         }
         Seen::Asked(asked)

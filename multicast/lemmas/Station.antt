@@ -16,7 +16,7 @@ from Rattle.link.types.station-Got use Foreign, Host
 from Rattle.link.types.station-Got use Link as Used
 from Rattle.multicast.specs.Groups use Does, HearsAsked
 from Rattle.multicast.specs.Lemmas.Look use heard, protocols
-from Rattle.multicast.specs.Look use CanAsk, Joined, asked, source
+from Rattle.multicast.specs.Look use CanAsk, Joined, asked, is_heard, source
 from Rattle.multicast.specs.Station use FromOthers, Leaves, Receives, is_left, with_link
 from Rattle.multicast.specs.Station use is_ours as is_for_groups
 from Rattle.multicast.types use look-Asked as Asked, look-Seen as Seen, station-Got as Got, station-Station as Station
@@ -111,23 +111,26 @@ pub alone : (old new : Station) (now time random : ℕ) (frame : List ℕ) (resu
     → Receives old new now time random frame result → is_for_groups frame ≡ false → ethernet.decode frame ≡ some h → IsForHost old.link h (drop 14 frame)
     → opened (drop 14 frame) ≡ some o → piece_opened (drop 14 frame) ≡ none → Joined old.groups.interface (destination o.addresses) joined
     → asked (is_ours old.link.host.ip.routes (destination o.addresses)) joined (drop 14 frame) o ≡ some q
-    → CanAsk old.link.host.ip.routes (source o.addresses) → (result ≡ Group (Question q)) × HearsAsked old.groups new.groups now q
-alone old new now time random frame result h o joined q r mine decodes for opens whole j is can =
+    → CanAsk old.link.host.ip.routes (source o.addresses)
+    → is_heard old.link.host.ip.routes (source o.addresses) q ≡ true → (result ≡ Group (Question q)) × HearsAsked old.groups new.groups now q
+alone old new now time random frame result h o joined q r mine decodes for opens whole j is can near =
   let f = r.others mine in
   let strange : IsStrange (drop 14 frame) o = record { opens = opens; whole = whole; others = protocols _ joined (drop 14 frame) o q is } in
   let x = left old.link f.link now random frame f.got h o f.hears decodes for strange in
   let is' : asked (is_ours f.link.host.ip.routes (destination o.addresses)) joined (drop 14 frame) o ≡ some q = rw x.1 is in
   let can' : CanAsk f.link.host.ip.routes (source o.addresses) = rw x.1 can in
-  by result (f.left x.0 (long frame h decodes)) is' can'
+  let near' : is_heard f.link.host.ip.routes (source o.addresses) q ≡ true = rw x.1 near in
+  by result (f.left x.0 (long frame h decodes)) is' can' near'
   where
     f : FromOthers old new now time random frame result
     f = r.others mine
     by : (result : Got) → Leaves (with_link old f.link) new now time (drop 14 frame) f.got result
         → asked (is_ours f.link.host.ip.routes (destination o.addresses)) joined (drop 14 frame) o ≡ some q
-        → CanAsk f.link.host.ip.routes (source o.addresses) → (result ≡ Group (Question q)) × HearsAsked old.groups new.groups now q
-    by (Link got) (_, _, hear) is' can' = let e = heard old.groups.interface f.link.host.ip.routes (drop 14 frame) Other o joined q hear.looks opens j is' can' in absurd (grind only (e))
-    by (Group seen) (_, hear, _) is' can' =
-      let e = heard old.groups.interface f.link.host.ip.routes (drop 14 frame) seen o joined q hear.looks opens j is' can' in
+        → CanAsk f.link.host.ip.routes (source o.addresses)
+        → is_heard f.link.host.ip.routes (source o.addresses) q ≡ true → (result ≡ Group (Question q)) × HearsAsked old.groups new.groups now q
+    by (Link got) (_, _, hear) is' can' near' = let e = heard old.groups.interface f.link.host.ip.routes (drop 14 frame) Other o joined q hear.looks opens j is' can' near' in absurd (grind only (e))
+    by (Group seen) (_, hear, _) is' can' near' =
+      let e = heard old.groups.interface f.link.host.ip.routes (drop 14 frame) seen o joined q hear.looks opens j is' can' near' in
       (ap Group e, subst (Does old.groups new.groups now time (drop 14 frame)) e hear.does)
-    by (Whole start end seen) x is' can' = absurd x
-    by Part x is' can' = absurd x
+    by (Whole start end seen) x is' can' near' = absurd x
+    by Part x is' can' near' = absurd x
