@@ -285,12 +285,14 @@ fn push_sack(bytes: &mut [u8], at: usize, blocks: u8, edges: &[u32; 8]) -> usize
     end
 }
 
-/// Writes the options at the start of `bytes`, and gives a number that folds to their sum.
-fn write_options(bytes: &mut [u8], options: &Options) -> u64
-    requires blocks { options.now.sack_blocks ≤ 4 }
-    requires room { length (spec.encode_options options.now) ≤ length bytes.old }
-    requires few { length (spec.encode_options options.now) ≤ 40 }
-    ensures { lemmas.WritesOptions bytes.old bytes.new (spec.encode_options options.now) result }
+/// Writes the options at the start of `bytes`, and gives a number that folds to their sum. They come by value, or every
+/// header would have to be in memory.
+#[inline(never)]
+fn write_options(bytes: &mut [u8], options: Options) -> u64
+    requires blocks { options.sack_blocks ≤ 4 }
+    requires room { length (spec.encode_options options) ≤ length bytes.old }
+    requires few { length (spec.encode_options options) ≤ 40 }
+    ensures { lemmas.WritesOptions bytes.old bytes.new (spec.encode_options options) result }
 {
     let end = push_mss(bytes, 0, options.mss);
     let end = push_window_scale(bytes, end, options.window_scale);
@@ -298,6 +300,22 @@ fn write_options(bytes: &mut [u8], options: &Options) -> u64
     let end = push_timestamps(bytes, end, options.timestamps);
     let end = push_sack(bytes, end, options.sack_blocks, &options.sack_edges);
     sum(&bytes[..end]) as u64
+}
+
+/// Writes the header but for its options, field by field: to put all of its bytes together first takes three times as long.
+#[inline(always)]
+fn write_fixed(bytes: &mut [u8], header: &Header, offset: u8, flags: u8, checksum: u16)
+    requires { length bytes.old ≡ 20 }
+    ensures { bytes.new ≡ lemmas.fixed_bytes header.now offset flags checksum }
+{
+    let end = push(bytes, 0, header.source_port.to_be_bytes());
+    let end = push(bytes, end, header.destination_port.to_be_bytes());
+    let end = push(bytes, end, header.sequence.to_be_bytes());
+    let end = push(bytes, end, header.acknowledgment.to_be_bytes());
+    let end = push(bytes, end, [offset, flags]);
+    let end = push(bytes, end, header.window.to_be_bytes());
+    let end = push(bytes, end, checksum.to_be_bytes());
+    push(bytes, end, header.urgent.to_be_bytes());
 }
 
 /// The same for the options of most segments, which are none or just timestamps.
@@ -316,7 +334,7 @@ fn write_timestamps(bytes: &mut [u8], timestamps: Option<(u32, u32)>) -> u64
 
 /// Writes the header at the start of `packet`, with the checksum of itself and a payload, whose place is right behind
 /// it. The payload may be there already, and `payload_sum` is that of `checksum::copy`.
-#[inline]
+#[inline(always)]
 pub fn emit(packet: &mut [u8], addresses: &Addresses, header: &Header, payload_len: usize, payload_sum: u16)
     requires encodes { spec.Encodes header.now payload_len }
     requires room { header.now.header_len ≤ length packet.old }
@@ -329,7 +347,7 @@ pub fn emit(packet: &mut [u8], addresses: &Addresses, header: &Header, payload_l
             if o.mss.is_none() && o.window_scale.is_none() && !o.sack_permitted && o.sack_blocks == 0 {
                 write_timestamps(rest, o.timestamps)
             } else {
-                write_options(rest, o)
+                write_options(rest, *o)
             }
         }
     };
@@ -341,14 +359,5 @@ pub fn emit(packet: &mut [u8], addresses: &Addresses, header: &Header, payload_l
     let total = pseudo_total(addresses, 6, len) + header.source_port as u64 + header.destination_port as u64
         + header.sequence as u64 + header.acknowledgment as u64 + (offset as u64 * 256 + flags as u64)
         + header.window as u64 + header.urgent as u64 + options_total + payload_sum as u64;
-    let [s0, s1] = header.source_port.to_be_bytes();
-    let [d0, d1] = header.destination_port.to_be_bytes();
-    let [q0, q1, q2, q3] = header.sequence.to_be_bytes();
-    let [a0, a1, a2, a3] = header.acknowledgment.to_be_bytes();
-    let [w0, w1] = header.window.to_be_bytes();
-    let [c0, c1] = (65535 - fold(total)).to_be_bytes();
-    let [u0, u1] = header.urgent.to_be_bytes();
-    fixed.copy_from_slice(&[
-        s0, s1, d0, d1, q0, q1, q2, q3, a0, a1, a2, a3, offset, flags, w0, w1, c0, c1, u0, u1,
-    ]);
+    write_fixed(fixed, header, offset, flags, 65535 - fold(total));
 }

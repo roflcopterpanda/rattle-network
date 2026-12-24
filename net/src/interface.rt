@@ -130,20 +130,17 @@ impl Interface {
         ensures later { result ≡ None → now < streams_spec.wake self.new.streams }
         ensures notes { streams_spec.Notes self.old.streams self.new.streams }
     {
-        if self.is_udp_next {
-            if let Some(len) = self.datagrams.transmit(out) {
-                self.is_udp_next = false;
-                return Some(len);
-            }
-            self.streams.transmit(now, out)
-        } else {
-            if let Some(len) = self.streams.transmit(now, out) {
-                self.is_udp_next = true;
-                return Some(len);
-            }
-            let len = self.datagrams.transmit(out)?;
-            Some(len)
+        let was_udp_next = self.is_udp_next;
+        if was_udp_next && let Some(len) = self.datagrams.transmit(out) {
+            self.is_udp_next = false;
+            return Some(len);
         }
+        // The only call, since a second one would be too much code to inline.
+        if let Some(len) = self.streams.transmit(now, out) {
+            self.is_udp_next = true;
+            return Some(len);
+        }
+        if was_udp_next { None } else { self.datagrams.transmit(out) }
     }
 
     /// When `transmit` may next have something, if nothing else happens before.

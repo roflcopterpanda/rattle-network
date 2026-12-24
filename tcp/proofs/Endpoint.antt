@@ -910,9 +910,8 @@ endpoint-impl-Endpoint-answers-returns-clause-moves known = λ h.
       | inl way ↦ (λ _. rw way.self-timer-is way.heard.ensures.value, λ no_. absurd (grind only (no_, way.if-heard.is)))
       | inr way ↦ (λ sure. absurd (grind only (sure, way.if-heard.is)), λ _. way.self-timer-is)
     ] in
-  let owes : Owes c now readable urgent out.heard out.reply known.if-heard.self-timer known.match-reply.self-timer = elim known.match-reply.branch [
-      | inl way ↦ rw way.in-NoReply.is way.self-timer-is
-      | inr (inl way) ↦ rw way.in-Later.is (way.borrow-received.new, way.received.ensures.value, way.self-timer-is ∙ elim way.after-if-has_runs.branch [
+  let owes : Owes c now readable urgent out.heard out.reply known.if-heard.self-timer known.after-match-reply.self-timer = elim known.after-match-reply.branch [
+      | inl way ↦ rw way.in-Later.is (way.borrow-received.new, way.received.ensures.value, way.self-timer-is ∙ elim way.after-if-has_runs.branch [
           | inl soon ↦ soon.self-timer-is ∙ soon.ack_now.ensures.value ∙ elim soon.after-if-has_runs-in-Later.branch [
               | inl gap ↦ rw gap.if-has_runs.is refl
               | inr fills ↦
@@ -923,25 +922,34 @@ endpoint-impl-Endpoint-answers-returns-clause-moves known = λ h.
             let same_ : eqb readable out.part.keep ≡ true = grind only (late.if-readable-keep.is) in
             late.self-timer-is ∙ rw (late.if-has_runs.is, same_) refl
         ])
-      | inr (inr (inl way)) ↦ rw way.in-Ack.is (elim way.after-if-heard.branch [
-          | inl sure ↦ elim sure.after-if-heard-in-Ack.branch [
-              | inl alive ↦ rw alive.if-heard-in-Ack.is (way.self-timer-is ∙ sure.self-timer-is ∙ sure.ack_now-then-may_repeat.ensures.value ∙ rw alive.self-timer-is refl)
-              | inr old ↦ rw old.if-heard-in-Ack.is (old.borrow-may_repeat.new, old.may_repeat.result, old.may_repeat.ensures.value,
-                  way.self-timer-is ∙ sure.self-timer-is ∙ sure.ack_now-then-may_repeat.ensures.value ∙ rw (old.self-timer-is, old.if-may_repeat.is) refl)
+      | inr way ↦ elim way.after-match-reply-else-reply.branch [
+          | inl quiet ↦ rw quiet.in-NoReply.is (way.self-timer-is ∙ quiet.self-timer-is)
+          | inr more ↦
+            let on = way.self-timer-is ∙ more.self-timer-is in
+            let others = way.in_default.is in
+            elim more.match-reply-else-reply-2.branch [
+              | inl way ↦ elim way.in-NoReply-reply.is [ inl is ↦ rw is.is (on ∙ way.self-timer-is) | inr is ↦ absurd (grind only (is.is, others)) ]
+              | inr (inl way) ↦ rw way.in-Ack.is (elim way.after-if-heard.branch [
+                  | inl sure ↦ elim sure.after-if-heard-in-Ack.branch [
+                      | inl alive ↦ rw alive.if-heard-in-Ack.is ((on ∙ way.self-timer-is) ∙ sure.self-timer-is ∙ sure.ack_now-then-may_repeat.ensures.value ∙ rw alive.self-timer-is refl)
+                      | inr old ↦ rw old.if-heard-in-Ack.is (old.borrow-may_repeat.new, old.may_repeat.result, old.may_repeat.ensures.value,
+                          (on ∙ way.self-timer-is) ∙ sure.self-timer-is ∙ sure.ack_now-then-may_repeat.ensures.value ∙ rw (old.self-timer-is, old.if-may_repeat.is) refl)
+                    ]
+                  | inr no_ ↦ rw no_.if-heard-in-Ack.is (no_.borrow-may_repeat.new, no_.may_repeat.result, no_.may_repeat.ensures.value,
+                      (on ∙ way.self-timer-is) ∙ no_.self-timer-is ∙ rw no_.if-may_repeat.is refl)
+                ])
+              | inr (inr (inl way)) ↦ rw way.in-Challenge.is (way.borrow-may_challenge.new, way.may_challenge.result, way.may_challenge.ensures.value,
+                  (on ∙ way.self-timer-is) ∙ elim way.if-may_challenge.branch [
+                    | inl sure ↦ sure.self-timer-is ∙ sure.ack_now-then-may_challenge.ensures.value ∙ rw sure.if-may_challenge.is refl
+                    | inr no_ ↦ no_.self-timer-is ∙ rw no_.if-may_challenge.is refl
+                  ])
+              | inr (inr (inr (inl way))) ↦ elim way.in-Syn.is [ inl is ↦ rw is.is (on ∙ way.self-timer-is) | inr is ↦ rw is.is (on ∙ way.self-timer-is) ]
+              | inr (inr (inr (inr way))) ↦ elim way.in-Reset.is [ inl is ↦ rw is.is (on ∙ way.self-timer-is) | inr is ↦ rw is.is (on ∙ way.self-timer-is) ]
             ]
-          | inr no_ ↦ rw no_.if-heard-in-Ack.is (no_.borrow-may_repeat.new, no_.may_repeat.result, no_.may_repeat.ensures.value,
-              way.self-timer-is ∙ no_.self-timer-is ∙ rw no_.if-may_repeat.is refl)
-        ])
-      | inr (inr (inr (inl way))) ↦ rw way.in-Challenge.is (way.borrow-may_challenge.new, way.may_challenge.result, way.may_challenge.ensures.value,
-          way.self-timer-is ∙ elim way.if-may_challenge.branch [
-            | inl sure ↦ sure.self-timer-is ∙ sure.ack_now-then-may_challenge.ensures.value ∙ rw sure.if-may_challenge.is refl
-            | inr no_ ↦ no_.self-timer-is ∙ rw no_.if-may_challenge.is refl
-          ])
-      | inr (inr (inr (inr (inl way)))) ↦ elim way.in-Syn.is [ inl is ↦ rw is.is way.self-timer-is | inr is ↦ rw is.is way.self-timer-is ]
-      | inr (inr (inr (inr (inr way)))) ↦ elim way.in-Reset.is [ inl is ↦ rw is.is way.self-timer-is | inr is ↦ rw is.is way.self-timer-is ]
+        ]
     ] in
   rw known.end-self (record {
-    l = e.timer; m = known.if-heard.self-timer; n = known.match-reply.self-timer;
+    l = e.timer; m = known.if-heard.self-timer; n = known.after-match-reply.self-timer;
     acknowledged = λ sure. absurd (grind only (sure)); not_acknowledged = λ _. refl;
     heard = heard_.0; unheard = heard_.1; owes = owes;
     lingers = λ sure. elim known.if-time_wait.branch [

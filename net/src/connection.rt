@@ -192,6 +192,37 @@ impl Connection {
         ensures sound { spec.Sound config.now self.new }
         ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
     {
+        // Both do the same. But in a copy that has only what usually comes, the tests for all else fall away.
+        if self.end.is_next(header, text.len() as u32) {
+            self.hears(config, now, header, text)
+        } else {
+            self.hears_rarely(config, now, header, text)
+        }
+    }
+
+    #[inline(never)]
+    fn hears_rarely(&mut self, config: &Config, now: u64, header: &Header, text: &[u8])
+        requires config { endpoint_spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires sound { spec.Sound config.now self.old }
+        requires used { self.old.is_used ≡ true }
+        ensures sound { spec.Sound config.now self.new }
+        ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
+    {
+        self.hears(config, now, header, text)
+    }
+
+    #[inline(always)]
+    fn hears(&mut self, config: &Config, now: u64, header: &Header, text: &[u8])
+        requires config { endpoint_spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires sound { spec.Sound config.now self.old }
+        requires used { self.old.is_used ≡ true }
+        ensures sound { spec.Sound config.now self.new }
+        ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
+    {
         if self.end.goes_back(header, !self.is_new) {
             self.starts_over(config, now);
         }
@@ -344,7 +375,7 @@ impl Connection {
         ensures len { result ≡ spec.packet_len self.now.addresses segment.now }
         ensures packet { spec.Packs self.now segment.now (take result out.new) }
     {
-        if segment.blocks == 0 { self.write(segment, out) } else { self.write_rarely(*segment, out) }
+        if segment.is_plain() { self.write(segment, out) } else { self.write_rarely(*segment, out) }
     }
 
     #[inline(always)]
