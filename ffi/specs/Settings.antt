@@ -9,16 +9,20 @@ from Rattle.ffi.specs.Random use hash
 from Rattle.ffi.types use random-Random as Random
 from Rattle.net.types use key-Seed as Seed
 from Rattle.ffi.specs.Stack use ip, streams
+from Rattle.fragments.specs.Reassembly use Sound as Parts-are-sound
+from Rattle.link.specs.Lemmas.Setup use AllNew, AllWait
 from Rattle.link.specs.Neighbors use is_station
-from Rattle.net.specs.Lemmas.Setup use AreAll, HasRoom
+from Rattle.link.types use neighbors-Neighbor as Neighbor, station-Station as LinkStation
+from Rattle.net.specs.Lemmas.Setup use AreAll, HasRoom, IsQuiet, RemembersCookies
+from Rattle.net.specs.Routes use IsEmpty
 from Rattle.net.types use setup-Sizes as Sizes
-from Rattle.multicast.specs.Lemmas.Setup use HasRoom as HasGroups
+from Rattle.multicast.specs.Lemmas.Setup use HasParts, HasRoom as HasGroups
 from Rattle.multicast.specs.Groups use without_old_modes
 from Rattle.multicast.types use setup-Sizes as GroupSizes, station-Station as Station
 from Rattle.tcp.types use endpoint-Config as Config, timer-Settings as Timers
 from RattleGenerated.Prelude use Err, Ok, Result, ◌≢◌, ◌⊎◌
 from native.Bool use eqb, leb
-from native.List use get_or, length
+from native.List use get_elem?, get_or, length, replicate
 from std.Bool use Bool, ◌&&◌, cond, false, not, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -127,9 +131,26 @@ pub record HasSeeds (r : Random) (t : Stack) : Type 0 where
 abbrev pub HasModes : Station → (has_old_modes : Bool) → Station → Type 0
 HasModes s has_old_modes t = t ≡ record s { groups = cond has_old_modes s.groups (without_old_modes s.groups) }
 
--- It is as large as was asked for, behaves so, and no id is good.
+-- The link has the room that was asked for. It knows no neighbor, and nothing waits.
+pub record HasLink (s : RnSettings) (l : LinkStation) : Type 0 where
+  pub neighbors : (length l.neighbors.all ≡ s.neighbors) × ((i : ℕ) (n : Neighbor) → get_elem? l.neighbors.all i ≡ some n → n.is_used ≡ false)
+  pub waiting : (length l.waiting.slots ≡ s.waiting) × AllNew l.host.ip.mtu l.waiting.slots
+  -- The answers to ARP and neighbor discovery have the same room again.
+  pub messages : (length l.host.control.queue.entries ≡ s.messages) × (length l.host.control.queue.bytes ≡ s.message_bytes)
+  pub answers : (length l.answers.entries ≡ s.messages) × (length l.answers.bytes ≡ s.message_bytes)
+  pub parts : (length l.host.parts.slots ≡ s.parts) × Parts-are-sound s.part_bytes l.host.parts × AllWait l.host.parts.slots
+  pub long : (length l.host.sender.queue.entries ≡ s.long_datagrams) × (length l.host.sender.queue.bytes ≡ s.long_bytes)
+  pub quiet : (l.answers.count ≡ 0) × (l.host.control.queue.count ≡ 0) × (l.host.sender.queue.count ≡ 0)
+
+-- It is as large as was asked for, behaves so, has no address and no route, and no id is good.
 pub record Builds (s : RnSettings) (t : Stack) : Type 0 where
   pub room : HasRoom (sizes_of s) (ip t)
+  pub cookies : RemembersCookies (sizes_of s) (streams t).cookies.used
+  pub quiet : IsQuiet (ip t)
+  pub groups : HasGroups (group_sizes_of s) t.station.groups × HasParts (group_sizes_of s) t.station.parts
+  pub link : HasLink s t.station.link
+  pub empty : IsEmpty (ip t).routes 16 16
+  pub nobody : (t.station.groups.own4 ≡ 0) × (t.station.groups.own6 ≡ replicate 16 0)
   pub mtu : ((ip t).mtu ≡ s.mtu) × (t.station.groups.mtu ≡ s.mtu)
   pub config4 : (streams t).config4 ≡ config_of s (s.mtu - 40) 536
   pub config6 : (streams t).config6 ≡ config_of s (s.mtu - 60) 1220

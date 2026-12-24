@@ -3,7 +3,7 @@
 -- What C gets from a call.
 
 from Prim.Native.Nat use min, ℕ
-from Rattle.ffi.specs.Address use read
+from Rattle.ffi.specs.Address use Writes, nobody
 from Rattle.ffi.specs.Status use code
 from Rattle.ffi.types use
     address-RnAddress as RnAddress, answers-RnDatagram as RnDatagram, answers-RnEnded as RnEnded, answers-RnEvent as RnEvent,
@@ -85,15 +85,17 @@ state_of Closed = 10
 
 -- The source and the destination.
 abbrev pub AreBoth : Addresses → RnAddress × RnAddress → Type 0
-AreBoth (Both4 source destination) (a, b) = (read a ≡ Ok (V4 source)) × (read b ≡ Ok (V4 destination))
-AreBoth (Both6 source destination) (a, b) = (read a ≡ Ok (V6 source)) × (read b ≡ Ok (V6 destination))
+AreBoth (Both4 source destination) (a, b) = Writes (V4 source) a × Writes (V4 destination) b
+AreBoth (Both6 source destination) (a, b) = Writes (V6 source) a × Writes (V6 destination) b
 
 abbrev pub Informs : Result Info Refusal → RnInfo → Type 0
 Informs (Ok i) c = (c.status ≡ pos 0) × (c.state ≡ state_of i.state) × (c.reason ≡ reason_in i.reason) × (c.port ≡ i.port)
     × (c.remote_port ≡ i.remote_port) × (c.readable ≡ i.readable) × (c.room ≡ i.room) × AreBoth i.addresses (c.local, c.remote)
-Informs (Err why) c = c.status ≡ code why
+Informs (Err why) c = c ≡ record
+    { status = code why; state = 0; reason = 0; port = 0; remote_port = 0; readable = 0; room = 0; local = nobody; remote = nobody }
 
 abbrev pub Datagram : Result (Path × ℕ × List ℕ) Refusal → RnDatagram → Type 0
 Datagram (Ok (path, time, text)) c = (c.status ≡ pos 0) × (c.port ≡ path.destination_port) × (c.from_port ≡ path.source_port) × (c.time ≡ time)
     × (c.text.now ≡ text) × AreBoth path.addresses (c.from, c.to)
-Datagram (Err why) c = (c.status ≡ code why) × (c.text.now ≡ [])
+Datagram (Err why) c = (c.status ≡ code why) × (c.port ≡ 0) × (c.from_port ≡ 0) × (c.time ≡ 0) × (c.text.now ≡ []) × (c.from ≡ nobody)
+    × (c.to ≡ nobody)

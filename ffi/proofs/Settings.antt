@@ -10,7 +10,8 @@ from Rattle.ffi.specs.Random use hash, moved
 from Rattle.ffi.specs.Settings use after, first_random, is_on, seed_from
 from Rattle.ffi.types use random-Random as Random
 from Rattle.multicast.specs.Groups use without_old_modes
-from Rattle.multicast.types use groups-Groups as Groups
+from Rattle.multicast.specs.Lemmas.Setup use HasRoom as HasGroups
+from Rattle.multicast.types use groups-Groups as Groups, setup-Sizes as GroupSizes
 from RattleGenerated.Prelude use inr
 from native.List use get_elem?, get_or
 from std.Bool use Bool, cond, false, true
@@ -39,6 +40,18 @@ moded_mtu : (b : Bool) (g : Groups) → (cond b g (without_old_modes g)).mtu ≡
 moded_mtu true g = refl
 moded_mtu false g = refl
 
+moded_own4 : (b : Bool) (g : Groups) → (cond b g (without_old_modes g)).own4 ≡ g.own4
+moded_own4 true g = refl
+moded_own4 false g = refl
+
+moded_own6 : (b : Bool) (g : Groups) → (cond b g (without_old_modes g)).own6 ≡ g.own6
+moded_own6 true g = refl
+moded_own6 false g = refl
+
+moded_room : (b : Bool) (s : GroupSizes) (g : Groups) → HasGroups s g → HasGroups s (cond b g (without_old_modes g))
+moded_room true s g r = r
+moded_room false s g r = record { groups = r.groups; members = r.members; sockets = r.sockets; incoming = r.incoming; outgoing = r.outgoing; empty = r.empty }
+
 moded_four : (b : Bool) (g : Groups) → g.four.has_old_modes ≡ true → (cond b g (without_old_modes g)).four.has_old_modes ≡ b
 moded_four true g is = is
 moded_four false g is = refl
@@ -54,8 +67,18 @@ settings-build-returns-clause-built known =
   let g = known.station-station.result.groups in
   let link_is : known.with_modes-station.result.link ≡ known.station-link.result = ap (λ x. x.link) is ∙ known.station-station.ensures.link in
   let ip_is : known.with_modes-station.result.link.host.ip ≡ known.interface-ip.result = ap (λ x. x.host.ip) link_is ∙ known.station-link.ensures.same.0 in
+  let link = known.station-link.ensures in
+  let made = known.station-station in
   record
   { room = rw ip_is known.interface-ip.ensures.sizes
+  ; cookies = rw ip_is known.interface-ip.ensures.used
+  ; quiet = rw ip_is known.interface-ip.ensures.quiet
+  ; groups = (rw is (moded_room b _ g made.ensures.room.0), rw is made.ensures.room.1)
+  ; link = rw link_is record
+      { neighbors = (link.sizes.0, link.nobody); waiting = (link.sizes.1, link.room); messages = (link.messages, link.message_bytes)
+      ; answers = link.answers; parts = link.parts; long = (link.long.0, link.long.1); quiet = (link.quiet.0, link.quiet.1, link.long.2) }
+  ; empty = rw ip_is (rw known.interface-ip.ensures.same.0 known.new.ensures.empty)
+  ; nobody = (ap (λ x. x.groups.own4) is ∙ moded_own4 b g ∙ made.ensures.own.0, ap (λ x. x.groups.own6) is ∙ moded_own6 b g ∙ made.ensures.own.1)
   ; mtu = ( ap (λ x. x.mtu) ip_is ∙ known.interface-ip.ensures.same.1 ∙ known.mtu.is
           , ap (λ x. x.groups.mtu) is ∙ moded_mtu b g ∙ known.station-station.ensures.mtu ∙ ap (λ x. x.mtu) known.station-link.ensures.same.0
               ∙ known.interface-ip.ensures.same.1 ∙ known.mtu.is )

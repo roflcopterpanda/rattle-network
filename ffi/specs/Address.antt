@@ -1,13 +1,16 @@
 -- SPDX-License-Identifier: MIT
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌/◌
 from Rattle.ffi.types use address-RnAddress as RnAddress, status-Refusal as Refusal
 from Rattle.ffi.types.status-Refusal use Address as Bad_address
 from Rattle.wire.types use pseudo-Address as Address
 from Rattle.wire.types.pseudo-Address use V4, V6
 from Rattle.wire.specs.Ipv4 use u8_at
 from native.Bool use eqb
+from native.List use replicate
 from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Path use ◌≡◌
 from std.Option use Option, none, some
 from RattleGenerated.Prelude use Result, Ok, Err
 
@@ -28,6 +31,21 @@ see f (some a) = some (f a)
 abbrev pub address_in : Option RnAddress → Result Address Refusal
 address_in none = Err Bad_address
 address_in (some a) = read a
+
+-- What C gets for an address. All bytes that an IPv4 address doesn't need are 0.
+abbrev pub written : Address → RnAddress
+written (V6 bytes) = record { version = 6; bytes = bytes }
+written (V4 a) = record
+    { version = 4
+    ; bytes = a / 16777216 % 256 ∷ a / 65536 % 256 ∷ a / 256 % 256 ∷ a % 256 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ [] }
+
+-- So C can give it back.
+abbrev pub Writes : Address → RnAddress → Type 0
+Writes a c = (read c ≡ Ok a) × (c ≡ written a)
+
+-- What C gets where there is none.
+abbrev pub nobody : RnAddress
+nobody = record { version = 0; bytes = replicate 16 0 }
 
 -- Null is for every address of ours, or for every source.
 abbrev pub local_in : Option RnAddress → Result (Option Address) Refusal

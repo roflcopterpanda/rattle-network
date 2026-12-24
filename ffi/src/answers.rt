@@ -11,6 +11,7 @@ use tcp::state::State;
 use udp::queue::Path;
 use wire::pseudo::{Address, Addresses};
 
+ghost { use Rattle.ffi.specs.Address as address_spec };
 ghost { use Rattle.ffi.specs.Answers as spec };
 ghost { use Rattle.ffi.specs.Sockets as sockets_spec };
 
@@ -174,7 +175,12 @@ fn state(state: State) -> u32
     }
 }
 
-const NOBODY: RnAddress = RnAddress { version: 0, bytes: [0; 16] };
+/// No address.
+fn nobody() -> RnAddress
+    ensures { result ≡ address_spec.nobody }
+{
+    RnAddress { version: 0, bytes: [0; 16] }
+}
 
 /// The source and the destination.
 fn both(addresses: &Addresses) -> (RnAddress, RnAddress)
@@ -198,7 +204,7 @@ pub fn info(given: Result<Info, Refusal>) -> RnInfo
             }
         }
         Err(why) => RnInfo {
-            status: code(why), state: 0, reason: 0, port: 0, remote_port: 0, readable: 0, room: 0, local: NOBODY, remote: NOBODY,
+            status: code(why), state: 0, reason: 0, port: 0, remote_port: 0, readable: 0, room: 0, local: nobody(), remote: nobody(),
         },
     }
 }
@@ -211,6 +217,6 @@ pub fn datagram<'a>(given: Result<(Path, u64, &'a [u8]), Refusal>) -> RnDatagram
             let (from, to) = both(&path.addresses);
             RnDatagram { status: 0, port: path.destination_port, from_port: path.source_port, time, text, from, to }
         }
-        Err(why) => RnDatagram { status: code(why), port: 0, from_port: 0, time: 0, text: &[], from: NOBODY, to: NOBODY },
+        Err(why) => RnDatagram { status: code(why), port: 0, from_port: 0, time: 0, text: &[], from: nobody(), to: nobody() },
     }
 }
