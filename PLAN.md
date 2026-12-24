@@ -255,6 +255,8 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
   SYN-SENT stays open. If nothing was written, closing in SYN-SENT ends the attempt at once, and the reason is `Aborted`.
 - An abort sends its RST in CLOSING and LAST-ACK too. RFC 9293, 3.10.5, has none there, as its FIN has gone out before it enters them. Ours
   are entered when the user closes, while the text and the FIN may still wait for the peer's window.
+- A closed connection still shows whether the peer's FIN came: RCV.NXT is one ahead of the receive buffer's own number then, and nothing
+  that closes a connection changes either (`Sound.fin`, `Arrived.closes`, `lemmas/Fin.antt`).
 - A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - Which window counts isn't decided by SND.WL1 and SND.WL2 alone, as 3.10.7.4 has it. A new ACK always brings its window.
