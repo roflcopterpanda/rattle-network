@@ -797,13 +797,17 @@ abbrev pub StandsStill : Congestion → Congestion → Type 0
 StandsStill old new = (new.window ≡ old.window) × (new.threshold ≡ old.threshold) × (new.counted ≡ old.counted)
     × ((old.is_used ≡ true) ⊎ (new.is_used ≡ false) → new.cubic ≡ old.cubic)
 
+-- No retransmission is due. The time of another timer may be over.
+abbrev pub NoResend : (now : ℕ) → Endpoint → Type 0
+NoResend now e = (now < e.timer.at) ⊎ (waits_for e ≢ Flight)
+
 -- What `next` does to cwnd. It never grows here.
 pub record Paces (now : ℕ) (e e' : Endpoint) : Type 0 where
   pub narrow : e'.congestion.window ≤ e.congestion.window
   -- Without a timeout, it shrinks only after an idle time (RFC 5681, 4.1), and to no less than the initial window.
-  pub still : now < e.timer.at → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false)
+  pub still : NoResend now e → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false)
     → StandsStill e.congestion e'.congestion
-  pub idle : now < e.timer.at → (min (initial_window e.congestion.mss) e.congestion.window ≤ e'.congestion.window)
+  pub idle : NoResend now e → (min (initial_window e.congestion.mss) e.congestion.window ≤ e'.congestion.window)
       × (e'.congestion.threshold ≡ e.congestion.threshold)
   pub times_out : Awaits e Flight → e.connection.syn_acked ≡ true → e.timer.at ≤ now → now < e.timer.give_up_at
     → (x : Congestion) × TimesOutCongestion e.congestion (flight_of e.connection) x × StandsStill x e'.congestion
@@ -813,7 +817,7 @@ pub record Paces (now : ℕ) (e e' : Endpoint) : Type 0 where
       ⊎ ((e'.timer.is_probed ≡ true) × (e'.congestion.is_used ≡ is_filled e'.congestion (flight_of e.connection))))
   -- CUBIC's time stands still in between.
   pub since : e'.congestion.unused_at ≡ cond (e.congestion.is_used && cond e'.congestion.is_used false true) now e.congestion.unused_at
-  pub resumes : now < e.timer.at → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false)
+  pub resumes : NoResend now e → (flight_of e.connection ≢ 0) ⊎ (is_stale e.timer now ≡ false)
     → e.congestion.is_used ≡ false → e'.congestion.is_used ≡ true → Resumes e.congestion.cubic e'.congestion.cubic now e.congestion.unused_at
 
 -- How far from SND.UNA on anything may be sent: the least of SND.WND and cwnd.
