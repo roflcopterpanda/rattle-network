@@ -19,7 +19,8 @@ from Rattle.tcp.specs.Lemmas.Endpoint use due-flight, due-idle, due-shut, due-sm
 from Rattle.tcp.specs.Timer use WaitsFor, rung
 from Rattle.tcp.types use timer-Timer as Timer
 from Rattle.tcp.crate.needs use endpoint-impl-Endpoint-next-returns-then-tail_at-now-clause-urges-goal
-from Rattle.tcp.specs.Endpoint use Turns, Winds
+from Rattle.tcp.specs.Endpoint use Turns, Winds, asks_again, is_syn_received, is_syn_sent
+from Rattle.tcp.types use timer-Wait as Wait
 from Rattle.tcp.specs.Timer use Hears
 from Rattle.tcp.specs.Congestion use Repeats as RepeatsCongestion
 from Rattle.tcp.specs.Endpoint use IsDuplicate
@@ -1417,6 +1418,7 @@ endpoint-impl-Endpoint-unusual-returns-in-Close-clause-urges known =
     refuses = grind only (known.after-match-answer.branch);
     syn = λ first. absurd (grind only (first, there));
     syn_again = λ first. absurd (grind only (first, there));
+    kind = λ s is. absurd (grind_qf only (is)); offers = λ s is. absurd (grind_qf only (is)); syn_stamps = λ s is. absurd (grind_qf only (is));
     again = λ _ _ stays. absurd (grind only (stays, lingers, was.is.state));
     early = λ _ _ _ stays. absurd (grind only (stays, lingers, was.is.state));
     grows = grind;
@@ -1471,6 +1473,15 @@ endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-urges known =
       | inr (inl way) ↦ rw way.self-is (notes.0 ∙ asked is)
       | inr (inr way) ↦ rw way.self-is (way.timed_out.ensures.syn (grind only (keeps, first)))
     ] in
+  let due = known.due.ensures.value in
+  let waits : Wait → Type 0 = λ w. WaitsFor known.args.config.now.timers e.timer known.args.now w m.timer in
+  let first_ : waits (waits_for e) = subst waits known.settle.ensures.wait known.settle.ensures.waits in
+  let flies : is_syn_received e.connection.state ≡ true → waits_for e ≡ types.timer-Wait.Flight = λ is.
+    let t = known.requires.sound.2.0 in
+    let was = known.requires.sound.2.1 in
+    grind only (is, first, was.is.state, was.is.una, was.is.nxt, was.is.valid.suits, was.is.valid.starts) in
+  let plain : known.match-due.is_plain ≡ (is_syn_sent e.connection.state || asks_again known.args.is_ours known.args.now e) =
+    grind only (known.match-due.branch, due, first_, flies, same, keeps, known.matches!match-state.branch, known.settle.ensures.wait) in
   record {
     refuses = grind only (known.after-match-answer.branch);
     syn = λ _ _ is _. known.syn.ensures.syn (answer is);
@@ -1482,7 +1493,10 @@ endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-urges known =
     again = λ is. absurd (grind only (is, first));
     early = λ _ is. absurd (grind only (is, first));
     grows = λ s is no_flag. absurd (grind only (no_flag, known.syn.ensures.options s is));
-    options = λ s is _. rw same.0 at (known.syn.ensures.options s is).1;
+    kind = λ s is _. (known.syn.ensures.options s is).1 ∙ ap not plain;
+    options = λ s is _ no_. rw same.0 at (known.syn.ensures.options s is).2 (grind only (plain, no_, same));
+    offers = λ s is _ asks. rw same.0 at (known.syn.ensures.options s is).3 (grind only (plain, asks)) (grind only (asks, same));
+    syn_stamps = λ s is _ value echo at. rw same.2 at known.syn.ensures.stamps s is value echo at;
     small = λ _ s _ more. absurd (grind only (more, known.syn.ensures.same, same));
     blocks = λ s is no_flag. absurd (grind only (no_flag, known.syn.ensures.options s is));
     idle = λ _. (known.syn.ensures.same.0 ∙ same.1, known.syn.ensures.same.1 ∙ same.2, known.syn.ensures.same.2 ∙ same.3);
@@ -1497,14 +1511,14 @@ endpoint-impl-Endpoint-step-returns-then-has_news-clause-urges known =
   let s = known.segment-then-has_news.result in
   let settle = known.settle.ensures in
   let cuts = known.segment-then-has_news.ensures.cuts in
-  let urged : Urges known.args.config.now known.args.now known.args.incoming e b none = elim known.if-is_usual.branch [
+  let urged : Urges known.args.config.now known.args.now known.args.incoming known.args.is_ours e b none = elim known.if-is_usual.branch [
       | inl way ↦ rw way.self-is (record {
           refuses = λ reply s' is. absurd (grind only (is, known.is_usual.ensures.calm way.if-is_usual.is));
           syn = λ first. absurd (grind only (first, known.is_usual.ensures.usual way.if-is_usual.is));
           syn_again = λ first. absurd (grind only (first, known.is_usual.ensures.usual way.if-is_usual.is));
           again = λ _ _ _ _ _ _ _ due. absurd (omega (due, (known.is_usual.ensures.calm way.if-is_usual.is).2));
           early = λ is. absurd (grind only (is, known.is_usual.ensures.calm way.if-is_usual.is));
-          options = grind; small = grind; stamps = grind; grows = grind; blocks = grind;
+          options = grind; small = grind; stamps = grind; kind = grind; offers = λ s is. absurd (grind_qf only (is)); syn_stamps = grind; grows = grind; blocks = grind;
           idle = λ _. ((way.fresh.ensures.careful.idle way.in-None.is).0, way.fresh.ensures.careful.sides.0, way.fresh.ensures.careful.sides.1);
         })
       | inr way ↦ rw way.self-is (rw way.in-None-unusual.is at way.unusual.ensures.urges)
@@ -1522,6 +1536,9 @@ endpoint-impl-Endpoint-step-returns-then-has_news-clause-urges known =
     again = λ a1 a2 a3 a4 a5 a6 a7 a8 a9. absurd (grind only (urged.again a1 a2 a3 a4 a5 a6 a7 a8 a9));
     early = λ a1 a2 a3 a4 a5 a6 a7 a8 a9. absurd (grind only (urged.early a1 a2 a3 a4 a5 a6 a7 a8 a9));
     options = λ s' is is_syn. absurd (grind only (some-injective is, is_syn, cuts.control));
+    kind = λ s' is is_syn. absurd (grind only (some-injective is, is_syn, cuts.control));
+    offers = λ s' is is_syn. absurd (grind only (some-injective is, is_syn, cuts.control));
+    syn_stamps = λ s' is is_syn. absurd (grind only (some-injective is, is_syn, cuts.control));
     small = λ _ s' is more. absurd (grind only (more, cuts.same.1.0, same));
     idle = λ is. absurd (grind only (is));
     stamps = λ s' is _ _. subst (HasStamps known.args.now e.stamps known.args.self.new.stamps) (some-injective is)
@@ -1868,6 +1885,9 @@ endpoint-impl-Endpoint-unusual-returns-clause-urges known =
     ] in
   record {
     refuses = grind; syn = grind; syn_again = grind; again = grind; early = grind; options = grind; idle = grind; stamps = grind; grows = grind;
+    kind = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.segment-2.ensures.cuts.control));
+    offers = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.segment-2.ensures.cuts.control));
+    syn_stamps = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.segment-2.ensures.cuts.control));
     small = λ window s is more no_fin.
       let what = known.in_ok-offset.field-0 in
       let cuts = known.segment-2.ensures.cuts in
@@ -2078,6 +2098,9 @@ endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-urges known =
     again = λ _ _ _ _ _ some. absurd (omega (some, window));
     early = λ _ _ _ _ _ _ some. absurd (omega (some, window));
     options = grind;
+    kind = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.segment-in-Probe.ensures.cuts.control));
+    offers = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.segment-in-Probe.ensures.cuts.control));
+    syn_stamps = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.segment-in-Probe.ensures.cuts.control));
     small = λ some. absurd (omega (some, window));
     idle = grind;
     stamps = grind;
@@ -2661,14 +2684,17 @@ endpoint-impl-Endpoint-next-returns-then-tail_at-now-clause-urges known =
     refuses = grind;
     syn = grind;
     syn_again = λ first awaits late lives. absurd (grind only (known.step-segment.ensures.urges.syn_again first awaits late lives, nothing));
-    again = grind; early = grind; options = grind; 
+    kind = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.tail.ensures.plain));
+    offers = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.tail.ensures.plain));
+    syn_stamps = λ s is is_syn. absurd (grind only (some-injective is, is_syn, known.tail.ensures.plain));
+    again = grind; early = grind; options = grind;
     small = λ _ s is more no_fin.
       let probes = known.tail.ensures.probes in
       let len_ = known.tail.ensures.same.0 in
       let one_ = probes.one_.0 in
       let same_s : s ≡ known.tail.result = grind_qf only (is) in
       grind only (probes.fresh, probes.last, one_, same_s, more, no_fin, sends, mss, not_probed, len_);
-    idle = λ is. absurd (grind_qf only (is)); stamps = grind; 
+    idle = λ is. absurd (grind_qf only (is)); stamps = grind;
     blocks = λ s is _ _. subst (HasBlocks c e known.args.self.new) (some-injective is)
       (tells-earlier c e w known.args.self.new known.tail.result told known.tail.ensures.tells);
     grows = λ s is _ _. subst (λ s. GrowsWell known.args.config.now known.args.incoming known.args.self.old.edge known.args.self.new.connection s.window) (some-injective is)

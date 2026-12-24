@@ -17,6 +17,8 @@ use wire::tcp;
 pub struct Host {
     config: Config,
     end: Endpoint,
+    /// Whether we asked for the connection.
+    is_ours: bool,
 }
 
 fn option(n: u64) -> Option<u64> {
@@ -72,7 +74,7 @@ pub unsafe extern "C" fn rattle_end_connect(
 ) {
     let config = read_config(unsafe { &*config });
     let end = Endpoint::connect(&config, now, incoming, iss, base);
-    unsafe { *host = Host { config, end } };
+    unsafe { *host = Host { config, end, is_ours: true } };
 }
 
 /// Gives usize::MAX if there is a connection now, and else the length of a RST to send.
@@ -90,7 +92,7 @@ pub unsafe extern "C" fn rattle_end_accept(
     let count = (len - header.header_len as usize) as u32;
     match Endpoint::accept(&config, now, incoming, iss, base, &header, count) {
         Ok(end) => {
-            unsafe { *host = Host { config, end } };
+            unsafe { *host = Host { config, end, is_ours: false } };
             usize::MAX
         }
         Err(Some(segment)) => {
@@ -136,7 +138,7 @@ pub unsafe extern "C" fn rattle_end_redeem(
     let Some(end) = cookie::redeem(&config, now, incoming, unsafe { &*key }, &addresses, &header) else {
         return false;
     };
-    unsafe { *host = Host { config, end } };
+    unsafe { *host = Host { config, end, is_ours: false } };
     true
 }
 
@@ -174,7 +176,7 @@ pub unsafe extern "C" fn rattle_end_next(
     addresses: *const [[u8; 16]; 2], ports: u32, packet: *mut u8, room: usize,
 ) -> usize {
     let host = unsafe { &mut *host };
-    let Some(segment) = host.end.next(&host.config, now, incoming) else {
+    let Some(segment) = host.end.next(&host.config, now, incoming, host.is_ours) else {
         return 0;
     };
     let addresses = unsafe { read_addresses(is_v6, addresses) };

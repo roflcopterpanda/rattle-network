@@ -675,7 +675,8 @@ fn malformed(from: &[u8], from_port: u16, to: &[u8], port: u16, numbers: [u32; 2
 }
 
 /// The SYN's sender knows the next number too, so what has only that ends no attempt of ours. A server that refuses us or is
-/// gone still does, and so does time. Nothing that is forged makes us send more SYNs, or go on for longer.
+/// gone still does, and so does time. Our own SYNs go out when they would have, and the attempt goes on for no longer. What is
+/// forged gets a packet of ours for each of its own, and no more.
 fn test_forged_rst_ends_no_connect(calls: Calls) {
     let (server, us) = ([10, 0, 0, 2], [10, 0, 0, 3]);
     let new = |own: &[u8]| Host::new(calls, own, 1500, [1, 4, 4096, 4, 4096, 1]);
@@ -723,43 +724,76 @@ fn test_forged_rst_ends_no_connect(calls: Calls) {
         }
         assert_eq!(host.state(i), if listens { 2 } else { 9 }, "the server listens: {listens}");
     }
-    // Nobody answers but the stranger, 100 times a second.
-    let attempt = |is_attacked: bool| {
+    // Our own SYN is lost, the stranger has one SYN before each of our timers, and a filter before the server drops SYN-ACKs
+    // without a word.
+    let (mut other, mut host) = (new(&server), new(&us));
+    assert_eq!(unsafe { (calls.listen)(other.it, 0, std::ptr::null(), 0, 80) }, 0);
+    let i = connect(&mut host, 1, &server, 50_000);
+    assert_eq!(drain(&mut host, 1).len(), 1);
+    for now in (10..3_000_000).step_by(10_000) {
+        if host.state(i) == 0 {
+            host.receive(now, 77, &forged);
+        }
+        for packet in drain(&mut host, now) {
+            if packet[33] != SYN + ACK {
+                other.receive(now, 99, &packet);
+            }
+        }
+        for packet in drain(&mut other, now) {
+            host.receive(now, 77, &packet);
+        }
+    }
+    assert_eq!(host.state(i), 2, "our SYN goes out again");
+    // Nobody answers but the stranger, 100 times a second, with a SYN and then something that sends us back. We may send
+    // between the two, or not.
+    let attempt = |is_attacked: bool, sends_between: bool| {
         let mut host = new(&us);
         let i = connect(&mut host, 1, &server, 50_000);
-        let (mut syns, mut others, mut end) = (vec![], 0, 0);
+        let (mut syns, mut others, mut forgeries, mut end) = (vec![], 0, 0, 0);
         for now in (1..400_000_000).step_by(10_000) {
-            if is_attacked && host.state(i) == 1 {
+            // First what is due without anybody.
+            syns.extend(drain(&mut host, now).iter().filter(|packet| packet[33] == SYN).map(|_| now));
+            if is_attacked && host.state(i) <= 1 {
                 host.receive(now, 77, &forged);
-                others += drain(&mut host, now).iter().filter(|p| p[33] == SYN + ACK).count();
-                host.receive(now, 77, &enders[now as usize / 10_000 % 4]);
-            }
-            for packet in drain(&mut host, now) {
-                if packet[33] == SYN {
-                    syns.push(now);
+                if sends_between {
+                    others += drain(&mut host, now).len();
                 }
+                host.receive(now, 77, &enders[now as usize / 10_000 % 4]);
+                others += drain(&mut host, now).len();
+                forgeries += 2;
             }
-            if host.state(i) == 1 {
+            if host.state(i) <= 1 {
                 end = now;
             }
         }
-        (syns, end, others)
+        (syns, end, others, forgeries)
     };
-    let (alone, attacked) = (attempt(false), attempt(true));
-    assert_eq!((&alone.0, alone.1), (&attacked.0, attacked.1), "the same SYNs, and the same end");
-    assert!(alone.0.len() > 3 && attacked.2 as u64 <= attacked.1 / 10_000 + 1, "a SYN-ACK at most for each forged SYN: {}", attacked.2);
+    let alone = attempt(false, false);
+    assert!(alone.0.len() > 3, "SYNs at {:?}", alone.0);
+    for sends_between in [true, false] {
+        let attacked = attempt(true, sends_between);
+        assert!(attacked.3 > 1000, "the stranger got in");
+        assert_eq!((&alone.0, alone.1), (&attacked.0, attacked.1), "the same SYNs, and the same end");
+        assert!(attacked.2 <= attacked.3, "{} packets for {} forged ones", attacked.2, attacked.3);
+    }
 }
 
-/// Both connect to each other (RFC 9293, 3.5), and any of the first 8 packets are lost.
+/// Both connect to each other (RFC 9293, 3.5), and any of the first 8 packets are lost. A stranger's SYN comes to none or one of
+/// them, before anything else does or a little later.
 fn test_simultaneous_open(calls: Calls) {
     let names = [[10, 0, 0, 2], [10, 0, 0, 3]];
-    for lost in 0..256u32 {
+    for (lost, stranger) in (0..256u32 * 7).map(|n| (n % 256, n / 256)) {
         let mut hosts = names.map(|name| Host::new(calls, &name, 1500, [1, 4, 4096, 4, 4096, 1]));
         assert_eq!(connect(&mut hosts[0], 1, &names[1], 80), 0);
         assert_eq!(connect(&mut hosts[1], 1, &names[0], 80), 0);
         let mut count = 0;
         for now in (1..60_000_000).step_by(100_000) {
             let sent = hosts.each_mut().map(|host| drain(host, now));
+            // 1 to 3 is for the first host, and 4 to 6 for the second.
+            if stranger > 0 && now / 100_000 == u64::from((stranger - 1) % 3) {
+                let to = (stranger as usize - 1) / 3;
+                hosts[to].receive(now, 77, &segment(&names[1 - to], 80, &names[to], 80, [5000, 0], SYN, b""));
+            }
             for (from, packets) in sent.iter().enumerate() {
                 for packet in packets {
                     if count >= 8 || lost >> count & 1 == 0 {
@@ -769,7 +803,7 @@ fn test_simultaneous_open(calls: Calls) {
                 }
             }
         }
-        assert_eq!([hosts[0].state(0), hosts[1].state(0)], [2, 2], "lost: {lost:08b}");
+        assert_eq!([hosts[0].state(0), hosts[1].state(0)], [2, 2], "lost: {lost:08b}, stranger: {stranger}");
     }
 }
 

@@ -239,9 +239,15 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
   they have the right ACK (`goes_back`). The RFC says "connection refused" there. But whoever forged the SYN before it knows
   the number that such a RST needs. So we go back to SYN-SENT, with the same ISS. The timers go on: our SYN goes out again when it
   would have, and the attempt ends when it would have. A peer that is gone answers that SYN with a RST that has our number. This
-  also helps if our own SYN was lost after a stranger's came: the listener answers our SYN-ACK with a RST, and gets our next SYN. What
-  remains: each forged SYN gets a SYN-ACK, as at any port that listens, and an attempt that has been closed (FIN-WAIT-1) ends by an
-  exact RST like any other.
+  also helps if our own SYN was lost after a stranger's came: the listener answers our SYN-ACK with a RST, and gets our next SYN.
+- If nobody answers our SYN-ACK, as behind a filter, the timer of an attempt of our own sends the plain SYN in SYN-RECEIVED too
+  (`asks_again`), where the RFC and others repeat the SYN-ACK. A listener gives its SYN-ACK. A peer that really opens simultaneously answers
+  with an ACK of our SYN, whatever state it is in, and that opens our side. So we stay in SYN-RECEIVED: in SYN-SENT this bare ACK would
+  count for nothing. A SYN of the peer still gets the SYN-ACK. If that ACK has our number, but comes from nowhere near the SYN that we took,
+  then a stranger sent that one, and we go back to SYN-SENT for the peer's own (`is_from_elsewhere`). The times, the number of tries and the
+  end are those of the attempt without a stranger. What remains: each forged SYN gets a SYN-ACK, as at any port that listens. And if two
+  open simultaneously and strangers' SYNs come to both before the real ones, neither gets the other's number, until a RST comes or both give
+  up.
 - A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - Which window counts isn't decided by SND.WL1 and SND.WL2 alone, as 3.10.7.4 has it. A new ACK always brings its window.

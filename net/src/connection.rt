@@ -223,7 +223,7 @@ impl Connection {
         ensures hears { result ≡ true → spec.Hears config.now now header.now text.now self.old self.new }
         ensures refuses { result ≡ false → spec.SameButFree self.old self.new }
     {
-        if header.syn || header.rst || header.options.is_none() {
+        if header.syn || header.rst || header.options.is_none() || self.end.goes_back(header, !self.is_new) {
             // It isn't text that comes next.
             if !checksum::is_right(front, checksum::sum(text)) {
                 return false;
@@ -261,7 +261,7 @@ impl Connection {
     {
         if now < self.leave_at && self.end.is_usual(now) {
             // It isn't over, and won't be.
-            return self.end.next(config, now, self.incoming.len());
+            return self.end.next(config, now, self.incoming.len(), !self.is_new);
         }
         self.next_rarely(config, now)
     }
@@ -286,7 +286,7 @@ impl Connection {
         if self.leave_at <= now && !self.end.is_closed() {
             self.end.abort();
         }
-        let segment = self.end.next(config, now, size);
+        let segment = self.end.next(config, now, size, !self.is_new);
         if self.end.is_closed() {
             self.ends(if is_done { End::Done } else { End::TimedOut });
         }
