@@ -28,9 +28,9 @@ from Rattle.net.types.datagrams-BindError use Full as Is_full, InUse, IsBound, N
 from Rattle.net.types.streams-ConnectError use InUse as In_use, NoAddress, NoPort as No_port, NoRoom
 from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Invited, Opened, Unowned
 from Rattle.tcp.specs.Cookie use Invites, Redeems, WasSent, is_cookie, unit
-from Rattle.tcp.specs.Endpoint use Accepts, Declines, Connects, Ends, IsConfig, IsReset, Reads, Writes, refusal_of
+from Rattle.tcp.specs.Endpoint use Aborts, Accepts, Declines, Connects, IsConfig, IsReset, Reads, Shuts, Writes, refusal_of
 from Rattle.tcp.specs.Receive use Delivers
-from Rattle.tcp.specs.State use Closes, closed, max, refusal
+from Rattle.tcp.specs.State use max, refusal
 from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment
 from Rattle.tcp.types.state-State use Closed
 from Rattle.wire.specs.Tcp use decode
@@ -618,10 +618,10 @@ ReadsFrom old new count c c' = Reads (length c.incoming) c.end c'.end count
     × (c' ≡ record c { end = c'.end })
 
 abbrev pub CloseIt : (c c' : Connection) → Type 0
-CloseIt c c' = Ends c.end c'.end Closes × (c' ≡ record c { end = c'.end })
+CloseIt c c' = Shuts c.end c'.end × (c' ≡ record c { end = c'.end })
 
 abbrev pub AbortIt : (c c' : Connection) → Type 0
-AbortIt c c' = Ends c.end c'.end (λ old new. new ≡ closed old)
+AbortIt c c' = Aborts c.end c'.end
     × (c' ≡ record c { end = c'.end; reason = first_reason c.reason Aborted })
 
 -- What is over is free. Anything else has all of `patience` to send and to hear what is left, from the last call on, and is over
@@ -630,7 +630,7 @@ AbortIt c c' = Ends c.end c'.end (λ old new. new ≡ closed old)
 -- with it any text that was written to it this early.
 abbrev pub Releases : (now patience : ℕ) (c c' : Connection) → Type 0
 Releases now patience c c' = ((c.is_known ≡ false) × (c' ≡ record c { is_used = false }))
-    ⊎ ((c.is_known ≡ true) × Ends c.end c'.end Closes × (c'.leave_at ≡ min (now + patience) never)
+    ⊎ ((c.is_known ≡ true) × Shuts c.end c'.end × (c'.leave_at ≡ min (now + patience) never)
         × (c' ≡ record c { end = c'.end; is_left = true; leave_at = c'.leave_at }))
 
 -- The next that is over. It was the first of those who are, or nobody before it still is.

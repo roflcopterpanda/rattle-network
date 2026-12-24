@@ -24,7 +24,7 @@ from Rattle.tcp.specs.Congestion use Shrinks, Starts as IsNewCongestion
 from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, agree, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
-from Rattle.tcp.specs.State use closed as closed_tcb
+from Rattle.tcp.specs.State use Closes, aborts_with, closed as closed_tcb
 from Rattle.tcp.specs.Timer use tail_of, is_flight, IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, Learns, counted, is_owed
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
@@ -958,6 +958,16 @@ pub record Ends (e e' : Endpoint) (Does : Tcb → Tcb → Type 0) : Type 0 where
     → (t' : Tcb) × Sound c incoming outgoing e' t' × Does t t'
   pub buffers : (e'.send ≡ e.send) × (e'.receive ≡ e.receive)
   pub pace : SamePace e e'
+  -- What is to be sent again, the timestamps, the window's edge and what came twice stay too.
+  pub rest : e' ≡ record e { connection = e'.connection; answer = e'.answer }
+
+-- CLOSE forgets no answer that waits.
+abbrev pub Shuts : Endpoint → Endpoint → Type 0
+Shuts e e' = Ends e e' Closes × (e'.answer ≡ e.answer)
+
+-- ABORT has a RST for the peer, if it can know of the connection.
+abbrev pub Aborts : Endpoint → Endpoint → Type 0
+Aborts e e' = Ends e e' (λ t u. u ≡ closed_tcb t) × (e'.answer ≡ types.endpoint-Answer.Refusal (aborts_with e.connection.state e.connection.next))
 
 -- ---- New connections
 
