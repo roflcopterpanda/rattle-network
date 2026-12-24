@@ -340,6 +340,8 @@ allocated after the setup.
 - `places` has each place by who has to give way first: a free one, then the one that has been longest in TIME-WAIT, then
   the half-open one that began first. Proved: the first is the one that `IsPlace` asks for, and there is none only if nobody gives way
   (`NoPlace`). Which of the free places comes first isn't promised.
+- No call of the application's for one connection takes another out of the line of those that are asked for a segment (`Does.turns`), also not
+  `release` of one that is over.
 - `deadlines` has a time for each connection that isn't later than its first timer, so `deadline` is never too late, and at that time
   the connection has a turn, or had nothing to do (`ServesTimers`). A timer that is set anew most often moves on, and then the
   heap stays as it is until the old time has come. So `deadline` may be early, but not at will: each time in the heap was a real
@@ -576,6 +578,7 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
   discovery, each of which has one condition in `Station.antt`. One that is for the host always reaches it.
 - An answer to ARP or a solicitation is lost only if its queue has no room. An address that we are told in a question to us
   is taken, unless it is no station's, we have a right one, or no slot is free.
+- To send a frame changes what we know of nobody but its next hop, and of him only when he is asked again (`Carries`).
 - Whom we want to reach is asked for at once if we don't know him, and in the last 15 seconds of his minute if we do.
 - A packet that waits takes an empty slot, or if there is none, that of the oldest for its own hop, or if there is none
   either, that of the oldest of all (RFC 1122, 2.3.2.2).
@@ -833,7 +836,7 @@ It is made for who receives market data: many groups, one or a few sockets, smal
   once, if there is any, or else of one whose leave then isn't told at all. Routers go on sending that one until they ask for it in vain.
 - **What was joined or left is told before all answers** (`ReportsAll`), with the next `transmit` that isn't a datagram's turn.
 - **No group waits for ever** (`within` in `lemmas/Turns.antt`). With n slots, a change is told by one of the next 2n reports, whatever is asked
-  meanwhile. An answer that is due is told by one of the next 2n reports that aren't about changes. IPv4 and IPv6 take turns, and each report goes
+  meanwhile. That holds for `clear` too: it is as so many calls of `leave`, one after the other (`LeaveInTurn`). An answer that is due is told by one of the next 2n reports that aren't about changes. IPv4 and IPv6 take turns, and each report goes
   on behind the last group told.
 - **A question about a group that we are in is answered before its time is up** (`lemmas/Owed.antt`), if `transmit` is called when `deadline`
   says so, and then again until it has nothing: one call is one packet, and with a thousand groups and an old router the answer is a thousand
@@ -1231,15 +1234,18 @@ A verdict lists the axiom, and a binary has to name it in `axioms`. `wire`, `tcp
   not trusted. The check is one comparison each.
 
 **What is proved of the loop** (`drivers/xdp/line`). A review found in December 2026 that the first contracts allowed a loop that does nothing. Now they say what is done, and
-some 45 planted bugs of this kind are refused:
+some 45 planted bugs of this kind are refused. A second review found four that still passed. Each was in a field of a record within a record, or in
+a state between two steps, that no clause spoke of. They are refused too:
 
 - `receive` gives the station each frame of the ring in order, as just its bytes. It stops only after 64, or if a fresh look at the kernel's index showed no
   more. Then it gives chunks back to the kernel, each 10 ms it reads the packet sockets and netlink, and all that is thrown away is counted.
 - `send` asks the station until it has nothing, for at most 64 frames. Only without a chunk or room does it stop earlier, and then `wait` comes back soon. `Filter::follow` told the starter
   of every group that was joined or left before that, or says that it couldn't.
 - `wait` sleeps until the station's deadline at the latest, a second at most, and the socket, the questions, netlink and the program's own descriptors all wake it.
+  The packet sockets and netlink are read at once if `ppoll` marked one of them, and otherwise as soon as they would have been (`Wakes`).
 - Nothing is forgotten in `sending`. After each step, all that was put there was told to the kernel, and the kernel was called after that
-  (`Sound`). Only `wake` can make what this asks for. While the kernel hasn't taken all of it, has no chunk to put a frame into, or
+  (`Sound`). Only `wake` can make what this asks for. No entry is there but those of the station's frames, and no step of sending takes
+  or loses a frame that came (`Pushes`, `PutsNothing`). While the kernel hasn't taken all of it, has no chunk to put a frame into, or
   one of our frames found no room, `wait` sleeps 100 us and no longer, as nothing would wake us.
 - A frame of ours that finds no chunk or no room isn't lost: the station isn't asked for it, and is asked again later (`Keeps`). Only one that
   no chunk can hold is lost, and counted. One that comes while the kernel has no chunk or no room is dropped by Linux, which
@@ -1444,7 +1450,7 @@ it turns null, freed stacks and C's addresses into errors, and answers into C's 
   has its own if C gives each its own bytes, which the header asks for. No later call changes it (`net/lemmas/Secrets.antt`). A connection that a cookie opens goes to `rn_tcp_accept` at once
   (`Notes`, `Fresh_open`). 256 replies can wait, `net`'s `REPLIES`.
 - **Settings** have a version, and limits with which everything can be made (`specs/Settings.antt`, `IsValid`). A valid one gives a stack that is as large as
-  was asked for and behaves so (`Builds`).
+  was asked for in each table, has no address, route or group yet, and behaves so (`Builds`). An answer that is an error has 0 in all other fields.
 - **UDP's bytes** are passed on without a copy: they are good until the next call. `rn_tcp_read` and `rn_tcp_write` copy once, as in Rattle.
 - An AF_XDP driver can hand its frames to `rn_receive` and `rn_transmit` as they are. Sharing its memory with the stack would need new calls.
 
