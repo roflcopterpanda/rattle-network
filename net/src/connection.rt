@@ -36,30 +36,34 @@ pub enum End {
 }
 
 /// It can be used again and again.
+///
+/// The order here and in `Endpoint` is the order in memory. What every segment needs is in 6 of the 12 cache lines, two times
+/// next to each other, and what only a loss or an end needs is in the others.
 #[derive(Drop)]
+#[repr(C, align(64))]
 pub struct Connection {
-    pub end: Endpoint,
+    pub incoming: Vec<u8>,
+    pub outgoing: Vec<u8>,
+    pub leave_at: u64,
+    pub port: u16,
+    pub remote_port: u16,
     /// Whether `end` is a connection that the application has yet to release.
     pub is_used: bool,
     /// Whether segments for it are looked up.
     pub is_known: bool,
     /// Whether a listener got it, and the handshake isn't over. It isn't the application's yet, and may vanish.
     pub is_new: bool,
-    /// When it began. Among half-open ones the first has waited longest.
-    pub began_at: u64,
     /// Whether the application has let go of it. It is gone at `leave_at` at the latest.
     pub is_left: bool,
-    pub leave_at: u64,
     /// Whether the application has closed it before the peer answered. It takes no more text, and closes with the answer.
     pub is_closing: bool,
-    /// Why it is over, once it is.
-    pub reason: Option<End>,
     /// Ours and the peer's.
     pub addresses: Addresses,
-    pub port: u16,
-    pub remote_port: u16,
-    pub incoming: Vec<u8>,
-    pub outgoing: Vec<u8>,
+    pub end: Endpoint,
+    /// When it began. Among half-open ones the first has waited longest.
+    pub began_at: u64,
+    /// Why it is over, once it is.
+    pub reason: Option<End>,
 }
 
 /// The addresses of what goes back.

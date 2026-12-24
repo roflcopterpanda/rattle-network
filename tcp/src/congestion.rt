@@ -33,6 +33,7 @@ pub enum Phase {
 }
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Congestion {
     /// Whether `window` limits anything. Lost segments are sent again in the same way without.
     pub is_on: bool,
@@ -45,6 +46,8 @@ pub struct Congestion {
     pub is_repeated: bool,
     /// Duplicate ACKs in a row, while it is less than three.
     pub duplicates: u8,
+    /// Whether cwnd had no room for another segment when there was last nothing more to send. Only then does it grow.
+    pub is_used: bool,
     /// SMSS, the longest text that we send in a segment.
     pub mss: u32,
     /// cwnd
@@ -53,11 +56,6 @@ pub struct Congestion {
     pub threshold: u32,
     /// What was acknowledged since `window` last grew in congestion avoidance.
     pub counted: u32,
-    /// Where `recover` of RFC 6582 is: SND.NXT when the loss was noticed. It is 0 once that is acknowledged. With a tail
-    /// loss probe it is TLP.end_seq.
-    pub recover: u32,
-    /// What was in flight with the last tail loss probe.
-    pub probed: u32,
     /// All that the peer doesn't have before `lost` is lost. Of it, what is before `again` was sent again, or acknowledged,
     /// and what goes next ends at `hole`.
     pub again: u32,
@@ -65,12 +63,16 @@ pub struct Congestion {
     pub lost: u32,
     /// How much of the flight isn't in the network any more: `flight - credit` is RFC 6675's pipe.
     pub credit: u32,
-    /// Whether cwnd had no room for another segment when there was last nothing more to send. Only then does it grow.
-    pub is_used: bool,
+    /// Where `recover` of RFC 6582 is: SND.NXT when the loss was noticed. It is 0 once that is acknowledged. With a tail
+    /// loss probe it is TLP.end_seq.
+    pub recover: u32,
+    /// What was in flight with the last tail loss probe.
+    pub probed: u32,
     /// Since when that isn't so, if it was before.
     pub unused_at: u64,
-    pub cubic: Cubic,
+    // The rest is for when something is lost, or cwnd is the limit, but for the board's first field.
     pub board: Scoreboard,
+    pub cubic: Cubic,
 }
 
 /// No window can be larger (RFC 7323, 2.2).

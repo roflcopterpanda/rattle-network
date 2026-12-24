@@ -64,35 +64,39 @@ pub enum Answer {
 
 /// RFC 7323's timestamps. Ours count 1024 microseconds each.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Stamps {
-    pub is_on: bool,
+    /// When we got `recent`.
+    pub recent_at: u64,
     /// What ours count from.
     pub base: u32,
-    /// TS.Recent, and when we got it.
+    /// TS.Recent
     pub recent: u32,
-    pub recent_at: u64,
     /// Last.ACK.sent
     pub acked: u32,
+    pub is_on: bool,
 }
 
+/// The fields that only a loss needs are at the end of `congestion`, at the start of `timer` and at the end of `receive`. So
+/// the others are together in memory twice (`net::connection::Connection`).
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Endpoint {
+    pub stamps: Stamps,
     pub connection: Connection,
     pub send: Send,
-    pub timer: Timer,
     /// The end of the largest window that we have offered.
     pub edge: u32,
-    pub answer: Answer,
-    /// Whether the segment at SND.UNA has to be sent again at once.
-    pub resend: bool,
     /// 8 * SRTT for CUBIC, as our own clock has it: no timestamp that the peer echoes goes into it. 0 is for not measured.
     pub trip: u32,
-    pub stamps: Stamps,
+    pub congestion: Congestion,
+    pub timer: Timer,
+    pub answer: Answer,
     /// Text that came once more, by its edges, of which the peer has yet to hear (RFC 2883).
     pub repeat: Option<(u32, u32)>,
-    // Last, since most of these is only for when something is lost.
+    /// Whether the segment at SND.UNA has to be sent again at once.
+    pub resend: bool,
     pub receive: Receive,
-    pub congestion: Congestion,
 }
 
 /// A segment to send. Its text is what `Send::segment` or `Send::copy` gives for `offset` and `count`.
