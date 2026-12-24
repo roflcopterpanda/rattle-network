@@ -223,7 +223,9 @@ uint64_t rn_deadline(const rn_stack *stack);
 /* Opens a connection from `port`, or from any free one if that is 0. The id comes at once, and RN_EVENT_TCP when the peer
  * answers. RN_TIME, RN_ADDRESS, RN_PORT, RN_UNREACHABLE (also for our own and for broadcast addresses), RN_IN_USE, RN_FULL */
 rn_id rn_tcp_connect(rn_stack *stack, uint64_t now, const rn_address *to, uint16_t port, uint16_t remote_port);
-/* Listens at a port of `local`, or of all our addresses if that is null. `listener` is below settings.listeners. */
+/* Listens at a port of `local`, or of all our addresses if that is null. 0.0.0.0 and :: aren't for all: they are RN_ADDRESS. At an
+ * address that isn't ours nothing comes until it is added. `listener` is below settings.listeners.
+ * RN_INDEX, RN_ADDRESS, RN_PORT, RN_IN_USE, RN_FULL */
 int32_t rn_tcp_listen(rn_stack *stack, uint32_t listener, const rn_address *local, uint16_t port);
 int32_t rn_tcp_unlisten(rn_stack *stack, uint32_t listener);
 /* The next connection of a listener, or RN_NOTHING. */
@@ -246,7 +248,9 @@ rn_ended rn_tcp_ended(rn_stack *stack);
 
 /* ---- UDP. `socket` is below settings.sockets. */
 
-/* Takes `port` of `local`, or of all our addresses if that is null. It gives the port, which is a free one if you ask for 0. */
+/* Takes `port` of `local`, or of all our addresses if that is null. 0.0.0.0 and :: aren't for all: they are RN_ADDRESS. For an address
+ * that is neither ours nor a broadcast address, nothing comes and nothing can be sent until it is added. It gives the port, which is a
+ * free one if you ask for 0. RN_INDEX, RN_ADDRESS, RN_IN_USE, RN_FULL */
 int32_t rn_udp_bind(rn_stack *stack, uint32_t socket, const rn_address *local, uint16_t port);
 int32_t rn_udp_unbind(rn_stack *stack, uint32_t socket);
 /* From 1 to 255. RN_SETTING if it is 0. */

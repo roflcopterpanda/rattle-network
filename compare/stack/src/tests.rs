@@ -599,6 +599,10 @@ fn sources(calls: Calls) {
         for own in [&second, &address(!v6, 1)] {
             assert!(unsafe { (calls.own)(host.it, own.as_ptr(), own.len()) });
         }
+        // Nobody has these, and they aren't for all addresses either.
+        for unspecified in [&[0; 4][..], &[0; 16]] {
+            assert_eq!(host.bind(0, unspecified, LOCAL), 5);
+        }
         let mut from = |local: &[u8], to: &[u8]| {
             assert_eq!(host.bind(0, local, LOCAL), 0);
             let sent = [false, true].map(|in_place| {
@@ -621,7 +625,6 @@ fn sources(calls: Calls) {
         // It is of the other version, or nobody's of ours.
         assert_eq!(from(&address(!v6, 1), &peer), [None, None]);
         assert_eq!(from(&address(v6, 3), &peer), [None, None]);
-        assert_eq!(from(&vec![0; peer.len()], &peer), [None, None]);
         if !v6 {
             assert_eq!(from(&[10, 0, 0, 255], &peer), [None, None]);
             let [all, _] = from(&second, &[255; 4]);

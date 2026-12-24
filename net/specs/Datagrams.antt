@@ -7,7 +7,7 @@
 -- The formats are those of RFC 768 and of wire's specs. What a queue holds is in udp's.
 
 from Prim.Native.Nat use ℕ, zero, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.net.specs.Key use IsAddress, destination, exact_key
+from Rattle.net.specs.Key use IsAddress, destination, exact_key, is_unspecified
 from Rattle.net.specs.Owners use Binding, IsFirstFree, IsLocal, Keeps, Owns, unbound
 from Rattle.net.specs.Packet use head_len, udp_packet
 from Rattle.net.specs.Ready use Waits
@@ -18,7 +18,7 @@ from Rattle.net.types use datagrams-Datagrams as Datagrams, ready-Ready as Ready
 from Rattle.net.types.datagrams-Arrival use Broken, Dropped, Taken, Unowned
 from Rattle.net.types use datagrams-Arrival as Arrival
 from Rattle.net.types use datagrams-BindError as BindError, datagrams-SendError as SendError
-from Rattle.net.types.datagrams-BindError use Full, InUse, IsBound, NoPort
+from Rattle.net.types.datagrams-BindError use Full, InUse, IsBound, NoPort, Unspecified
 from Rattle.net.types.datagrams-SendError use Full as Is_full, NoPort as No_port, NotBound, TooLong, NoAddress
 from Rattle.udp.specs.Queue use Datagram, IsFull, SameSize, datagram, no_path, waiting
 from Rattle.udp.specs.Socket use Arrives as Socket-arrives
@@ -209,10 +209,12 @@ Transmits old new out (some len) = (i : ℕ) × (x : Datagram) × (len ≤ old.m
 pub record Binds (old new : Datagrams) (i : ℕ) (b : Binding) : Type 0 where
   pub now : at new i ≡ record (at old i) { local = b.local; port = b.port }
   pub was : (at old i).port ≡ 0
+  pub is_some_address : is_unspecified b.local ≡ false
   pub others : OnlyAt i old new
 
 abbrev pub CantBind : Datagrams → (i : ℕ) → Binding → BindError → Type 0
 CantBind d i b NoPort = b.port ≡ 0
+CantBind d i b Unspecified = is_unspecified b.local ≡ true
 CantBind d i b IsBound = (at d i).port ≢ 0
 CantBind d i b InUse = (j : ℕ) × (j < length d.sockets) × (bindings d j ≡ b)
 CantBind d i b Full = IsFull_table d.table

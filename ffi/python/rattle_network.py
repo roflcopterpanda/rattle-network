@@ -111,8 +111,9 @@ class Stack:
     def connect(self, address, port):
         return checked(self.library.rn_tcp_connect(self.stack, now(), c.byref(Address.of(address)), 0, port)).id
 
-    def listen(self, port):
-        checked(self.library.rn_tcp_listen(self.stack, 0, None, port))
+    def listen(self, port, address=None):
+        """None is for all our addresses. "0.0.0.0" and "::" aren't, and are refused."""
+        checked(self.library.rn_tcp_listen(self.stack, 0, None if address is None else c.byref(Address.of(address)), port))
 
     def accept(self):
         it = self.library.rn_tcp_accept(self.stack)
@@ -132,6 +133,12 @@ class Stack:
 def main():
     library = c.CDLL(sys.argv[1])
     client, server = Stack(library, "10.0.0.1", 24), Stack(library, "10.0.0.2", 24)
+    for unspecified in "0.0.0.0", "::":
+        try:
+            server.listen(7, unspecified)
+            raise AssertionError(unspecified)
+        except NetworkError as error:
+            assert error.args == (-11,)
     server.listen(7)
     asked, taken, back = client.connect("10.0.0.2", 7), None, b""
     client.write(asked, b"Hello from Python")

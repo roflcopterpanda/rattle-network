@@ -387,6 +387,32 @@ static void sources(void) {
     rn_free(a);
 }
 
+/* 0.0.0.0 and :: are no addresses, and NULL is for all of ours. One that isn't ours yet hears nothing until it is. */
+static void unspecified(void) {
+    rn_stack *a = host(1, 0), *b = host(2, 0);
+    rn_address zero[] = {four(0, 0, 0, 0), {6, {0}}}, later = four(10, 0, 0, 7), from = four(10, 0, 0, 2);
+    for (int i = 0; i < 2; i++) {
+        IS(rn_udp_bind(a, 0, &zero[i], 9), RN_ADDRESS);
+        IS(rn_udp_bind(a, 0, &zero[i], 0), RN_ADDRESS);
+        IS(rn_tcp_listen(a, 0, &zero[i], 9), RN_ADDRESS);
+    }
+    IS(rn_udp_bind(a, 0, NULL, 9), 9);
+    IS(rn_tcp_listen(a, 0, NULL, 9), RN_OK);
+    IS(rn_udp_bind(a, 1, &later, 10), 10);
+    IS(rn_udp_bind(b, 0, NULL, 5000), 5000);
+    IS(rn_udp_send(a, 1, &from, 5000, (const uint8_t *)"x", 1), RN_UNREACHABLE);
+    IS(rn_udp_send(b, 0, &later, 10, (const uint8_t *)"x", 1), RN_OK);
+    carry(b, a);
+    IS(rn_udp_receive(a, 1).status, RN_NOTHING);
+    IS(rn_add_address(a, &later, 24), RN_OK);
+    IS(rn_udp_send(b, 0, &later, 10, (const uint8_t *)"x", 1), RN_OK);
+    carry(b, a);
+    IS(rn_udp_receive(a, 1).status, RN_OK);
+    IS(rn_udp_send(a, 1, &from, 5000, (const uint8_t *)"x", 1), RN_OK);
+    rn_free(a);
+    rn_free(b);
+}
+
 static uint32_t sum_of(uint32_t sum, const uint8_t *bytes, size_t len) {
     for (size_t i = 0; i < len; i++) sum += i % 2 ? bytes[i] : (uint32_t)bytes[i] << 8;
     return sum;
@@ -766,6 +792,7 @@ int main(void) {
         connections(is_ethernet);
     }
     sources();
+    unspecified();
     groups();
     cookies();
     rn_settings s = usual();

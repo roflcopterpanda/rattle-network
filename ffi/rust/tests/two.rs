@@ -110,6 +110,10 @@ fn tcp() {
 #[test]
 fn udp() {
     let mut net = Net::new(true);
+    for unspecified in [IpAddr::from([0; 4]), IpAddr::from([0; 16])] {
+        assert_eq!(net.all[1].bind(0, Some(unspecified), 53), Err(Error::Address));
+        assert_eq!(net.all[1].listen(1, Some(unspecified), 53), Err(Error::Address));
+    }
     assert_eq!(net.all[1].bind(0, None, 53), Ok(53));
     let port = net.all[0].bind(0, None, 0).unwrap();
     for len in [0, 1, 1472, 1473, 9000, 65507] {

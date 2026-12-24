@@ -658,6 +658,8 @@ MTU than ours isn't found, so lower the MTU by hand there until M6 does it safel
   (RFC 1122, 3.2.1.3), `::`, `::1`, and ::ffff:0:0/96, which are IPv4 addresses in IPv6's form. A packet that says it comes from there is
   dropped too, by UDP, TCP, ICMP, groups and neighbor discovery (`IsUnicast`, `is_single`, `can_answer`): we never send there, so no answer
   would arrive. Only a host without an address yet asks from `::` or 0.0.0.0, and is answered where the RFCs want it.
+- Nothing binds to 0.0.0.0 or `::` (`Unspecified`). Many write these for all addresses, but `None` is that, as it is for both versions, and a
+  socket that is bound to `::` would hear nothing. An address that isn't ours can be bound to: it hears nothing and can't send until the address is added.
 
 **Differences from smoltcp 0.14.0** that random frames show: smoltcp answers ARP and echo requests from or to a directed broadcast
 address, takes frames to any group, and says that it doesn't know a protocol or an option. It learns from any ARP packet
