@@ -150,7 +150,7 @@ pub struct Info {
     pub state: State,
     /// Why it is over, if it is.
     pub end: Option<End>,
-    /// How many bytes can be read now, and how many can be written.
+    /// How many bytes can be read now, and how many can be written, which is 0 after `close`.
     pub readable: usize,
     pub room: usize,
     pub local: SocketAddr,
@@ -273,7 +273,7 @@ impl Stack {
         (it.status == 0).then_some(Connection(it.id))
     }
 
-    /// Takes as much as there is room for.
+    /// Takes as much as there is room for. `Error::Closed` after `close`, and once the connection is over.
     pub fn write(&mut self, it: Connection, text: &[u8]) -> Result<usize, Error> {
         count(unsafe { sys::rn_tcp_write(self.get(), it.0, text.as_ptr(), text.len()) })
     }

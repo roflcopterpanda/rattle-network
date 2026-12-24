@@ -4,7 +4,7 @@
 
 use crate::stack::{give, live, Place, Stack};
 use crate::status::Refusal;
-use net::connection::End;
+use net::connection::{Connection, End};
 use net::datagrams::BindError;
 use net::streams::ConnectError;
 use tcp::endpoint::Endpoint;
@@ -21,7 +21,7 @@ pub struct Info {
     pub state: State,
     /// Why it is over, once it is.
     pub reason: Option<End>,
-    /// How many bytes can be read now, and how many can be written.
+    /// How many bytes can be read now, and how many can be written, which is 0 after `close`.
     pub readable: usize,
     pub room: usize,
     /// Ours and the peer's.
@@ -30,11 +30,12 @@ pub struct Info {
     pub remote_port: u16,
 }
 
+/// Whether the application may still write. Before the peer has answered, the state doesn't show that it has closed.
 #[inline(always)]
-fn takes_text(state: &State) -> bool
-    ensures { result ≡ spec.takes_text state.now }
+fn takes_text(it: &Connection) -> bool
+    ensures { result ≡ spec.can_write it.now }
 {
-    matches!(state, State::Established | State::CloseWait | State::SynSent | State::SynReceived)
+    !it.is_closing && matches!(it.end.connection.state, State::Established | State::CloseWait | State::SynSent | State::SynReceived)
 }
 
 /// Whether all that the peer sends has come, and with it its FIN. A closed connection still shows it: RCV.NXT is behind the FIN
@@ -73,13 +74,13 @@ fn id_in(places: &[Place], i: usize) -> u64
 }
 
 impl Stack {
-    /// Takes as much of `text` as there is room for.
+    /// Takes as much of `text` as there is room for. After `close` it says `Closed`.
     pub fn write(&mut self, id: u64, text: &[u8]) -> Result<usize, Refusal>
         ensures { spec.Writes self.old self.new id text.now result }
     {
         let streams = &mut self.station.link.host.ip.streams;
         let Some(i) = live(&self.places, &streams.connections, id) else { return Err(Refusal::Stale) };
-        if !takes_text(&streams.connections[i].end.connection.state) {
+        if !takes_text(&streams.connections[i]) {
             return Err(Refusal::Closed);
         }
         Ok(streams.write(i, text))
@@ -144,7 +145,7 @@ impl Stack {
         let it = &streams.connections[i];
         Ok(Info {
             state: it.end.connection.state, reason: it.reason, readable: it.end.receive.len as usize,
-            room: it.outgoing.len().saturating_sub(it.end.send.len as usize), addresses: it.addresses, port: it.port, remote_port: it.remote_port,
+            room: if takes_text(it) { it.outgoing.len().saturating_sub(it.end.send.len as usize) } else { 0 }, addresses: it.addresses, port: it.port, remote_port: it.remote_port,
         })
     }
     /// Lets a listener have what comes to `port` of `local`, or of any address of ours.

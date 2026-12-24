@@ -720,6 +720,69 @@ static void never_opened(void) {
     }
 }
 
+/* Closed before the peer has answered: nothing more is taken, and what was written comes to the peer with the end behind it. */
+static void closed_early(void) {
+    rn_address to = four(10, 0, 0, 2);
+    uint8_t text[8];
+    /* Way 0: rn_tcp_close. 1: rn_tcp_release. 2 and 3: the same after a stranger's SYN. */
+    for (int way = 0; way < 4; way++) {
+        rn_stack *a = host(1, 0), *b = host(2, 0);
+        IS(rn_tcp_listen(b, 0, NULL, 7), RN_OK);
+        uint64_t id = rn_tcp_connect(a, clock_now, &to, 0, 7).id;
+        IS(rn_tcp_info(a, id).room, 4096);
+        IS(rn_tcp_write(a, id, (const uint8_t *)"abc", 3), 3);
+        IS(rn_tcp_info(a, id).room, 4093);
+        if (way >= 2) {
+            while (rn_transmit(a, clock_now, packet, sizeof packet) > 0) {}
+            forge(a, rn_tcp_info(a, id).port, 5000, 2);
+            IS(rn_tcp_info(a, id).state, RN_SYN_RECEIVED);
+        }
+        if (way % 2) IS(rn_tcp_release(a, clock_now, id, 60000000), RN_OK);
+        else {
+            for (int i = 0; i < 2; i++) {
+                IS(rn_tcp_close(a, id), RN_OK);
+                IS(rn_tcp_info(a, id).state, way ? RN_SYN_RECEIVED : RN_SYN_SENT);
+                IS(rn_tcp_info(a, id).room, 0);
+                IS(rn_tcp_write(a, id, (const uint8_t *)"x", 1), RN_CLOSED);
+                IS(rn_tcp_write(a, id, NULL, 0), RN_CLOSED);
+                IS(rn_tcp_read(a, id, text, sizeof text), 0);
+            }
+        }
+        IS(rn_tcp_ended(a).status, RN_NOTHING);
+        rn_id theirs = {0};
+        for (int i = 0; i < 10; i++) {
+            meet(a, b);
+            theirs = rn_tcp_accept(b);
+            if (theirs.status == RN_OK) break;
+        }
+        IS(theirs.status, RN_OK);
+        meet(a, b);
+        IS(rn_tcp_read(b, theirs.id, text, sizeof text), 3);
+        CHECK(!memcmp(text, "abc", 3));
+        IS(rn_tcp_read(b, theirs.id, text, sizeof text), RN_END);
+        if (way % 2 == 0) {
+            IS(rn_tcp_info(a, id).room, 0);
+            IS(rn_tcp_write(a, id, (const uint8_t *)"x", 1), RN_CLOSED);
+        }
+        rn_free(a);
+        rn_free(b);
+    }
+    /* Without text the attempt is over at once. */
+    rn_stack *a = host(1, 0);
+    uint64_t id = rn_tcp_connect(a, clock_now, &to, 0, 7).id;
+    IS(rn_tcp_close(a, id), RN_OK);
+    IS(rn_tcp_info(a, id).state, RN_STATE_CLOSED);
+    IS(rn_tcp_info(a, id).room, 0);
+    IS(rn_tcp_write(a, id, (const uint8_t *)"x", 1), RN_CLOSED);
+    IS(rn_tcp_read(a, id, text, sizeof text), RN_CLOSED);
+    while (rn_transmit(a, clock_now, packet, sizeof packet) > 0) {}
+    rn_ended end = rn_tcp_ended(a);
+    IS(end.status, RN_OK);
+    CHECK(end.id == id);
+    IS(end.reason, RN_ABORTED);
+    rn_free(a);
+}
+
 /* The peer's FIN comes, but not the text before it. Then the connection ends, by us or by the peer. */
 static void fin_behind_a_gap(void) {
     uint8_t text[8];
@@ -931,6 +994,7 @@ int main(void) {
     ends();
     never_opened();
     fin_behind_a_gap();
+    closed_early();
     groups();
     cookies();
     rn_settings s = usual();

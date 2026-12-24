@@ -167,7 +167,7 @@ typedef struct {
     uint16_t port;
     uint16_t remote_port;
     uint64_t readable; /* how many bytes can be read now */
-    uint64_t room;     /* how many bytes can be written now */
+    uint64_t room;     /* how many bytes can be written now, 0 after rn_tcp_close */
     rn_address local;
     rn_address remote;
 } rn_info;
@@ -231,7 +231,8 @@ int32_t rn_tcp_listen(rn_stack *stack, uint32_t listener, const rn_address *loca
 int32_t rn_tcp_unlisten(rn_stack *stack, uint32_t listener);
 /* The next connection of a listener, or RN_NOTHING. */
 rn_id rn_tcp_accept(rn_stack *stack);
-/* Takes as much as there is room for, and gives how much that is, which can be 0. RN_STALE, or RN_CLOSED after rn_tcp_close. */
+/* Takes as much as there is room for, and gives how much that is, which can be 0. RN_STALE, or RN_CLOSED after rn_tcp_close
+ * and once the connection is over. */
 int64_t rn_tcp_write(rn_stack *stack, uint64_t id, const uint8_t *text, size_t len);
 /* Gives how many bytes it wrote to `buffer`, or 0 if nothing came. RN_END if the peer has closed and all is read,
  * also once the connection is over, in whatever way. RN_CLOSED if it is over and the peer hadn't closed: there may have been more.

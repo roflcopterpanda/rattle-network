@@ -116,6 +116,10 @@ takes_text SynSent = true
 takes_text SynReceived = true
 takes_text _ = false
 
+-- The application hasn't closed. What it closes before the peer has answered is only noted in `is_closing`, and the state stays.
+abbrev pub can_write : Connection → Bool
+can_write c = not c.is_closing && takes_text c.end.connection.state
+
 -- A connection with this id is there, and `Step` is what becomes of it.
 pub record On (s s' : Stack) (id : ℕ) (Step : (c c' : Connection) → Type 0) : Type 0 where
   pub live : is_live s id ≡ true
@@ -134,10 +138,10 @@ abbrev pub Is_stale : (s s' : Stack) (id : ℕ) → Type 0
 Is_stale s s' id = (is_live s id ≡ false) × (s' ≡ s)
 
 abbrev pub Writes : (s s' : Stack) (id : ℕ) (text : List ℕ) → Result ℕ Refusal → Type 0
-Writes s s' id text (Ok count) = On s s' id (λ c c'. (takes_text c.end.connection.state ≡ true) × WritesTo text count c c')
+Writes s s' id text (Ok count) = On s s' id (λ c c'. (can_write c ≡ true) × WritesTo text count c c')
     × (s'.places ≡ s.places) × (s'.now ≡ s.now)
 Writes s s' id text (Err Stale) = Is_stale s s' id
-Writes s s' id text (Err Closed) = IsPast s s' id (λ c. takes_text c.end.connection.state ≡ false)
+Writes s s' id text (Err Closed) = IsPast s s' id (λ c. can_write c ≡ false)
 Writes s s' id text (Err _) = ⊥
 
 -- The peer's FIN has come: RCV.NXT is behind it, and not behind the text (`lemmas/End.antt`).
@@ -176,7 +180,7 @@ Lets_go s s' now id patience (Err _) = ⊥
 abbrev pub Shows : Stack → (id : ℕ) → Result Info Refusal → Type 0
 Shows s id (Ok i) = (is_live s id ≡ true) × (c : Connection) × (conn (streams s) (place_of id) ≡ some c)
     × (i ≡ record { state = c.end.connection.state; reason = c.reason; readable = c.end.receive.len
-                  ; room = length c.outgoing - c.end.send.len; addresses = c.addresses; port = c.port; remote_port = c.remote_port })
+                  ; room = cond (can_write c) (length c.outgoing - c.end.send.len) 0; addresses = c.addresses; port = c.port; remote_port = c.remote_port })
 Shows s id (Err Stale) = is_live s id ≡ false
 Shows s id (Err _) = ⊥
 
