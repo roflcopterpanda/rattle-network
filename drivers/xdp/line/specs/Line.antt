@@ -25,19 +25,19 @@ from Rattle.multicast.specs.Station use Receives as Station-receives
 from Rattle.multicast.types use station-Got as Got, station-Station as Station
 from Rattle.random.specs.Pool use Draws
 from Rattle.rings.specs.Data use Chunk
-from Rattle.rings.specs.Port use Arrival, Lends, MakesRoom, Port, Reclaims, Refills, Sends, Starves, Unsent, with_free
+from Rattle.rings.specs.Port use Arrival, Flushes, Lends, MakesRoom, Port, Reclaims, Refills, Sends, Starves, Unsent, with_free
 from Rattle.rings.specs.Port use Receives as Port-receives
 from Rattle.rings.types.port-Arrival use Bad, Frame
 from Rattle.rings.types.port-Arrival use Nothing as NoFrame
 from Rattle.rings.specs.Port use Sound as Port-is-sound
-from Rattle.rings.specs.Queue use Renews
 from Rattle.std.specs.System.Io use Exchange
-from Rattle.std.specs.System.Linux use Appends, Made, request
+from Rattle.std.specs.System.Linux use Appends, Gave, Made, request
 from Rattle.std.specs.System.Time use Reads, instant
 from RattleIntegers.Integer use negative, pos, ℤ
 from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.Bool use eqb
 from native.List use get_or, length, take
-from std.Bool use Bool, cond, false, not, true
+from std.Bool use Bool, cond, false, not, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -102,14 +102,21 @@ watched questions socket others linux =
 abbrev pub timespec : (micros : ℕ) → List ℕ
 timespec micros = little_endian 8 (micros / 1000000) ++ little_endian 8 (micros % 1000000 * 1000)
 
-abbrev pub SameButHeard : (old new : Line) → Type 0
-SameButHeard old new = new ≡ record old { heard = new.heard }
+-- One call of ppoll, on the socket, the questions, netlink and the caller's own, which ends after `micros` at the latest. `marks` is
+-- what Linux has made of the entries.
+abbrev pub Polls : Line → (others : List ℕ) (micros : ℕ) (before after : List Exchange) (ready : ℤ) (marks : List ℕ) → Type 0
+Polls l others micros before after ready marks =
+    let entries = watched l.questions l.port.socket others l.linux.socket in
+    (it : Appends (request "ppoll" [ 6, 1, 0 ] [ entries, timespec micros ]) before after) × (left : List ℕ)
+    × Gave it.call [ (entries, marks), (timespec micros, left) ] ready
 
--- One call of ppoll, on the socket, the questions, netlink and the caller's own, which ends after `micros` at the latest.
-abbrev pub Polls : Line → (others : List ℕ) (micros : ℕ) (before after : List Exchange) (ready : ℤ) → Type 0
-Polls l others micros before after ready =
-    (it : Appends (request "ppoll" [ 6, 1, 0 ] [ watched l.questions l.port.socket others l.linux.socket, timespec micros ]) before after)
-    × (ready ≡ it.call.result)
+-- Whether one of the questions' sockets or netlink has something: the `revents` of the first, the second or the last entry.
+abbrev pub has_news : (marks : List ℕ) → Bool
+has_news marks = not (eqb (get_or marks 6 0) 0) || not (eqb (get_or marks 14 0) 0) || not (eqb (get_or marks 46 0) 0)
+
+-- Then they are read at once, and else no later than before.
+abbrev pub Wakes : (old new : Line) (marks : List ℕ) → Type 0
+Wakes old new marks = new ≡ record old { heard = cond (has_news marks) 0 old.heard }
 
 -- The kernel was asked again if nothing came, or a second after the last time.
 abbrev pub AsksAgain : (between new : Line) (now : ℕ) (ready : ℤ) (before after : List Exchange) → Type 0
@@ -123,9 +130,10 @@ pub record Sleeps (between new : Line) (others : List ℕ) (now time : ℕ) (bef
   pub short : (micros ≡ time) ⊎ ((micros ≡ 50000) × micros < time)
   pub slept : List Exchange
   pub ready : ℤ
-  pub polls : Polls between others micros before slept ready
+  pub marks : List ℕ
+  pub polls : Polls between others micros before slept ready marks
   pub then : Line
-  pub same : SameButHeard between then
+  pub wakes : Wakes between then marks
   pub again : AsksAgain then new now ready slept after
 
 abbrev pub SleepsIf : (between new : Line) (others : List ℕ) (now : ℕ) → Option ℕ → (before after : List Exchange) → Type 0
@@ -169,9 +177,9 @@ abbrev pub TakesAs : (old new : Line) (mid : Port) (s s' : Station) (now : ℕ) 
 TakesAs old new mid s s' now NoFrame result = (result ≡ false) × (s' ≡ s) × (new ≡ record old { port = mid })
 TakesAs old new mid s s' now Bad result =
     (result ≡ true) × (s' ≡ s) × (new ≡ record old { port = mid; counts = record old.counts { bad = next old.counts.bad } })
-TakesAs old new mid s s' now (Frame f) result = (result ≡ true) × (random : ℕ) × Draws old.pool new.pool random × (got : Got) × (back : Chunk)
+TakesAs old new mid s s' now (Frame f) result = (result ≡ true) × (random : ℕ) × Draws old.pool new.pool random × (got : Got)
     × Station-receives s s' now now random (between f.chunk.bytes f.start (f.start + f.len)) got
-    × (new ≡ record old { port = with_free mid [ back ]; pool = new.pool; counts = record old.counts {
+    × (new ≡ record old { port = with_free mid [ f.chunk ]; pool = new.pool; counts = record old.counts {
       received = next old.counts.received; broken = cond (is_broken got) (next old.counts.broken) old.counts.broken } })
 
 -- The next entry of the ring. There is none only if a look at the kernel's index just now showed none (`Arrives`).
@@ -243,17 +251,18 @@ pub record Receives (old new : Line) (s s' : Station) (now count : ℕ) : Type 0
 abbrev pub Fits : Station → Type 0
 Fits s = (s.link.host.ip.mtu ≤ 2034) × (s.groups.mtu ≤ 2034)
 
--- What was put into `sending`: nothing, or one entry. It names the first `len` bytes of a chunk that has what the station
--- wrote, so nothing goes out that somebody else left there.
-abbrev pub PutsNothing : (old new : Port) → Type 0
-PutsNothing old new = (new.sending ≡ old.sending) ⊎ Renews old.sending.ring new.sending.ring
+-- The station wrote `out` into the chunk `c`.
+abbrev pub filled_with : (c : Chunk) (out : List ℕ) → Chunk
+filled_with c out = record c { bytes = out }
 
-pub record PutsFrame (old new : Port) (out : List ℕ) (len : ℕ) : Type 0 where
-  pub before : Port
-  pub same : PutsNothing old before
-  pub chunk : Chunk
-  pub bytes : chunk.bytes ≡ out
-  pub sends : Sends before new chunk 0 len none
+-- Nothing is sent: the chunk is free again, and the rest of the port is as it was. So no frame that came is lost here.
+abbrev pub PutsNothing : (old new : Port) (c : Chunk) (out : List ℕ) → Type 0
+PutsNothing old new c out = new ≡ with_free old [ filled_with c out ]
+
+-- One entry is put into `sending`, and nothing else is changed. It names the first `len` bytes of the chunk that has what the station
+-- wrote, so nothing goes out that somebody else left there.
+abbrev pub PutsFrame : (old new : Port) (c : Chunk) (out : List ℕ) (len : ℕ) → Type 0
+PutsFrame old new c out len = Sends old new (filled_with c out) 0 len none
 
 abbrev pub AsksFor : (old new : Linux) (now : ℕ) → Option Hop → Type 0
 AsksFor old new now none = new ≡ old
@@ -263,15 +272,15 @@ abbrev pub with_lost : Line → Port → Line
 with_lost l port = record l { port = port; counts = record l.counts { lost = next l.counts.lost } }
 
 -- What became of the frame that the station wrote.
-abbrev pub Goes : (old new : Line) (now : ℕ) (out : List ℕ) (len : ℕ) → Type 0
-Goes old new now out len =
+abbrev pub Goes : (old new : Line) (c : Chunk) (now : ℕ) (out : List ℕ) (len : ℕ) → Type 0
+Goes old new c now out len =
     -- No chunk can hold it, or it is none. That is counted.
-    (((len ≡ 0) ⊎ (2048 < len)) × PutsNothing old.port new.port × (new ≡ record (with_lost old new.port) { pool = new.pool }))
+    (((len ≡ 0) ⊎ (2048 < len)) × PutsNothing old.port new.port c out × (new ≡ record (with_lost old new.port) { pool = new.pool }))
     -- It looks for a neighbor, and Linux is asked in its place.
-    ⊎ ((0 < len) × (len ≤ 2048) × (is_talk (take len out) ≡ true) × PutsNothing old.port new.port
+    ⊎ ((0 < len) × (len ≤ 2048) × (is_talk (take len out) ≡ true) × PutsNothing old.port new.port c out
       × AsksFor old.linux new.linux now (question (take len out)) × (new ≡ record old { port = new.port; pool = new.pool; linux = new.linux }))
     -- It goes out.
-    ⊎ ((0 < len) × (len ≤ 2048) × (is_talk (take len out) ≡ false) × PutsFrame old.port new.port out len
+    ⊎ ((0 < len) × (len ≤ 2048) × (is_talk (take len out) ≡ false) × PutsFrame old.port new.port c out len
       × (new ≡ record old { port = new.port; pool = new.pool; is_due = true; counts = record old.counts { sent = next old.counts.sent } }))
 
 -- The station is asked for a frame, with a random number of its own.
@@ -279,19 +288,19 @@ abbrev pub Asks : (old new : Line) (s s' : Station) (now : ℕ) (out : List ℕ)
 Asks old new s s' now out len =
     (random : ℕ) × Draws old.pool new.pool random × Transmits s s' now out len × AllDrawn s.groups.interface s'.groups.interface now random
 
-abbrev pub WritesInto : (old new : Line) (s s' : Station) (now : ℕ) → Step → Type 0
-WritesInto old new s s' now Stuck = ⊥
-WritesInto old new s s' now Nothing = (out : List ℕ) × Asks old new s s' now out none × PutsNothing old.port new.port
+abbrev pub WritesInto : (old new : Line) (c : Chunk) (s s' : Station) (now : ℕ) → Step → Type 0
+WritesInto old new c s s' now Stuck = ⊥
+WritesInto old new c s s' now Nothing = (out : List ℕ) × Asks old new s s' now out none × PutsNothing old.port new.port c out
     × (new ≡ record old { port = new.port; pool = new.pool })
-WritesInto old new s s' now Done = (out : List ℕ) × (len : ℕ) × Asks old new s s' now out (some len) × Goes old new now out len
+WritesInto old new c s s' now Done = (out : List ℕ) × (len : ℕ) × Asks old new s s' now out (some len) × Goes old new c now out len
 
--- There is room for a frame, and a chunk was taken for it.
-abbrev pub IsReady : (old ready : Port) → Type 0
-IsReady old ready = (mid : Port) × (c : Chunk) × MakesRoom old mid true × Lends mid ready (some c)
+-- There is room for a frame, and the chunk `c` was taken for it.
+abbrev pub IsReady : (old ready : Port) (c : Chunk) → Type 0
+IsReady old ready c = (mid : Port) × MakesRoom old mid true × Lends mid ready (some c)
 
 abbrev pub WritesNext : (old new : Line) (s s' : Station) (now : ℕ) → Step → Type 0
 WritesNext old new s s' now step =
-    Fits s × (ready : Port) × IsReady old.port ready × WritesInto (record old { port = ready }) new s s' now step
+    Fits s × (ready : Port) × (c : Chunk) × IsReady old.port ready c × WritesInto (record old { port = ready }) new c s s' now step
 
 -- The station has nothing, or it was given an MTU that no chunk can hold, which counts as a loss. It isn't even asked if the ring is
 -- full, as a look at the kernel's index just now showed, or if no chunk is free. Then it still has all that it wants to send.
@@ -317,9 +326,27 @@ abbrev pub WritesAll : (old new : Line) (s s' : Station) (now : ℕ) → Type 0
 WritesAll old new s s' now = (count : ℕ) × (mid : Line) × (t : Station) × WritesSo count old mid s t now
     × (((count ≡ 64) × (new ≡ mid) × (s' ≡ t)) ⊎ GoesOn mid new t s' now false)
 
--- The kernel is told and called (`Sound`). It gives chunks back meanwhile.
-abbrev pub Pushes : (old new : Line) → Type 0
-Pushes old new = new ≡ record old { port = new.port; woken = new.woken; is_due = false }
+-- The kernel hadn't taken all, as a look at its index just now showed. What it gave back is free, and it was called again.
+abbrev pub CallsAgain : (old new : Port) → Type 0
+CallsAgain old new = (mid : Port) × (unsent : ℕ) × Unsent old mid unsent × 0 < unsent × Reclaims mid new
+
+abbrev pub CallsSo : (count : ℕ) (old new : Port) → Type 0
+CallsSo zero old new = new ≡ old
+CallsSo (suc n) old new = (mid : Port) × CallsSo n old mid × CallsAgain mid new
+
+abbrev pub Tells : Line → (told : Port) → Type 0
+Tells l told = ((l.is_due ≡ true) × Flushes l.port told) ⊎ ((l.is_due ≡ false) × (told ≡ l.port))
+
+-- The kernel is told of what is in `sending` and called (`Sound`), until it has all, or 8 times more. No entry is added to what the
+-- frames put there, and no frame that came is taken.
+pub record Pushes (old new : Line) : Type 0 where
+  pub told : Port
+  pub tells : Tells old told
+  pub count : ℕ
+  pub last : Port
+  pub calls : CallsSo count told last
+  pub ends : ((count ≡ 8) × (new.port ≡ last)) ⊎ Unsent last new.port 0
+  pub same : new ≡ record old { port = new.port; woken = new.woken; is_due = false }
 
 pub record SendsAll (old new : Line) (s s' : Station) (now : ℕ) : Type 0 where
   -- The filter hears of groups that were joined or left first. As long as it isn't told all of them, we come back soon.

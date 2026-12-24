@@ -16,11 +16,13 @@ from Rattle.line.types use line-Line as Line, line-Step as Step
 from Rattle.line.types.line-Step use Done, Nothing, Stuck
 from Rattle.multicast.specs.Station use Receives as Station-receives
 from Rattle.multicast.types use station-Station as Station
+from Rattle.rings.specs.Data use Chunk
 from Rattle.rings.specs.Port use Port
 from Rattle.rings.specs.Port use Sends as Port-sends
 from RattleIntegers.Integer use pos
 from native.List use take, take_of_length-le
 from std.Bool use false, true
+from std.Option use none
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub line-impl-Line-take_all-loop-count-preserved {𝓁} : needs.line-impl-Line-take_all-loop-count-preserved-goal {𝓁}
@@ -51,7 +53,7 @@ line-impl-Line-take-returns-clause-done known = record {
   does = elim known.match-receive.branch [
     | inl way ↦ rw way.in-Bad.is (refl, way.end-station, grind_qf)
     | inr way ↦ rw way.in-Frame.is
-        (refl, way.next.result, grind_qf, way.receive-got.result, way.borrow-bytes_mut.new, subst (λ bytes. Station-receives known.args.station.old known.args.station.new known.args.now known.args.now way.next.result bytes way.receive-got.result)
+        (refl, way.next.result, grind_qf, way.receive-got.result, subst (λ bytes. Station-receives known.args.station.old known.args.station.new known.args.now known.args.now way.next.result bytes way.receive-got.result)
           ((way.index.ensures.value ∙ ap (λ bytes. between bytes way.in-Frame.field-0.start (way.in-Frame.field-0.start + way.in-Frame.field-0.len)) way.bytes_mut-bytes.ensures.before)) way.receive-got.ensures.done, grind_qf)
   ];
 }
@@ -67,18 +69,18 @@ line-impl-Line-hear-returns-clause-done known =
       subst (λ socket. HearsRouters known.borrow-hear_routers-2.new known.args.self.new known.borrow-hear_routers.new known.args.station.new known.args.now socket)
         (sym second) known.hear_routers-2.ensures.done)
 
-writes_next : (old new : Line) (s s' : Station) (now : ℕ) (step : Step) (ready : Port) → Fits s → IsReady old.port ready
-    → WritesInto (record old { port = ready }) new s s' now step → Writes old new s s' now step
-writes_next old new s s' now Stuck ready fits is it = absurd it
-writes_next old new s s' now Nothing ready fits is it = inr (fits, ready, is, it)
-writes_next old new s s' now Done ready fits is it = (fits, ready, is, it)
+writes_next : (old new : Line) (s s' : Station) (now : ℕ) (step : Step) (ready : Port) (c : Chunk) → Fits s → IsReady old.port ready c
+    → WritesInto (record old { port = ready }) new c s s' now step → Writes old new s s' now step
+writes_next old new s s' now Stuck ready c fits is it = absurd it
+writes_next old new s s' now Nothing ready c fits is it = inr (fits, ready, c, is, it)
+writes_next old new s s' now Done ready c fits is it = (fits, ready, c, is, it)
 
 pub line-impl-Line-write-returns-clause-done {𝓁} : needs.line-impl-Line-write-returns-clause-done-goal {𝓁}
 line-impl-Line-write-returns-clause-done known =
-    let ready : IsReady known.args.self.old.port known.borrow-blank.new =
-      (known.borrow-has_room.new, known.in-Some.field-0, rw known.if-not-has_room.is at known.has_room.ensures.done, rw known.in-Some.is at known.blank-chunk.ensures.done) in
+    let ready : IsReady known.args.self.old.port known.borrow-blank.new known.in-Some.field-0 =
+      (known.borrow-has_room.new, rw known.if-not-has_room.is at known.has_room.ensures.done, rw known.in-Some.is at known.blank-chunk.ensures.done) in
     writes_next known.args.self.old known.args.self.new known.args.station.old known.args.station.new known.args.now known.write_into.result
-      known.borrow-blank.new (known.fits.ensures.yes known.if-not-fits.is) ready known.write_into.ensures.done
+      known.borrow-blank.new known.in-Some.field-0 (known.fits.ensures.yes known.if-not-fits.is) ready known.write_into.ensures.done
 
 pub line-impl-Line-hear_one-returns-clause-done {𝓁} : needs.line-impl-Line-hear_one-returns-clause-done-goal {𝓁}
 line-impl-Line-hear_one-returns-clause-done known =
@@ -123,11 +125,11 @@ line-impl-Line-write_into-returns-clause-done known =
         grind_qf only (known.bytes_mut-bytes.ensures.after, known.end-bytes, known.index.ensures.value, known.end-value) in
     let seen : known.index-frame.result.now ≡ take len out = grind_qf only (known.index-frame.ensures.value, known.index.ensures.value, known.end-value) in
     let is_out : is_talk (take len out) ≡ false = ap is_talk (sym seen) ∙ sym known.is_talk.ensures.value ∙ known.if-is_talk.is in
-    let port : PutsFrame old.port known.after-match-send.self-port out len = elim known.after-match-send.branch [
+    let filled : known.borrow-bytes_mut.new ≡ record known.args.chunk { bytes = out } = grind_qf only (wrote, known.bytes_mut-bytes.ensures) in
+    let port : PutsFrame old.port known.after-match-send.self-port known.args.chunk out len = elim known.after-match-send.branch [
       | inl way ↦ absurd (grind only (known.requires.room, known.send.ensures.done, way.in-Some-send.is))
-      | inr way ↦ record
-          { before = old.port; same = inl refl; chunk = known.borrow-bytes_mut.new; bytes = wrote
-          ; sends = rw way.self-port-is (subst (Port-sends old.port known.borrow-send.new known.borrow-bytes_mut.new 0 len) way.in-None-send.is known.send.ensures.done) } ] in
+      | inr way ↦ rw way.self-port-is (subst (λ c. Port-sends old.port known.borrow-send.new c 0 len none) filled
+          (subst (Port-sends old.port known.borrow-send.new known.borrow-bytes_mut.new 0 len) way.in-None-send.is known.send.ensures.done)) ] in
     let port_is : known.args.self.new.port ≡ known.after-match-send.self-port = ap (λ l. l.port) known.end-self in
     let count : known.wrapping_add-sent.result ≡ next old.counts.sent = grind_qf only (known.wrapping_add-sent.ensures, known.target) in
     (out, len, (known.next-random.result, rw known.end-self known.next-random.ensures.value, sends, known.transmit-len.ensures.drawn),

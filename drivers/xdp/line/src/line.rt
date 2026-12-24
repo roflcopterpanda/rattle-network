@@ -432,7 +432,7 @@ impl Line {
         requires room { 0 < length self.old.port.sending.ring.waiting }
         requires ours { port_spec.Ours self.old.port chunk }
         ensures loose { spec.Loose self.new }
-        ensures done { spec.WritesInto self.old self.new station.old station.new now result }
+        ensures done { spec.WritesInto self.old self.new chunk station.old station.new now result }
         ensures station { station_spec.Sound station.new }
     {
         let mut chunk = chunk;
@@ -502,8 +502,8 @@ impl Line {
     /// it is as if something had come.
     #[unconfined]
     fn sleep(&mut self, others: &[u32; 2], micros: u64) -> isize
-        ensures done { spec.SameButHeard self.old self.new }
-        ensures io { spec.Polls self.old others.now micros io.old io.new result }
+        ensures done { (self.new ≡ self.old) ⊎ (self.new ≡ record self.old { heard = 0 }) }
+        ensures io { (marks : _) × spec.Polls self.old others.now micros io.old io.new result marks × spec.Wakes self.old self.new marks }
     {
         let mut entries = entries(&self.questions, self.port.socket(), others, self.linux.socket());
         let mut time = timespec(micros);

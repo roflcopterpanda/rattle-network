@@ -6,11 +6,15 @@ mod Line ⦃this_target : ThisTarget⦄ where
 from Rattle.line.crate.needs use
     line-entries-returns-clause-fresh-goal, line-impl-Line-is_behind-returns-clause-done-goal, line-impl-Line-sleep-io-returns-goal,
     line-impl-Line-wait-io-returns-goal, line-impl-Line-wait-io-returns-else-nap-goal
-from Rattle.line.specs.Line use IsBehind
+from Rattle.line.specs.Lemmas.Basics use there
+from Rattle.line.specs.Line use IsBehind, Wakes, has_news, timespec, watched
 from Rattle.rings.specs.Port use Port, Starves
 from RattleGenerated.Prelude use inl, inr
 from RattleSpecs.SystemCalls use next_entry, no_entries
-from std.Bool use true≢false
+from std.Bool use cond, true≢false
+from std.List use List, [], ◌∷◌
+from Prim.Native.Nat use ℕ
+from Rattle.std.specs.System.Linux use Gave
 from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -18,9 +22,30 @@ pub line-entries-returns-clause-fresh {𝓁} : line-entries-returns-clause-fresh
 line-entries-returns-clause-fresh known = next_entry (next_entry (next_entry (next_entry (next_entry (next_entry no_entries)))))
 
 pub line-impl-Line-sleep-io-returns {𝓁} : line-impl-Line-sleep-io-returns-goal {𝓁}
-line-impl-Line-sleep-io-returns known = let (it, gave) = known.ppoll-ready.ensures.io in record {
+line-impl-Line-sleep-io-returns known = let (it, gave) = known.ppoll-ready.ensures.io in
+  let watched_now = watched known.args.self.old.questions known.args.self.old.port.socket known.args.others.now known.args.self.old.linux.socket in
+  let sent : watched_now ≡ known.entries-entries.result =
+      grind_qf only (known.entries-entries.ensures.value, known.socket, known.socket-2) in
+  let marks = known.borrow-ppoll.new in
+  let first = there marks 6 _ known.element-entries.is in
+  let new = known.args.self.new in
+  let hears : new.heard ≡ cond (has_news marks) 0 known.args.self.old.heard = ap (λ l. l.heard) known.end-self ∙ elim known.after-if-entries-ne0.branch [
+      | inl way ↦ way.self-heard-is ∙ elim way.after-if-entries-ne0-2.branch [
+        | inl way ↦ elim way.after-if-entries-ne0-3.branch [
+          | inl way ↦ grind only (first, way.if-entries-ne0.is)
+          | inr way ↦ grind only (there marks 14 _ way.element-entries-2.is, way.if-entries-ne0-else-entries-ne0.is)
+        ]
+        | inr way ↦ grind only (there marks 46 _ way.element-entries-3.is, way.if-entries-ne0-else-entries-ne0-2.is)
+      ]
+      | inr way ↦ way.self-heard-is
+          ∙ grind only (first, there marks 14 _ way.element-entries-2.is, there marks 46 _ way.element-entries-3.is, way.if-entries-ne0.is, way.if-entries-ne0-else-entries-ne0.is, way.if-entries-ne0-else-entries-ne0-2.is)
+    ] in
+  let wakes : Wakes known.args.self.old new marks = grind_qf only (hears, known.end-self) in record {
   plain = grind_qf;
-  io = (record { call = it.call; is_call = grind_qf; is_next = it.is_next }, gave.0);
+  io = (known.borrow-ppoll.new, (record { call = it.call; is_call = grind_qf; is_next = it.is_next }, known.borrow-ppoll-2.new
+    , subst (λ (all : List ℕ × List ℕ). Gave it.call [ (all.0, marks), (all.1, known.borrow-ppoll-2.new) ] known.ppoll-ready.result)
+        (ap (λ entries. (entries, known.timespec-time.result)) (sym sent) ∙ ap (λ time. (watched_now, time)) known.timespec-time.ensures.value) gave)
+    , wakes);
 }
 
 pub line-impl-Line-wait-io-returns-else-nap {𝓁} : line-impl-Line-wait-io-returns-else-nap-goal {𝓁}
@@ -63,9 +88,10 @@ line-impl-Line-wait-io-returns known = record {
       ];
       slept = known.sleep-ready.io;
       ready = known.sleep-ready.result;
-      polls = known.sleep-ready.ensures.io;
+      marks = known.sleep-ready.ensures.io.0;
+      polls = known.sleep-ready.ensures.io.1;
       then = known.borrow-sleep.new;
-      same = known.sleep-ready.ensures.plain.done;
+      wakes = known.sleep-ready.ensures.io.2;
       again = elim known.if-asks_again.branch [
         | inl way ↦
             let why = known.asks_again.ensures.yes way.if-asks_again.is in
