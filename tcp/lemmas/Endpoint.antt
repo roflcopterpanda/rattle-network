@@ -2,8 +2,9 @@
 
 -- What the steps inside of endpoint.rt promise each other, and what follows from the state machine's rules for them.
 
-from Rattle.tcp.specs.Timer use Acknowledges, WaitsFor
-from Rattle.tcp.specs.Endpoint use Moves
+from Rattle.tcp.specs.Timer use Acknowledges, WaitsFor, SameAck, SameRtt, KeepsAlive, StartsFor, rung, rung_by
+from Rattle.tcp.specs.Timer use Probes as ProbesShut, Resends as ResendsTimer
+from Rattle.tcp.specs.Endpoint use Moves, Turns
 from Rattle.tcp.specs.Endpoint use IsProbe
 from Rattle.tcp.specs.Endpoint use Watches
 from Rattle.tcp.specs.Endpoint use may_probe
@@ -144,6 +145,17 @@ pub record Timed (now : ℕ) (old new : Endpoint) (result : Option (ℕ × ℕ �
   pub none : result ≡ none → SameTiming old.timer new.timer
   pub some : (offset count : ℕ) (fin : Bool) → result ≡ some (offset, count, fin)
     → (offset ≤ flight_of old.connection) × (0 < count + one fin)
+
+-- What `fresh`, `lost` and `last` do to the timer, where only the last `probes`. The segment is still to be made, and has its ACK then.
+pub record Winding (now : ℕ) (probes : Bool) (old new : Endpoint) (result : Option (ℕ × ℕ × Bool)) : Type 0 where
+  pub rest : (new.timer.wait ≡ old.timer.wait) × (new.timer.give_up_at ≡ old.timer.give_up_at) × SameRtt old.timer new.timer
+      × (new.timer.probe_delay ≡ old.timer.probe_delay) × (new.timer.limits ≡ old.timer.limits) × (new.timer.was_shut ≡ old.timer.was_shut)
+      × SameAck old.timer new.timer
+  pub at : (new.timer.at ≡ old.timer.at) ⊎ ((new.timer.at ≡ now + old.timer.timeout) × (((old.timer.wait ≡ Flight) × (old.resend ≡ true) × (new.resend ≡ false))
+      ⊎ ((probes ≡ true) × (new.timer.is_probed ≡ true))))
+  pub sent_at : (new.timer.sent_at ≡ old.timer.sent_at) ⊎ ((new.timer.sent_at ≡ now) × (count : ℕ) × (fin : Bool)
+      × (result ≡ some (flight_of old.connection, count, fin)) × (0 < count + one fin))
+  pub none : result ≡ none → (new.timer.at ≡ old.timer.at) × (new.timer.sent_at ≡ old.timer.sent_at)
 
 -- The SYN's time is taken for RTO.
 pub record TimesSyn (now : ℕ) (old new : Endpoint) (result : Option Segment) : Type 0 where
@@ -1956,3 +1968,191 @@ picks-probed c incoming outgoing e b g m offset n fin t u is sound limits marks 
     in_window = is.choice.in_window; short = rw limits.0 is.choice.short;
   };
 }
+
+-- ---- What `next` does to the timers, for `Winds`
+
+-- `n` is `r`, but for the time that is taken.
+pub record IsAs (r n : Timer) : Type 0 where
+  pub wait : (n.wait ≡ r.wait) × (n.at ≡ r.at) × (n.give_up_at ≡ r.give_up_at)
+  pub rest : SameRtt r n × (n.probe_delay ≡ r.probe_delay) × (n.limits ≡ r.limits) × (n.was_shut ≡ r.was_shut)
+  pub ack : SameAck r n
+  pub sent_at : n.sent_at ≡ r.sent_at
+
+pub rung-early : (s : Settings) (m : Timer) (now : ℕ) (syn : Bool) → now < m.at → IsAs (rung s m now syn) m
+rung-early s m now syn early =
+  let is : ltb now m.at ≡ true = grind only (early) in
+  rw is (record { wait = (refl, refl, refl); rest = ((refl, refl, refl), refl, refl, refl); ack = (refl, refl); sent_at = refl })
+
+rung-late : (s : Settings) (m n : Timer) (now : ℕ) (syn : Bool) (w : Wait) → m.at ≤ now → m.wait ≡ w → IsAs (rung_by w s m now syn) n → IsAs (rung s m now syn) n
+rung-late s m n now syn w late is alike_ =
+  let off : ltb now m.at ≡ false = grind only (late) in rw off (subst (λ v. IsAs (rung_by v s m now syn) n) (sym is) alike_)
+
+pub rung-alive : (s : Settings) (m n : Timer) (now : ℕ) (syn : Bool) → m.at ≤ now → m.wait ≡ Idle → KeepsAlive s m now n → IsAs (rung s m now syn) n
+rung-alive s m n now syn late is does = rung-late s m n now syn Idle late is (record {
+  wait = (does.same.0, does.at, grind only (does.first, does.later));
+  rest = (does.same.1, does.same.4.0, does.same.4.2, does.same.4.3); ack = does.same.3; sent_at = does.same.4.1;
+})
+
+pub rung-probe : (s : Settings) (m n : Timer) (now : ℕ) (syn : Bool) → m.at ≤ now → m.wait ≡ Shut → ProbesShut s m now n → IsAs (rung s m now syn) n
+rung-probe s m n now syn late is does = rung-late s m n now syn Shut late is (record {
+  wait = (does.same.0, rw (sym does.probe_delay) does.at, does.same.1);
+  rest = (does.same.2, does.probe_delay, does.same.5, does.same.6); ack = does.same.3; sent_at = does.same.4;
+})
+
+pub rung-again : (s : Settings) (m n : Timer) (now : ℕ) (syn : Bool) → m.at ≤ now → m.wait ≡ Flight → ResendsTimer s m now syn n → IsAs (rung s m now syn) n
+rung-again s m n now syn late is does = rung-late s m n now syn Flight late is (record {
+  wait = (does.same.0, rw (sym does.timeout) does.at, does.same.1);
+  rest = ((does.timeout, does.same.2, does.syn_resent), does.same.4.0, does.same.4.2, does.same.4.3); ack = does.same.3; sent_at = does.same.4.1;
+})
+
+pub rung-small : (s : Settings) (m n : Timer) (now : ℕ) (syn : Bool) → m.at ≤ now → m.wait ≡ Small → m.give_up_at ≤ never → StartsFor s m now Small n
+    → IsAs (rung s m now syn) n
+rung-small s m n now syn late is most does = rung-late s m n now syn Small late is (record {
+  wait = (does.wait ∙ sym is, rw is at does.at, rw is at does.give_up_at ∙ grind only (most));
+  rest = (does.same.0, does.probe_delay, does.same.4, rw is at does.was_shut ∙ grind); ack = does.same.2; sent_at = does.same.3;
+})
+
+-- What isn't new text or a probe only takes the ACK along.
+pub turns-plain : (now : ℕ) (r n : Timer) (e e' : Endpoint) (s : Segment) → IsAs r n → (e'.timer ≡ n) ⊎ (e'.timer ≡ answered n)
+    → s.control.ack ≡ true → Turns now r e e' (some s)
+turns-plain now r n e e' s is (inl same_) acks = rw same_ (record {
+  rest = (is.wait.0, is.wait.2, is.rest.0, is.rest.1, is.rest.2, is.rest.3); at = inl is.wait.1; acks = inl is.ack; sent_at = inl is.sent_at;
+})
+turns-plain now r n e e' s is (inr same_) acks = rw same_ (record {
+  rest = (is.wait.0, is.wait.2, is.rest.0, is.rest.1, is.rest.2, is.rest.3); at = inl is.wait.1; acks = inr (refl, refl, inr (s, refl, acks)); sent_at = inl is.sent_at;
+})
+
+pub turns-none : (now : ℕ) (r : Timer) (d e e' : Endpoint) → IsAs r d.timer → Winding now false d e' none → Turns now r e e' none
+turns-none now r d e e' is does = record {
+  rest = (does.rest.0 ∙ is.wait.0, does.rest.1 ∙ is.wait.2, (does.rest.2.0 ∙ is.rest.0.0, does.rest.2.1 ∙ is.rest.0.1, does.rest.2.2 ∙ is.rest.0.2),
+    does.rest.3 ∙ is.rest.1, does.rest.4 ∙ is.rest.2, does.rest.5 ∙ is.rest.3);
+  at = inl ((does.none refl).0 ∙ is.wait.1);
+  acks = inl (does.rest.6.0 ∙ is.ack.0, does.rest.6.1 ∙ is.ack.1);
+  sent_at = inl ((does.none refl).1 ∙ is.sent_at);
+}
+
+-- `d` picks what to send, with `b` after it, and `e'` once the segment is made.
+pub turns-text : (now : ℕ) (r : Timer) (e d b e' : Endpoint) (what : ℕ × ℕ × Bool) (s : Segment) → IsAs r d.timer
+    → d.connection ≡ e.connection → (d.resend ≡ true → e.resend ≡ true) → e'.resend ≡ b.resend → Winding now false d b (some what)
+    → (e'.timer ≡ b.timer) ⊎ (e'.timer ≡ answered b.timer)
+    → s.control.ack ≡ true → (s.offset ≡ what.0) × (s.count ≡ what.1) × (s.fin ≡ what.2) → Turns now r e e' (some s)
+turns-text now r e d b e' what s is conn urged_ resend does ends acks cuts =
+  let same_ : (e'.timer.wait ≡ b.timer.wait) × (e'.timer.give_up_at ≡ b.timer.give_up_at) × SameRtt b.timer e'.timer
+      × (e'.timer.probe_delay ≡ b.timer.probe_delay) × (e'.timer.limits ≡ b.timer.limits) × (e'.timer.was_shut ≡ b.timer.was_shut)
+      × (e'.timer.at ≡ b.timer.at) × (e'.timer.sent_at ≡ b.timer.sent_at) = elim ends [
+        | inl it ↦ rw it (refl, refl, (refl, refl, refl), refl, refl, refl, refl, refl)
+        | inr it ↦ rw it (refl, refl, (refl, refl, refl), refl, refl, refl, refl, refl)
+      ] in
+  record {
+    rest = (same_.0 ∙ does.rest.0 ∙ is.wait.0, same_.1 ∙ does.rest.1 ∙ is.wait.2,
+      (same_.2.0 ∙ does.rest.2.0 ∙ is.rest.0.0, same_.2.1 ∙ does.rest.2.1 ∙ is.rest.0.1, same_.2.2 ∙ does.rest.2.2 ∙ is.rest.0.2),
+      same_.3 ∙ does.rest.3 ∙ is.rest.1, same_.4 ∙ does.rest.4 ∙ is.rest.2, same_.5 ∙ does.rest.5 ∙ is.rest.3);
+    at = elim does.at [
+      | inl stays ↦ inl (same_.6 ∙ stays ∙ is.wait.1)
+      | inr (at, inl (flies, on, off)) ↦ inr (same_.6 ∙ at ∙ ap (λ n. now + n) is.rest.0.0, sym is.wait.0 ∙ flies, inl (urged_ on, resend ∙ off))
+      | inr (at, inr (no_, _)) ↦ absurd (grind only (no_))
+    ];
+    acks = elim ends [
+      | inl it ↦ inl (ap (λ m. m.ack_at) it ∙ does.rest.6.0 ∙ is.ack.0, ap (λ m. m.unanswered) it ∙ does.rest.6.1 ∙ is.ack.1)
+      | inr it ↦ inr (ap (λ m. m.ack_at) it, ap (λ m. m.unanswered) it, inr (s, refl, acks))
+    ];
+    sent_at = elim does.sent_at [
+      | inl stays ↦ inl (same_.7 ∙ stays ∙ is.sent_at)
+      | inr (at, count, fin, picked, some_) ↦
+        let same_what : what ≡ (flight_of d.connection, count, fin) = grind_qf only (picked) in
+        inr (same_.7 ∙ at, s, refl, inr (grind only (cuts, same_what, some_), cuts.0 ∙ ap (λ w. w.0) same_what ∙ ap flight_of conn))
+    ];
+  }
+
+-- An ACK behind a call that had nothing else to send, or none in SYN-SENT.
+pub turns-on : (now : ℕ) (r : Timer) (e b e' : Endpoint) (result : Option Segment) → Turns now r e b none
+    → (e'.connection ≡ b.connection) × (e'.resend ≡ b.resend)
+    → (e'.timer ≡ b.timer) ⊎ ((e'.timer ≡ answered b.timer) × ((e'.connection.state ≡ SynSent) ⊎ ((s : Segment) × (result ≡ some s) × (s.control.ack ≡ true))))
+    → Turns now r e e' result
+turns-on now r e b e' result does same_ (inl it) = rw it (record {
+  rest = does.rest;
+  at = elim does.at [ inl stays ↦ inl stays | inr (at, flies, inl (on, off)) ↦ inr (at, flies, inl (on, same_.1 ∙ off)) | inr (at, flies, inr probed) ↦ inr (at, flies, inr probed) ];
+  acks = elim does.acks [
+    | inl stays ↦ inl stays
+    | inr (gone, none_, inl new) ↦ inr (gone, none_, inl (ap (λ d. d.state) same_.0 ∙ new))
+    | inr (_, _, inr (s, is, _)) ↦ absurd (grind_qf only (is))
+  ];
+  sent_at = elim does.sent_at [ inl stays ↦ inl stays | inr (_, s, is, _) ↦ absurd (grind_qf only (is)) ];
+})
+turns-on now r e b e' result does same_ (inr (it, why)) = rw it (record {
+  rest = does.rest;
+  at = elim does.at [ inl stays ↦ inl stays | inr (at, flies, inl (on, off)) ↦ inr (at, flies, inl (on, same_.1 ∙ off)) | inr (at, flies, inr probed) ↦ inr (at, flies, inr probed) ];
+  acks = inr (refl, refl, why);
+  sent_at = elim does.sent_at [ inl stays ↦ inl stays | inr (_, s, is, _) ↦ absurd (grind_qf only (is)) ];
+})
+
+-- A tail loss probe behind such a call. `w` has noted when it is due.
+pub turns-tail : (now : ℕ) (r : Timer) (e b w e' : Endpoint) (s : Segment) → Turns now r e b none
+    → (w.connection ≡ e.connection) × (b.connection.state ≢ SynSent) × (w.resend ≡ false) × (e'.resend ≡ b.resend) × (b.timer.is_probed ≡ e.timer.is_probed)
+    → IsAs b.timer w.timer → w.timer.is_probed ≡ b.timer.is_probed → Turns now w.timer w e' (some s) → Turns now r e e' (some s)
+turns-tail now r e b w e' s does same_ watched_ probed_ tails = record {
+  rest = (tails.rest.0 ∙ watched_.wait.0 ∙ does.rest.0, tails.rest.1 ∙ watched_.wait.2 ∙ does.rest.1,
+    (tails.rest.2.0 ∙ watched_.rest.0.0 ∙ does.rest.2.0, tails.rest.2.1 ∙ watched_.rest.0.1 ∙ does.rest.2.1, tails.rest.2.2 ∙ watched_.rest.0.2 ∙ does.rest.2.2),
+    tails.rest.3 ∙ watched_.rest.1 ∙ does.rest.3, tails.rest.4 ∙ watched_.rest.2 ∙ does.rest.4, tails.rest.5 ∙ watched_.rest.3 ∙ does.rest.5);
+  at = elim tails.at [
+    | inl stays ↦ elim does.at [
+        | inl before ↦ inl (stays ∙ watched_.wait.1 ∙ before)
+        | inr (at, flies, inl (on, off)) ↦ inr (stays ∙ watched_.wait.1 ∙ at, flies, inl (on, same_.3 ∙ off))
+        | inr (_, _, inr (off, on)) ↦ absurd (grind only (off, on, same_.4))
+      ]
+    | inr (_, _, inl (on, _)) ↦ absurd (grind only (on, same_.2))
+    | inr (at, flies, inr (off, on)) ↦ inr (at ∙ ap (λ n. now + n) (watched_.rest.0.0 ∙ does.rest.2.0), sym does.rest.0 ∙ sym watched_.wait.0 ∙ flies,
+        inr (sym same_.4 ∙ sym probed_ ∙ off, on))
+  ];
+  acks = elim tails.acks [
+    | inl stays ↦ elim does.acks [
+        | inl before ↦ inl (stays.0 ∙ watched_.ack.0 ∙ before.0, stays.1 ∙ watched_.ack.1 ∙ before.1)
+        | inr (_, _, inl new) ↦ absurd (same_.1 new)
+        | inr (_, _, inr (s', is, _)) ↦ absurd (grind_qf only (is))
+      ]
+    | inr gone ↦ inr gone
+  ];
+  sent_at = elim tails.sent_at [
+    | inl stays ↦ elim does.sent_at [ inl before ↦ inl (stays ∙ watched_.sent_at ∙ before) | inr (_, s, is, _) ↦ absurd (grind_qf only (is)) ]
+    | inr (at, s', is, inl syn) ↦ inr (at, s', is, inl syn)
+    | inr (at, s', is, inr (some_, there)) ↦ inr (at, s', is, inr (some_, there ∙ ap flight_of same_.0))
+  ];
+}
+
+-- The SYN, or nothing.
+pub turns-as : (now : ℕ) (r : Timer) (e d e' : Endpoint) (result : Option Segment) → IsAs r d.timer
+    → (d.connection ≡ e.connection) × (d.resend ≡ true → e.resend ≡ true)
+    → Turns now d.timer d e' result → d.timer.is_probed ≡ e.timer.is_probed → Turns now r e e' result
+turns-as now r e d e' result is same_ does probed_ = record {
+  rest = (does.rest.0 ∙ is.wait.0, does.rest.1 ∙ is.wait.2,
+    (does.rest.2.0 ∙ is.rest.0.0, does.rest.2.1 ∙ is.rest.0.1, does.rest.2.2 ∙ is.rest.0.2),
+    does.rest.3 ∙ is.rest.1, does.rest.4 ∙ is.rest.2, does.rest.5 ∙ is.rest.3);
+  at = elim does.at [
+    | inl stays ↦ inl (stays ∙ is.wait.1)
+    | inr (at, flies, inl (on, off)) ↦ inr (at ∙ ap (λ n. now + n) is.rest.0.0, sym is.wait.0 ∙ flies, inl (same_.1 on, off))
+    | inr (at, flies, inr (off, on)) ↦ inr (at ∙ ap (λ n. now + n) is.rest.0.0, sym is.wait.0 ∙ flies, inr (sym probed_ ∙ off, on))
+  ];
+  acks = elim does.acks [ inl stays ↦ inl (stays.0 ∙ is.ack.0, stays.1 ∙ is.ack.1) | inr gone ↦ inr gone ];
+  sent_at = elim does.sent_at [
+    | inl stays ↦ inl (stays ∙ is.sent_at)
+    | inr (at, s, it, inl syn) ↦ inr (at, s, it, inl syn)
+    | inr (at, s, it, inr (some_, there)) ↦ inr (at, s, it, inr (some_, there ∙ ap flight_of same_.0))
+  ];
+}
+
+pub turns-still : (now : ℕ) (r n : Timer) (e e' : Endpoint) → IsAs r n → e'.timer ≡ n → Turns now r e e' none
+turns-still now r n e e' is same_ = rw same_ (record {
+  rest = (is.wait.0, is.wait.2, is.rest.0, is.rest.1, is.rest.2, is.rest.3); at = inl is.wait.1; acks = inl is.ack; sent_at = inl is.sent_at;
+})
+
+pub waits-same : (e b : Endpoint) → b.connection ≡ e.connection → b.send ≡ e.send → waits_for b ≡ waits_for e
+waits-same e b conn send = rw (conn, send) refl
+
+pub due-idle : (w : Wait) → due_of w ≡ types.timer-Due.KeepAlive → w ≡ Idle
+due-idle w is = grind
+pub due-flight : (w : Wait) → due_of w ≡ types.timer-Due.Resend → w ≡ Flight
+due-flight w is = grind
+pub due-shut : (w : Wait) → due_of w ≡ types.timer-Due.Probe → w ≡ Shut
+due-shut w is = grind
+pub due-small : (w : Wait) → due_of w ≡ types.timer-Due.Override → w ≡ Small
+due-small w is = grind

@@ -8,7 +8,7 @@ from RattleGenerated.Prelude use ◌≢◌, ⊤, ◌⊎◌
 from Rattle.tcp.types use
     Close, Flight, GiveUp, Idle, KeepAlive, Linger, NotYet, Override, Probe, Resend, SendAck, Shut, Small,
     timer-Due as Due, timer-Limits as Limits, timer-Estimate as Estimate, timer-Settings as Settings, timer-Timer as Timer, timer-Wait as Wait
-from native.Bool use ltb
+from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -345,6 +345,20 @@ pub record KeepsAlive (s : Settings) (old : Timer) (now : ℕ) (new : Timer) : T
   pub same : (new.wait ≡ old.wait) × SameRtt old new × SameTiming old new × SameAck old new
       × SameRest old new
   pub sound : old.wait ≡ Idle → Sound s new
+
+-- What becomes of the timer `t` when its time has come: `Resends`, `Probes`, `KeepsAlive`, or the override timeout once more. Before
+-- that nothing does.
+abbrev pub rung_by : Wait → Settings → Timer → (now : ℕ) → (syn : Bool) → Timer
+rung_by Idle s t now syn = record t { at = after now s.keep_alive; give_up_at = cond (eqb t.give_up_at never) (after now s.user_timeout) t.give_up_at }
+rung_by Flight s t now syn = record t {
+    at = now + min (2 * t.timeout) max_timeout; timeout = min (2 * t.timeout) max_timeout; syn_resent = t.syn_resent || syn;
+  }
+rung_by Shut s t now syn = record t { at = now + min (2 * t.probe_delay) max_timeout; probe_delay = min (2 * t.probe_delay) max_timeout }
+rung_by Small s t now syn = record t { at = now + override }
+rung_by Linger s t now syn = t
+
+abbrev pub rung : Settings → Timer → (now : ℕ) → (syn : Bool) → Timer
+rung s t now syn = cond (ltb now t.at) t (rung_by t.wait s t now syn)
 
 -- RFC 5681, 4.2: an ACK "SHOULD be generated for at least every second full-sized segment, and MUST be generated within
 -- 500 ms of the arrival of the first unacknowledged packet". More text than one full segment is acknowledged at once.

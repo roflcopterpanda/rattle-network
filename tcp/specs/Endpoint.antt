@@ -26,7 +26,7 @@ from Rattle.tcp.specs.State use
     Declined, agree, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use Closes, aborts_with, closed as closed_tcb
 from Rattle.tcp.specs.Timer use Repeats as RepeatsTimer, Starts as StartsTimer
-from Rattle.tcp.specs.Timer use Acknowledges as AcknowledgesTimer, Challenges, Hears, Receives, StartsFor, hurried
+from Rattle.tcp.specs.Timer use Acknowledges as AcknowledgesTimer, Challenges, Hears, Receives, SameAck, SameRtt, StartsFor, WaitsFor, hurried, rung
 from Rattle.tcp.specs.Timer use tail_of, is_flight, IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, Learns, counted, is_owed
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
@@ -723,6 +723,27 @@ pub record Minds (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Seg
   pub rearms : Awaits e Flight → e.resend ≡ true → e.connection.syn_acked ≡ true → now < e.timer.at → now < e.timer.give_up_at
     → (e'.timer.timeout ≡ e.timer.timeout) × (e'.timer.at ≡ now + e'.timer.timeout)
 
+-- What a segment that goes out makes of the timers `r`, or `next` if it has none: nothing but this.
+pub record Turns (now : ℕ) (r : Timer) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+  pub rest : (e'.timer.wait ≡ r.wait) × (e'.timer.give_up_at ≡ r.give_up_at) × SameRtt r e'.timer × (e'.timer.probe_delay ≡ r.probe_delay)
+      × (e'.timer.limits ≡ r.limits) × (e'.timer.was_shut ≡ r.was_shut)
+  -- Only what is sent again early and a tail loss probe start the retransmission timer anew. Each is for something that came,
+  -- so no number of calls puts a deadline off.
+  pub at : (e'.timer.at ≡ r.at) ⊎ ((e'.timer.at ≡ now + r.timeout) × (r.wait ≡ Flight)
+      × (((e.resend ≡ true) × (e'.resend ≡ false)) ⊎ ((e.timer.is_probed ≡ false) × (e'.timer.is_probed ≡ true))))
+  -- An ACK that is due stays due until a segment has it. In SYN-SENT there is nothing to acknowledge.
+  pub acks : SameAck r e'.timer ⊎ ((e'.timer.ack_at ≡ never) × (e'.timer.unanswered ≡ 0)
+      × ((e'.connection.state ≡ SynSent) ⊎ ((s : Segment) × (result ≡ some s) × (s.control.ack ≡ true))))
+  pub sent_at : (e'.timer.sent_at ≡ r.sent_at) ⊎ ((e'.timer.sent_at ≡ now) × (s : Segment) × (result ≡ some s)
+      × ((s.control.syn ≡ true) ⊎ ((0 < s.count + one s.fin) × (s.offset ≡ flight_of e.connection))))
+
+-- How `next` treats the timers. First they are for what there is to wait for now, as `m`. If the time of that has come, it
+-- does what `rung` says. A call before that moves no deadline. A RST that waits to go out goes before all this.
+abbrev pub Winds : Config → (now : ℕ) → (e e' : Endpoint) → Option Segment → Type 0
+Winds c now e e' result = ((is_refusal e.answer ≡ true) × (e'.timer ≡ e.timer) × (s : Segment) × (result ≡ some s))
+    ⊎ ((m : Timer) × (((now < e.timer.at) × (m ≡ e.timer)) ⊎ WaitsFor c.timers e.timer now (waits_for e) m)
+      × Turns now (rung c.timers m now (not e.connection.syn_acked)) e e' result)
+
 -- When the time of a segment is taken, by which `Measures` goes.
 pub record Times (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
   pub trip : e'.trip ≡ e.trip
@@ -926,6 +947,9 @@ pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : O
   pub refuses : (reply : Reply) (s : Segment) → e.answer ≡ Refusal reply → refusal_of reply ≡ some s → result ≡ some s
   pub syn : e.connection.syn_acked ≡ false → e.connection.state ≢ Closed → e.answer ≡ types.endpoint-Answer.Syn
     → now < e.timer.give_up_at → (s : Segment) × (result ≡ some s) × (s.control.syn ≡ true)
+  -- The SYN or the SYN-ACK is the earliest until it is acknowledged.
+  pub syn_again : e.connection.syn_acked ≡ false → Awaits e Flight → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (s : Segment) × (result ≡ some s) × (s.control.syn ≡ true)
   -- RFC 6298, 5.4: "retransmit the earliest segment that has not been acknowledged by the TCP receiver".
   pub again : e.connection.syn_acked ≡ true → e.connection.state ≢ Closed → is_time_wait e.connection.state ≡ false
     → ((reply : Reply) → e.answer ≢ Refusal reply)

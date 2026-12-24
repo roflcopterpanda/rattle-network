@@ -994,6 +994,7 @@ impl Endpoint {
         ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
         ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures winds { self.new.connection.state ≢ types.state-State.Closed → spec.Winds config.now now self.old self.new result }
         ensures stays { spec.IsCalm now self.old → self.new.connection.state ≢ types.state-State.Closed }
         ensures paces { spec.Paces now self.old self.new }
         ensures times { spec.Times now self.old self.new result }
@@ -1055,6 +1056,7 @@ impl Endpoint {
             → (t' : state_spec.Tcb) × parts.Unusually config.now incoming outgoing self.old self.new (Some result) t t'
         }
         ensures probes { spec.IsProbe now self.old self.new result }
+        ensures winds { self.old.timer.is_probed ≡ false → spec.Turns now self.old.timer self.old self.new (Some result) }
         ensures same {
             (self.new.send.len ≡ self.old.send.len) × (self.new.trip ≡ self.old.trip) × (self.new.answer ≡ self.old.answer)
               × (self.new.resend ≡ self.old.resend) × (self.new.connection.state ≡ self.old.connection.state)
@@ -1088,6 +1090,7 @@ impl Endpoint {
         requires sound { (config : types.endpoint-Config) × (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config incoming outgoing self.old }
         requires may { spec.may_probe self.old ≡ true }
         ensures picks { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some result) }
+        ensures winds { parts.Winding now true self.old self.new (Some result) }
         ensures probes { parts.Probes now self.old self.new result }
     {
         let flight = self.flight();
@@ -1125,6 +1128,7 @@ impl Endpoint {
         ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
         ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures winds { self.new.connection.state ≢ types.state-State.Closed → spec.Winds config.now now self.old self.new result }
         ensures stays { spec.IsCalm now self.old → self.new.connection.state ≢ types.state-State.Closed }
         ensures paces { spec.Paces now self.old self.new }
         ensures times { spec.Times now self.old self.new result }
@@ -1208,6 +1212,8 @@ impl Endpoint {
         ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
         ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures winds { self.new.connection.state ≢ types.state-State.Closed → spec.Winds config.now now self.old self.new result }
+        ensures settled { result ≡ None → self.new.connection.state ≢ types.state-State.Closed → self.new.timer.wait ≡ spec.waits_for self.new }
         ensures slows { pace.Slows now self.old self.new }
         ensures times { spec.Times now self.old self.new result }
         ensures rests { result ≡ None → parts.HasRested config.now now self.old self.new }
@@ -1277,6 +1283,7 @@ impl Endpoint {
               × (self.new.timer.at ≡ now + self.new.timer.timeout) × (self.new.timer.give_up_at ≡ self.old.timer.give_up_at)
               × (self.new.timer.ack_at ≡ self.old.timer.ack_at) × (now < self.new.timer.at)
         }
+        ensures timer { timer_spec.Resends config.now.timers self.old.timer now (not self.old.connection.syn_acked) self.new.timer }
         ensures told { parts.TellsSame self.old self.new }
         ensures collapses {
             self.old.connection.syn_acked ≡ true
@@ -1286,6 +1293,7 @@ impl Endpoint {
             self.old.connection.syn_acked ≡ false
             → congestion_spec.Shrinks self.old.congestion self.new.congestion self.old.congestion.mss
         }
+        ensures done { self.new.resend ≡ false }
         ensures untimed { (self.new.timer.is_timing ≡ false) × (self.new.trip ≡ self.old.trip) }
         ensures costs { self.old.connection.syn_acked ≡ true → spec.spend self.new ≤ spec.flight_of self.old.connection + spec.unsent self.old }
         ensures costs_syn { self.old.connection.syn_acked ≡ false → spec.spend self.new ≤ spec.spend self.old }
@@ -1307,6 +1315,7 @@ impl Endpoint {
         ensures next { (size outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now size outgoing self.old t → parts.Unusually config.now size outgoing self.old self.new result t t }
         ensures syn { self.old.answer ≡ types.endpoint-Answer.Syn → (s : types.endpoint-Segment) × (result ≡ Some s) × (s.control.syn ≡ true) }
         ensures options { (s : types.endpoint-Segment) → result ≡ Some s → (s.control.syn ≡ true) × spec.HasOptions config.now self.old.connection s }
+        ensures winds { spec.Turns now self.old.timer self.old self.new result }
         ensures same { (self.new.send ≡ self.old.send) × (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
         ensures asks { parts.Asks self.old self.new result }
         // A SYN-ACK acknowledges what an ACK would, and the first SYN has its round trip taken.
@@ -1402,6 +1411,7 @@ impl Endpoint {
         ensures picks { parts.Pick config.now self.old self.new result }
         ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
         ensures told { parts.TellsSame self.old self.new }
+        ensures winds { parts.Winding now false self.old self.new result }
         ensures limits { parts.SameLimits self.old.congestion self.new.congestion }
         ensures spends { parts.Spends now self.old self.new result }
         ensures sent { result ≡ None → congestion_spec.is_repeating self.new.congestion ≡ false → spec.HasSent config.now self.new }
@@ -1468,6 +1478,7 @@ impl Endpoint {
         ensures picks { parts.Pick config.now self.old self.new result }
         ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
         ensures told { parts.TellsSame self.old self.new }
+        ensures winds { parts.Winding now false self.old self.new result }
         ensures limits { parts.SameLimits self.old.congestion self.new.congestion }
         ensures spends { parts.Spends now self.old self.new result }
         ensures sent { result ≡ None → spec.HasSent config.now self.new }
@@ -1533,6 +1544,7 @@ impl Endpoint {
         ensures news { spec.is_news config.now incoming self.new.edge self.new.connection ≡ false }
         ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) }
         ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
+        ensures timer { (self.new.timer ≡ self.old.timer) ⊎ (self.new.timer ≡ timer_spec.answered self.old.timer) }
         ensures backed_off { self.new.timer.timeout ≡ self.old.timer.timeout }
         requires config { spec.IsConfig config.now }
     {
