@@ -546,7 +546,7 @@ fn sockets(calls: Calls) {
     }
 }
 
-/// Where nothing may go, whether by UDP, with the text at once or later, or by TCP.
+/// Where nothing can go, whether by UDP, with the text at once or later, or by TCP.
 fn destinations(calls: Calls) {
     let v4 = |a: [u8; 4]| a.to_vec();
     let v6 = |start: &[u8], end: &[u8]| [start, &vec![0; 16 - start.len() - end.len()], end].concat();
@@ -572,8 +572,19 @@ fn destinations(calls: Calls) {
     for end in [&[0][..], &[1], &[255, 255, 0, 0, 0, 0], &[255, 255, 10, 0, 0, 9], &[255, 255, 255, 255, 255, 255]] {
         assert_eq!(goes(&v6(&[], end)), NOWHERE, "{end:?}");
     }
+    // Groups, which have other sockets, and 240.0.0.0/4.
+    for to in [[224, 0, 0, 0], [224, 0, 0, 251], [239, 1, 1, 1], [239, 255, 255, 255], [240, 0, 0, 0], [240, 0, 0, 1], [255, 255, 255, 254]] {
+        assert_eq!(goes(&v4(to)), NOWHERE, "{to:?}");
+    }
+    for start in [[0xff, 0], [0xff, 2], [0xff, 0xff]] {
+        assert_eq!(goes(&v6(&start, &[0xfb])), NOWHERE, "{start:?}");
+    }
+    // Broadcasts are for UDP.
+    for to in [[255, 255, 255, 255], [10, 0, 0, 255]] {
+        assert_eq!(goes(&v4(to)), ([0, 0], false), "{to:?}");
+    }
     // Their neighbors are right ones.
-    for to in [v4([1, 0, 0, 0]), v4([126, 255, 255, 255]), v4([128, 0, 0, 0]), v6(&[], &[2]), v6(&[], &[1, 0, 0, 0, 0, 0, 0]), v6(&[], &[255, 254, 255, 255, 255, 255])] {
+    for to in [v4([1, 0, 0, 0]), v4([126, 255, 255, 255]), v4([128, 0, 0, 0]), v4([223, 255, 255, 255]), v6(&[0xfe, 0xff], &[1]), v6(&[], &[2]), v6(&[], &[1, 0, 0, 0, 0, 0, 0]), v6(&[], &[255, 254, 255, 255, 255, 255])] {
         assert_eq!(goes(&to), ([0, 0], true), "{to:?}");
     }
 }

@@ -9,21 +9,27 @@ from Rattle.fragments.specs.Sender use path_of
 from Rattle.fragments.specs.Sender use Pushes as Sender-pushes
 from Rattle.link.crate.needs use
     parts-impl-Host-give_up-returns-clause-done-goal, parts-impl-Host-give_up-returns-then-is_error-clause-done-goal,
-    parts-impl-Host-say-returns-clause-done-goal, parts-impl-Host-send_long-returns-clause-done-goal
+    parts-impl-Host-say-returns-clause-done-goal, parts-impl-Host-send-returns-in-TooLong-clause-done-goal,
+    parts-impl-Host-send_long-returns-clause-done-goal
 from Rattle.link.specs.Control use Allows, Pushes, protocol
 from Rattle.link.specs.Host use ComplainsLate, NoneIsDueLate, SentLong, is_error, late, may_answer, sent_or_full, udp_payload, with_parts
 from Rattle.net.specs.Connection use swapped
 from Rattle.net.specs.Interface use IsOurs
+from Rattle.net.specs.Interface use Sent as Interface-sent
 from Rattle.net.specs.Datagrams use at
 from Rattle.net.specs.Lemmas.Lists use item-is
 from Rattle.net.specs.Lemmas.Datagrams use at-is
+from Rattle.net.specs.Routes use addresses_for
+from Rattle.net.types use interface-Interface as Interface
+from Rattle.net.types.datagrams-SendError use TooLong
 from Rattle.udp.types use socket-Socket as Socket
 from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
-from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from Rattle.wire.types use pseudo-Addresses as Addresses
+from RattleGenerated.Prelude use Err, inl, inr, ◌⊎◌
 from native.List use drop, get_elem?, get_or, length, take
 from std.Bool use Bool, false, true
 from std.List use List, ◌++◌
-from std.Option use some
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 use Rattle.wire.specs.Icmp as icmp
 use Rattle.wire.specs.Udp as udp
@@ -60,9 +66,27 @@ parts-impl-Host-send_long-returns-clause-done known =
   let result : known.if-push.value ≡ sent_or_full known.push.result = elim known.if-push.branch [
     | inl way ↦ way.value-is ∙ ap sent_or_full (sym way.if-push.is)
     | inr way ↦ way.value-is ∙ ap sent_or_full (sym way.if-push.is) ] in
-  subst (λ o. SentLong h known.args.self.new i o port text known.if-push.value) (sym known.in-Some.is ∙ known.addresses_to-addresses.ensures.value)
+  subst (λ o. SentLong h known.args.self.new i o port text known.if-push.value) (sym known.in-Some.is ∙ known.addresses_for-addresses.ensures.value)
     (rw known.end-self (inr ( omega (known.if-longest-len.is, known.longest.ensures.value, len), refl, known.push.result, result
       , subst (λ s. Sender-pushes h.sender known.borrow-push.new (path_of a 17 s.hop_limit) (udp_payload a s.port port text) known.push.result) (sym here) pushes )))
+
+routes-stay : (n n' : Interface) (i : ℕ) (a : Option Addresses) (port : ℕ) (text : List ℕ) → Interface-sent n n' i a port text (Err TooLong)
+    → n'.routes ≡ n.routes
+routes-stay n n' i none port text (same, is) = ap (λ n. n.routes) same
+routes-stay n n' i (some a) port text (same, queued) = same.setup.routes
+
+pub parts-impl-Host-send-returns-in-TooLong-clause-done {𝓁} : parts-impl-Host-send-returns-in-TooLong-clause-done-goal {𝓁}
+parts-impl-Host-send-returns-in-TooLong-clause-done known =
+  let h = known.args.self.old in
+  let n = known.borrow-send.new in
+  let i = known.args.socket in
+  let to = known.args.to.now in
+  let port = known.args.port in
+  let text = known.args.payload.now in
+  let sent = subst (Interface-sent h.ip n i (addresses_for h.ip.routes to) port text) (known.in-Err.is ∙ ap Err known.in-TooLong.is) known.send-sent.ensures.done in
+  inr (n, sent
+    , subst (λ r. SentLong (record h { ip = n }) known.args.self.new i (addresses_for r to) port text known.send_long.result)
+        (routes-stay h.ip n i (addresses_for h.ip.routes to) port text sent) known.send_long.ensures.done)
 
 -- The bytes that `give_up` reads are the first fragment, which `Tells` names by its place.
 quote-is : (whole held bytes : List ℕ) (from to : ℕ) → held ≡ whole → bytes ≡ drop from (take to held) → bytes ≡ drop from (take to whole)

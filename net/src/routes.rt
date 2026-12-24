@@ -330,6 +330,16 @@ fn is_inner(to: &Address) -> bool
     }
 }
 
+#[inline(always)]
+fn is_group(to: &Address) -> bool
+    ensures { result ≡ spec.is_group to.now }
+{
+    match to {
+        Address::V4(a) => *a / 16777216 >= 224,
+        Address::V6(a) => u128::from_be_bytes(*a) / 1329227995784915872903807060280344576 == 255,
+    }
+}
+
 impl Routes {
     /// Tables with no address and no route. The numbers are those of slots, for each version.
     pub fn new(own: usize, routes: usize) -> Routes
@@ -416,5 +426,16 @@ impl Routes {
             Address::V4(peer) => Some(Addresses::V4((self.four.source(*peer as u128)? % 4294967296) as u32, *peer)),
             Address::V6(peer) => Some(Addresses::V6(self.six.source(u128::from_be_bytes(*peer))?.to_be_bytes(), *peer)),
         }
+    }
+    /// The same for a datagram to one host or to all. There are none for a group either, as `multicast` sends to groups, nor
+    /// for 240.0.0.0/4 but its broadcast address, as nobody has the others.
+    #[inline(always)]
+    pub fn addresses_for(&self, to: &Address) -> Option<Addresses>
+        ensures { result ≡ spec.addresses_for self.now to.now }
+    {
+        if is_group(to) && !self.is_broadcast(to) {
+            return None;
+        }
+        self.addresses_to(to)
     }
 }

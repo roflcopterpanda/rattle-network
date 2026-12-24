@@ -42,7 +42,7 @@ enum {
     RN_PORT = -13,         /* The port is 0. */
     RN_IN_USE = -14,       /* It is taken already, or no port is free. */
     RN_NOT_BOUND = -15,    /* The socket has no port. */
-    RN_UNREACHABLE = -16,  /* We have no address of its version, or nothing can be sent there, as to 127.0.0.1. For TCP also: it is ours or a group. */
+    RN_UNREACHABLE = -16,  /* We have no address of its version, or nothing can be sent there: it is 127.0.0.1 or the like, or a group. */
     RN_TOO_LONG = -17,     /* The datagram is too long for UDP. */
     RN_FULL = -18,         /* There is no room now. */
     RN_NOTHING = -19,      /* There is nothing to take. */
@@ -220,7 +220,7 @@ uint64_t rn_deadline(const rn_stack *stack);
  * answers and RSTs wait for rn_transmit. If more packets come in one go, some peers have to ask again. */
 
 /* Opens a connection from `port`, or from any free one if that is 0. The id comes at once, and RN_EVENT_TCP when the peer
- * answers. RN_TIME, RN_ADDRESS, RN_PORT, RN_UNREACHABLE, RN_IN_USE, RN_FULL */
+ * answers. RN_TIME, RN_ADDRESS, RN_PORT, RN_UNREACHABLE (also for our own and for broadcast addresses), RN_IN_USE, RN_FULL */
 rn_id rn_tcp_connect(rn_stack *stack, uint64_t now, const rn_address *to, uint16_t port, uint16_t remote_port);
 /* Listens at a port of `local`, or of all our addresses if that is null. `listener` is below settings.listeners. */
 int32_t rn_tcp_listen(rn_stack *stack, uint32_t listener, const rn_address *local, uint16_t port);
@@ -250,7 +250,8 @@ int32_t rn_udp_bind(rn_stack *stack, uint32_t socket, const rn_address *local, u
 int32_t rn_udp_unbind(rn_stack *stack, uint32_t socket);
 /* From 1 to 255. RN_SETTING if it is 0. */
 int32_t rn_udp_set_hop_limit(rn_stack *stack, uint32_t socket, uint8_t hops);
-/* RN_NOT_BOUND, RN_UNREACHABLE, RN_PORT, RN_TOO_LONG, RN_FULL */
+/* To one address, or to all by a broadcast address. A group is RN_UNREACHABLE here, as rn_group_send is for those.
+ * RN_NOT_BOUND, RN_UNREACHABLE, RN_PORT, RN_TOO_LONG, RN_FULL */
 int32_t rn_udp_send(rn_stack *stack, uint32_t socket, const rn_address *to, uint16_t port, const uint8_t *text, size_t len);
 /* Takes the next datagram, or RN_NOTHING. */
 rn_datagram rn_udp_receive(rn_stack *stack, uint32_t socket);

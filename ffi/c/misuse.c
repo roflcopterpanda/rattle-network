@@ -341,6 +341,17 @@ static void destinations(uint32_t is_ethernet) {
     /* This network, the loopback nets, and an IPv4 address that is written as an IPv6 one. */
     rn_address inner[] = {zero, four(0, 1, 2, 3), four(127, 0, 0, 1), none, {6, {[15] = 1}}, {6, {[10] = 255, 255, 10, 0, 0, 9}}};
     for (size_t i = 0; i < sizeof inner / sizeof *inner; i++) is_nowhere(a, &inner[i]);
+    /* Groups, which have other sockets, and 240.0.0.0/4, which is nobody's. */
+    rn_address many[] = {four(224, 0, 0, 251), four(239, 1, 1, 1), four(240, 0, 0, 1), four(255, 255, 255, 254), {6, {0xff, 2, [15] = 0xfb}}};
+    for (size_t i = 0; i < sizeof many / sizeof *many; i++) is_nowhere(a, &many[i]);
+    /* Broadcasts go to all at once, but aren't for TCP. */
+    rn_address all[] = {four(255, 255, 255, 255), four(10, 0, 0, 255)};
+    for (size_t i = 0; i < 2; i++) {
+        IS(rn_tcp_connect(a, clock_now, &all[i], 0, 9).status, RN_UNREACHABLE);
+        IS(rn_udp_send(a, 0, &all[i], 9, (const uint8_t *)"x", 1), RN_OK);
+        IS(rn_transmit(a, clock_now, packet, sizeof packet), 29 + (is_ethernet ? 14 : 0));
+        IS(rn_transmit(a, clock_now, packet, sizeof packet), 0);
+    }
     rn_free(a);
 }
 

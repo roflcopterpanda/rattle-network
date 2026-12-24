@@ -636,6 +636,8 @@ MTU than ours isn't found, so lower the MTU by hand there until M6 does it safel
 - We don't look whether somebody else has our address already, and don't tell anybody that we came. Both are for M8.
 - A packet that no route leads to is dropped and counted (`lost`). So a datagram is lost and a connection times out,
   and `send` and `connect` only refuse if we have no address of the version, or if nothing may be sent there.
+- A UDP socket sends to one address or to a broadcast address. To a group or to the rest of 240.0.0.0/4 it sends nothing and says so
+  (`NoAddress`), with Ethernet or without. `multicast` has sockets of its own for groups.
 - The source address is the one whose net has the next hop, by RFC 6724's rules for the scope and the longest prefix,
   but whole prefixes only. Its other rules are about things that we don't have.
 - The old form of a broadcast address, with zeros for the host, is an address like others.

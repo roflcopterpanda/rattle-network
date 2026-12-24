@@ -19,7 +19,7 @@ from Rattle.wire.types.pseudo-Addresses use V4 as Both4, V6 as Both6
 from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -184,6 +184,16 @@ both r (V6 peer) = both6 (source r.six (of_big_endian peer)) peer
 -- From our address to the peer's. There are none if we have no address of its version, or nothing may be sent to it.
 abbrev pub addresses_to : Routes → Address → Option Addresses
 addresses_to r to = cond (is_inner to) none (both r to)
+
+-- Groups (224/4 and ff00::/8), and 240/4, which nobody has: "Class E IP addresses, i.e., those with \"1111\" as their high-order
+-- four bits, are reserved for future addressing modes" (RFC 1112, 4). IPv4's broadcast addresses can be among them.
+abbrev pub is_group : Address → Bool
+is_group (V4 a) = leb 224 (a / 16777216)
+is_group (V6 a) = eqb (of_big_endian a / 1329227995784915872903807060280344576) 255
+
+-- The same for a datagram to one host, or to all by broadcast. What goes to a group is sent by `multicast`.
+abbrev pub addresses_for : Routes → Address → Option Addresses
+addresses_for r to = cond (is_group to && not (is_broadcast r to)) none (addresses_to r to)
 
 -- ---- Changing a table
 
