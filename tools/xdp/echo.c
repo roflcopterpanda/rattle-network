@@ -134,6 +134,8 @@ int main(int argc, char **argv) {
   int how;
   while (!waitpid(child, &how, WNOHANG)) {
     NEED(++rounds < 10000000, "the program doesn't end");
+    NEED(name < MOST, "%u frames were sent, and the program hasn't sent %u back", sent, wanted);
+    uint32_t before = whole + tiny;
     for (uint32_t n = next_random() % 200; n--;) {
       uint32_t len = 14 + next_random() % (next_random() % 8 ? 1501 : 3500);
       if (name < MOST && send(s, frame, make(frame, name, len), MSG_DONTWAIT) == (int)len) name++, sent++;
@@ -153,6 +155,8 @@ int main(int argc, char **argv) {
       exchange(frame);
       NEED(!memcmp(got, frame, n), "frame %u was changed", of);
     }
+    // On a busy machine the program may not run for a while, and Linux drops what we send meanwhile.
+    if (whole + tiny == before) usleep(500);
   }
   NEED(WIFEXITED(how) && WEXITSTATUS(how) == 0, "the program ended with %x", how);
   NEED(fgets(line, sizeof line, said), "the program said nothing");
