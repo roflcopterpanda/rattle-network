@@ -10,6 +10,8 @@
 -- * `Requests`: an entry is asked for at its `ask_at` at the earliest, and that is then a second later.
 -- * `rank`: who gets another's slot. What strangers want never takes that of somebody whom we ask for something of our own
 --   (`Lemmas.Neighbors.strangers-leave-ours`), and we needn't wait for theirs.
+-- * `Guards`: a gateway that we use keeps its slot from all others and always gets one, as long as there are no more of them
+--   than slots. And those who don't answer push out nobody whose address is right, if such take half of the slots at most.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.link.types use neighbors-Hop as Hop, neighbors-Neighbor as Neighbor, neighbors-Neighbors as Neighbors
@@ -66,51 +68,78 @@ has_time now x = ltb now x.waits_until || (eqb x.asked_until 0 && not (eqb x.tri
 abbrev pub worth : ℕ × ℕ → ℕ
 worth (class, value) = class * 18446744073709551616 + value
 
+-- Whether his address is right, or he may still tell it.
+abbrev pub is_held : (now : ℕ) → Neighbor → Bool
+is_held now x = x.is_used && (ltb now x.until || not (eqb x.tries 0) || ltb now x.asked_until)
+
 -- Who loses his slot to somebody new. Strangers decide whom we answer: a ping, a SYN or a segment without a connection has
 -- any source address that they like. So an entry says whether something of our own goes there (`is_ours`), and the newcomer
--- too. From the first to go to the last:
+-- too. But an application may answer everybody as well, and that is something of our own. So an entry also says whether it is a
+-- gateway (`is_gate`), that is whether a packet went through it to somebody else. Only our routes say who is one. From the first
+-- to go to the last:
 -- 0. an empty slot, or somebody who hasn't answered, and whom we don't ask any more;
 -- 1. who is asked for a stranger's sake, if the newcomer is ours, or else if he has had his time;
 -- 2. who is known, but only for a stranger's sake;
 -- 3. who is asked for a stranger's sake and has time. He keeps his slot, and the newcomer, a stranger too, gets none;
 -- 4. who is asked for our own sake and has had his time, if the newcomer is ours too;
 -- 5. who is known for our own sake;
--- 6. any other who is asked for our own sake. He keeps his slot.
--- In each class it is the one who has been there longest.
-abbrev pub rank : (now : ℕ) → (is_ours : Bool) → Neighbor → ℕ
-rank now is_ours x = worth (cond (not x.is_used) (0, 0)
-    (cond (ltb now x.until) (cond x.is_ours 5 2, x.until)
-      (cond (eqb x.tries 0 && leb x.asked_until now) (0, 0)
+-- 6. any other who is asked for our own sake. He keeps his slot, unless the newcomer is a gateway;
+-- 7. a gateway that has had its time, if the newcomer is one too;
+-- 8. a gateway that is known, if the newcomer is one too;
+-- 9. any other gateway, if it is known or asked. It keeps its slot.
+-- In each class it is the one who has been there longest. So this gives the class, and the time.
+abbrev pub rank : (now : ℕ) → (is_ours is_gate : Bool) → Neighbor → ℕ × ℕ
+rank now is_ours is_gate x = cond (not (is_held now x)) (0, 0)
+    (cond (ltb now x.until) (cond x.is_gate (cond is_gate 8 9) (cond x.is_ours 5 2), x.until)
+      (cond x.is_gate (cond (is_gate && not (has_time now x)) 7 9, x.waits_until)
         (cond (not x.is_ours) (cond (is_ours || not (has_time now x)) 1 3, x.waits_until)
-          (cond (is_ours && not (has_time now x)) 4 6, x.waits_until)))))
+          (cond (is_ours && not (has_time now x)) 4 6, x.waits_until))))
 
-abbrev pub keeps_slot : (rank : ℕ) → Bool
-keeps_slot r = eqb (r / 18446744073709551616) 3 || leb 6 (r / 18446744073709551616)
+abbrev pub IsAtMost : (a b : ℕ × ℕ) → Type 0
+IsAtMost a b = (a.0 < b.0) ⊎ ((a.0 ≡ b.0) × (a.1 ≤ b.1))
+
+abbrev pub count : (Neighbor → Bool) → List Neighbor → ℕ
+count p [] = 0
+count p (x ∷ rest) = cond (p x) 1 0 + count p rest
+
+-- Whether there are as many of class 6 as of class 5, or more. Nobody new pushes out one of class 5 then. In a second or less one
+-- of class 6 has had his time, and goes first.
+abbrev pub is_crowded : (now : ℕ) → (is_ours is_gate : Bool) → List Neighbor → Bool
+is_crowded now is_ours is_gate all =
+    leb (count (λ x. eqb (rank now is_ours is_gate x).0 5) all) (count (λ x. eqb (rank now is_ours is_gate x).0 6) all)
+
+abbrev pub keeps_class : (is_gate is_crowded : Bool) → (class : ℕ) → Bool
+keeps_class true is_crowded class = leb 9 class
+keeps_class false is_crowded class = eqb class 3 || leb 6 class || (is_crowded && eqb class 5)
+
+abbrev pub keeps_slot : (n : Neighbors) (now : ℕ) → (is_ours is_gate : Bool) → Neighbor → Bool
+keeps_slot n now is_ours is_gate x = keeps_class is_gate (is_crowded now is_ours is_gate n.all) (rank now is_ours is_gate x).0
 
 -- The slot that goes first, unless even that is one to be kept.
-abbrev pub IsVictim : Neighbors → (now : ℕ) → (is_ours : Bool) → Option ℕ → Type 0
-IsVictim n now is_ours none = (length n.all ≡ 0)
-    ⊎ ((i : ℕ) × (x : Neighbor) × (get_elem? n.all i ≡ some x) × (keeps_slot (rank now is_ours x) ≡ true)
-      × ((j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → rank now is_ours x ≤ rank now is_ours y))
-IsVictim n now is_ours (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x)
-    × (keeps_slot (rank now is_ours x) ≡ false)
-    × ((j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → rank now is_ours x ≤ rank now is_ours y)
+abbrev pub IsVictim : Neighbors → (now : ℕ) → (is_ours is_gate : Bool) → Option ℕ → Type 0
+IsVictim n now is_ours is_gate none = (length n.all ≡ 0)
+    ⊎ ((i : ℕ) × (x : Neighbor) × (get_elem? n.all i ≡ some x) × (keeps_slot n now is_ours is_gate x ≡ true)
+      × ((j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → IsAtMost (rank now is_ours is_gate x) (rank now is_ours is_gate y)))
+IsVictim n now is_ours is_gate (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x)
+    × (keeps_slot n now is_ours is_gate x ≡ false)
+    × ((j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → IsAtMost (rank now is_ours is_gate x) (rank now is_ours is_gate y))
 
--- A slot of nobody whose address is right, or whom we ask for something of our own.
+-- A slot of nobody whose address is right, or whom we ask for something of our own, nor of a gateway that we ask for.
 abbrev pub IsIdle : (now : ℕ) → Neighbor → Type 0
 IsIdle now x = (x.is_used ≡ false)
-    ⊎ ((x.until ≤ now) × ((x.is_ours ≡ false) ⊎ ((x.tries ≡ 0) × (x.asked_until ≤ now))))
+    ⊎ ((x.until ≤ now) × (((x.is_ours ≡ false) × (x.is_gate ≡ false)) ⊎ ((x.tries ≡ 0) × (x.asked_until ≤ now))))
 
 abbrev pub IsFree : Neighbors → (now : ℕ) → Option ℕ → Type 0
 IsFree n now none = (i : ℕ) (x : Neighbor) → get_elem? n.all i ≡ some x → ¬ IsIdle now x
 IsFree n now (some i) = (i < length n.all) × (x : Neighbor) × (get_elem? n.all i ≡ some x) × IsIdle now x
 
 -- He may be asked at once, or when the one before him might have been. For something of our own he needn't wait because of
--- strangers. So a slot has at most one question a second for us, and one for them.
-abbrev pub newcomer : (now : ℕ) → (is_ours : Bool) → Hop → (before : Neighbor) → Neighbor
-newcomer now is_ours hop before = record {
+-- strangers, nor a gateway because of anybody else. So a slot has at most one question a second for each of the three.
+abbrev pub newcomer : (now : ℕ) → (is_ours is_gate : Bool) → Hop → (before : Neighbor) → Neighbor
+newcomer now is_ours is_gate hop before = record {
   is_used = true; hop = hop; mac = [ 0, 0, 0, 0, 0, 0 ]; until = 0; asked_until = 0; tries = 3
-  ; ask_at = cond (is_ours && not before.is_ours) now (max now before.ask_at); is_ours = is_ours; waits_until = 0 }
+  ; ask_at = cond ((is_ours && not before.is_ours) || (is_gate && not before.is_gate)) now (max now before.ask_at)
+  ; is_ours = is_ours; is_gate = is_gate; waits_until = 0 }
 
 -- We ask for him: three times if his address isn't right now, or once if it is, but for no more than 15 seconds. In that
 -- case there is no need if we ask for him already, or have just done so.
@@ -118,20 +147,50 @@ abbrev pub tries_for : (now : ℕ) → Neighbor → ℕ
 tries_for now x = cond (leb x.until now) 3
     (cond (leb x.until (now + 15000000) && eqb x.tries 0 && leb x.ask_at now) 1 x.tries)
 
--- What was only a stranger's until now is ours if we have something for him, and the first question goes out at once.
-abbrev pub wanted : (now : ℕ) → (is_ours : Bool) → Neighbor → Neighbor
-wanted now is_ours x = record {
+-- What was only a stranger's until now is ours if we have something for him, and the first question goes out at once. So it is
+-- with a gateway that we knew only as a neighbor.
+abbrev pub wanted : (now : ℕ) → (is_ours is_gate : Bool) → Neighbor → Neighbor
+wanted now is_ours is_gate x = record {
   is_used = x.is_used; hop = x.hop; mac = x.mac; until = x.until; asked_until = x.asked_until; tries = tries_for now x
-  ; ask_at = cond (leb x.until now && is_ours && not x.is_ours && eqb x.asked_until 0) (min now x.ask_at) x.ask_at
-  ; is_ours = x.is_ours || is_ours; waits_until = x.waits_until }
+  ; ask_at = cond (leb x.until now && ((is_ours && not x.is_ours) || (is_gate && not x.is_gate)) && eqb x.asked_until 0) (min now x.ask_at) x.ask_at
+  ; is_ours = x.is_ours || is_ours; is_gate = x.is_gate || is_gate; waits_until = x.waits_until }
 
 -- He is asked for; or we don't have him, and somebody loses his slot to him, or nobody has to.
-abbrev pub Wants : (old new : Neighbors) → (now : ℕ) → (is_ours : Bool) → Hop → Type 0
-Wants old new now is_ours hop =
-    ((i : ℕ) × (x : Neighbor) × IsAt old i hop x × Changes old new i x (wanted now is_ours x))
+abbrev pub Wants : (old new : Neighbors) → (now : ℕ) → (is_ours is_gate : Bool) → Hop → Type 0
+Wants old new now is_ours is_gate hop =
+    ((i : ℕ) × (x : Neighbor) × IsAt old i hop x × Changes old new i x (wanted now is_ours is_gate x))
     ⊎ (Finds old hop none
-      × (((new.all ≡ old.all) × IsVictim old now is_ours none)
-        ⊎ ((i : ℕ) × (x : Neighbor) × IsVictim old now is_ours (some i) × Changes old new i x (newcomer now is_ours hop x))))
+      × (((new.all ≡ old.all) × IsVictim old now is_ours is_gate none)
+        ⊎ ((i : ℕ) × (x : Neighbor) × IsVictim old now is_ours is_gate (some i) × Changes old new i x (newcomer now is_ours is_gate hop x))))
+
+-- What that means for those who count most, whoever sends to us and whatever is answered. `Lemmas.Neighbors` has the reasons.
+--
+-- He has the slot that he had, and all that we knew of him.
+pub record StillThere (new : Neighbors) (i : ℕ) (x : Neighbor) : Type 0 where
+  pub y : Neighbor
+  pub at : get_elem? new.all i ≡ some y
+  pub same : (y.is_used ≡ true) × (y.hop ≡ x.hop) × (y.mac ≡ x.mac) × (y.until ≡ x.until) × (y.asked_until ≡ x.asked_until)
+  pub gate : x.is_gate ≡ true → y.is_gate ≡ true
+
+-- Whose slot no gateway holds, and who of these is right and ours.
+abbrev pub is_lesser : (now : ℕ) → Neighbor → Bool
+is_lesser now x = not (x.is_gate && is_held now x)
+
+abbrev pub is_right : (now : ℕ) → Neighbor → Bool
+is_right now x = x.is_used && ltb now x.until && x.is_ours && not x.is_gate
+
+-- With fewer slots than gateways in use, these take turns among themselves, and nobody else has a slot. With a single slot the
+-- same goes for one gateway.
+pub record Guards (old new : Neighbors) (now : ℕ) (is_gate : Bool) (hop : Hop) : Type 0 where
+  -- A gateway that is known or asked loses its slot to no other neighbor.
+  pub gates_stay : is_gate ≡ false → (i : ℕ) (x : Neighbor) → get_elem? old.all i ≡ some x → x.is_gate ≡ true → is_held now x ≡ true
+      → StillThere new i x
+  -- And it gets one at once, unless other gateways have them all.
+  pub gates_get_in : is_gate ≡ true → (i : ℕ) (x : Neighbor) → get_elem? old.all i ≡ some x → is_lesser now x ≡ true
+      → (j : ℕ) × (y : Neighbor) × IsAt new j hop y × (y.is_gate ≡ true)
+  -- Whom we know for something of our own stays too, if such have half of the other slots at most.
+  pub right_stay : is_gate ≡ false → 2 * count (is_right now) old.all ≤ count (is_lesser now) old.all
+      → (i : ℕ) (x : Neighbor) → get_elem? old.all i ≡ some x → is_right now x ≡ true → StillThere new i x
 
 -- If there is nobody to ask now, `wake` is later than now. So a caller that comes back then doesn't come for nothing.
 abbrev pub Requests : (old new : Neighbors) → (now : ℕ) → Option Hop → Type 0
@@ -145,10 +204,10 @@ Requests old new now (some hop) = (i : ℕ) × (x : Neighbor) × IsAt old i hop 
 -- ---- Being told
 
 -- `mac` is right for a minute. When he may be asked again stays as it was.
-pub record Puts (old new : Neighbors) (i now : ℕ) (hop : Hop) (mac : List ℕ) (is_ours : Bool) : Type 0 where
+pub record Puts (old new : Neighbors) (i now : ℕ) (hop : Hop) (mac : List ℕ) (is_ours is_gate : Bool) : Type 0 where
   pub change : (x : Neighbor) × Changes old new i x (record {
       is_used = true; hop = hop; mac = mac; until = later now 60000000; asked_until = 0; tries = 0; ask_at = x.ask_at
-      ; is_ours = is_ours; waits_until = 0 })
+      ; is_ours = is_ours; is_gate = is_gate; waits_until = 0 })
 
 abbrev pub Learns : (old new : Neighbors) (now : ℕ) → Hop → (mac : List ℕ) → (is_override : Bool) → Bool → Type 0
 Learns old new now hop mac is_override false = (new ≡ old)
@@ -156,21 +215,21 @@ Learns old new now hop mac is_override false = (new ≡ old)
       ⊎ ((i : ℕ) × (x : Neighbor) × IsAt old i hop x
         × ((x.asked_until ≤ now) ⊎ ((is_override ≡ false) × (now < x.until) × ¬ (x.mac ≡ mac)))))
 Learns old new now hop mac is_override true = (i : ℕ) × (x : Neighbor) × IsAt old i hop x × (now < x.asked_until)
-    × (is_station mac ≡ true) × ((is_override ≡ true) ⊎ (x.until ≤ now) ⊎ (x.mac ≡ mac)) × Puts old new i now hop mac x.is_ours
+    × (is_station mac ≡ true) × ((is_override ≡ true) ⊎ (x.until ≤ now) ⊎ (x.mac ≡ mac)) × Puts old new i now hop mac x.is_ours x.is_gate
 
 abbrev pub Meets : (old new : Neighbors) (now : ℕ) → Hop → (mac : List ℕ) → Bool → Type 0
 Meets old new now hop mac false = (new ≡ old)
     × ((is_station mac ≡ false) ⊎ ((i : ℕ) × (x : Neighbor) × IsAt old i hop x × (now < x.until))
       ⊎ (Finds old hop none × IsFree old now none))
 Meets old new now hop mac true = (i : ℕ) × (is_station mac ≡ true)
-    × (((x : Neighbor) × IsAt old i hop x × (x.until ≤ now) × Puts old new i now hop mac x.is_ours)
-      ⊎ (Finds old hop none × IsFree old now (some i) × Puts old new i now hop mac false))
+    × (((x : Neighbor) × IsAt old i hop x × (x.until ≤ now) × Puts old new i now hop mac x.is_ours x.is_gate)
+      ⊎ (Finds old hop none × IsFree old now (some i) × Puts old new i now hop mac false false))
 
 -- Somebody whom we believe, asked or not.
 abbrev pub Tells : (old new : Neighbors) (now : ℕ) → Hop → (mac : List ℕ) → Bool → Type 0
 Tells old new now hop mac false = (new ≡ old) × ((Finds old hop none) ⊎ (is_station mac ≡ false))
 Tells old new now hop mac true = (i : ℕ) × (x : Neighbor) × IsAt old i hop x × (is_station mac ≡ true)
-    × Puts old new i now hop mac x.is_ours
+    × Puts old new i now hop mac x.is_ours x.is_gate
 
 -- `rank` is 0 for it then, whatever the time, unless it is ours.
 abbrev pub forgotten : Neighbor → Neighbor

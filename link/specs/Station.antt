@@ -18,7 +18,7 @@ from Rattle.link.specs.Host use IsNextTime as Host-next-time
 from Rattle.link.specs.Host use Sound as Host-is-sound
 from Rattle.link.specs.Host use Transmits as Host-transmits
 from Rattle.link.specs.Waiting use Keeps, Releases
-from Rattle.link.specs.Neighbors use Knows, Learns, Meets, Requests, Wants, is_station
+from Rattle.link.specs.Neighbors use Guards, Knows, Learns, Meets, Requests, Wants, is_station
 from Rattle.link.specs.Neighbors use Sound as Neighbors-are-sound
 from Rattle.link.types use
     host-Host as HostOf, neighbors-Hop as Hop, neighbors-Neighbors as Neighbors, station-Discovery as Discovery, station-Got as Got,
@@ -296,18 +296,19 @@ Receives s s' now random frame Link = (h : Header) × (ethernet.decode frame ≡
 
 -- ---- The way of a packet that goes out
 
-abbrev pub via : (is_v6 : Bool) → Option ℕ → Way
-via is_v6 none = Nowhere
-via is_v6 (some address) = Via (record { is_v6 = is_v6; address = address })
+-- A next hop that isn't the packet's own destination is a gateway: the `Via` of one of our routes.
+abbrev pub via : (is_v6 : Bool) → (to : ℕ) → Option ℕ → Way
+via is_v6 to none = Nowhere
+via is_v6 to (some address) = Via (record { is_v6 = is_v6; address = address }) (not (eqb address to))
 
 -- By its destination: to all, to a next hop, or nowhere, as all groups.
 abbrev pub way : Routes → (packet : List ℕ) → Way
 way r packet =
     cond (leb 20 (length packet) && eqb (u8_at packet 0 / 16) 4)
       (cond (is_broadcast r (V4 (destination4 packet))) Everyone
-        (cond (leb 3758096384 (destination4 packet)) Nowhere (via false (hop r.four (destination4 packet)))))
+        (cond (leb 3758096384 (destination4 packet)) Nowhere (via false (destination4 packet) (hop r.four (destination4 packet)))))
       (cond (leb 40 (length packet))
-        (cond (eqb (get_or (destination6 packet) 0 0) 255) Nowhere (via true (hop r.six (of_big_endian (destination6 packet)))))
+        (cond (eqb (get_or (destination6 packet) 0 0) 255) Nowhere (via true (of_big_endian (destination6 packet)) (hop r.six (of_big_endian (destination6 packet)))))
         Nowhere)
 
 abbrev pub ether_type : (packet : List ℕ) → ℕ
@@ -328,7 +329,7 @@ IsTo s out mac = take 14 out ≡ ethernet.encode record { destination = mac; sou
 abbrev pub Carries : (now : ℕ) (s : Station) (out packet : List ℕ) → Type 0
 Carries now s out packet =
     ((way s.host.ip.routes packet ≡ Everyone) × IsTo s out all_stations)
-    ⊎ ((next : Hop) × (mac : List ℕ) × (way s.host.ip.routes packet ≡ Via next) × Knows s.neighbors now next (some mac) × IsTo s out mac)
+    ⊎ ((next : Hop) × (is_gate : Bool) × (mac : List ℕ) × (way s.host.ip.routes packet ≡ Via next is_gate) × Knows s.neighbors now next (some mac) × IsTo s out mac)
 
 pub record SameButHostAndNeighbors (s s' : Station) : Type 0 where
   pub mac : s'.mac ≡ s.mac
@@ -363,8 +364,8 @@ is_answer packet = cond (leb 28 (length packet) && eqb (u8_at packet 0 / 16) 4) 
 -- A packet that can't go now: nobody is known for its next hop, who is then asked for, or it has none.
 abbrev pub Holds : (now : ℕ) (s s' : Station) (packet : List ℕ) → Type 0
 Holds now s s' packet =
-    ((next : Hop) × (is_kept : Bool) × (way s.host.ip.routes packet ≡ Via next) × Knows s.neighbors now next none
-      × Wants s.neighbors s'.neighbors now (not (is_answer packet)) next
+    ((next : Hop) × (is_gate is_kept : Bool) × (way s.host.ip.routes packet ≡ Via next is_gate) × Knows s.neighbors now next none
+      × Wants s.neighbors s'.neighbors now (not (is_answer packet) || is_gate) is_gate next × Guards s.neighbors s'.neighbors now is_gate next
       × Keeps s.waiting s'.waiting now next (not (is_answer packet)) packet is_kept × (s'.lost ≡ s.lost))
     ⊎ ((way s.host.ip.routes packet ≡ Nowhere) × (s'.neighbors ≡ s.neighbors) × (s'.waiting ≡ s.waiting)
       × (s'.lost ≡ min (s.lost + 1) 18446744073709551615))

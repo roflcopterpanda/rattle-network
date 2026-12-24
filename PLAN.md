@@ -383,8 +383,12 @@ allocated after the setup.
   silent on an idle connection is only noticed with keep-alive. Without a user timeout, also one that never takes our text.
   Nothing says yet which connection had no progress for longest. An application that wants to end those has to note itself
   when each last read or wrote something.
-- **Neighbors.** A packet that we want to send may take the slot of any neighbor. So an application that answers every datagram,
-  as an echo server does, lets whoever forges sources on its net push out others.
+- **Neighbors.** An application that answers every datagram, as an echo server does, asks for whomever somebody forges on its
+  net. A gateway that is known or asked never loses its slot to these, and a new one always gets a slot that no other gateway has.
+  So have more slots than gateways: with a single one, a gateway in use leaves none for neighbors, and with fewer slots than
+  gateways in use these take turns. Neighbors that we know for something of our own keep their slots too, as long as they have half of
+  those that no gateway has at most. Hosts that exist and answer our question count as such, so who forges their addresses can still push out
+  other neighbors, but no gateway.
 - **Guesses by time.** That a place was taken, or a RST had to wait, still changes how long some answers take.
 
 **SYN cookies** (RFC 4987, 3.6; `tcp/src/cookie.rt`). They are used only if no place is free and none is in TIME-WAIT. Below that
@@ -533,11 +537,15 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
 - A packet goes out only to the Ethernet address that the table has, at that time, for its own next hop, or to all
   stations if its destination is a broadcast address of ours. Else it isn't sent. A packet that waited goes out whole.
 - An address is used for a minute at most after we were told it, and the table never grows.
-- We ask for an address at most once a second for each slot of the table, and up to three times. A call that finds nobody
+- For each slot of the table we ask at most once a second for a stranger's sake, once for our own and once for a gateway, and
+  for one address up to three times. A call that finds nobody
   to ask leaves `deadline` in the future.
 - An answer to ARP or to a solicitation counts only within 3 seconds of our own question for that very address, and
   one that does is never ignored. A question that somebody sends us never changes an address that is still right.
-- Somebody whom we want to reach always gets a slot, so nobody can fill the table for good.
+- A gateway that is known or asked loses its slot to no other neighbor, and a gateway that we want to reach gets a slot at once
+  unless other gateways have them all. Nor does a newcomer push out neighbors that we know for something of our own, if they
+  have half of the other slots at most (`Guards`). Anybody else may have to wait, for about a second, until one of those who were asked
+  has had his time, unless gateways have all slots.
 - ARP and neighbor discovery change nothing but this table and the queue of answers: not the sockets, nor the routes.
 - An echo reply has the bytes, the identifier and the number of its request. A right request from somebody whom we may
   answer always gets one, but if the queue is full or the reply is too long for the link.
@@ -1498,9 +1506,9 @@ proofs isn't covered for every program (sections 13 and 14).
 
 | | |
 |---|---|
-| Proved | An answer to ARP or neighbor discovery counts only within 3 seconds of our own question for that address. A question never changes an address that is still right. Whom we want to reach always gets a slot. Neighbor discovery needs a hop limit of 255, so it comes from the link. Others' reports don't change our groups, and after `disable_old_modes` nothing changes how we report (sections 9 and 11) |
+| Proved | An answer to ARP or neighbor discovery counts only within 3 seconds of our own question for that address. A question never changes an address that is still right. A gateway in use loses its slot to no other neighbor (section 8). Neighbor discovery needs a hop limit of 255, so it comes from the link. Others' reports don't change our groups, and after `disable_old_modes` nothing changes how we report (sections 9 and 11) |
 | Tested | Hostile IGMP and MLD, forged old questions, floods of questions, by `tools/multicast.py` and `tools/compare.sh test` |
-| Not covered | ARP and neighbor discovery have no protection. Whoever answers our question first, or asks us before we know the real one, gets our traffic. **They can then read, change and end every connection, as can every router on the way.** Nothing here encrypts or signs, so use TLS or the like above it. They can also push out neighbors (section 8), and by default stop us from naming sources for minutes (section 11) |
+| Not covered | ARP and neighbor discovery have no protection. Whoever answers our question first, or asks us before we know the real one, gets our traffic. **They can then read, change and end every connection, as can every router on the way.** Nothing here encrypts or signs, so use TLS or the like above it. They can also push out neighbors, but no gateway (section 8), and by default stop us from naming sources for minutes (section 11) |
 
 **3. A peer** has a real connection, and keeps to no rule.
 

@@ -2,8 +2,10 @@
 
 -- What the loops over the neighbors and the waiting packets have seen.
 
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.link.specs.Neighbors use IsFree, IsIdle, IsVictim, Knows, Meets, Wants, has_time, keeps_slot, newcomer, rank, wanted, worth
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Neighbors use
+    Changes, Finds, Guards, IsAt, IsAtMost, IsFree, IsIdle, IsVictim, Knows, Meets, StillThere, Wants, count, has_time, is_crowded, is_held, is_lesser, is_right,
+    keeps_class, keeps_slot, newcomer, rank, wanted, worth
 from Rattle.link.specs.Neighbors use Sound as Neighbors-are-sound
 from Rattle.link.specs.Waiting use IsPlace, MayGo, Others
 from Rattle.link.specs.Waiting use rank as Waiting-rank
@@ -12,7 +14,7 @@ from Rattle.link.types use
 from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same
 from native.List use get_elem?, length, length-set, set
-from std.Bool use Bool, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌||◌
 from native.Bool use eqb, leb
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -35,12 +37,23 @@ pub record Asking (n : Neighbors) (now seen : ℕ) (found : Option ℕ) (wake : 
       → (found ≡ some j) ⊎ (wake ≤ x.ask_at)
   pub later : found ≡ none → now < 18446744073709551615 → now < wake
 
--- The slot that goes first of those that were seen.
-abbrev pub Least : Neighbors → (now : ℕ) → (is_ours : Bool) → (seen best : ℕ) → (least : ℕ × ℕ) → Type 0
-Least n now is_ours seen best least =
-    ((j : ℕ) (y : Neighbor) → j < seen → get_elem? n.all j ≡ some y → worth least ≤ rank now is_ours y)
-    × (((seen ≡ 0) × (least ≡ (7, 0)))
-      ⊎ ((best < length n.all) × (x : Neighbor) × (get_elem? n.all best ≡ some x) × (worth least ≡ rank now is_ours x) × (least.0 ≤ 6)))
+-- How many of the first `seen` are so.
+abbrev pub upto : (Neighbor → Bool) → List Neighbor → (seen : ℕ) → ℕ
+upto p [] seen = 0
+upto p (x ∷ rest) zero = 0
+upto p (x ∷ rest) (suc seen) = cond (p x) 1 0 + upto p rest seen
+
+abbrev pub in_class : (class now : ℕ) (is_ours is_gate : Bool) → Neighbor → Bool
+in_class class now is_ours is_gate x = eqb (rank now is_ours is_gate x).0 class
+
+-- The slot that goes first of those that were seen, and how many are of the classes 5 and 6.
+abbrev pub Least : Neighbors → (now : ℕ) → (is_ours is_gate : Bool) → (seen best : ℕ) → (least : ℕ × ℕ) → (known asked : ℕ) → Type 0
+Least n now is_ours is_gate seen best least known asked =
+    ((j : ℕ) (y : Neighbor) → j < seen → get_elem? n.all j ≡ some y → IsAtMost least (rank now is_ours is_gate y))
+    × (((seen ≡ 0) × (least ≡ (10, 0)))
+      ⊎ ((best < length n.all) × (x : Neighbor) × (get_elem? n.all best ≡ some x) × (least ≡ rank now is_ours is_gate x) × (least.0 ≤ 9)))
+    × ((known ≡ upto (in_class 5 now is_ours is_gate) n.all seen) × (known ≤ seen))
+    × ((asked ≡ upto (in_class 6 now is_ours is_gate) n.all seen) × (asked ≤ seen))
 
 abbrev pub Placed : Waiting → (now : ℕ) → Hop → (is_ours : Bool) → (seen best : ℕ) → (least : ℕ × ℕ) → Type 0
 Placed w now hop is_ours seen best least =
@@ -100,29 +113,86 @@ set-same [] i x at = refl
 set-same (y ∷ l) zero x at = grind_qf only at
 set-same (y ∷ l) (suc i) x at = ap (λ l. y ∷ l) (set-same l i x at)
 
-pub unwanted : (now : ℕ) (is_ours : Bool) (x : Neighbor) → now < x.until
-    → ((x.until ≤ now + 15000000) → (x.tries ≡ 0) → (x.ask_at ≤ now) → ⊥) → (is_ours ≡ true → x.is_ours ≡ true) → wanted now is_ours x ≡ x
-unwanted now is_ours x known no_need same = grind
+pub unwanted : (now : ℕ) (is_ours is_gate : Bool) (x : Neighbor) → now < x.until
+    → ((x.until ≤ now + 15000000) → (x.tries ≡ 0) → (x.ask_at ≤ now) → ⊥) → (is_ours ≡ true → x.is_ours ≡ true) → (is_gate ≡ true → x.is_gate ≡ true)
+    → wanted now is_ours is_gate x ≡ x
+unwanted now is_ours is_gate x known no_need same same_gate = grind
 
-pub upper : (class value : ℕ) → value < 18446744073709551616 → worth (class, value) / 18446744073709551616 ≡ class
-upper class value lt = omega lt
+pub upto-none : (p : Neighbor → Bool) (l : List Neighbor) → upto p l 0 ≡ 0
+upto-none p [] = refl
+upto-none p (x ∷ l) = refl
 
-pub least-victim : (n : Neighbors) (now : ℕ) (is_ours : Bool) (seen best class value : ℕ) → value < 18446744073709551616
-    → Least n now is_ours seen best (class, value) → length n.all ≤ seen
-    → ((class ≡ 3) ⊎ (6 ≤ class) → IsVictim n now is_ours none) × ((class ≢ 3) → class < 6 → IsVictim n now is_ours (some best))
-least-victim n now is_ours seen best class value small (each, inl (e, is)) past =
-  (λ _. inl (omega (e, past)), λ _ lt. absurd (omega (ap (λ r. r.0) is, lt)))
-least-victim n now is_ours seen best class value small (each, inr (inside, x, at, is, _)) past =
-  (λ keeps. inr (best, x, at, rw (sym is) (rw (upper class value small) (kept keeps)), lowest)
-  , λ ne lt. (inside, x, at, rw (sym is) (rw (upper class value small) (loses ne lt)), lowest))
+pub upto-next : (p : Neighbor → Bool) (l : List Neighbor) (i : ℕ) (x : Neighbor) → get_elem? l i ≡ some x → upto p l (suc i) ≡ upto p l i + cond (p x) 1 0
+upto-next p [] i x at = absurd (grind only (at))
+upto-next p (y ∷ l) zero x at =
+    let same : y ≡ x = grind_qf only (at) in rw same (rw (upto-none p l) omega)
+upto-next p (y ∷ l) (suc i) x at = let next = upto-next p l i x at in omega (next)
+
+pub upto-all : (p : Neighbor → Bool) (l : List Neighbor) (i : ℕ) → length l ≤ i → upto p l i ≡ count p l
+upto-all p [] i past = refl
+upto-all p (y ∷ l) zero past = absurd (omega (past))
+upto-all p (y ∷ l) (suc i) past = ap (λ n. cond (p y) 1 0 + n) (upto-all p l i (omega (past)))
+
+pub least-next : (n : Neighbors) (now : ℕ) (is_ours is_gate : Bool) (seen best best' : ℕ) (least least' : ℕ × ℕ) (known asked known' asked' : ℕ) (x : Neighbor)
+    → Least n now is_ours is_gate seen best least known asked → get_elem? n.all seen ≡ some x → (rank now is_ours is_gate x).0 ≤ 9
+    → ((least' ≡ rank now is_ours is_gate x) × (best' ≡ seen) × IsAtMost least' least) ⊎ ((least' ≡ least) × (best' ≡ best) × IsAtMost least (rank now is_ours is_gate x))
+    → known' ≡ known + cond (in_class 5 now is_ours is_gate x) 1 0 → asked' ≡ asked + cond (in_class 6 now is_ours is_gate x) 1 0
+    → Least n now is_ours is_gate (suc seen) best' least' known' asked'
+least-next n now is_ours is_gate seen best best' least least' known asked known' asked' x (each, found, (known_is, few), (asked_is, few')) at small which more more' =
+    (lowest, chosen which, (more ∙ ap (λ n. n + cond (in_class 5 now is_ours is_gate x) 1 0) known_is ∙ sym (upto-next (in_class 5 now is_ours is_gate) n.all seen x at), one-more (in_class 5 now is_ours is_gate x) more few)
+      , (more' ∙ ap (λ n. n + cond (in_class 6 now is_ours is_gate x) 1 0) asked_is ∙ sym (upto-next (in_class 6 now is_ours is_gate) n.all seen x at), one-more (in_class 6 now is_ours is_gate x) more' few'))
   where
-    lowest : (j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y → rank now is_ours x ≤ rank now is_ours y
-    lowest j y there = subst (λ r. r ≤ rank now is_ours y) is (each j y (let lt = at_bound n.all j there in omega (lt, past)) there)
-    kept : (class ≡ 3) ⊎ (6 ≤ class) → (eqb class 3 || leb 6 class) ≡ true
-    kept (inl e) = grind
-    kept (inr le) = grind
-    loses : class ≢ 3 → class < 6 → (eqb class 3 || leb 6 class) ≡ false
-    loses ne lt = grind
+    one-more : (b : Bool) {n n' : ℕ} → n' ≡ n + cond b 1 0 → n ≤ seen → n' ≤ suc seen
+    one-more true is le = omega (is, le)
+    one-more false is le = omega (is, le)
+    through : (a b c : ℕ × ℕ) → IsAtMost a b → IsAtMost b c → IsAtMost a c
+    through a b c (inl lt) (inl lt') = inl (omega (lt, lt'))
+    through a b c (inl lt) (inr (same, _)) = inl (omega (lt, same))
+    through a b c (inr (same, _)) (inl lt) = inl (omega (same, lt))
+    through a b c (inr (same, le)) (inr (same', le')) = inr (omega (same, same'), omega (le, le'))
+    split : (j : ℕ) → j < suc seen → (j < seen) ⊎ (j ≡ seen)
+    split j lt = grind (lt)
+    old-least : IsAtMost least' least
+    old-least = elim which [ inl (_, _, le) ↦ le | inr (same, _, _) ↦ rw same (inr (refl, omega)) ]
+    new-least : IsAtMost least' (rank now is_ours is_gate x)
+    new-least = elim which [ inl (same, _, _) ↦ rw same (inr (refl, omega)) | inr (same, _, le) ↦ rw same le ]
+    lowest : (j : ℕ) (y : Neighbor) → j < suc seen → get_elem? n.all j ≡ some y → IsAtMost least' (rank now is_ours is_gate y)
+    lowest j y lt there = elim (split j lt) [
+        | inl before ↦ through least' least (rank now is_ours is_gate y) old-least (each j y before there)
+        | inr same ↦ let y_is : x ≡ y = grind_qf only (at, there, same) in subst (λ y. IsAtMost least' (rank now is_ours is_gate y)) y_is new-least
+      ]
+    chosen : ((least' ≡ rank now is_ours is_gate x) × (best' ≡ seen) × IsAtMost least' least) ⊎ ((least' ≡ least) × (best' ≡ best) × IsAtMost least (rank now is_ours is_gate x))
+        → ((suc seen ≡ 0) × (least' ≡ (10, 0)))
+          ⊎ ((best' < length n.all) × (x : Neighbor) × (get_elem? n.all best' ≡ some x) × (least' ≡ rank now is_ours is_gate x) × (least'.0 ≤ 9))
+    chosen (inl (is, is_best, _)) = inr (rw is_best (at_bound n.all seen at), x, rw is_best at, is, rw is small)
+    chosen (inr (is, is_best, le)) = elim found [
+        | inl (_, first) ↦ absurd (elim (subst (λ l. IsAtMost l (rank now is_ours is_gate x)) first le) [ inl lt ↦ omega (lt, small) | inr (same, _) ↦ omega (same, small) ])
+        | inr (inside, w, there, same, le') ↦ inr (rw is_best inside, w, rw is_best there, is ∙ same, rw is le')
+      ]
+
+pub least-victim : (n : Neighbors) (now : ℕ) (is_ours is_gate : Bool) (seen best : ℕ) (least : ℕ × ℕ) (known asked : ℕ)
+    → Least n now is_ours is_gate seen best least known asked → length n.all ≤ seen → (keeps : Bool)
+    → keeps ≡ keeps_class is_gate (leb known asked) least.0
+    → (keeps ≡ true → IsVictim n now is_ours is_gate none) × (keeps ≡ false → IsVictim n now is_ours is_gate (some best))
+least-victim n now is_ours is_gate seen best least known asked (each, found, (known_is, _), (asked_is, _)) past keeps is = by_cases found
+  where
+    crowd : leb known asked ≡ is_crowded now is_ours is_gate n.all
+    crowd = rw known_is (rw asked_is (rw (upto-all (in_class 5 now is_ours is_gate) n.all seen past) (rw (upto-all (in_class 6 now is_ours is_gate) n.all seen past) refl)))
+    keeps-is : (x : Neighbor) → least ≡ rank now is_ours is_gate x → keeps ≡ keeps_slot n now is_ours is_gate x
+    keeps-is x same = is ∙ ap (λ c. keeps_class is_gate c least.0) crowd ∙ ap (λ r. keeps_class is_gate (is_crowded now is_ours is_gate n.all) r.0) same
+    lowest : (x : Neighbor) → least ≡ rank now is_ours is_gate x → (j : ℕ) (y : Neighbor) → get_elem? n.all j ≡ some y
+        → IsAtMost (rank now is_ours is_gate x) (rank now is_ours is_gate y)
+    lowest x same j y there = subst (λ r. IsAtMost r (rank now is_ours is_gate y)) same (each j y (let lt = at_bound n.all j there in omega (lt, past)) there)
+    last-kept : (g c : Bool) (class : ℕ) → class ≡ 10 → keeps_class g c class ≡ true
+    last-kept true c class ten = rw ten refl
+    last-kept false c class ten = rw ten refl
+    by_cases : ((seen ≡ 0) × (least ≡ (10, 0)))
+        ⊎ ((best < length n.all) × (x : Neighbor) × (get_elem? n.all best ≡ some x) × (least ≡ rank now is_ours is_gate x) × (least.0 ≤ 9))
+        → (keeps ≡ true → IsVictim n now is_ours is_gate none) × (keeps ≡ false → IsVictim n now is_ours is_gate (some best))
+    by_cases (inl (zero_is, last)) =
+      (λ _. inl (omega (zero_is, past)), λ isnt. absurd (let does = is ∙ last-kept is_gate (leb known asked) least.0 (ap (λ r. r.0) last) in grind only (does, isnt)))
+    by_cases (inr (inside, x, at, same, _)) =
+      (λ does. inr (best, x, at, sym (keeps-is x same) ∙ does, lowest x same), λ isnt. (inside, x, at, sym (keeps-is x same) ∙ isnt, lowest x same))
 
 -- ---- The slot for a packet, once all were seen
 
@@ -152,14 +222,14 @@ pub record StillAwaited (new : Neighbors) (i : ℕ) (x : Neighbor) : Type 0 wher
   pub at : get_elem? new.all i ≡ some y
   pub same : (y.is_used ≡ true) × (y.is_ours ≡ true) × (y.hop ≡ x.hop) × (y.asked_until ≡ x.asked_until)
 
-last-class : (now : ℕ) (x : Neighbor) → IsAwaited now x → keeps_slot (rank now false x) ≡ true
+last-class : (now : ℕ) (x : Neighbor) → IsAwaited now x → 6 ≤ (rank now false false x).0
 last-class now x it = grind (it.ours, it.unknown, it.asked)
 
-pub strangers-leave-ours : (old new : Neighbors) (now i : ℕ) (hop : Hop) (x : Neighbor) → Wants old new now false hop
+pub strangers-leave-ours : (old new : Neighbors) (now i : ℕ) (hop : Hop) (x : Neighbor) → Wants old new now false false hop
     → get_elem? old.all i ≡ some x → IsAwaited now x → StillAwaited new i x
-strangers-leave-ours old new now i hop x (inl (k, z, at, change)) here it = elim (at_either old.all new.all k i (wanted now false z) change.now_is change.inside) [
+strangers-leave-ours old new now i hop x (inl (k, z, at, change)) here it = elim (at_either old.all new.all k i (wanted now false false z) change.now_is change.inside) [
     | inl (same, is) ↦ let z_is : z ≡ x = grind_qf only (at.at, here, same) in
-        record { y = wanted now false z; at = is; same = rw z_is (it.ours.0, ours-stays x it.ours.1, refl, refl) }
+        record { y = wanted now false false z; at = is; same = rw z_is (it.ours.0, ours-stays x it.ours.1, refl, refl) }
     | inr is ↦ record { y = x; at = is ∙ here; same = (it.ours.0, it.ours.1, refl, refl) }
   ]
   where
@@ -168,32 +238,175 @@ strangers-leave-ours old new now i hop x (inl (k, z, at, change)) here it = elim
 strangers-leave-ours old new now i hop x (inr (_, inl (is, _))) here it =
   record { y = x; at = ap (λ l. get_elem? l i) is ∙ here; same = (it.ours.0, it.ours.1, refl, refl) }
 strangers-leave-ours old new now i hop x (inr (_, inr (k, z, victim, change))) here it =
-  elim (at_either old.all new.all k i (newcomer now false hop z) change.now_is change.inside) [
+  elim (at_either old.all new.all k i (newcomer now false false hop z) change.now_is change.inside) [
     | inl (same, _) ↦ absurd (loses victim same)
     | inr is ↦ record { y = x; at = is ∙ here; same = (it.ours.0, it.ours.1, refl, refl) }
   ]
   where
-    loses : IsVictim old now false (some k) → i ≡ k → ⊥
-    loses (_, w, at, low, _) same = grind_qf only (at, here, same, low, last-class now x it)
+    no-loser : (c : Bool) (class : ℕ) → 6 ≤ class → keeps_class false c class ≡ false → ⊥
+    no-loser c class le low = grind (le, low)
+    loses : IsVictim old now false false (some k) → i ≡ k → ⊥
+    loses (_, w, at, low, _) same = let w_is : w ≡ x = grind_qf only (at, here, same) in
+        no-loser (is_crowded now false false old.all) (rank now false false x).0 (last-class now x it) (subst (λ w. keeps_slot old now false false w ≡ false) w_is low)
 
--- Nor does anybody who tells us where he is.
-pub meeting-leaves-ours : (old new : Neighbors) (now i : ℕ) (hop : Hop) (mac : List ℕ) (is_new : Bool) (x : Neighbor) → Meets old new now hop mac is_new
-    → get_elem? old.all i ≡ some x → IsAwaited now x → ¬ (x.hop ≡ hop) → get_elem? new.all i ≡ some x
-meeting-leaves-ours old new now i hop mac false x (is, _) here it other = rw is here
-meeting-leaves-ours old new now i hop mac true x (k, _, inl (z, at, _, puts)) here it other =
+-- ---- Who keeps his slot, and who gets one
+
+class-of-gate : (now : ℕ) (is_ours : Bool) (x : Neighbor) → x.is_gate ≡ true → is_held now x ≡ true → (rank now is_ours false x).0 ≡ 9
+class-of-gate now is_ours x gate held = grind (gate, held)
+
+class-of-lesser : (now : ℕ) (is_ours is_gate : Bool) (x : Neighbor) → is_lesser now x ≡ true → (rank now is_ours is_gate x).0 ≤ 6
+class-of-lesser now is_ours is_gate x less = grind (less)
+
+class-of-right : (now : ℕ) (is_ours : Bool) (x : Neighbor) → in_class 5 now is_ours false x ≡ is_right now x
+class-of-right now is_ours x = grind
+
+-- If nobody is below class 5, all that aren't a gateway's are of classes 5 and 6.
+count-lesser : (now : ℕ) (is_ours : Bool) (l : List Neighbor) → ((j : ℕ) (y : Neighbor) → get_elem? l j ≡ some y → 5 ≤ (rank now is_ours false y).0)
+    → count (is_lesser now) l ≤ count (is_right now) l + count (in_class 6 now is_ours false) l
+count-lesser now is_ours [] high = omega
+count-lesser now is_ours (x ∷ l) high =
+    let rest = count-lesser now is_ours l (λ j y at. high (suc j) y at) in
+    let one = here x (high 0 x refl) in
+    omega (rest, one)
+  where
+    here : (x : Neighbor) → 5 ≤ (rank now is_ours false x).0
+        → cond (is_lesser now x) 1 0 ≤ cond (is_right now x) 1 0 + cond (in_class 6 now is_ours false x) 1 0
+    here x le = grind (le)
+
+count-same : (p q : Neighbor → Bool) → ((x : Neighbor) → p x ≡ q x) → (l : List Neighbor) → count p l ≡ count q l
+count-same p q same [] = refl
+count-same p q same (x ∷ l) = rw (same x) (rw (count-same p q same l) refl)
+
+-- One of class 5 is no victim if half of those that count are asked.
+right-keeps : (old : Neighbors) (now k : ℕ) (is_ours : Bool) (x : Neighbor) → IsVictim old now is_ours false (some k) → get_elem? old.all k ≡ some x
+    → is_right now x ≡ true → ¬ (2 * count (is_right now) old.all ≤ count (is_lesser now) old.all)
+right-keeps old now k is_ours x (_, w, at, low, lowest) here right half =
+    let w_is : w ≡ x = grind_qf only (at, here) in
+    let five : (rank now is_ours false x).0 ≡ 5 = is-five (class-of-right now is_ours x ∙ right) in
+    let high : (j : ℕ) (y : Neighbor) → get_elem? old.all j ≡ some y → 5 ≤ (rank now is_ours false y).0 = λ j y there. above (rank now is_ours false x) (rank now is_ours false y) five
+          (subst (λ w. IsAtMost (rank now is_ours false w) (rank now is_ours false y)) w_is (lowest j y there)) in
+    let some_wait = count-lesser now is_ours old.all high in
+    let known : count (in_class 5 now is_ours false) old.all ≡ count (is_right now) old.all =
+          count-same (in_class 5 now is_ours false) (is_right now) (class-of-right now is_ours) old.all in
+    let crowded : is_crowded now is_ours false old.all ≡ true =
+          is-le (count (in_class 5 now is_ours false) old.all) (count (in_class 6 now is_ours false) old.all) (omega (known, some_wait, half)) in
+    kept (is_crowded now is_ours false old.all) (rank now is_ours false x).0 crowded five (subst (λ w. keeps_slot old now is_ours false w ≡ false) w_is low)
+  where
+    is-five : {n : ℕ} → eqb n 5 ≡ true → n ≡ 5
+    is-five is = grind (is)
+    is-le : (a b : ℕ) → a ≤ b → leb a b ≡ true
+    is-le a b le = grind (le)
+    above : (a b : ℕ × ℕ) → a.0 ≡ 5 → IsAtMost a b → 5 ≤ b.0
+    above a b is (inl lt) = omega (is, lt)
+    above a b is (inr (same, _)) = omega (is, same)
+    kept : (c : Bool) (class : ℕ) → c ≡ true → class ≡ 5 → keeps_class false c class ≡ false → ⊥
+    kept c class does is low = grind (does, is, low)
+
+there-as-was : (new : Neighbors) (i : ℕ) (x : Neighbor) → x.is_used ≡ true → get_elem? new.all i ≡ some x → StillThere new i x
+there-as-was new i x used at = record { y = x; at = at; same = (used, refl, refl, refl, refl); gate = λ is. is }
+
+-- Whoever isn't the victim is there afterwards.
+others-stay : (old new : Neighbors) (now i : ℕ) (is_ours is_gate : Bool) (hop : Hop) (x : Neighbor) → Wants old new now is_ours is_gate hop
+    → get_elem? old.all i ≡ some x → x.is_used ≡ true → ¬ IsVictim old now is_ours is_gate (some i) → StillThere new i x
+others-stay old new now i is_ours is_gate hop x (inl (k, z, at, change)) here used isnt =
+  elim (at_either old.all new.all k i (wanted now is_ours is_gate z) change.now_is change.inside) [
+    | inl (same, is) ↦ let z_is : z ≡ x = grind_qf only (at.at, here, same) in
+        record { y = wanted now is_ours is_gate z; at = is; same = rw z_is (used, refl, refl, refl, refl); gate = rw z_is (gate-stays x) }
+    | inr is ↦ there-as-was new i x used (is ∙ here)
+  ]
+  where
+    gate-stays : (x : Neighbor) → x.is_gate ≡ true → (x.is_gate || is_gate) ≡ true
+    gate-stays x is = grind (is)
+others-stay old new now i is_ours is_gate hop x (inr (_, inl (is, _))) here used isnt = there-as-was new i x used (ap (λ l. get_elem? l i) is ∙ here)
+others-stay old new now i is_ours is_gate hop x (inr (_, inr (k, z, victim, change))) here used isnt =
+  elim (at_either old.all new.all k i (newcomer now is_ours is_gate hop z) change.now_is change.inside) [
+    | inl (same, _) ↦ absurd (isnt (subst (λ k. IsVictim old now is_ours is_gate (some k)) (sym same) victim))
+    | inr is ↦ there-as-was new i x used (is ∙ here)
+  ]
+
+gate-keeps : (old : Neighbors) (now k : ℕ) (is_ours : Bool) (x : Neighbor) → IsVictim old now is_ours false (some k) → get_elem? old.all k ≡ some x
+    → x.is_gate ≡ true → is_held now x ≡ true → ⊥
+gate-keeps old now k is_ours x (_, w, at, low, _) here gate held =
+    let w_is : w ≡ x = grind_qf only (at, here) in
+    kept (is_crowded now is_ours false old.all) (rank now is_ours false x).0 (class-of-gate now is_ours x gate held) (subst (λ w. keeps_slot old now is_ours false w ≡ false) w_is low)
+  where
+    kept : (c : Bool) (class : ℕ) → class ≡ 9 → keeps_class false c class ≡ false → ⊥
+    kept c class is low = grind (is, low)
+
+-- A gateway finds a victim if any slot is another's.
+some-victim : (old : Neighbors) (now i : ℕ) (is_ours : Bool) (x : Neighbor) → IsVictim old now is_ours true none → get_elem? old.all i ≡ some x
+    → is_lesser now x ≡ true → ⊥
+some-victim old now i is_ours x (inl empty) here less = let lt = at_bound old.all i here in omega (lt, empty)
+some-victim old now i is_ours x (inr (k, y, at, keeps, lowest)) here less =
+    nine (rank now is_ours true y) (rank now is_ours true x) keeps (class-of-lesser now is_ours true x less) (lowest i x here)
+  where
+    nine : (a b : ℕ × ℕ) → leb 9 a.0 ≡ true → b.0 ≤ 6 → IsAtMost a b → ⊥
+    nine a b keeps le most = let high : 9 ≤ a.0 = grind (keeps) in elim most [ inl lt ↦ omega (high, le, lt) | inr (same, _) ↦ omega (high, le, same) ]
+
+pub wants-guards : (old new : Neighbors) (now : ℕ) (is_ours is_gate : Bool) (hop : Hop) → Wants old new now is_ours is_gate hop → Guards old new now is_gate hop
+wants-guards old new now is_ours is_gate hop wants = record
+  { gates_stay = λ isnt i x here gate held. others-stay old new now i is_ours is_gate hop x wants here (used-of x held)
+      (λ victim. gate-keeps old now i is_ours x (subst (λ g. IsVictim old now is_ours g (some i)) isnt victim) here gate held)
+  ; gates_get_in = λ does i x here less. gets-in wants does i x here less
+  ; right_stay = λ isnt half i x here right. others-stay old new now i is_ours is_gate hop x wants here (right-used x right)
+      (λ victim. right-keeps old now i is_ours x (subst (λ g. IsVictim old now is_ours g (some i)) isnt victim) here right half)
+  }
+  where
+    used-of : (x : Neighbor) → is_held now x ≡ true → x.is_used ≡ true
+    used-of x held = grind (held)
+    right-used : (x : Neighbor) → is_right now x ≡ true → x.is_used ≡ true
+    right-used x right = grind (right)
+    gets-in : Wants old new now is_ours is_gate hop → is_gate ≡ true → (i : ℕ) (x : Neighbor) → get_elem? old.all i ≡ some x → is_lesser now x ≡ true
+        → (j : ℕ) × (y : Neighbor) × IsAt new j hop y × (y.is_gate ≡ true)
+    gets-in (inl (k, z, at, change)) does i x here less =
+      (k, wanted now is_ours is_gate z
+        , record { inside = rw (ap length change.now_is ∙ length-set old.all k (wanted now is_ours is_gate z)) change.inside
+                 ; at = ap (λ l. get_elem? l k) change.now_is ∙ at_set_same old.all k (wanted now is_ours is_gate z) change.inside
+                 ; used = at.used; hop_is = at.hop_is }
+        , either z.is_gate is_gate does)
+      where
+        either : (a b : Bool) → b ≡ true → (a || b) ≡ true
+        either a b is = grind (is)
+    gets-in (inr (_, inl (_, nobody))) does i x here less = absurd (some-victim old now i is_ours x (subst (λ g. IsVictim old now is_ours g none) does nobody) here less)
+    gets-in (inr (_, inr (k, z, victim, change))) does i x here less =
+      (k, newcomer now is_ours is_gate hop z
+        , record { inside = rw (ap length change.now_is ∙ length-set old.all k (newcomer now is_ours is_gate hop z)) change.inside
+                 ; at = ap (λ l. get_elem? l k) change.now_is ∙ at_set_same old.all k (newcomer now is_ours is_gate hop z) change.inside
+                 ; used = refl; hop_is = refl }
+        , does)
+
+-- Nor does anybody who tells us where he is take a slot from whom we ask for something of our own, or from a gateway.
+meeting-leaves : (old new : Neighbors) (now i : ℕ) (hop : Hop) (mac : List ℕ) (is_new : Bool) (x : Neighbor) → Meets old new now hop mac is_new
+    → get_elem? old.all i ≡ some x → ¬ IsIdle now x → ¬ (x.hop ≡ hop) → get_elem? new.all i ≡ some x
+meeting-leaves old new now i hop mac false x (is, _) here busy other = rw is here
+meeting-leaves old new now i hop mac true x (k, _, inl (z, at, _, puts)) here busy other =
   elim (at_either old.all new.all k i _ puts.change.1.now_is puts.change.1.inside) [
     | inl (same, _) ↦ absurd (other (grind_qf only (at.at, here, same, at.hop_is)))
     | inr is ↦ is ∙ here
   ]
-meeting-leaves-ours old new now i hop mac true x (k, _, inr (_, free, puts)) here it other =
+meeting-leaves old new now i hop mac true x (k, _, inr (_, free, puts)) here busy other =
   elim (at_either old.all new.all k i _ puts.change.1.now_is puts.change.1.inside) [
-    | inl (same, _) ↦ absurd (busy free same)
+    | inl (same, _) ↦ absurd (taken free same)
     | inr is ↦ is ∙ here
   ]
   where
-    not-idle : (x : Neighbor) → IsAwaited now x → IsIdle now x → ⊥
-    not-idle x it (inl unused) = grind_qf only (unused, it.ours.0)
-    not-idle x it (inr (_, inl theirs)) = grind_qf only (theirs, it.ours.1)
-    not-idle x it (inr (_, inr (none_left, late))) = elim it.asked [ inl more ↦ omega (more, none_left) | inr early ↦ omega (early, late) ]
-    busy : IsFree old now (some k) → i ≡ k → ⊥
-    busy (_, w, at, idle) same = let w_is : w ≡ x = grind_qf only (at, here, same) in not-idle x it (subst (IsIdle now) w_is idle)
+    taken : IsFree old now (some k) → i ≡ k → ⊥
+    taken (_, w, at, idle) same = let w_is : w ≡ x = grind_qf only (at, here, same) in busy (subst (IsIdle now) w_is idle)
+
+pub meeting-leaves-ours : (old new : Neighbors) (now i : ℕ) (hop : Hop) (mac : List ℕ) (is_new : Bool) (x : Neighbor) → Meets old new now hop mac is_new
+    → get_elem? old.all i ≡ some x → IsAwaited now x → ¬ (x.hop ≡ hop) → get_elem? new.all i ≡ some x
+meeting-leaves-ours old new now i hop mac is_new x meets here it other = meeting-leaves old new now i hop mac is_new x meets here (busy x it) other
+  where
+    busy : (x : Neighbor) → IsAwaited now x → ¬ IsIdle now x
+    busy x it (inl unused) = grind_qf only (unused, it.ours.0)
+    busy x it (inr (_, inl theirs)) = grind_qf only (theirs, it.ours.1)
+    busy x it (inr (_, inr (none_left, late))) = elim it.asked [ inl more ↦ omega (more, none_left) | inr early ↦ omega (early, late) ]
+
+pub meeting-leaves-gates : (old new : Neighbors) (now i : ℕ) (hop : Hop) (mac : List ℕ) (is_new : Bool) (x : Neighbor) → Meets old new now hop mac is_new
+    → get_elem? old.all i ≡ some x → x.is_gate ≡ true → is_held now x ≡ true → ¬ (x.hop ≡ hop) → get_elem? new.all i ≡ some x
+meeting-leaves-gates old new now i hop mac is_new x meets here gate held other = meeting-leaves old new now i hop mac is_new x meets here (busy x gate held) other
+  where
+    busy : (x : Neighbor) → x.is_gate ≡ true → is_held now x ≡ true → ¬ IsIdle now x
+    busy x gate held (inl unused) = grind (unused, held)
+    busy x gate held (inr (_, inl theirs)) = grind_qf only (theirs, gate)
+    busy x gate held (inr (late, inr (none_left, over))) = grind (held, late, none_left, over)

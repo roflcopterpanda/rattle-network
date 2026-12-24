@@ -108,6 +108,66 @@ fn test_neighbor_flood(calls: Frames) {
     }
 }
 
+/// Datagrams come from addresses of our net that somebody forged, `gap` us apart, and the application answers each, as an echo
+/// server does. So the station asks for the forged ones for something of its own, and nobody says anything. In the meantime we
+/// send to a host behind the gateway or to a neighbor each 0.1 s, for 100 s. Both answer our questions after 1 ms. Gives how many
+/// of ours didn't go out before the next.
+fn answered_flood(calls: Frames, neighbors: usize, gap: u64, to: [u8; 4], is_first: bool) -> usize {
+    let mut it = station(calls, neighbors, 16);
+    let hop = if to[0] == 10 { to } else { [10, 0, 0, 254] };
+    assert!(it.route(&[0; 4], 0, &[10, 0, 0, 254]));
+    it.bind(0, 53);
+    it.bind(1, 54);
+    let mut random = Random(4);
+    let mut answers: VecDeque<u64> = VecDeque::new();
+    let (mut flood, mut own) = if is_first { (0, SECOND) } else { (SECOND, 0) };
+    let (mut waits, mut late) = (false, 0);
+    while it.now < 100 * SECOND {
+        if flood <= it.now {
+            flood += gap;
+            let from = [10, 0, 0, 40 + random.below(210) as u8];
+            it.receive(&packet(OURS, OTHER, &datagram(&from, 1000, &HOST, 53, b"question")));
+            assert!(it.take(0).is_some());
+            it.send(0, &from, 1000, b"answer");
+        }
+        if own <= it.now {
+            own += SECOND / 10;
+            late += usize::from(waits);
+            waits = true;
+            assert_eq!(it.send(1, &to, 9, b"own"), 0);
+        }
+        if answers.front().is_some_and(|&at| at <= it.now) {
+            answers.pop_front();
+            it.receive(&tells(&hop, PEER));
+        }
+        for frame in it.all() {
+            if frame[12..14] == [8, 6] && frame[38..42] == hop {
+                answers.push_back(it.now + 1000);
+            }
+            waits &= !(frame[..6] == PEER && frame.ends_with(b"own"));
+        }
+        it.now += 500;
+    }
+    late
+}
+
+/// Whom the application only answered took the slot of the gateway, and of the neighbors that it uses.
+fn test_answered_flood(calls: Frames) {
+    for gap in [1000, 10_000, 100_000] {
+        for neighbors in [1, 2, 4, 16] {
+            for is_first in [false, true] {
+                let late = answered_flood(calls, neighbors, gap, [8, 8, 8, 8], is_first);
+                assert_eq!(late, 0, "by the gateway, with {neighbors} slots and a datagram each {gap} us, first: {is_first}");
+            }
+        }
+        // A neighbor that is no gateway needs a second slot that waits, so that the flood stays there.
+        for neighbors in [2, 4, 16] {
+            let late = answered_flood(calls, neighbors, gap, [10, 0, 0, 2], false);
+            assert_eq!(late, 0, "to a neighbor, with {neighbors} slots and a datagram each {gap} us");
+        }
+    }
+}
+
 /// Nor do those that never answer keep us from others, though we send them something all the time.
 fn test_dead_neighbors(calls: Frames) {
     let mut it = station(calls, 8, 8);
@@ -185,6 +245,7 @@ fn test_errors_tell_nothing(calls: Frames) {
 
 pub(super) fn test(calls: Frames) {
     test_neighbor_flood(calls);
+    test_answered_flood(calls);
     test_dead_neighbors(calls);
     test_errors_tell_nothing(calls);
     test_idents(calls);

@@ -77,7 +77,8 @@ enum Part {
 #[derive(Clone, Copy)]
 pub enum Way {
     Everyone,
-    Via(Hop),
+    /// To a neighbor, who is the packet's destination or, if it says so, a gateway.
+    Via(Hop, bool),
     Nowhere,
 }
 
@@ -191,7 +192,7 @@ fn way(routes: &Routes, packet: &[u8]) -> Way
             return Way::Nowhere;
         }
         match routes.four.hop(to as u128) {
-            Some(address) => Way::Via(Hop { is_v6: false, address }),
+            Some(address) => Way::Via(Hop { is_v6: false, address }, address != to as u128),
             None => Way::Nowhere,
         }
     } else if packet.len() >= 40 {
@@ -199,8 +200,9 @@ fn way(routes: &Routes, packet: &[u8]) -> Way
         if to[0] == 255 {
             return Way::Nowhere;
         }
-        match routes.six.hop(u128::from_be_bytes(to)) {
-            Some(address) => Way::Via(Hop { is_v6: true, address }),
+        let to = u128::from_be_bytes(to);
+        match routes.six.hop(to) {
+            Some(address) => Way::Via(Hop { is_v6: true, address }, address != to),
             None => Way::Nowhere,
         }
     } else {
@@ -581,9 +583,9 @@ impl Station {
         let packet = &out[14..14 + len];
         let to = match way(&self.host.ip.routes, packet) {
             Way::Everyone => BROADCAST,
-            Way::Via(hop) => {
+            Way::Via(hop, is_gate) => {
                 let is_ours = !is_answer(packet);
-                let Some(mac) = self.neighbors.resolve(now, &hop, is_ours) else {
+                let Some(mac) = self.neighbors.resolve(now, &hop, is_ours || is_gate, is_gate) else {
                     self.waiting.keep(now, &hop, is_ours, packet);
                     return Sent::Again;
                 };

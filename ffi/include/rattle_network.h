@@ -79,7 +79,8 @@ typedef struct {
     uint32_t group_sockets;
     uint32_t group_datagrams; /* from 1 */
     uint32_t group_bytes;     /* up to 2^30 */
-    /* Ethernet: how many neighbors we remember, and how many packets wait for a neighbor to answer. */
+    /* Ethernet: how many neighbors we remember, which should be more than there are gateways, and how many packets wait for a
+     * neighbor to answer. */
     uint32_t neighbors;
     uint32_t waiting;
     uint32_t messages;      /* ICMP: from 1 */
