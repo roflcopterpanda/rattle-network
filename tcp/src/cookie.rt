@@ -238,12 +238,12 @@ fn recognize(
     if cookie.iss == iss { Some(cookie) } else { None }
 }
 
-/// Whether an ACK has a cookie that `redeem` takes.
+/// Whether an ACK has a cookie that `redeem` takes. One with malformed options hasn't: they would end the connection at once.
 pub fn is_right(config: &Config, now: u64, incoming: usize, key: &[u64; 2], addresses: &Addresses, header: &Header) -> bool
     requires { endpoint_spec.IsSize incoming }
     ensures { result ≡ spec.is_cookie config.now incoming key.now addresses.now header.now now }
 {
-    if !header.ack || header.syn || header.rst {
+    if !header.ack || header.syn || header.rst || header.options.is_none() {
         return false;
     }
     recognize(config, now, incoming, key, addresses, header, &before(config, is_v6(addresses), header)).is_some()
@@ -266,7 +266,7 @@ pub fn redeem(
     ensures refuses { result ≡ None → spec.is_cookie config.now incoming key.now addresses.now header.now now ≡ false }
     ensures must { spec.MustOpen config.now incoming key.now addresses.now header.now now result }
 {
-    if !header.ack || header.syn || header.rst {
+    if !header.ack || header.syn || header.rst || header.options.is_none() {
         return None;
     }
     let syn = before(config, is_v6(addresses), header);

@@ -44,6 +44,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<�
 from Rattle.tcp.crate.needs use
     cookie-invite-returns-clause-invites-goal, cookie-redeem-returns-in_err-cookie-clause-must-goal, cookie-eight-returns-goal, cookie-is_right-returns-goal, cookie-options_of-returns-goal, cookie-redeem-returns-clause-must-goal,
     cookie-redeem-returns-clause-opens-goal, cookie-redeem-returns-clause-sent-goal, cookie-redeem-returns-else-accept-clause-must-goal
+from Rattle.tcp.specs.State use is_some
 from Rattle.tcp.specs.Cookie use no_options, WasSent, before, cookie, is_cookie, less_one, period_of
 from Rattle.tcp.specs.Lemmas.Cookie use again, is-cookie, must-open, one-more
 from Rattle.wire.types use tcp-Options as Options
@@ -197,10 +198,11 @@ cookie-redeem-returns-clause-opens known = λ e is-e.
     learns = (let l = accept.learns first is in (l.0, l.1 ∙ both.1, l.2 ∙ ap (learned l.0 now first.connection.terms.timestamps) syn));
     but = refl;
   } in
-  let checks : is_cookie c known.args.incoming key a h now ≡ true = passes known.if-not-ack.is known.if-syn.is known.if-rst.is both.0 in
+  let checks : is_cookie c known.args.incoming key a h now ≡ true = passes known.if-not-ack.is known.if-syn.is known.if-rst.is (let there : is_some known.args.header.now.options ≡ true = grind only (known.is_none.ensures.value, known.if-is_none.is) in there) both.0 in
   (checks, (first, subst (Redeems c known.args.incoming key a h now first) (some-injective _ _ is-e) redeems)) where
-  passes : {ack syn rst : Bool} {n m : ℕ} → ack ≡ true → syn ≡ false → rst ≡ false → n ≡ m → ack && (not syn && (not rst && eqb n m)) ≡ true
-  passes p q r s = grind
+  passes : {ack syn rst has : Bool} {n m : ℕ} → ack ≡ true → syn ≡ false → rst ≡ false → has ≡ true → n ≡ m
+      → ack && (not syn && (not rst && (has && eqb n m))) ≡ true
+  passes p q r o s = grind
 
 pub cookie-redeem-returns-clause-must {𝓁} : cookie-redeem-returns-clause-must-goal {𝓁}
 cookie-redeem-returns-clause-must known =
@@ -229,18 +231,18 @@ pub cookie-is_right-returns {𝓁} : cookie-is_right-returns-goal {𝓁}
 cookie-is_right-returns known = by-case known.recognize.result refl where
   syn : known.before-2.result ≡ before known.args.config.now known.args.addresses.now known.args.header.now
   syn = known.before-2.ensures.value known.args.addresses.now (sym known.is_v6.ensures.value)
-  all : {ack syn rst b : Bool} → ack ≡ true → syn ≡ false → rst ≡ false → ack && (not syn && (not rst && b)) ≡ b
-  all p q r = grind
+  all : {ack syn rst has b : Bool} → ack ≡ true → syn ≡ false → rst ≡ false → has ≡ true → ack && (not syn && (not rst && (has && b))) ≡ b
+  all p q r o = grind
   differ : {n m : ℕ} → ¬ (n ≡ m) → eqb n m ≡ false
   differ ne = grind
   equal : {n m : ℕ} → n ≡ m → eqb n m ≡ true
   equal is = grind
   by-case : (r : _) → known.recognize.result ≡ r → known.is_some.result ≡ is_cookie known.args.config.now known.args.incoming known.args.key.now known.args.addresses.now known.args.header.now known.args.now
   by-case none is = known.is_some.ensures.value ∙ ap (λ r. elim r [ some _ ↦ true | none ↦ false ]) is
-    ∙ sym (all known.if-not-ack.is known.if-syn.is known.if-rst.is ∙ differ
+    ∙ sym (all known.if-not-ack.is known.if-syn.is known.if-rst.is (let there : is_some known.args.header.now.options ≡ true = grind only (known.is_none.ensures.value, known.if-is_none.is) in there) ∙ differ
       (subst (λ syn. ¬ (cookie known.args.config.now known.args.incoming known.args.key.now known.args.addresses.now syn (period_of known.args.now (less_one known.args.header.now.acknowledgment)) ≡ less_one known.args.header.now.acknowledgment)) syn (known.recognize.ensures.wrong is)))
   by-case (some k) is =
     let right = known.recognize.ensures.right k is in
     let both = found known.args.config.now known.args.incoming known.args.key.now known.args.addresses.now known.args.header.now known.before-2.result known.args.now k.iss k.base syn right.0 right.1 right.2 in
     known.is_some.ensures.value ∙ ap (λ r. elim r [ some _ ↦ true | none ↦ false ]) is
-      ∙ sym (all known.if-not-ack.is known.if-syn.is known.if-rst.is ∙ equal both.0)
+      ∙ sym (all known.if-not-ack.is known.if-syn.is known.if-rst.is (let there : is_some known.args.header.now.options ≡ true = grind only (known.is_none.ensures.value, known.if-is_none.is) in there) ∙ equal both.0)

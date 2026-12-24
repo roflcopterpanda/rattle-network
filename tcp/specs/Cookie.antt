@@ -159,9 +159,10 @@ before c a h = record {
 abbrev pub period_of : (now iss : ℕ) → ℕ
 period_of now iss = now / unit - (now / unit + iss) % 2
 
+-- Malformed options reset a connection (`exact_malformed` in State.antt), so an ACK that has them opens none, and takes no place.
 abbrev pub is_cookie : Config → (incoming : ℕ) → (key : List ℕ) → Addresses → (ack : Header) → (now : ℕ) → Bool
-is_cookie c incoming key a h now = h.ack && (not h.syn && (not h.rst
-    && eqb (cookie c incoming key a (before c a h) (period_of now (less_one h.acknowledgment))) (less_one h.acknowledgment)))
+is_cookie c incoming key a h now = h.ack && (not h.syn && (not h.rst && (is_some h.options
+    && eqb (cookie c incoming key a (before c a h) (period_of now (less_one h.acknowledgment))) (less_one h.acknowledgment))))
 
 -- The connection is as `accept` makes it of the SYN, with the cookie as its ISS. But the SYN-ACK is already out.
 pub record Redeems (c : Config) (incoming : ℕ) (key : List ℕ) (a : Addresses) (h : Header) (now : ℕ) (first e : Endpoint) : Type 0 where
@@ -183,6 +184,8 @@ WasSent c incoming key a h now = (sent : ℕ) × (sent ≤ now) × (now < sent +
 -- An ACK as a client sends it when it gets the SYN-ACK `s`, with or without text.
 pub record Answers (c : Config) (syn : Header) (s : Segment) (h : Header) : Type 0 where
   pub flags : (h.ack ≡ true) × (h.syn ≡ false) × (h.rst ≡ false)
+  -- They can be read.
+  pub options : is_some h.options ≡ true
   pub ports : (h.source_port ≡ syn.source_port) × (h.destination_port ≡ syn.destination_port)
   pub numbers : (h.sequence ≡ (syn.sequence + 1) % 4294967296) × (h.acknowledgment ≡ (s.control.sequence + 1) % 4294967296)
   -- RFC 7323, 3.2: all its segments have timestamps if both SYNs did, and none otherwise.

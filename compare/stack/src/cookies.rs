@@ -11,6 +11,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("bursts between two calls of transmit", test_bursts),
     ("a cookie only when there is no place", test_when),
     ("what a cookie opens", test_ack),
+    ("an ACK that nobody can read opens nothing", test_malformed),
     ("the same cookie again", test_replay),
     ("a right cookie without a place", test_full),
     ("a wrong cookie", test_wrong),
@@ -230,6 +231,28 @@ fn test_ack(calls: Calls) {
         let (_, seq, ack, said) = replies.iter().find(|r| !r.3.is_empty()).unwrap().clone();
         assert_eq!((seq, ack, &said[..]), (iss.wrapping_add(1), 1001 + text.len() as u32 + (flags & FIN) as u32, &b"there"[..]));
     }
+}
+
+/// The ACK has a right cookie, and a timestamp option that is too short. That resets a connection (RFC 9293, MUST-7), so none
+/// begins, and nobody gives way. The client's next one gets in.
+fn test_malformed(calls: Calls) {
+    let mut host = filled(calls, 4, 32);
+    let iss = invited(&mut host, 2);
+    let ack = |options: &[u8]| {
+        let mut head = [1000u16, 80].map(u16::to_be_bytes).concat();
+        head.extend([1001, iss.wrapping_add(1)].map(u32::to_be_bytes).concat());
+        head.extend([0x50 + options.len() as u8 / 4 * 16, ACK, 0x10, 0, 0, 0, 0, 0]);
+        head.extend(options);
+        ip(&CLIENT, &OWN, 6, &[], &sealed(&CLIENT, &OWN, 6, head, 16))
+    };
+    let was = [0, 1, 2, 3].map(|i| host.state(i));
+    assert_eq!(host.receive(3, 77, &ack(&[8, 3, 0, 1])), UNOWNED);
+    assert_eq!([0, 1, 2, 3].map(|i| host.state(i)), was, "nobody gives way");
+    let sent = drain(&mut host, 3);
+    let (flags, seq, ..) = read_reply(&sent[0], &CLIENT, 1000).unwrap();
+    assert_eq!((sent.len(), flags, seq), (1, RST, iss.wrapping_add(1)), "as any ACK without a connection");
+    assert_eq!(host.receive(4, 77, &ack(&[])), OPENED);
+    assert_eq!(host.state(0), 2);
 }
 
 /// The second finds the connection of the first. Once that is gone, the same ACK opens one again as long as the cookie is good,

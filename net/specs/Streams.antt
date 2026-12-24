@@ -301,7 +301,8 @@ abbrev pub HeardBy : (s s' : Streams) → (now i : ℕ) → Addresses → Header
 HeardBy s s' now i a h text = (c : Connection) × (c' : Connection) × (conn s i ≡ some c) × (conn s' i ≡ some c')
     × IsFor c a h.source_port h.destination_port × Hears (config_of s c) now h text c c' × Others i s s'
 
--- An ACK with a cookie: the connection that a SYN would have made, and then the ACK arrives there like any other.
+-- An ACK with a cookie: the connection that a SYN would have made, and then the ACK arrives there like any other. That
+-- completes the handshake, so the connection is the application's.
 pub record Opens (s s' : Streams) (now i : ℕ) (a : Addresses) (h : Header) (text : List ℕ) : Type 0 where
   pub soon : now < s.cookies.until
   pub key : List ℕ
@@ -309,6 +310,7 @@ pub record Opens (s s' : Streams) (now i : ℕ) (a : Addresses) (h : Header) (te
   pub mid : Streams
   pub joins : Joins s mid now i (swapped a) h.destination_port h.source_port true (StartsFrom (family s.config4 s.config6 a) key a h now)
   pub hears : HeardBy mid s' now i a h text
+  pub ready : (c : Connection) → conn s' i ≡ some c → c.is_new ≡ false
 
 -- A RST may be waiting for the peer. RFC 9293, 3.10.7.1 says when, and there is none for a RST.
 pub record IsRefusalOf (a : Addresses) (h : Header) (r : Refusal) : Type 0 where

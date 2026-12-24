@@ -410,6 +410,8 @@ or else that of the oldest half-open connection.
   (`Key::hash`) isn't fit for that: it is universal, which helps only as long as nobody sees its values.
 - *Proved.* A connection is made only for a cookie that we would have sent to that client within the time (`Redeems`), and it is as if
   `accept` had taken the SYN and the ACK had come then, with the text that it brought. So all that is proved for connections holds.
+  The connection is the application's at once (`Opens.ready`). An ACK with malformed options opens none, takes no place, and gets
+  the RST of any ACK without a connection.
   A SYN that gets a cookie changes no connection and no table. A listener with a free place never sends one. And it has to work:
   whoever answers a cookie of the last 67 seconds isn't refused (`who-answers-gets-in`).
 - *Not proved.* That nobody can guess the hash. That is an assumption about SipHash, and that the key is random.

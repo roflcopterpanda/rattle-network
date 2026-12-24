@@ -5,14 +5,22 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.tcp.specs.Cookie use
     Answers, Invites, IsSyn, Keeps, MustOpen, Redeems, WasSent, asked, asks_of, base, before, cookie, echo_of, ending, hash, hash_of, index_in, index_of, invitation,
-    is_stamped, is_v6, less_one, number, options_of, period_of, scale_in, size, stamp, unit, with_addresses, words
-from Rattle.tcp.specs.Endpoint use IsOffer, learned, learned_from
+    is_cookie, is_stamped, is_v6, less_one, number, options_of, period_of, scale_in, size, stamp, unit, with_addresses, words
+from Rattle.tcp.specs.Endpoint use Advances, IsOffer, IsSize, Sound, is_outdated, learned, learned_from
+from Rattle.tcp.specs.Endpoint.Advances use drops, steps
 from Rattle.tcp.specs.Seq use min
-from Rattle.tcp.specs.State use agree, is_some, max, mss_of, one, scale_of
-from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment, endpoint-Stamps as Stamps, state-Terms as Terms
+from Rattle.tcp.specs.State use
+    Near, Segment as Machine-Segment, Step, Tcb, after_ack, agree, is_admitted, is_late, is_open, is_some, largest_window, max, mss_of, one, scale_of, segment
+from Rattle.tcp.specs.State.Step use
+    closed-refuses, exact_malformed, exact_reset, finished, inexact_malformed, inexact_reset, late-ack, late-finished, no_ack, not_acceptable, proceeds, received-wrong_ack,
+    sent-malformed, sent-other, sent-reset, sent-reset_without_ack, sent-synchronized, sent-wrong_ack, unexpected_syn, wrong_ack
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment, endpoint-Stamps as Stamps, state-Outcome as Outcome, state-State as State, state-Terms as Terms
+from Rattle.tcp.types.endpoint-Answer use Nothing
+from Rattle.tcp.types.state-State use SynReceived
 from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header, tcp-Options as Options
 from native.Bool use eqb, leb
 from native.List use replicate
+from RattleGenerated.Prelude use not
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use [], List
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -305,3 +313,80 @@ pub invited : (c : Config) (incoming : ℕ) (ours : Terms) (key : List ℕ) (a :
         (cond (eqb (asks_of c syn / 2) 15) none (some ours.receive_scale)) (stamp c incoming key a syn now) (eqb (asks_of c syn % 2) 1)
       ≡ invitation c incoming ours key a syn now
 invited c incoming ours key a syn now = refl
+
+-- ---- The ACK arrives
+
+true-ne-false : true ≡ false → ⊥
+true-ne-false is = grind
+
+-- In SYN-RECEIVED the right ACK at the next number opens the connection, whatever comes with it.
+step-connects : (t : Tcb) (g : Machine-Segment) (t' : Tcb) (out : Outcome) → t.state ≡ SynReceived → t.una ≡ t.iss → t.nxt ≡ t.iss + 1 → 0 < t.rcv_wnd
+    → g.seq ≡ t.rcv → g.has_ack ≡ true → g.ack ≡ t.nxt → g.syn ≡ false → g.rst ≡ false → is_some g.options ≡ true → Step t g t' out → out.connected ≡ true
+step-connects t g t' out state una nxt room here acks right no_syn no_rst has step = elim step [
+    | closed-refuses is _ _ ↦ absurd (grind only (state, is))
+    | sent-wrong_ack is _ _ _ _ ↦ absurd (grind only (state, is))
+    | sent-reset is _ _ _ _ _ ↦ absurd (grind only (state, is))
+    | sent-reset_without_ack is _ _ _ _ ↦ absurd (grind only (state, is))
+    | sent-malformed is _ _ _ _ _ _ ↦ absurd (grind only (state, is))
+    | sent-synchronized _ is _ _ _ _ _ _ ↦ absurd (grind only (state, is))
+    | sent-other is _ _ _ _ _ ↦ absurd (grind only (state, is))
+    | not_acceptable _ isnt _ _ _ _ ↦ absurd (true-ne-false (sym admitted ∙ isnt))
+    | late-ack _ is _ _ _ ↦ absurd (true-ne-false (sym is ∙ never_late))
+    | late-finished _ is _ _ _ _ ↦ absurd (true-ne-false (sym is ∙ never_late))
+    | exact_reset _ is _ _ _ ↦ absurd (true-ne-false (sym is ∙ no_rst))
+    | inexact_reset _ _ is _ _ _ ↦ absurd (true-ne-false (sym is ∙ no_rst))
+    | exact_malformed _ is _ _ _ ↦ absurd (grind only (has, is))
+    | inexact_malformed _ is _ _ _ ↦ absurd (grind only (has, is))
+    | unexpected_syn _ _ is _ _ ↦ absurd (true-ne-false (sym is ∙ no_syn))
+    | no_ack _ is _ _ ↦ absurd (true-ne-false (sym acks ∙ is))
+    | received-wrong_ack _ _ _ isnt _ _ ↦ absurd (isnt right)
+    | wrong_ack _ _ less _ _ _ ↦ absurd (omega (less, una))
+    | finished _ _ is _ _ _ _ ↦ absurd (grind only (state, is))
+    | proceeds _ _ _ _ u _ acked _ _ told ↦ told.connected ∙ opened u.state t.state (t.fin_sent && eqb u.una t.nxt) (acked.state ∙ ap (λ s. after_ack s (t.fin_sent && eqb u.una t.nxt)) state) state
+  ]
+  where
+    never_late : is_late t g ≡ false
+    never_late = grind
+    admitted : is_admitted t g ≡ true
+    admitted = grind
+    opened : (now was : State) (ours : Bool) → now ≡ after_ack SynReceived ours → was ≡ SynReceived → (is_open now && not (is_open was)) ≡ true
+    opened now was ours p q = grind
+
+-- Its timestamp is the last one that is known.
+never-old : (c : Config) (a : Addresses) (h : Header) (now : ℕ) (fresh s : Stamps) (agreed : Bool) → s ≡ learned fresh now agreed (before c a h)
+    → is_outdated s now h ≡ false
+never-old c a h now fresh s agreed is = rw is grind
+
+-- So the application has a connection from a cookie at once.
+pub opens-at-once : (c : Config) (incoming outgoing : ℕ) (key : List ℕ) (a : Addresses) (h : Header) (now : ℕ) (first e : Endpoint)
+    → is_cookie c incoming key a h now ≡ true → Redeems c incoming key a h now first e → IsSize incoming → IsSize outgoing
+    → h.sequence < 4294967296 → h.acknowledgment < 4294967296
+    → (t : Tcb) × Sound c incoming outgoing e t × (seq : ℕ) × (ack : ℕ) × Near t.rcv h.sequence seq × Near t.una h.acknowledgment ack
+      × ((e' : Endpoint) (t' : Tcb) (len : ℕ) (n : Notices) → Advances c now incoming e e' t h len seq ack t' n → n.connected ≡ true)
+opens-at-once c incoming outgoing key a h now first e right redeems size out_size small small' =
+  let at = 4294967296 + less_one h.acknowledgment in
+  let from = 4294967296 + less_one h.sequence in
+  let (_, _, _, (t, begins, iss, state, rcv)) = redeems.accepts.1 at omega omega from omega omega in
+  let s = begins.sound outgoing out_size in
+  let sound : Sound c incoming outgoing (record first { answer = Nothing }) t = record {
+      is = s.is; send = s.send; sent = s.sent; last = s.last; receive = s.receive; early = s.early; room = s.room;
+      wide = s.wide; waiting = s.waiting; congestion = s.congestion; mss = s.mss; sack = s.sack; recover = s.recover;
+      opening = s.opening; timer = s.timer; stamps = s.stamps;
+    } in
+  let seq_near : Near t.rcv h.sequence (from + 1) = omega (rcv, small) in
+  let ack_near : Near t.una h.acknowledgment (at + 1) = omega (iss, begins.iss.0, small') in
+  let flags : (h.ack ≡ true) × (h.syn ≡ false) × (h.rst ≡ false) × (is_some h.options ≡ true) = parts right in
+  let (fresh, _, stamps) = redeems.learns in
+  let young : is_outdated e.stamps now h ≡ false = never-old c a h now fresh e.stamps _ (ap (λ (e : Endpoint). e.stamps) redeems.but ∙ stamps) in
+  let room : 0 < t.rcv_wnd = rw begins.window (some-room incoming size.0) in
+  (t, subst (λ e. Sound c incoming outgoing e t) (sym redeems.but) sound, from + 1, at + 1, seq_near, ack_near, λ e' t' len n advances. elim advances [
+      | drops d _ _ ↦ absurd (true-ne-false (sym d.old ∙ young))
+      | steps u out _ _ step _ is _ ↦ ap (λ (n : Notices). n.connected) is
+          ∙ step-connects t (segment h len (from + 1) (at + 1)) u out state begins.iss.0 begins.iss.1 room (sym rcv) flags.0
+              (omega (iss, begins.iss.1)) flags.1 flags.2 flags.3 step
+    ])
+  where
+    some-room : (n : ℕ) → 0 < n → 0 < min n largest_window
+    some-room n any = grind
+    parts : {x y z w b : Bool} → x && (not y && (not z && (w && b))) ≡ true → (x ≡ true) × (y ≡ false) × (z ≡ false) × (w ≡ true)
+    parts is = grind

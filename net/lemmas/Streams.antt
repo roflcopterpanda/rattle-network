@@ -3,7 +3,9 @@
 from std.Option use none-ne-some
 from std.Option use some-injective
 from Rattle.tcp.specs.Cookie use Answers
-from Rattle.tcp.specs.Lemmas.Cookie use again, is-cookie
+from Rattle.tcp.specs.Lemmas.Cookie use again, is-cookie, opens-at-once
+from Rattle.tcp.specs.Endpoint use Advances, goes_back
+from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
 from Rattle.tcp.specs.Cookie use unit
 from Rattle.net.specs.Streams use Answered
 from Rattle.net.specs.Streams use Returned
@@ -1116,6 +1118,7 @@ unknown-is old mid new now random a h bytes text (Opened i) sound same reads non
     ; joins = subst (λ g. Joins old o.mid now i (swapped a) h.destination_port h.source_port true (StartsFrom g o.key a h now)) (configs-are old mid a same)
         (joins-since old mid o.mid now i (swapped a) h.destination_port h.source_port same o.joins)
     ; hears = subst (HeardBy o.mid new now i a h) text_is o.hears
+    ; ready = o.ready
     })
 unknown-is old mid new now random a h bytes text Invited sound same reads none_for text_is v =
   let (i, c, at, segment, invites, is) = v.any in
@@ -1525,6 +1528,47 @@ pub joined-for : (s s' : Streams) (at i : ℕ) (a : Addresses) (p rp : ℕ) {Sta
 joined-for s s' at i a p rp (_, _, inl b) = (b.now, b.here.0, record { known = b.here.2; addresses = b.owner.0; ports = (b.owner.2, b.owner.1) })
 joined-for s s' at i a p rp (_, _, inr (_, _, b)) = (b.now, b.here.0, record { known = b.here.2; addresses = b.owner.0; ports = (b.owner.2, b.owner.1) })
 
+-- The ACK of a cookie completes the handshake, whatever comes with it.
+pub opened-by-cookie : (s mid s' : Streams) (now i : ℕ) (key : List ℕ) (a : Addresses) (h : Header) (text : List ℕ)
+    → h.sequence < 4294967296 → h.acknowledgment < 4294967296 → Sound mid
+    → Joins s mid now i (swapped a) h.destination_port h.source_port true (StartsFrom (config_for s a) key a h now)
+    → HeardBy mid s' now i a h text → (c : Connection) → conn s' i ≡ some c → c.is_new ≡ false
+opened-by-cookie s mid s' now i key a h text small small' sound (_, _, joined) (c, c', at, at', for, hears, _) d here =
+    ap (λ (c : Connection). c.is_new) (one-item (conn s' i) d c' here at') ∙ elim joined [
+      | inl b ↦ from s b refl
+      | inr (between, evicts, b) ↦ from between b (ap₂ (λ x y. family x y a) evicts.others.setup.configs.0 evicts.others.setup.configs.1)
+    ]
+  where
+    no-syn : {x y b : Bool} → x && (not y && b) ≡ true → y ≡ false
+    no-syn is = grind
+    never-back : (is_new : Bool) (e : Endpoint) (h : Header) → is_new ≡ true → h.syn ≡ false → goes_back (not is_new) e h ≡ true → ⊥
+    never-back is_new e h p q r = grind
+    from : (s1 : Streams) → Begun s1 mid i (swapped a) h.destination_port h.source_port true now (StartsFrom (config_for s a) key a h now)
+        → config_for s1 a ≡ config_for s a → c'.is_new ≡ false
+    from s1 b same_config =
+      let c_is : c ≡ b.now = one-item (conn mid i) c b.now at b.here.0 in
+      let size : length c.incoming ≡ length b.was.incoming = ap (λ (c : Connection). length c.incoming) c_is ∙ ap length b.rings.0 in
+      let starts : StartsFrom (config_for s a) key a h now (length c.incoming) c.end =
+          rw size (subst (StartsFrom (config_for s a) key a h now (length b.was.incoming)) (sym (ap (λ (c : Connection). c.end) c_is)) b.starts) in
+      let config : config_for s a ≡ config_of mid c =
+          sym (ap₂ (λ x y. family x y c.addresses) b.others.setup.configs.0 b.others.setup.configs.1 ∙ ap (family s1.config4 s1.config6) for.addresses
+            ∙ family-swapped s1.config4 s1.config6 a ∙ same_config) in
+      let sizes = (sound.each i c at).sizes in
+      let new : c.is_new ≡ true = ap (λ (c : Connection). c.is_new) c_is ∙ b.fresh.0 in
+      let (_, redeems) = starts.redeems in
+      let (t, good, seq, ack, near, near', connects) =
+          opens-at-once (config_for s a) (length c.incoming) (length c.outgoing) key a h now _ c.end starts.right redeems sizes.0 sizes.1 small small' in
+      let (start, meets, n, is_new, _, step) = hears.step in
+      let start_is : c.end ≡ start = elim meets [
+          | inl (back, _) ↦ absurd (never-back c.is_new c.end h new (no-syn starts.right) back)
+          | inr (_, is) ↦ sym is ] in
+      let (t', arrived) = step t (subst (λ e. Endpoint-is-sound (config_of mid c) (length c.incoming) (length c.outgoing) e t) start_is
+          (subst (λ g. Endpoint-is-sound g (length c.incoming) (length c.outgoing) c.end t) config good)) seq ack near near' in
+      let connected : n.connected ≡ true = connects c'.end t' (length text) n
+          (subst (λ e. Advances (config_for s a) now (length c.incoming) e c'.end t h (length text) seq ack t' n) (sym start_is)
+            (subst (λ g. Advances g now (length c.incoming) start c'.end t h (length text) seq ack t' n) (sym config) arrived.does)) in
+      is_new ∙ ap (λ b. cond b false c.is_new) connected
+
 pub returned-is : (s s' : Streams) (now random : ℕ) (a : Addresses) (h : Header) (text : List ℕ) (l : ℕ) (e : Event) → h.ack ≡ true
     → ListensTo s a h.destination_port (some l) → Returned s s' now a h text e → Unknown s s' now random a h text e
 returned-is s s' now random a h text l (Opened i) acks owns opened = (l, owns, opened)
@@ -1578,10 +1622,11 @@ who-answers-gets-in s s' now random sent a syn h segment bytes key incoming e in
     right : is_cookie (config_for s a) incoming key a h now ≡ true
     right =
       let known = is-cookie (config_for s a) incoming key a syn h now sent (again (config_for s a) incoming key a syn h segment now sent invites answers from to) in
-      true-if answers.flags.0 answers.flags.1 answers.flags.2 known
+      true-if answers.flags.0 answers.flags.1 answers.flags.2 answers.options known
       where
-        true-if : {ack syn rst : Bool} {n m : ℕ} → ack ≡ true → syn ≡ false → rst ≡ false → n ≡ m → ack && (not syn && (not rst && eqb n m)) ≡ true
-        true-if p q r w = grind
+        true-if : {ack syn rst has : Bool} {n m : ℕ} → ack ≡ true → syn ≡ false → rst ≡ false → has ≡ true → n ≡ m
+            → ack && (not syn && (not rst && (has && eqb n m))) ≡ true
+        true-if p q r o w = grind
     no-syn : (h' : Header) → h' ≡ h → h'.syn ≡ true → ⊥
     no-syn h' is on = no-both h.syn (ap (λ (h : Header). h.syn) (sym is) ∙ on) answers.flags.1
     begins : (from : Streams) (i : ℕ) (h' : Header) → h' ≡ h
