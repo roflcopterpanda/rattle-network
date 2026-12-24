@@ -1032,7 +1032,8 @@ STANDIN = """
 import os, signal, socket, sys, time
 filter = socket.socket(fileno=int(sys.argv[2]))
 filter.setblocking(True)
-filter.send(bytes([1, 1, 6, 0, 0, 7, 0, 5]) + bytes(10) + b"\\xff\\xff" + socket.inet_aton(sys.argv[3]))
+filter.send(bytes([1, 1, 6, 0, 0, 7, 0, 5]) + bytes(10) + b"\\xff\\xff" + socket.inet_aton(sys.argv[3]) if "." in sys.argv[3] else
+    bytes([1, 1, 6, 0, 0, 7, 0, 5]) + socket.inet_pton(socket.AF_INET6, sys.argv[3]))
 answer = filter.recv(24)
 if sys.argv[1] == "stubborn": signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if sys.argv[1] == "forks" and not os.fork(): time.sleep(3); os._exit(0)
@@ -1060,9 +1061,26 @@ def starter(place, mode):
         return False
 
     for options in (*({"number": it} for it in ("", "x", "1x", "0x1", "-1", " 1", "65536", "99999999999")),
-                    *({"allowed": it} for it in ("tcp", "tcp:", "tcp:0", "tcp:5-", "tcp:9-5", "tcp:65536", "sctp:5", "239.1.1.1", "239.1.1.1/33", "ff02::/129", "7"))):
+                    *({"allowed": it} for it in ("tcp", "tcp:", "tcp:0", "tcp:5-", "tcp:9-5", "tcp:65536", "sctp:5", "239.1.1.1", "239.1.1.1/33", "ff02::/129", "7",
+                                               "tcp:7@", "tcp:7@x", "tcp:7@10.7.0.2/33", "tcp:7@10.7.0.2/", "tcp:7@fe80::2/129", "tcp:@10.7.0.2", "tcp:5-@10.7.0.2"))):
         it = begin(program=("/bin/true",), **options)
         need(it.wait(5) == 2, f"{options}: {it.returncode}")
+
+    # An address with a port holds for that port. Linux has two here, and both have port 7 free.
+    run("ip addr add 10.7.0.3/24 dev x0")
+    for allowed, address, may in (
+            (f"tcp:7@{US}", US, True), (f"tcp:7@{US}", "10.7.0.3", False), (f"tcp:1-9@{US}/31", "10.7.0.3", True),
+            (f"tcp:1-9@{US}/32", "10.7.0.3", False), (f"tcp:7@{US}", "fe80::2", False), (f"udp:7@10.7.0.3,tcp:7@{US}", "10.7.0.3", False),
+            (f"tcp:8@10.7.0.3,tcp:7@{US}", "10.7.0.3", False), (f"tcp:7@{US},tcp:7@10.7.0.3", "10.7.0.3", True), ("tcp:7", "10.7.0.3", True),
+            ("10.7.0.0/24", "10.7.0.3", False), ("tcp:7@fe80::2", "fe80::2", True), ("tcp:7@fe80::2", "fe80::3", False),
+            ("tcp:7@fe80::/64", "fe80::3", True), ("tcp:7@fe80::2", US, False), ("tcp:7@::/0", US, True)):
+        it = begin("waits", "@filter", address, allowed=allowed)
+        error = int(it.stdout.readline().split()[1])
+        it.terminate()
+        it.wait(5)
+        # Without IPv6, or that address, Linux may refuse what we allow. That is another error.
+        need((error != 13) == may and (error == 0 or not may or ":" in address), f"{allowed}, {address}: error {error}")
+    run("ip addr del 10.7.0.3/24 dev x0")
 
     it, child = ready("waits")
     linux = raw("x0")

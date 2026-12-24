@@ -1264,7 +1264,9 @@ milliseconds.
 
 **Who has which power.** `start.c` runs as root. It opens every socket, the AF_XDP one too, and attaches the filter. Then it keeps what it needs for the program's wishes:
 CAP_NET_ADMIN, CAP_KILL if the program is another user's, and CAP_NET_BIND_SERVICE if ports below 1024 are on the list. The program has no capability, can't get one (`no_new_privs`),
-and is a user of its own if one is named. It asks the starter for ports and groups in numbered messages, and gets only those on the list of the command line. One that is refused comes
+and is a user of its own if one is named. It asks the starter for ports and groups in numbered messages, and gets only those on the list of the command line. There a port
+may name its address or a prefix (`tcp:7@10.0.0.2`). One that names none is allowed on every address that Linux has, so a hostile program could wait there for a service that
+has stopped. One that is refused comes
 back with its error (`Filter::refused`). At most 64 messages wait for their answer. Three limits:
 
 - Linux counts the buffer's pages, so the starter takes the limit for locked memory away. In a container that doesn't allow this, as our test machine, the program keeps CAP_IPC_LOCK.

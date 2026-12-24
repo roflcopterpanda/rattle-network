@@ -228,6 +228,10 @@ struct opened xdp_open(uint32_t given, uint32_t interface, uint32_t queue, uint3
   memset(&it, 0, sizeof it);
   int domain = AF_XDP;
   socklen_t length = sizeof domain;
+  if (given != UINT32_MAX && given > INT32_MAX) {  // No descriptor. Nothing below would set errno.
+    it.status = EBADF;
+    return it;
+  }
   int fd = given == UINT32_MAX ? socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0) : (int)given;
   if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &length) || domain != AF_XDP) {
     it.status = fd >= 0 && domain != AF_XDP ? EINVAL : errno;
