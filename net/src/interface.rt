@@ -156,15 +156,24 @@ impl Interface {
 
     // ---- For the application, which uses `datagrams` and `streams` for all that needs no address of ours
 
+    /// The addresses of what a UDP socket sends to `to`. The source is the address that the socket is bound to, if it is to one.
+    #[inline(always)]
+    pub fn from_socket(&self, socket: usize, to: &Address) -> Option<Addresses>
+        requires { socket < length self.now.datagrams.sockets }
+        ensures { result ≡ spec.from_socket self.now socket to.now }
+    {
+        self.routes.addresses_from(&self.datagrams.sockets[socket].local, to)
+    }
+
     /// Queues a datagram from a UDP socket.
     #[inline(always)]
     pub fn send(&mut self, socket: usize, to: &Address, port: u16, payload: &[u8]) -> Result<(), SendError>
         requires sound { spec.Sound self.old }
         requires inside { socket < length self.old.datagrams.sockets }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Sent self.old self.new socket (routes_spec.addresses_for self.old.routes to.now) port payload.now result }
+        ensures done { spec.Sent self.old self.new socket (spec.from_socket self.old socket to.now) port payload.now result }
     {
-        let Some(addresses) = self.routes.addresses_for(to) else {
+        let Some(addresses) = self.from_socket(socket, to) else {
             return Err(SendError::NoAddress);
         };
         self.datagrams.send(socket, &addresses, port, payload)
@@ -177,11 +186,11 @@ impl Interface {
         requires inside { socket < length self.old.datagrams.sockets }
         ensures sound { spec.Sound self.new }
         ensures done {
-            spec.SentWith self.old self.new socket (routes_spec.addresses_for self.old.routes to.now) port len (datagrams_spec.map_ok (λ r. r.new) result)
+            spec.SentWith self.old self.new socket (spec.from_socket self.old socket to.now) port len (datagrams_spec.map_ok (λ r. r.new) result)
         }
         ensures len { (r : _) → result ≡ Ok r → length r.old ≡ len }
     {
-        let Some(addresses) = self.routes.addresses_for(to) else {
+        let Some(addresses) = self.from_socket(socket, to) else {
             return Err(SendError::NoAddress);
         };
         self.datagrams.send_with(socket, &addresses, port, len)

@@ -55,6 +55,7 @@ pub struct Calls {
     pub receive: unsafe extern "C" fn(Raw, u64, u64, *const u8, usize) -> usize,
     pub transmit: unsafe extern "C" fn(Raw, u64, *mut u8, usize) -> usize,
     pub deadline: unsafe extern "C" fn(Raw) -> u64,
+    pub own: unsafe extern "C" fn(Raw, *const u8, usize) -> bool,
     pub bind: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16) -> u32,
     pub unbind: unsafe extern "C" fn(Raw, usize),
     pub send: unsafe extern "C" fn(Raw, usize, *const u8, usize, u16, *const u8, usize, bool) -> u32,
@@ -95,6 +96,7 @@ impl Calls {
                 receive: transmute(find("receive")),
                 transmit: transmute(find("transmit")),
                 deadline: transmute(find("deadline")),
+                own: transmute(find("own")),
                 bind: transmute(find("bind")),
                 unbind: transmute(find("unbind")),
                 send: transmute(find("send")),
@@ -586,6 +588,45 @@ fn destinations(calls: Calls) {
     // Their neighbors are right ones.
     for to in [v4([1, 0, 0, 0]), v4([126, 255, 255, 255]), v4([128, 0, 0, 0]), v4([223, 255, 255, 255]), v6(&[0xfe, 0xff], &[1]), v6(&[], &[2]), v6(&[], &[1, 0, 0, 0, 0, 0, 0]), v6(&[], &[255, 254, 255, 255, 255, 255])] {
         assert_eq!(goes(&to), ([0, 0], true), "{to:?}");
+    }
+}
+
+/// What a socket sends comes from the address that it is bound to, and from no other.
+fn sources(calls: Calls) {
+    for v6 in [false, true] {
+        let (first, second, peer) = (address(v6, 1), address(v6, 2), address(v6, 9));
+        let mut host = Host::new(calls, &first, 1500, [1, 4, 256, 0, 1, 0]);
+        for own in [&second, &address(!v6, 1)] {
+            assert!(unsafe { (calls.own)(host.it, own.as_ptr(), own.len()) });
+        }
+        let mut from = |local: &[u8], to: &[u8]| {
+            assert_eq!(host.bind(0, local, LOCAL), 0);
+            let sent = [false, true].map(|in_place| {
+                let result = host.send(0, to, REMOTE, b"pong", in_place);
+                let mut packet = host.transmit(0);
+                assert_eq!(packet.is_some(), result == 0);
+                if let Some(packet) = &mut packet && packet[0] / 16 == 4 {
+                    packet[6] = 0;
+                    fix_ip(packet);
+                }
+                packet
+            });
+            unsafe { (calls.unbind)(host.it, 0) };
+            sent
+        };
+        let packet = |own: &[u8]| Some(datagram(own, LOCAL, &peer, REMOTE, b"pong"));
+        assert_eq!(from(&first, &peer), [packet(&first), packet(&first)]);
+        assert_eq!(from(&second, &peer), [packet(&second), packet(&second)]);
+        assert_eq!(from(&[], &peer), [packet(&first), packet(&first)]);
+        // It is of the other version, or nobody's of ours.
+        assert_eq!(from(&address(!v6, 1), &peer), [None, None]);
+        assert_eq!(from(&address(v6, 3), &peer), [None, None]);
+        assert_eq!(from(&vec![0; peer.len()], &peer), [None, None]);
+        if !v6 {
+            assert_eq!(from(&[10, 0, 0, 255], &peer), [None, None]);
+            let [all, _] = from(&second, &[255; 4]);
+            assert_eq!(all, Some(datagram(&second, LOCAL, &[255; 4], REMOTE, b"pong")));
+        }
     }
 }
 
@@ -1159,6 +1200,7 @@ pub fn run() {
     println!("smoltcp's scenarios for packet buffers pass");
     sockets(calls);
     destinations(calls);
+    sources(calls);
     println!("smoltcp's scenarios for UDP sockets pass");
     random_buffers(calls);
     random_packets(calls);

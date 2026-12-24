@@ -638,7 +638,9 @@ MTU than ours isn't found, so lower the MTU by hand there until M6 does it safel
   and `send` and `connect` only refuse if we have no address of the version, or if nothing may be sent there.
 - A UDP socket sends to one address or to a broadcast address. To a group or to the rest of 240.0.0.0/4 it sends nothing and says so
   (`NoAddress`), with Ethernet or without. `multicast` has sockets of its own for groups.
-- The source address is the one whose net has the next hop, by RFC 6724's rules for the scope and the longest prefix,
+- What a bound socket sends comes from the address that it is bound to, whatever the way. If that isn't ours (any more), is a broadcast
+  address or has another version than the peer, `send` refuses.
+- Else the source address is the one whose net has the next hop, by RFC 6724's rules for the scope and the longest prefix,
   but whole prefixes only. Its other rules are about things that we don't have.
 - The old form of a broadcast address, with zeros for the host, is an address like others.
 - Short frames aren't padded to 60 bytes. Linux and network cards do that.

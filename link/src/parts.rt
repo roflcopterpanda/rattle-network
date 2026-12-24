@@ -23,7 +23,7 @@ ghost { from native.List use length };
 ghost { use Rattle.fragments.specs.Piece as piece_spec };
 ghost { use Rattle.fragments.specs.Split as split_spec };
 ghost { use Rattle.link.specs.Host as spec };
-ghost { use Rattle.net.specs.Routes as routes_spec };
+ghost { use Rattle.net.specs.Interface as interface_spec };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
 
 /// "Time exceeded", because a datagram's fragments didn't all come in time, and the most bytes that it quotes.
@@ -154,7 +154,7 @@ impl Host {
         requires sound { spec.Sound self.old }
         requires inside { socket < length self.old.ip.datagrams.sockets }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.Sent self.old self.new socket (routes_spec.addresses_for self.old.ip.routes to.now) port payload.now result }
+        ensures done { spec.Sent self.old self.new socket (interface_spec.from_socket self.old.ip socket to.now) port payload.now result }
     {
         let sent = self.ip.send(socket, to, port, payload);
         if let Err(SendError::TooLong) = sent {
@@ -168,9 +168,9 @@ impl Host {
         requires sound { spec.Sound self.old }
         requires inside { socket < length self.old.ip.datagrams.sockets }
         ensures sound { spec.Sound self.new }
-        ensures done { spec.SentLong self.old self.new socket (routes_spec.addresses_for self.old.ip.routes to.now) port payload.now result }
+        ensures done { spec.SentLong self.old self.new socket (interface_spec.from_socket self.old.ip socket to.now) port payload.now result }
     {
-        let Some(addresses) = self.ip.routes.addresses_for(to) else {
+        let Some(addresses) = self.ip.from_socket(socket, to) else {
             return Err(SendError::NoAddress);
         };
         let len = 8 + payload.len();

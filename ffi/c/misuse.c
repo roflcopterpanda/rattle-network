@@ -355,6 +355,38 @@ static void destinations(uint32_t is_ethernet) {
     rn_free(a);
 }
 
+/* A bound socket sends from its address, also in fragments. */
+static void sources(void) {
+    rn_stack *a = host(1, 0);
+    rn_address second = four(10, 0, 0, 2), foreign = four(10, 0, 0, 3), all = four(10, 0, 0, 255), to = four(10, 0, 0, 9);
+    rn_address six = {6, {0xfe, 0x80, [15] = 1}}, to6 = {6, {0xfe, 0x80, [15] = 9}};
+    static uint8_t text[4000];
+    IS(rn_add_address(a, &second, 24), RN_OK);
+    IS(rn_udp_bind(a, 0, &second, 5000), 5000);
+    for (size_t len = 4; len <= sizeof text; len *= 10) {
+        IS(rn_udp_send(a, 0, &to, 9, text, len), RN_OK);
+        int count = 0;
+        while (rn_transmit(a, clock_now, packet, sizeof packet) > 0) {
+            CHECK(!memcmp(packet + 12, second.bytes, 4) && !memcmp(packet + 16, to.bytes, 4));
+            count++;
+        }
+        IS(count, len == 4000 ? 3 : 1);
+    }
+    for (size_t len = 4; len <= sizeof text; len += sizeof text - 4) IS(rn_udp_send(a, 0, &to6, 9, text, len), RN_UNREACHABLE);
+    /* Bound to an address that isn't ours it can't send, nor from a broadcast address. */
+    const rn_address *not_ours[] = {&foreign, &all, &six};
+    for (size_t i = 0; i < 3; i++) {
+        IS(rn_udp_unbind(a, 0), RN_OK);
+        IS(rn_udp_bind(a, 0, not_ours[i], 5000), 5000);
+        IS(rn_udp_send(a, 0, &to, 9, text, 4), RN_UNREACHABLE);
+        IS(rn_udp_send(a, 0, &to, 9, text, 4000), RN_UNREACHABLE);
+    }
+    IS(rn_udp_send(a, 0, &to6, 9, text, 4), RN_OK);
+    IS(rn_transmit(a, clock_now, packet, sizeof packet), 52);
+    CHECK(!memcmp(packet + 8, six.bytes, 16));
+    rn_free(a);
+}
+
 static void groups(void) {
     rn_stack *a = host(1, 1), *b = host(2, 1);
     rn_address group = four(239, 1, 2, 3), ssm = four(232, 1, 2, 3), one = four(10, 0, 0, 1), five = {5, {1}};
@@ -655,6 +687,7 @@ int main(void) {
         destinations(is_ethernet);
         connections(is_ethernet);
     }
+    sources();
     groups();
     cookies();
     rn_settings s = usual();

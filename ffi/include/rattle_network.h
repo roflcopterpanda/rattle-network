@@ -250,7 +250,9 @@ int32_t rn_udp_bind(rn_stack *stack, uint32_t socket, const rn_address *local, u
 int32_t rn_udp_unbind(rn_stack *stack, uint32_t socket);
 /* From 1 to 255. RN_SETTING if it is 0. */
 int32_t rn_udp_set_hop_limit(rn_stack *stack, uint32_t socket, uint8_t hops);
-/* To one address, or to all by a broadcast address. A group is RN_UNREACHABLE here, as rn_group_send is for those.
+/* To one address, or to all by a broadcast address. It comes from the address that the socket is bound to, or from the one that fits
+ * the way if it is bound to none. RN_UNREACHABLE also if the bound address isn't ours or has another version, or for a group, as
+ * rn_group_send is for those.
  * RN_NOT_BOUND, RN_UNREACHABLE, RN_PORT, RN_TOO_LONG, RN_FULL */
 int32_t rn_udp_send(rn_stack *stack, uint32_t socket, const rn_address *to, uint16_t port, const uint8_t *text, size_t len);
 /* Takes the next datagram, or RN_NOTHING. */

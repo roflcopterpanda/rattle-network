@@ -191,9 +191,22 @@ abbrev pub is_group : Address → Bool
 is_group (V4 a) = leb 224 (a / 16777216)
 is_group (V6 a) = eqb (of_big_endian a / 1329227995784915872903807060280344576) 255
 
--- The same for a datagram to one host, or to all by broadcast. What goes to a group is sent by `multicast`.
-abbrev pub addresses_for : Routes → Address → Option Addresses
-addresses_for r to = cond (is_group to && not (is_broadcast r to)) none (addresses_to r to)
+-- Whether UDP can send to it: to one host, or to all by broadcast. What goes to a group is sent by `multicast`.
+abbrev pub is_mailable : Routes → Address → Bool
+is_mailable r to = not (is_inner to) && (not (is_group to) || is_broadcast r to)
+
+-- What a socket sends comes from the address that it is bound to, and else from the one that fits the way. "When a host sends
+-- any datagram, the IP source address MUST be one of its own IP addresses (but not a broadcast or multicast address)" (RFC 1122,
+-- 3.2.1.3). So a socket that is bound to a broadcast address, or to one that we lost, can't send.
+abbrev pub by_local : Routes → (local : Option Address) → Address → Option Addresses
+by_local r none to = both r to
+by_local r (some (V4 own)) (V4 to) = cond (is_ours r (V4 own)) (some (Both4 own to)) none
+by_local r (some (V6 own)) (V6 to) = cond (is_ours r (V6 own)) (some (Both6 own to)) none
+by_local r (some (V4 own)) (V6 to) = none
+by_local r (some (V6 own)) (V4 to) = none
+
+abbrev pub addresses_from : Routes → (local : Option Address) → Address → Option Addresses
+addresses_from r local to = cond (is_mailable r to) (by_local r local to) none
 
 -- ---- Changing a table
 

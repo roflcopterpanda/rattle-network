@@ -427,15 +427,26 @@ impl Routes {
             Address::V6(peer) => Some(Addresses::V6(self.six.source(u128::from_be_bytes(*peer))?.to_be_bytes(), *peer)),
         }
     }
-    /// The same for a datagram to one host or to all. There are none for a group either, as `multicast` sends to groups, nor
-    /// for 240.0.0.0/4 but its broadcast address, as nobody has the others.
+    /// The addresses of a datagram for `to`, which is one host or all, from a socket that is bound to `local`. That is its source
+    /// then, so there are none if it is of the other version or isn't ours. There are none for a group either, as `multicast`
+    /// sends to groups, nor for 240.0.0.0/4 but its broadcast address, as nobody has the others.
     #[inline(always)]
-    pub fn addresses_for(&self, to: &Address) -> Option<Addresses>
-        ensures { result ≡ spec.addresses_for self.now to.now }
+    pub fn addresses_from(&self, local: &Option<Address>, to: &Address) -> Option<Addresses>
+        ensures { result ≡ spec.addresses_from self.now local.now to.now }
     {
         if is_group(to) && !self.is_broadcast(to) {
             return None;
         }
-        self.addresses_to(to)
+        let Some(own) = local else {
+            return self.addresses_to(to);
+        };
+        if is_inner(to) || !self.is_ours(own) {
+            return None;
+        }
+        match (own, to) {
+            (Address::V4(own), Address::V4(to)) => Some(Addresses::V4(*own, *to)),
+            (Address::V6(own), Address::V6(to)) => Some(Addresses::V6(*own, *to)),
+            _ => None,
+        }
     }
 }

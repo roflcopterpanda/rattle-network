@@ -5,15 +5,16 @@ mod Interface ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
-from Rattle.net.crate.needs use interface-impl-Interface-deadline-returns-goal
+from Rattle.net.crate.needs use interface-impl-Interface-deadline-returns-goal, interface-impl-Interface-from_socket-returns-goal
 from Rattle.net.specs.Datagrams use Sound, at, unsent, unsent_count
-from Rattle.net.specs.Lemmas.Datagrams use none-wait
+from Rattle.net.specs.Lemmas.Datagrams use at-is, none-wait
+from Rattle.net.specs.Routes use addresses_from
 from Rattle.net.specs.Streams use IsDeadline
 from Rattle.net.types use datagrams-Datagrams as Datagrams
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from native.List use length
 from std.List use []
-from std.Path use subst, sym, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 -- Whoever has a datagram to send is in line.
 none-unsent : (d : Datagrams) → Sound d → d.ready.count ≡ 0 → (i : ℕ) → i < length d.sockets → unsent d i ≡ []
@@ -32,3 +33,10 @@ interface-impl-Interface-deadline-returns known =
     | inl way ↦ inl (way.value-is, omega way.if-count-ne0.is)
     | inr way ↦ inr (none-unsent n.datagrams known.requires.datagrams way.if-count-ne0.is, subst (λ at. IsDeadline n.streams at) (sym way.value-is) way.deadline.ensures.value)
   ]
+
+pub interface-impl-Interface-from_socket-returns {𝓁} : interface-impl-Interface-from_socket-returns-goal {𝓁}
+interface-impl-Interface-from_socket-returns known =
+  let n = known.args.self.now in
+  let s = known.element-value.value in
+  known.addresses_from.ensures.value
+    ∙ ap (λ s. addresses_from n.routes s.local known.args.to.now) (sym (at-is n.datagrams known.args.socket known.deref.result.now s grind_qf known.element-value.is))
