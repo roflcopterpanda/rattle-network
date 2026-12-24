@@ -14,7 +14,9 @@
 //
 // Usage: start generic|native INTERFACE QUEUE OBJECT USER ALLOWED PROGRAM ARGUMENT...
 //   USER     UID or UID:GID for the program, or - to leave it root, which then still owns root's files.
-//   ALLOWED  what it may take, with commas between: tcp:7, udp:5000-5010, 239.1.0.0/16, ff15::/16
+//   ALLOWED  what it may take, with commas between: tcp:7@10.0.0.2, udp:5000-5010@fe80::2, tcp:80@10.1.0.0/16, 239.1.0.0/16,
+//            ff15::/16. A port without an address, as tcp:7, is allowed on every address of this machine, also those that
+//            aren't meant for the program.
 // In an argument that is one of these words it puts a number: @interface, @queue, @socket (an AF_XDP socket), @map (the map
 // for it), @filter (the socket to us), @asks4 and @asks6 (packet sockets that see questions about groups), @routes (a
 // netlink socket that hears of all changes to interfaces, addresses, routes, rules and neighbors), @neighbors (a socket for
@@ -80,7 +82,7 @@ static struct allowed {
   __u8 protocol;  // 0 for groups
   int low, high;  // Ports
   __u8 address[16];
-  int bits;
+  int bits;  // That much of the address has to fit. 0 for a port on any address.
 } list[MOST_ALLOWED];
 static int list_count;
 
@@ -113,36 +115,45 @@ static int number(const char *word, const char *end, int most) {
 
 static int whole(const char *word, int most) { return number(word, word + strlen(word), most); }
 
-static int allow(char *word) {
-  struct allowed *it = &list[list_count];
-  char *dash = strchr(word, '-'), *slash = strchr(word, '/');
-  if (list_count++ == MOST_ALLOWED) return -1;
-  if (!strncmp(word, "tcp:", 4) || !strncmp(word, "udp:", 4)) {
-    it->protocol = *word == 't' ? IPPROTO_TCP : IPPROTO_UDP;
-    it->low = number(word + 4, dash ? dash : word + strlen(word), 65535);
-    it->high = dash ? whole(dash + 1, 65535) : it->low;
-    return it->low < 1 || it->high < it->low ? -1 : 0;
-  }
-  if (!slash) return -1;
-  *slash = 0;
+// ADDRESS/PREFIX. Without a prefix it is one address, if that will do.
+static int within(struct allowed *it, char *word, int is_one_fine) {
+  char *slash = strchr(word, '/');
+  if (!slash && !is_one_fine) return -1;
+  if (slash) *slash = 0;
   if (inet_pton(AF_INET, word, it->address + 12) == 1) {
     it->address[10] = it->address[11] = 0xff;
-    it->bits = whole(slash + 1, 32);
+    it->bits = slash ? whole(slash + 1, 32) : 32;
     if (it->bits >= 0) it->bits += 96;
   } else if (inet_pton(AF_INET6, word, it->address) == 1) {
-    it->bits = whole(slash + 1, 128);
+    it->bits = slash ? whole(slash + 1, 128) : 128;
   } else {
     return -1;
   }
   return it->bits < 0 ? -1 : 0;
 }
 
+static int allow(char *word) {
+  struct allowed *it = &list[list_count];
+  if (list_count++ == MOST_ALLOWED) return -1;
+  if (strncmp(word, "tcp:", 4) && strncmp(word, "udp:", 4)) return within(it, word, 0);
+  it->protocol = *word == 't' ? IPPROTO_TCP : IPPROTO_UDP;
+  char *at = strchr(word, '@');
+  if (at) {
+    *at = 0;
+    if (within(it, at + 1, 1)) return -1;
+  }
+  char *dash = strchr(word, '-');
+  it->low = number(word + 4, dash ? dash : word + strlen(word), 65535);
+  it->high = dash ? whole(dash + 1, 65535) : it->low;
+  return it->low < 1 || it->high < it->low ? -1 : 0;
+}
+
 static int is_allowed(const struct message *it) {
   for (int i = 0; i < list_count; i++) {
     struct allowed *at = &list[i];
     int port = ntohs(it->port), k = 0;
-    if (it->what == PORT && at->protocol == it->protocol && port >= at->low && port <= at->high) return 1;
-    if (it->what != GROUP || at->protocol) continue;
+    if (it->what == PORT ? at->protocol != it->protocol || port < at->low || port > at->high : it->what != GROUP || at->protocol)
+      continue;
     while (k < at->bits && !((at->address[k / 8] ^ it->address[k / 8]) >> (7 - k % 8) & 1)) k++;
     if (k == at->bits) return 1;
   }

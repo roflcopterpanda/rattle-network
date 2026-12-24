@@ -145,12 +145,12 @@ bazel build //examples/shared
 cc -D_GNU_SOURCE -O2 -o start drivers/xdp/filter/start.c
 clang -O2 -target bpf -I/usr/include/x86_64-linux-gnu -c drivers/xdp/filter/ours.c -o ours.o
 ethtool -K eth0 rxvlan off
-./start native eth0 0 ours.o 4242:4243 tcp:7,udp:5000-5010,udp:7,239.0.0.0/8 bazel-bin/examples/shared/shared \
+./start native eth0 0 ours.o 4242:4243 tcp:7@10.0.0.2,udp:7@10.0.0.2,udp:5000-5010@10.0.0.2,tcp:7@fe80::2,udp:7@fe80::2,239.0.0.0/8 bazel-bin/examples/shared/shared \
     @interface @queue @socket @map @filter @asks4 @asks6 @routes @neighbors 10.0.0.2/24 fe80::2
 ```
 
 The starter opens all sockets and hands them over, and only it has power. The program runs as the user `4242:4243`, without a capability, and gets
-only the ports and groups on the list. Take a user that nothing else runs as, since another process of the same one may read its memory
+only the ports and groups on the list. Name the address with each port: `tcp:7` alone allows port 7 on every address of the machine. Take a user that nothing else runs as, since another process of the same one may read its memory
 and take its sockets. Where Linux doesn't let the starter raise the limit for locked memory, as in some containers, the program keeps CAP_IPC_LOCK, and the starter
 says so. Routes and the neighbors' Ethernet addresses come from Linux, which we ask over netlink, and running connections follow
 their changes.

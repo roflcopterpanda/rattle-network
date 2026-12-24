@@ -512,6 +512,10 @@ int main(int argc, char **argv) {
   NEED(xdp_open(plain, peer, 0, UINT32_MAX, SLOTS, CHUNKS).status == EINVAL, "a socket of another kind");
   NEED(!close(plain), "a given socket is closed after a failure");
   NEED(xdp_open(9999, peer, 0, UINT32_MAX, SLOTS, CHUNKS).status == EBADF, "no socket at all");
+  errno = 0;  // It isn't always set by an earlier call.
+  NEED(xdp_open(1u << 31, peer, 0, UINT32_MAX, SLOTS, CHUNKS).status == EBADF, "a number that no descriptor has");
+  errno = 0;
+  NEED(xdp_open(UINT32_MAX - 1, peer, 0, UINT32_MAX, SLOTS, CHUNKS).status == EBADF, "the last number that isn't for a new one");
   NEED(xdp_open(it.socket, peer, 0, UINT32_MAX, SLOTS, CHUNKS).status, "K8: a second call gets the rings of the first");
   need_entries();
   // Another call shares nothing with this one, and one that fails doesn't touch it.
