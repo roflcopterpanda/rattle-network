@@ -1,0 +1,167 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Run ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.offload.crate.needs use
+    impl-Run-add-returns-then-count-eq0-clause-more-goal, impl-Run-begin-invariant_of-self-goal, impl-Run-begin-returns-goal, impl-Run-follow-overflow_add-count-goal,
+    impl-Run-follow-returns-clause-more-goal, impl-Run-seal-returns-clause-all-goal
+from Rattle.offload.specs.Lemmas.Parts use item-is
+from Rattle.offload.specs.Lemmas.Runs use begins, begins-closed, begun, followed, follows
+from Rattle.offload.specs.Lemmas.Seals use Sealed, joins, seals4, seals6, taken
+from Rattle.offload.specs.Lemmas.Shapes use Fits, fits
+from Rattle.offload.specs.Offload use Cuts, HoldsIn, IsPart, IsShape, flags, part, with_u16
+from Rattle.wire.specs.Checksum use Bytes, ones_sum
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
+from native.List use drop, drop-take, length, length-drop, lengths, set, take
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub impl-Run-add-returns-then-count-eq0-clause-more {𝓁} : impl-Run-add-returns-then-count-eq0-clause-more-goal {𝓁}
+impl-Run-add-returns-then-count-eq0-clause-more known on some = absurd (omega (some, known.if-count-eq0.is))
+
+pub impl-Run-begin-invariant_of-self {𝓁} : impl-Run-begin-invariant_of-self-goal {𝓁}
+impl-Run-begin-invariant_of-self known =
+  let was = known.ranges.self-invariant.sound in
+  let frame = known.args.frame.now in
+  let len = known.len.ensures.value in
+  let short : 10 + known.len.result ≤ 65559 = omega (len, known.requires) in
+  let room : length known.borrow-deref_mut.new ≡ 65559 = grind (was.room) in
+  record { sound = elim known.after-match-shape.branch [
+  | inl way ↦
+    let f : Fits frame way.in-Some.field-0 = fits frame _ (Bytes-each frame known.ranges.frame-items) (sym known.shape.ensures.value ∙ way.in-Some.is) in
+    record {
+      room = room; inside = (omega, short); few = omega; some = λ _. omega;
+      shape = subst IsShape (sym way.self-shape-is) f.shape;
+      fits = λ _. subst (λ s. 10 + s.text < 10 + known.len.result) (sym way.self-shape-is) (omega (len, f.text));
+      sized = λ _. omega (way.self-size-is, way.len-in-Some.ensures.value, known.requires, f.shape.long);
+    }
+  | inr way ↦ record {
+      room = room; inside = (omega, short); few = omega; some = λ _. omega;
+      shape = subst IsShape (sym way.self-shape-is) was.shape;
+      fits = λ on. absurd (grind_qf (on, way.self-is_open-is));
+      sized = λ on. absurd (grind_qf (on, way.self-is_open-is));
+    } ] }
+
+pub impl-Run-begin-returns {𝓁} : impl-Run-begin-returns-goal {𝓁}
+impl-Run-begin-returns known =
+  let was = known.ranges.self-invariant.sound in
+  let frame = known.args.frame.now in
+  let bytes = known.borrow-deref_mut.new in
+  let len = known.len.ensures.value in
+  let written : bytes ≡ (take 10 (take (10 + known.len.result) known.args.self.old.bytes) ++ frame) ++ drop (10 + known.len.result) known.args.self.old.bytes = grind_qf in
+  let there : part 10 (10 + length frame) bytes ≡ frame =
+    begun known.args.self.old.bytes bytes frame (omega (was.room, known.requires))
+      (subst (λ n. bytes ≡ (take 10 (take (10 + n) known.args.self.old.bytes) ++ frame) ++ drop (10 + n) known.args.self.old.bytes) len written) in
+  let holds : HoldsIn bytes (10 + length frame) 1 known.after-match-shape.self-shape known.after-match-shape.self-size known.after-match-shape.self-is_open [ frame ] =
+    elim known.after-match-shape.branch [
+    | inl way ↦
+      let each = Bytes-each frame known.ranges.frame-items in
+      let f : Fits frame way.in-Some.field-0 = fits frame _ each (sym known.shape.ensures.value ∙ way.in-Some.is) in
+      begins bytes frame known.after-match-shape.self-shape known.after-match-shape.self-size known.after-match-shape.self-is_open there each
+        (subst (Fits frame) (sym way.self-shape-is) f)
+        (way.self-size-is ∙ ap₂ (λ a b. a - b) way.len-in-Some.ensures.value (ap (λ s. s.text) (sym way.self-shape-is)))
+        (λ on. ap (λ s. flags s frame % 2) way.self-shape-is ∙ ap (λ n. n % 2) (item-is frame _ _ way.element-frame.is) ∙ grind_qf only (on, way.self-is_open-is))
+    | inr way ↦ subst (λ o. HoldsIn bytes (10 + length frame) 1 known.after-match-shape.self-shape known.after-match-shape.self-size o [ frame ])
+        (sym way.self-is_open-is) (begins-closed bytes frame known.after-match-shape.self-shape known.after-match-shape.self-size there) ] in
+  rw known.end-self (rw len holds)
+
+pub impl-Run-follow-overflow_add-count {𝓁} : impl-Run-follow-overflow_add-count-goal {𝓁}
+impl-Run-follow-overflow_add-count known =
+  let was = known.ranges.self-invariant.sound in omega (was.few, was.inside.1, known.wide_words.address_space)
+
+pub impl-Run-follow-returns-clause-more {𝓁} : impl-Run-follow-returns-clause-more-goal {𝓁}
+impl-Run-follow-returns-clause-more known _ frames holds =
+  let old = known.args.self.old in
+  let was = known.ranges.self-invariant.sound in
+  let frame = known.args.frame.now in
+  let s = old.shape in
+  let more = drop s.text frame in
+  let len : length more ≡ known.len-3.result = length-drop s.text frame ∙ sym (known.len-3.is ∙ ap (λ n. n - s.text) known.len-2.ensures.value) in
+  let end : known.end.result ≡ old.end + length more = omega (known.end.is, len) in
+  let on : old.is_open ≡ true = known.requires in
+  let inside : 10 + s.text < old.end = was.fits (inl on) in
+  let room : old.end + length more ≤ length old.bytes = omega (known.if-len-len.is, known.len-else-len-size.ensures.value, len, was.inside.1, was.room) in
+  let first : known.borrow-deref_mut.new ≡ (take old.end (take known.end.result old.bytes) ++ more) ++ drop known.end.result old.bytes = grind_qf in
+  let second : known.borrow-deref_mut-2.new ≡ set known.borrow-deref_mut.new (10 + (s.tcp + 13)) known.element-frame.value = grind in
+  let there : part 10 (old.end + length more) known.borrow-deref_mut-2.new ≡ set (part 10 old.end old.bytes) (s.tcp + 13) known.element-frame.value ++ more =
+    followed old.bytes known.borrow-deref_mut.new known.borrow-deref_mut-2.new more old.end (s.tcp + 13) known.element-frame.value (omega (inside, was.shape.long)) room
+      (subst (λ n. known.borrow-deref_mut.new ≡ (take old.end (take n old.bytes) ++ more) ++ drop n old.bytes) end first) second in
+  let marks : flags s frame ≡ known.element-frame.value = item-is frame _ _ known.element-frame.is in
+  let whole : known.index.result.now ≡ part 10 old.end old.bytes = grind_qf in
+  let next = known.is_part.ensures.value known.if-not-is_part.is in
+  let open_is : known.after-if-len-size-3.value ≡ true → (length more ≡ old.size) × (flags s frame % 2 ≡ 0) = λ o.
+    elim known.after-if-len-size-3.branch [
+    | inl way ↦ (len ∙ way.if-len-size-2.is, ap (λ n. n % 2) marks ∙ way.if-flags-eq0.is)
+    | inr way ↦ absurd (grind_qf only (o, way.value-is)) ] in
+  let held : HoldsIn old.bytes old.end old.count s old.size true frames = subst (λ o. HoldsIn old.bytes old.end old.count s old.size o frames) on holds in
+  rw known.end-self (rw end
+    (follows old.bytes known.borrow-deref_mut-2.new frame old.end old.count s old.size known.done.result known.after-if-len-size-3.value frames was.shape (was.some on)
+      inside room (there ∙ ap (λ v. set (part 10 old.end old.bytes) (s.tcp + 13) v ++ more) (sym marks)) known.done.is
+      (subst (λ w. IsPart s w known.done.result frame) whole next.0) (next.1, next.2)
+      (omega (len, known.len-3.is, known.if-len-text.is, known.len.ensures.value, known.len-2.ensures.value), omega (len, known.if-len-size.is)) open_is held))
+
+pub impl-Run-seal-returns-clause-all {𝓁} : impl-Run-seal-returns-clause-all-goal {𝓁}
+impl-Run-seal-returns-clause-all known frames holds =
+  let old = known.args.self.old in
+  let was = known.ranges.self-invariant.sound in
+  let s = old.shape in
+  let many : 1 < old.count = known.requires in
+  let inside : 10 + s.text < old.end = was.fits (inr many) in
+  let p = known.index-frame.result.old in
+  let out = known.borrow-put-2.new in
+  let p_is : p ≡ part 10 old.end old.bytes =
+    (let e : p ≡ take known.len.result (drop 10 old.bytes) = grind_qf in e) ∙ ap (λ n. take n (drop 10 old.bytes)) known.len.is ∙ sym (drop-take 10 old.end old.bytes) in
+  let p_len : length p ≡ known.len.result = ap length p_is ∙ omega (lengths, was.room, was.inside, known.len.is) in
+  let p_bytes : Bytes p = Bytes-each p known.index-frame.range-items in
+  let long : s.text < length p = omega (p_len, known.len.is, inside) in
+  let short : length p ≤ 65549 = omega (p_len, known.len.is, was.inside) in
+  let sealed : Sealed s p out = elim known.if-is_v6-2.branch [
+    | inl way ↦
+      let v = way.if-is_v6-2.is in
+      let tcp : s.tcp ≡ 54 = grind_qf only (v, was.shape.version) in
+      let n : way.borrow-put.new ≡ with_u16 p 18 (length p - 54) = way.put.ensures.value ∙ ap (λ m. with_u16 p 18 (m - 54)) (sym p_len) in
+      let total : known.total.result ≡ ones_sum (part 22 54 (with_u16 p 18 (length p - 54))) + 6 + (length p - 54) =
+        known.total.is ∙ ap₂ (λ a b. a + 6 + b) (way.addresses-is ∙ way.sum-addresses.ensures.value ∙ ap ones_sum (way.index.ensures.value ∙ ap (part 22 54) n))
+          (ap₂ (λ a b. a - b) (sym p_len) tcp) in
+      let out_is : out ≡ with_u16 (with_u16 p 18 (length p - 54)) 70 (known.total.result % 65536 + known.total.result / 65536) =
+        known.put-2.ensures.value ∙ ap₂ (λ l at. with_u16 l at (known.total.result % 65536 + known.total.result / 65536)) (way.frame-is ∙ n) (ap (λ t. t + 16) tcp) in
+      subst (Sealed s p) (sym out_is) (seals6 s p known.total.result was.shape v tcp long short p_bytes total)
+    | inr way ↦
+      let v = way.if-is_v6-2.is in
+      let tcp : s.tcp ≡ 34 = grind_qf only (v, was.shape.version) in
+      let n : way.borrow-put-else-is_v6.new ≡ with_u16 p 16 (length p - 14) = way.put-else-is_v6.ensures.value ∙ ap (λ m. with_u16 p 16 (m - 14)) (sym p_len) in
+      let z : way.borrow-put-else-is_v6-2.new ≡ with_u16 (with_u16 p 16 (length p - 14)) 24 0 = way.put-else-is_v6-2.ensures.value ∙ ap (λ l. with_u16 l 24 0) n in
+      let sum4 : way.sum-sum4.result ≡ ones_sum (part 14 34 (with_u16 (with_u16 p 16 (length p - 14)) 24 0)) =
+        way.sum-sum4.ensures.value ∙ ap ones_sum (way.index-else-is_v6.ensures.value ∙ ap (part 14 34) z) in
+      let c : way.borrow-put-else-is_v6-3.new ≡ with_u16 (with_u16 (with_u16 p 16 (length p - 14)) 24 0) 24
+          (65535 - ones_sum (part 14 34 (with_u16 (with_u16 p 16 (length p - 14)) 24 0))) =
+        way.put-else-is_v6-3.ensures.value ∙ ap₂ (λ l t. with_u16 l 24 (65535 - t)) z sum4 in
+      let total = known.total.is ∙ ap₂ (λ a b. a + 6 + b)
+          (way.addresses-is ∙ way.sum-addresses-else-is_v6.ensures.value ∙ ap ones_sum (way.index-else-is_v6-2.ensures.value ∙ ap (part 26 34) c))
+          (ap₂ (λ a b. a - b) (sym p_len) tcp) in
+      let out_is = known.put-2.ensures.value
+        ∙ ap₂ (λ l at. with_u16 l at (known.total.result % 65536 + known.total.result / 65536)) (way.frame-is ∙ c) (ap (λ t. t + 16) tcp) in
+      subst (Sealed s p) (sym out_is) (seals4 s p known.total.result was.shape v tcp long short p_bytes total) ] in
+  let kind : known.if-is_v6.value ≡ cond s.is_v6 4 1 = elim known.if-is_v6.branch [
+    | inl way ↦ way.value-is ∙ ap (λ b. cond b 4 1) (sym way.if-is_v6.is)
+    | inr way ↦ way.value-is ∙ ap (λ b. cond b 4 1) (sym way.if-is_v6.is) ] in
+  let t0 : known.element-value.value ≡ s.text % 256 = grind (item-is known.to_le_bytes-text0.result 0) in
+  let t1 : known.element-value-2.value ≡ s.text / 256 = grind (item-is known.to_le_bytes-text0.result 1, was.shape.short) in
+  let s0 : known.element-value-3.value ≡ old.size % 256 = grind (item-is known.to_le_bytes-size0.result 0) in
+  let s1 : known.element-value-4.value ≡ old.size / 256 = grind (item-is known.to_le_bytes-size0.result 1, was.sized (inr many)) in
+  let front : List ℕ = [ 1, cond s.is_v6 4 1, s.text % 256, s.text / 256, old.size % 256, old.size / 256, s.tcp, 0, 16, 0 ] in
+  let head : known.split_at_mut-head.result.0.new ≡ front =
+    known.end-head ∙ known.copy_from_slice.ensures.value ∙ rw (kind, t0, t1, s0, s1) refl in
+  let rest : known.split_at_mut-head.result.1.new ≡ out ++ drop known.len.result known.split_at_mut-head.result.1.old =
+    known.end-rest ∙ known.index-frame.ensures.value.1 ∙ ap (λ l. l ++ drop known.len.result known.split_at_mut-head.result.1.old) known.end-frame in
+  let all : known.borrow-deref_mut.new ≡ front
+      ++ (out ++ drop known.len.result known.split_at_mut-head.result.1.old) =
+    (let e : known.borrow-deref_mut.new ≡ known.split_at_mut-head.result.0.new ++ known.split_at_mut-head.result.1.new = grind_qf in e) ∙ ap₂ (λ a b. a ++ b) head rest in
+  let bytes = ap (take old.end) all ∙ taken front out (drop known.len.result known.split_at_mut-head.result.1.old) old.end known.len.result refl
+      (sealed.len ∙ p_len) (omega (known.len.is, was.inside)) in
+  let cuts = subst (λ w. Cuts s w old.size 0 (drop s.text w) frames) (sym p_is) (holds.cuts (inr many)) in
+  rw known.end-self (inr (s, old.size, joins s p out _ old.size frames was.shape sealed bytes cuts))

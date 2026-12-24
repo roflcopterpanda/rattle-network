@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT
+
+//! Many TCP segments in one frame, for a device that cuts such a frame, or that joined it (VIRTIO 1.2, 5.1.6). Linux's TAP device
+//! is one.
+//!
+//! It has a header of its own before each frame, `struct virtio_net_hdr`. A `Run` takes the frames that a station sends, and joins
+//! those that follow each other in one connection. `open` completes the checksum of a frame that came without one.
+
+#![targets("x86_64-linux")]
+
+use wire::checksum::sum;
+
+ghost { from native.List use drop };
+ghost { from native.List use length };
+ghost { use Rattle.offload.specs.Offload as spec };
+
+/// The length of a `struct virtio_net_hdr`.
+pub const HEADER: usize = 10;
+/// The longest frame: an Ethernet header and an IP packet.
+pub const MOST: usize = 65549;
+/// Its first byte says that a checksum has to be completed (VIRTIO_NET_HDR_F_NEEDS_CSUM).
+const NEEDS_SUM: u8 = 1;
+/// Its second byte says how to cut a frame (VIRTIO_NET_HDR_GSO_TCPV4 and VIRTIO_NET_HDR_GSO_TCPV6).
+const CUT4: u8 = 1;
+const CUT6: u8 = 4;
+
+/// Where the parts of a frame with a TCP segment are.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub is_v6: bool,
+    /// Where the TCP header begins, and where the text does.
+    pub tcp: usize,
+    pub text: usize,
+}
+
+/// The shape of a frame whose TCP segment has text and can be one of many. IP options rule that out, and all flags but ACK, PSH and FIN.
+#[inline(always)]
+fn shape(frame: &[u8]) -> Option<Shape>
+    ensures { result ≡ spec.shape frame.now }
+{
+    if frame.len() < 74 {
+        return None;
+    }
+    if frame[12] == 8 && frame[13] == 0 && frame[14] == 69 && frame[23] == 6 {
+        shape_at(frame, false, 34)
+    } else if frame[12] == 134 && frame[13] == 221 && frame[20] == 6 {
+        shape_at(frame, true, 54)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn shape_at(frame: &[u8], is_v6: bool, tcp: usize) -> Option<Shape>
+    requires { tcp + 20 ≤ length frame.now }
+    ensures { result ≡ spec.shape_at frame.now is_v6 tcp }
+{
+    let text = tcp + frame[tcp + 12] as usize / 16 * 4;
+    let flags = frame[tcp + 13];
+    if text >= tcp + 20 && text < frame.len() && flags / 16 == 1 && flags % 8 < 2 { Some(Shape { is_v6, tcp, text }) } else { None }
+}
+
+#[inline(always)]
+fn u32_of(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ spec.number bytes.now at }
+{
+    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// Whether a frame is the segment `done` bytes after the first of a run. Then the IP header differs only in the length and its
+/// checksum, and the TCP header only in the sequence number, PSH, FIN and its checksum.
+#[inline(always)]
+fn is_part(shape: &Shape, first: &[u8], done: u32, frame: &[u8]) -> bool
+    requires shape { spec.IsShape shape.now }
+    requires long { (shape.now.text ≤ length first.now) × (shape.now.text ≤ length frame.now) }
+    ensures { result ≡ true → spec.IsPart shape.now first.now done frame.now × (spec.flags shape.now frame.now / 16 ≡ 1) × (spec.flags shape.now frame.now % 8 < 2) }
+{
+    let Shape { is_v6, tcp, text } = *shape;
+    let flags = frame[tcp + 13];
+    let is_same = if is_v6 {
+        first[..18] == frame[..18] && first[20..58] == frame[20..58]
+    } else {
+        first[..16] == frame[..16] && first[18..24] == frame[18..24] && first[26..38] == frame[26..38]
+    };
+    is_same
+        && u32_of(frame, tcp + 4) == u32_of(first, tcp + 4).wrapping_add(done)
+        && first[tcp + 8..tcp + 13] == frame[tcp + 8..tcp + 13]
+        && flags / 16 == 1
+        && flags % 8 < 2
+        && first[tcp + 14..tcp + 16] == frame[tcp + 14..tcp + 16]
+        && first[tcp + 18..text] == frame[tcp + 18..text]
+}
+
+/// Writes a number in the order of the network.
+#[inline(always)]
+fn put(bytes: &mut [u8], at: usize, value: u16)
+    requires { at + 2 ≤ length bytes.old }
+    ensures { bytes.new ≡ spec.with_u16 bytes.old at value }
+{
+    let two = value.to_be_bytes();
+    bytes[at..at + 2].copy_from_slice(&two);
+}
+
+/// Frames that wait to be written as one.
+#[derive(Drop)]
+pub struct Run {
+    /// The device's header, and the frame behind it.
+    bytes: Vec<u8>,
+    /// Where it ends.
+    end: usize,
+    /// How many frames are in it.
+    count: usize,
+    shape: Shape,
+    /// How much text each has but the last, which may have less.
+    size: usize,
+    /// Whether another may follow.
+    is_open: bool,
+    ghost sound: { spec.IsSound bytes end count shape size is_open },
+}
+
+impl Run {
+    /// A run without a frame.
+    pub fn new() -> Run
+        ensures { result.count ≡ 0 }
+    {
+        Run { bytes: vec![0; HEADER + MOST], end: HEADER, count: 0, shape: Shape { is_v6: false, tcp: 34, text: 54 }, size: 0, is_open: false }
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ true ↔ self.now.count ≡ 0 }
+    {
+        self.count == 0
+    }
+
+    /// Takes one more frame, if it is the first and not longer than `MOST`, or if it is the next segment of the same connection.
+    #[inline(always)]
+    pub fn add(&mut self, frame: &[u8]) -> bool
+        ensures first { self.old.count ≡ 0 → length frame.now ≤ 65549 → (result ≡ true) × spec.Holds self.new [ frame.now ] }
+        ensures more { result ≡ true → 0 < self.old.count → (frames : List (List ℕ)) → spec.Holds self.old frames → spec.Holds self.new (frames ++ [ frame.now ]) }
+        ensures full { result ≡ false → self.new ≡ self.old }
+    {
+        if self.count == 0 {
+            if frame.len() > MOST {
+                return false;
+            }
+            self.begin(frame);
+            return true;
+        }
+        self.is_open && self.follow(frame)
+    }
+
+    #[inline(always)]
+    fn begin(&mut self, frame: &[u8])
+        requires { length frame.now ≤ 65549 }
+        ensures { spec.Holds self.new [ frame.now ] }
+    {
+        self.end = HEADER + frame.len();
+        self.bytes[HEADER..self.end].copy_from_slice(frame);
+        self.count = 1;
+        self.is_open = false;
+        if let Some(shape) = shape(frame) {
+            self.shape = shape;
+            self.size = frame.len() - shape.text;
+            self.is_open = frame[shape.tcp + 13] % 2 == 0;
+        }
+    }
+
+    #[inline(always)]
+    fn follow(&mut self, frame: &[u8]) -> bool
+        requires { self.old.is_open ≡ true }
+        ensures more { result ≡ true → (frames : List (List ℕ)) → spec.Holds self.old frames → spec.Holds self.new (frames ++ [ frame.now ]) }
+        ensures full { result ≡ false → self.new ≡ self.old }
+    {
+        let Shape { tcp, text, .. } = self.shape;
+        if frame.len() <= text {
+            return false;
+        }
+        let len = frame.len() - text;
+        if len > self.size || len > self.bytes.len() - self.end {
+            return false;
+        }
+        let done = (self.end - HEADER - text) as u32;
+        if !is_part(&self.shape, &self.bytes[HEADER..self.end], done, frame) {
+            return false;
+        }
+        let end = self.end + len;
+        self.bytes[self.end..end].copy_from_slice(&frame[text..]);
+        let flags = frame[tcp + 13];
+        self.bytes[HEADER + tcp + 13] = flags;
+        self.end = end;
+        self.count += 1;
+        self.is_open = len == self.size && flags % 2 == 0;
+        true
+    }
+
+    /// What to write to the device for all of them. After this there are none.
+    #[inline(always)]
+    pub fn take(&mut self) -> &[u8]
+        ensures all { (frames : List (List ℕ)) → 0 < self.old.count → spec.Holds self.old frames → spec.StandsFor result.now frames }
+        ensures empty { self.new.count ≡ 0 }
+    {
+        if self.count > 1 {
+            self.seal();
+        } else {
+            self.bytes[..HEADER].copy_from_slice(&[0; HEADER]);
+        }
+        self.count = 0;
+        self.is_open = false;
+        &self.bytes[..self.end]
+    }
+
+    /// Writes the headers for more than one frame.
+    #[inline(never)]
+    fn seal(&mut self)
+        requires { 1 < self.old.count }
+        ensures all { (frames : List (List ℕ)) → spec.Holds self.old frames → spec.StandsFor (take self.new.end self.new.bytes) frames }
+    {
+        let Shape { is_v6, tcp, text } = self.shape;
+        let len = self.end - HEADER;
+        let (head, rest) = self.bytes.split_at_mut(HEADER);
+        let frame = &mut rest[..len];
+        let [text0, text1] = (text as u16).to_le_bytes();
+        let [size0, size1] = (self.size as u16).to_le_bytes();
+        head.copy_from_slice(&[NEEDS_SUM, if is_v6 { CUT6 } else { CUT4 }, text0, text1, size0, size1, tcp as u8, 0, 16, 0]);
+        let addresses = if is_v6 {
+            put(frame, 18, (len - 54) as u16);
+            sum(&frame[22..54])
+        } else {
+            put(frame, 16, (len - 14) as u16);
+            put(frame, 24, 0);
+            let sum4 = sum(&frame[14..34]);
+            put(frame, 24, 65535 - sum4);
+            sum(&frame[26..34])
+        };
+        // The device adds the segment's own bytes.
+        let total = addresses as u32 + 6 + (len - tcp) as u32;
+        put(frame, tcp + 16, (total % 65536 + total / 65536) as u16);
+    }
+}
+
+/// Looks at the device's header in front of a frame that came, and completes the checksum if it says so. The result is whether there is a frame
+/// to take. Without `trusts` a frame with an incomplete checksum is refused, so nothing is ever summed for somebody else.
+#[inline(always)]
+pub fn open(bytes: &mut [u8], trusts: bool) -> bool
+    ensures { spec.Opens trusts bytes.old bytes.new result }
+{
+    if bytes.len() < HEADER {
+        return false;
+    }
+    if bytes[0] % 2 == 0 {
+        return true;
+    }
+    trusts && complete(bytes)
+}
+
+#[inline(always)]
+fn complete(bytes: &mut [u8]) -> bool
+    requires { 10 ≤ length bytes.old }
+    ensures { spec.Completes bytes.old bytes.new result }
+{
+    let start = HEADER + bytes[6] as usize + bytes[7] as usize * 256;
+    let field = start + bytes[8] as usize + bytes[9] as usize * 256;
+    if field + 2 > bytes.len() || bytes.len() > HEADER + MOST {
+        return false;
+    }
+    // The field has the sum of the pseudo-header, so the sum of all is that of the segment with a field of zeros.
+    let total = sum(&bytes[start..]);
+    // For UDP a 0 would say that there is no checksum.
+    put(bytes, field, if total == 65535 { 65535 } else { 65535 - total });
+    true
+}

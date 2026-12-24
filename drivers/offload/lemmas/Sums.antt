@@ -1,0 +1,38 @@
+-- SPDX-License-Identifier: MIT
+
+-- The sum of a pseudo-header, from the sum of its addresses.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Checksum use Bytes, ones_sum
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-append, norm, norm-add, norm-bound, norm-fold, norm-small, ones_sum-norm, word_sum, word_sum-append
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+folded : (n : ℕ) → n ≤ 131070 → n % 65536 + n / 65536 ≡ norm n
+folded n h = sym (norm-small (n % 65536 + n / 65536) omega) ∙ norm-fold n
+
+summed : (front back : List ℕ) (rest : ℕ) → length front % 2 ≡ 0 → Bytes front → Bytes back → word_sum back ≡ rest → rest ≤ 65535
+    → (ones_sum front + rest) % 65536 + (ones_sum front + rest) / 65536 ≡ ones_sum (front ++ back)
+summed front back rest even a b is small =
+  let front-is : ones_sum front ≡ norm (word_sum front) = ones_sum-norm front a in
+  let bound : ones_sum front ≤ 65535 = omega (front-is, norm-bound (word_sum front)) in
+  folded (ones_sum front + rest) omega
+  ∙ ap norm (let e : ones_sum front + rest ≡ rest + ones_sum front = omega in e)
+  ∙ ap (λ n. norm (rest + n)) front-is
+  ∙ norm-add rest (word_sum front)
+  ∙ ap norm (let e : rest + word_sum front ≡ word_sum (front ++ back) = omega (word_sum-append front back even, is) in e)
+  ∙ sym (ones_sum-norm (front ++ back) (Bytes-append front back a b))
+
+pub sum4 : (addresses : List ℕ) (len : ℕ) → length addresses % 2 ≡ 0 → Bytes addresses → len < 65530
+    → (ones_sum addresses + 6 + len) % 65536 + (ones_sum addresses + 6 + len) / 65536 ≡ ones_sum (addresses ++ [ 0, 6, len / 256, len % 256 ])
+sum4 addresses len even bytes small =
+  ap (λ n. n % 65536 + n / 65536) (let e : ones_sum addresses + 6 + len ≡ ones_sum addresses + (6 + len) = omega in e)
+  ∙ summed addresses [ 0, 6, len / 256, len % 256 ] (6 + len) even bytes (omega, (omega, (omega, (omega, tt)))) omega omega
+
+pub sum6 : (addresses : List ℕ) (len : ℕ) → length addresses % 2 ≡ 0 → Bytes addresses → len < 65530
+    → (ones_sum addresses + 6 + len) % 65536 + (ones_sum addresses + 6 + len) / 65536
+      ≡ ones_sum (addresses ++ [ 0, 0, len / 256, len % 256, 0, 0, 0, 6 ])
+sum6 addresses len even bytes small =
+  ap (λ n. n % 65536 + n / 65536) (let e : ones_sum addresses + 6 + len ≡ ones_sum addresses + (6 + len) = omega in e)
+  ∙ summed addresses [ 0, 0, len / 256, len % 256, 0, 0, 0, 6 ] (6 + len) even bytes (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt)))))))) omega omega

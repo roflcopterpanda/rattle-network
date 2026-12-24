@@ -1,0 +1,179 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a write leaves of a frame's headers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.offload.specs.Offload use IsPart, IsShape, SameIp, flags, part, with_u16
+from Rattle.offload.types use Shape
+from Rattle.wire.specs.Checksum use Bytes
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-append
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.List use drop, drop-append_of_le, drop-set_of_lt, elements, ext_get_or, get_elem?, length, length-set, lengths, set, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub item-is : (l : List ℕ) (i x : ℕ) → get_elem? l i ≡ some x → u8_at l i ≡ x
+item-is [] i x is = absurd (grind only (is))
+item-is (y ∷ l) zero x is = grind_qf only (is)
+item-is (y ∷ l) (suc i) x is = item-is l i x is
+
+-- Two frames with the same headers, but for what `IsPart` leaves open, and for the flags.
+pub record Keeps (s : Shape) (old new : List ℕ) : Type 0 where
+  pub ip : SameIp s.is_v6 old new
+  pub sequence : u32_at old (s.tcp + 4) ≡ u32_at new (s.tcp + 4)
+  pub acknowledgment : part (s.tcp + 8) (s.tcp + 13) old ≡ part (s.tcp + 8) (s.tcp + 13) new
+  pub window : part (s.tcp + 14) (s.tcp + 16) old ≡ part (s.tcp + 14) (s.tcp + 16) new
+  pub options : part (s.tcp + 18) s.text old ≡ part (s.tcp + 18) s.text new
+
+ip-trans : (v : Bool) (a b c : List ℕ) → SameIp v a b → SameIp v b c → SameIp v a c
+ip-trans false a b c p q = (p.0 ∙ q.0, p.1 ∙ q.1, p.2 ∙ q.2)
+ip-trans true a b c p q = (p.0 ∙ q.0, p.1 ∙ q.1)
+
+ip-sym : (v : Bool) (a b : List ℕ) → SameIp v a b → SameIp v b a
+ip-sym false a b p = (sym p.0, sym p.1, sym p.2)
+ip-sym true a b p = (sym p.0, sym p.1)
+
+pub keeps-same : (s : Shape) (a : List ℕ) → Keeps s a a
+keeps-same s a = record { ip = ip-same s.is_v6 a; sequence = refl; acknowledgment = refl; window = refl; options = refl } where
+  ip-same : (v : Bool) (a : List ℕ) → SameIp v a a
+  ip-same false a = (refl, refl, refl)
+  ip-same true a = (refl, refl)
+
+pub keeps-trans : (s : Shape) (a b c : List ℕ) → Keeps s a b → Keeps s b c → Keeps s a c
+keeps-trans s a b c p q = record {
+  ip = ip-trans s.is_v6 a b c p.ip q.ip; sequence = p.sequence ∙ q.sequence; acknowledgment = p.acknowledgment ∙ q.acknowledgment;
+  window = p.window ∙ q.window; options = p.options ∙ q.options;
+}
+
+pub keeps-part : (s : Shape) (old new : List ℕ) (at : ℕ) (frame : List ℕ) → Keeps s old new → IsPart s old at frame → IsPart s new at frame
+keeps-part s old new at frame k p = record {
+  ip = ip-trans s.is_v6 new old frame (ip-sym s.is_v6 old new k.ip) p.ip;
+  sequence = p.sequence ∙ ap (λ n. (n + at) % 4294967296) k.sequence;
+  acknowledgment = sym k.acknowledgment ∙ p.acknowledgment;
+  window = sym k.window ∙ p.window;
+  options = sym k.options ∙ p.options;
+}
+
+-- ---- A number of two bytes is written
+
+bytes-take : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (take n l)
+bytes-take zero l h = tt
+bytes-take (suc n) [] h = tt
+bytes-take (suc n) (x ∷ l) h = (h.0, bytes-take n l h.1)
+
+bytes-drop : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (drop n l)
+bytes-drop zero l h = h
+bytes-drop (suc n) [] h = tt
+bytes-drop (suc n) (x ∷ l) h = bytes-drop n l h.1
+
+pub bytes-part : (a b : ℕ) (l : List ℕ) → Bytes l → Bytes (part a b l)
+bytes-part a b l h = bytes-drop a (take b l) (bytes-take b l h)
+
+pub bytes-with : (xs : List ℕ) (at v : ℕ) → Bytes xs → v < 65536 → Bytes (with_u16 xs at v)
+bytes-with xs at v h small = Bytes-append (take at xs) (v / 256 ∷ v % 256 ∷ drop (at + 2) xs) (bytes-take at xs h) (omega, (omega, bytes-drop (at + 2) xs h))
+
+pub length-with : (xs : List ℕ) (at v : ℕ) → at + 2 ≤ length xs → length (with_u16 xs at v) ≡ length xs
+length-with xs at v h = omega lengths
+
+pub byte-with : (xs : List ℕ) (at v i : ℕ) → at + 2 ≤ length xs → (i < at) ⊎ (at + 2 ≤ i) → u8_at (with_u16 xs at v) i ≡ u8_at xs i
+byte-with xs at v i h way = grind (lengths, elements)
+
+pub part-with : (xs : List ℕ) (at v a b : ℕ) → at + 2 ≤ length xs → (b ≤ at) ⊎ (at + 2 ≤ a) → part a b (with_u16 xs at v) ≡ part a b xs
+part-with xs at v a b h way = ext_get_or 0 _ _ (grind lengths) (λ i lt. grind (lengths, elements))
+
+pub drop-with : (xs : List ℕ) (at v n : ℕ) → at + 2 ≤ length xs → at + 2 ≤ n → drop n (with_u16 xs at v) ≡ drop n xs
+drop-with xs at v n h way = ext_get_or 0 _ _ (grind lengths) (λ i lt. grind (lengths, elements))
+
+pub high-with : (xs : List ℕ) (at v : ℕ) → at + 2 ≤ length xs → u8_at (with_u16 xs at v) at ≡ v / 256
+high-with xs at v h = grind (lengths, elements)
+
+pub low-with : (xs : List ℕ) (at v : ℕ) → at + 2 ≤ length xs → u8_at (with_u16 xs at v) (at + 1) ≡ v % 256
+low-with xs at v h = grind (lengths, elements)
+
+pub number-with : (xs : List ℕ) (at v : ℕ) → at + 2 ≤ length xs → u16_at (with_u16 xs at v) at ≡ v
+number-with xs at v h = omega (high-with xs at v h, low-with xs at v h)
+
+pub number-left : (xs : List ℕ) (at v i : ℕ) → at + 2 ≤ length xs → (i + 2 ≤ at) ⊎ (at + 2 ≤ i) → u16_at (with_u16 xs at v) i ≡ u16_at xs i
+number-left xs at v i h way =
+  let a : u8_at (with_u16 xs at v) i ≡ u8_at xs i = byte-with xs at v i h omega in
+  let b : u8_at (with_u16 xs at v) (i + 1) ≡ u8_at xs (i + 1) = byte-with xs at v (i + 1) h omega in
+  omega (a, b)
+
+long-left : (xs : List ℕ) (at v i : ℕ) → at + 2 ≤ length xs → (i + 4 ≤ at) ⊎ (at + 2 ≤ i) → u32_at (with_u16 xs at v) i ≡ u32_at xs i
+long-left xs at v i h way =
+  let a : u16_at (with_u16 xs at v) i ≡ u16_at xs i = number-left xs at v i h omega in
+  let b : u16_at (with_u16 xs at v) (i + 2) ≡ u16_at xs (i + 2) = number-left xs at v (i + 2) h omega in
+  ap₂ (λ x y. x * 65536 + y) a b
+
+ip-with : (v6 : Bool) (xs : List ℕ) (at v : ℕ) → at + 2 ≤ length xs
+    → ((v6 ≡ false) × ((at ≡ 16) ⊎ (at ≡ 24) ⊎ (38 ≤ at))) ⊎ ((v6 ≡ true) × ((at ≡ 18) ⊎ (58 ≤ at)))
+    → SameIp v6 xs (with_u16 xs at v)
+ip-with false xs at v h way =
+  let places : (at ≡ 16) ⊎ (at ≡ 24) ⊎ (38 ≤ at) = grind_qf in
+  (sym (part-with xs at v 0 16 h (omega places)), sym (part-with xs at v 18 24 h (omega places)), sym (part-with xs at v 26 38 h (omega places)))
+ip-with true xs at v h way =
+  let places : (at ≡ 18) ⊎ (58 ≤ at) = grind_qf in
+  (sym (part-with xs at v 0 18 h (omega places)), sym (part-with xs at v 20 58 h (omega places)))
+
+-- The fields that the device or we fill in: a length, IPv4's checksum, and TCP's.
+abbrev pub IsField : Shape → ℕ → Type 0
+IsField s at = ((s.is_v6 ≡ false) × ((at ≡ 16) ⊎ (at ≡ 24))) ⊎ ((s.is_v6 ≡ true) × (at ≡ 18)) ⊎ (at ≡ s.tcp + 16)
+
+pub keeps-with : (s : Shape) (xs : List ℕ) (at v : ℕ) → IsShape s → at + 2 ≤ length xs → IsField s at → Keeps s xs (with_u16 xs at v)
+keeps-with s xs at v shape h field =
+  let place : (at + 2 ≤ s.tcp + 4) ⊎ (at ≡ s.tcp + 16) = grind_qf (shape.version) in
+  record {
+    ip = ip-with s.is_v6 xs at v h (grind_qf (shape.version));
+    sequence = sym (long-left xs at v (s.tcp + 4) h (omega place));
+    acknowledgment = sym (part-with xs at v (s.tcp + 8) (s.tcp + 13) h (omega place));
+    window = sym (part-with xs at v (s.tcp + 14) (s.tcp + 16) h (omega place));
+    options = sym (part-with xs at v (s.tcp + 18) s.text h (omega place));
+  }
+
+pub flags-with : (s : Shape) (xs : List ℕ) (at v : ℕ) → IsShape s → at + 2 ≤ length xs → IsField s at → flags s (with_u16 xs at v) ≡ flags s xs
+flags-with s xs at v shape h field = byte-with xs at v (s.tcp + 13) h (grind_qf (shape.version))
+
+pub text-with : (s : Shape) (xs : List ℕ) (at v : ℕ) → IsShape s → at + 2 ≤ length xs → IsField s at → drop s.text (with_u16 xs at v) ≡ drop s.text xs
+text-with s xs at v shape h field = drop-with xs at v s.text h (omega (shape.long, let place : at ≤ s.tcp + 16 = grind_qf (shape.version) in place))
+
+-- ---- One byte is written, and more comes behind
+
+byte-set : (xs more : List ℕ) (p v i : ℕ) → i < length xs → i ≢ p → u8_at (set xs p v ++ more) i ≡ u8_at xs i
+byte-set xs more p v i h other = grind (lengths, elements)
+
+pub part-set : (xs more : List ℕ) (p v a b : ℕ) → b ≤ length xs → (p < a) ⊎ (b ≤ p) → part a b (set xs p v ++ more) ≡ part a b xs
+part-set xs more p v a b h way = ext_get_or 0 _ _ (grind lengths) (λ i lt. grind (lengths, elements))
+
+pub flags-set : (xs more : List ℕ) (p v : ℕ) → p < length xs → u8_at (set xs p v ++ more) p ≡ v
+flags-set xs more p v h = grind (lengths, elements)
+
+pub text-set : (xs more : List ℕ) (p v n : ℕ) → p < n → n ≤ length xs → drop n (set xs p v ++ more) ≡ drop n xs ++ more
+text-set xs more p v n h le = drop-append_of_le n (set xs p v) more (omega (length-set xs p v)) ∙ ap (λ l. l ++ more) (drop-set_of_lt n xs p v h)
+
+ip-set : (v6 : Bool) (xs more : List ℕ) (p v : ℕ) → 58 ≤ length xs ⊎ ((v6 ≡ false) × (38 ≤ length xs))
+    → (58 ≤ p) ⊎ ((v6 ≡ false) × (38 ≤ p)) → SameIp v6 xs (set xs p v ++ more)
+ip-set false xs more p v long way =
+  let l : 38 ≤ length xs = omega long in
+  let q : 38 ≤ p = omega way in
+  (sym (part-set xs more p v 0 16 (omega l) (inr (omega q))), sym (part-set xs more p v 18 24 (omega l) (inr (omega q))), sym (part-set xs more p v 26 38 l (inr q)))
+ip-set true xs more p v long way =
+  let l : 58 ≤ length xs = grind_qf in
+  let q : 58 ≤ p = grind_qf in
+  (sym (part-set xs more p v 0 18 (omega l) (inr (omega q))), sym (part-set xs more p v 20 58 l (inr q)))
+
+pub keeps-set : (s : Shape) (xs more : List ℕ) (v : ℕ) → IsShape s → s.text ≤ length xs → Keeps s xs (set xs (s.tcp + 13) v ++ more)
+keeps-set s xs more v shape h =
+  let long = shape.long in
+  let b : (i : ℕ) → i < s.tcp + 13 → u8_at (set xs (s.tcp + 13) v ++ more) i ≡ u8_at xs i = λ i lt. byte-set xs more (s.tcp + 13) v i omega omega in
+  record {
+    ip = ip-set s.is_v6 xs more (s.tcp + 13) v (grind_qf (shape.version, long, h)) (grind_qf (shape.version));
+    sequence = sym (ap₂ (λ x y. x * 65536 + y)
+      (ap₂ (λ x y. x * 256 + y) (b (s.tcp + 4) omega) (b (s.tcp + 4 + 1) omega))
+      (ap₂ (λ x y. x * 256 + y) (b (s.tcp + 4 + 2) omega) (b (s.tcp + 4 + 2 + 1) omega)));
+    acknowledgment = sym (part-set xs more (s.tcp + 13) v (s.tcp + 8) (s.tcp + 13) omega (inr omega));
+    window = sym (part-set xs more (s.tcp + 13) v (s.tcp + 14) (s.tcp + 16) omega (inl omega));
+    options = sym (part-set xs more (s.tcp + 13) v (s.tcp + 18) s.text h (inl omega));
+  }

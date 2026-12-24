@@ -1,0 +1,130 @@
+-- SPDX-License-Identifier: MIT
+
+-- The headers that `seal` writes for a run.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.offload.specs.Lemmas.Cuts use cuts-keep
+from Rattle.offload.specs.Lemmas.Parts use Keeps, bytes-part, bytes-with, flags-with, keeps-same, keeps-trans, keeps-with, length-with, number-left, number-with, part-with, text-with
+from Rattle.offload.specs.Lemmas.Sums use sum4, sum6
+from Rattle.offload.specs.Offload use Cuts, HasLength, IsJoined, IsShape, flags, part, pseudo_sum, with_u16
+from Rattle.offload.types use Shape
+from Rattle.wire.specs.Checksum use Bytes, checksum, ones_sum
+from Rattle.wire.specs.Ipv4 use u16_at
+from Rattle.wire.specs.Lemmas.Checksum use filled-verifies
+from Rattle.wire.specs.Lemmas.Ipv6 use take-front
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.List use drop, elements, ext_get_or, length, length-append, lengths, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌, append_assoc
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- IPv4's checksum, first as 0 and then as it has to be.
+filled : (b : List ℕ) (c : ℕ) → 34 ≤ length b → part 14 34 (with_u16 b 24 c) ≡ part 14 24 b ++ c / 256 ∷ c % 256 ∷ part 26 34 b
+filled b c h = ext_get_or 0 _ _ (grind lengths) (λ i lt. grind (lengths, elements))
+
+again : (b : List ℕ) (c d : ℕ) → 34 ≤ length b → with_u16 (with_u16 b 24 c) 24 d ≡ with_u16 b 24 d
+again b c d h = ext_get_or 0 _ _ (grind lengths) (λ i lt. grind (lengths, elements))
+
+pub header-verifies : (b : List ℕ) → 34 ≤ length b → Bytes b
+    → ones_sum (part 14 34 (with_u16 (with_u16 b 24 0) 24 (65535 - ones_sum (part 14 34 (with_u16 b 24 0))))) ≡ 65535
+header-verifies b h bytes =
+  let front : List ℕ = part 14 24 b in
+  let back : List ℕ = part 26 34 b in
+  let zeros : part 14 34 (with_u16 b 24 0) ≡ front ++ 0 ∷ 0 ∷ back = filled b 0 h in
+  let c : ℕ = checksum (front ++ 0 ∷ 0 ∷ back) in
+  ap (λ n. ones_sum (part 14 34 (with_u16 (with_u16 b 24 0) 24 (65535 - ones_sum n)))) zeros
+  ∙ ap (λ l. ones_sum (part 14 34 l)) (again b 0 c h)
+  ∙ ap ones_sum (filled b c h)
+  ∙ filled-verifies front back (let e : length front ≡ 10 = omega lengths in omega e) (bytes-part 14 24 b bytes) (bytes-part 26 34 b bytes)
+
+-- What a frame has once all is written, in terms of `p`, which was there before.
+pub record Sealed (s : Shape) (p out : List ℕ) : Type 0 where
+  pub len : length out ≡ length p
+  pub keeps : Keeps s p out
+  pub flags : flags s out ≡ flags s p
+  pub text : drop s.text out ≡ drop s.text p
+  pub says : HasLength s.is_v6 out
+  pub sum : u16_at out (s.tcp + 16) ≡ pseudo_sum s.is_v6 out (length out - s.tcp)
+
+seal-one : (s : Shape) (a b : List ℕ) (at v : ℕ) → IsShape s → at + 2 ≤ length b → ((s.is_v6 ≡ false) × ((at ≡ 16) ⊎ (at ≡ 24))) ⊎ ((s.is_v6 ≡ true) × (at ≡ 18)) ⊎ (at ≡ s.tcp + 16)
+    → Keeps s a b × (flags s b ≡ flags s a) × (drop s.text b ≡ drop s.text a) × (length b ≡ length a)
+    → Keeps s a (with_u16 b at v) × (flags s (with_u16 b at v) ≡ flags s a) × (drop s.text (with_u16 b at v) ≡ drop s.text a) × (length (with_u16 b at v) ≡ length a)
+seal-one s a b at v shape room field was =
+  ( keeps-trans s a b (with_u16 b at v) was.0 (keeps-with s b at v shape room field)
+  , flags-with s b at v shape room field ∙ was.1, text-with s b at v shape room field ∙ was.2, length-with b at v room ∙ was.3 )
+
+pub seals4 : (s : Shape) (p : List ℕ) (total : ℕ) → IsShape s → s.is_v6 ≡ false → s.tcp ≡ 34 → s.text < length p → length p ≤ 65549 → Bytes p
+    → let n = with_u16 p 16 (length p - 14) in let z = with_u16 n 24 0 in let c = with_u16 z 24 (65535 - ones_sum (part 14 34 z)) in
+      total ≡ ones_sum (part 26 34 c) + 6 + (length p - 34)
+    → Sealed s p (with_u16 c 50 (total % 65536 + total / 65536))
+seals4 s p total shape v tcp long short bytes is =
+  let room : 54 ≤ length p = omega (shape.long, tcp, long) in
+  let n : List ℕ = with_u16 p 16 (length p - 14) in
+  let z : List ℕ = with_u16 n 24 0 in
+  let c : List ℕ = with_u16 z 24 (65535 - ones_sum (part 14 34 z)) in
+  let end : ℕ = total % 65536 + total / 65536 in
+  let nlen : length n ≡ length p = length-with p 16 _ omega in
+  let zlen : length z ≡ length p = length-with n 24 0 (omega nlen) ∙ nlen in
+  let clen : length c ≡ length p = length-with z 24 _ (omega zlen) ∙ zlen in
+  let olen : length (with_u16 c 50 end) ≡ length p = length-with c 50 end (omega clen) ∙ clen in
+  let k1 = seal-one s p p 16 (length p - 14) shape omega (inl (v, inl refl)) (keeps-same s p, refl, refl, refl) in
+  let k2 = seal-one s p n 24 0 shape (omega nlen) (inl (v, inr refl)) k1 in
+  let k3 = seal-one s p z 24 (65535 - ones_sum (part 14 34 z)) shape (omega zlen) (inl (v, inr refl)) k2 in
+  let k4 = seal-one s p c 50 end shape (omega clen) (inr (inr (omega tcp))) k3 in
+  let nbytes : Bytes n = bytes-with p 16 (length p - 14) bytes omega in
+  let says : u16_at (with_u16 c 50 end) 16 ≡ length (with_u16 c 50 end) - 14 =
+    number-left c 50 end 16 (omega clen) (inl omega) ∙ number-left z 24 _ 16 (omega zlen) (inl omega) ∙ number-left n 24 0 16 (omega nlen) (inl omega)
+    ∙ number-with p 16 (length p - 14) omega ∙ ap (λ m. m - 14) (sym olen) in
+  let verifies : ones_sum (part 14 34 (with_u16 c 50 end)) ≡ 65535 =
+    ap ones_sum (part-with c 50 end 14 34 (omega clen) (inl omega)) ∙ header-verifies n (omega nlen) nbytes in
+  let addresses : part 26 34 (with_u16 c 50 end) ≡ part 26 34 c = part-with c 50 end 26 34 (omega clen) (inl omega) in
+  let abytes : Bytes (part 26 34 c) =
+    subst Bytes (sym (part-with z 24 _ 26 34 (omega zlen) (inr omega) ∙ part-with n 24 0 26 34 (omega nlen) (inr omega))) (bytes-part 26 34 n nbytes) in
+  let sum : u16_at (with_u16 c 50 end) 50 ≡ ones_sum (part 26 34 (with_u16 c 50 end) ++ [ 0, 6, (length (with_u16 c 50 end) - 34) / 256, (length (with_u16 c 50 end) - 34) % 256 ]) =
+    number-with c 50 end (omega clen) ∙ ap (λ t. t % 65536 + t / 65536) is
+    ∙ sum4 (part 26 34 c) (length p - 34) (let e : length (part 26 34 c) ≡ 8 = omega (lengths, clen) in omega e) abytes omega
+    ∙ ap₂ (λ a m. ones_sum (a ++ [ 0, 6, (m - 34) / 256, (m - 34) % 256 ])) (sym addresses) (sym olen) in
+  record {
+    len = olen; keeps = k4.0; flags = k4.1; text = k4.2;
+    says = subst (λ b. HasLength b (with_u16 c 50 end)) (sym v) (says, verifies);
+    sum = subst (λ b. u16_at (with_u16 c 50 end) (s.tcp + 16) ≡ pseudo_sum b (with_u16 c 50 end) (length (with_u16 c 50 end) - s.tcp)) (sym v)
+      (subst (λ t. u16_at (with_u16 c 50 end) (t + 16) ≡ pseudo_sum false (with_u16 c 50 end) (length (with_u16 c 50 end) - t)) (sym tcp) sum);
+  }
+
+pub seals6 : (s : Shape) (p : List ℕ) (total : ℕ) → IsShape s → s.is_v6 ≡ true → s.tcp ≡ 54 → s.text < length p → length p ≤ 65549 → Bytes p
+    → let n = with_u16 p 18 (length p - 54) in total ≡ ones_sum (part 22 54 n) + 6 + (length p - 54)
+    → Sealed s p (with_u16 n 70 (total % 65536 + total / 65536))
+seals6 s p total shape v tcp long short bytes is =
+  let room : 74 ≤ length p = omega (shape.long, tcp, long) in
+  let n : List ℕ = with_u16 p 18 (length p - 54) in
+  let end : ℕ = total % 65536 + total / 65536 in
+  let nlen : length n ≡ length p = length-with p 18 _ omega in
+  let olen : length (with_u16 n 70 end) ≡ length p = length-with n 70 end (omega nlen) ∙ nlen in
+  let k1 = seal-one s p p 18 (length p - 54) shape omega (inr (inl (v, refl))) (keeps-same s p, refl, refl, refl) in
+  let k2 = seal-one s p n 70 end shape (omega nlen) (inr (inr (omega tcp))) k1 in
+  let nbytes : Bytes n = bytes-with p 18 (length p - 54) bytes omega in
+  let says : u16_at (with_u16 n 70 end) 18 ≡ length (with_u16 n 70 end) - 54 =
+    number-left n 70 end 18 (omega nlen) (inl omega) ∙ number-with p 18 (length p - 54) omega ∙ ap (λ m. m - 54) (sym olen) in
+  let addresses : part 22 54 (with_u16 n 70 end) ≡ part 22 54 n = part-with n 70 end 22 54 (omega nlen) (inl omega) in
+  let sum : u16_at (with_u16 n 70 end) 70
+      ≡ ones_sum (part 22 54 (with_u16 n 70 end) ++ [ 0, 0, (length (with_u16 n 70 end) - 54) / 256, (length (with_u16 n 70 end) - 54) % 256, 0, 0, 0, 6 ]) =
+    number-with n 70 end (omega nlen) ∙ ap (λ t. t % 65536 + t / 65536) is
+    ∙ sum6 (part 22 54 n) (length p - 54) (let e : length (part 22 54 n) ≡ 32 = omega (lengths, nlen) in omega e) (bytes-part 22 54 n nbytes) omega
+    ∙ ap₂ (λ a m. ones_sum (a ++ [ 0, 0, (m - 54) / 256, (m - 54) % 256, 0, 0, 0, 6 ])) (sym addresses) (sym olen) in
+  record {
+    len = olen; keeps = k2.0; flags = k2.1; text = k2.2;
+    says = subst (λ b. HasLength b (with_u16 n 70 end)) (sym v) says;
+    sum = subst (λ b. u16_at (with_u16 n 70 end) (s.tcp + 16) ≡ pseudo_sum b (with_u16 n 70 end) (length (with_u16 n 70 end) - s.tcp)) (sym v)
+      (subst (λ t. u16_at (with_u16 n 70 end) (t + 16) ≡ pseudo_sum true (with_u16 n 70 end) (length (with_u16 n 70 end) - t)) (sym tcp) sum);
+  }
+
+pub joins : (s : Shape) (p out bytes : List ℕ) (size : ℕ) (frames : List (List ℕ)) → IsShape s → Sealed s p out
+    → bytes ≡ [ 1, cond s.is_v6 4 1, s.text % 256, s.text / 256, size % 256, size / 256, s.tcp, 0, 16, 0 ] ++ out
+    → Cuts s p size 0 (drop s.text p) frames → IsJoined bytes s size frames
+joins s p out bytes size frames shape done is cuts = subst (λ b. IsJoined b s size frames) (sym is) (record {
+  shape = shape; head = refl; len = done.says; sum = done.sum;
+  cuts = subst (λ t. Cuts s out size 0 t frames) (sym done.text) (cuts-keep s p out size 0 (drop s.text p) frames done.keeps done.flags cuts);
+})
+
+pub taken : (a b c : List ℕ) (n m : ℕ) → length a ≡ 10 → length b ≡ m → n ≡ 10 + m → take n (a ++ (b ++ c)) ≡ a ++ b
+taken a b c n m x y z = ap (take n) (sym (append_assoc a b c)) ∙ take-front (a ++ b) c n (omega (length-append a b, x, y, z))
