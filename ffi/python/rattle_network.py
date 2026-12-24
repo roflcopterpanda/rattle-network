@@ -123,6 +123,8 @@ class Stack:
         return checked(self.library.rn_tcp_write(self.stack, connection, text, len(text)))
 
     def read(self, connection):
+        """b"" is for nothing yet. The error -21 says that the peer has closed and all is read, also once the connection is over, and -20
+        that it is over and the peer hadn't closed, so there may have been more."""
         buffer = c.create_string_buffer(4096)
         return buffer.raw[:checked(self.library.rn_tcp_read(self.stack, connection, buffer, len(buffer)))]
 

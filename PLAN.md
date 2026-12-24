@@ -1447,6 +1447,10 @@ it turns null, freed stacks and C's addresses into errors, and answers into C's 
   (`only`), a new one is good and differs from the last and from 0 (`works`, `another`), none is good after `release` (`forgotten`), and
   with one that isn't good each call says `Stale` and changes nothing (`no_write`, `no_read`, `no_step`, `no_info`). Generations start
   again after 2^44 connections in one place, which takes half a year at a million a second.
+- **The end of a stream.** `rn_tcp_read` says `RN_END` once the peer's FIN came and all is read, also if the connection is over since, by an ACK, a RST, an abort or
+  a time-out. `RN_CLOSED` means that no FIN came. A closed connection needs no field for that: RCV.NXT counts the FIN, and the receive buffer's own number doesn't
+  (`has_fin`). That the two differ exactly after a FIN while a connection is open, and that an abort leaves both alone, is proved (`lemmas/End.antt`). For the
+  other ways to end, `misuse.c` tests it.
 - **Time.** An earlier time counts as the last one. From 2^63 on it is refused.
 - **Freed stacks.** `rn_free` gives the memory back but for the handle, which stays and says that the stack is gone. So a second `rn_free` and any use
   after it are errors and not undefined. The price is a few bytes for each stack that a program ever makes.

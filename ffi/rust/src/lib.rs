@@ -278,7 +278,8 @@ impl Stack {
         count(unsafe { sys::rn_tcp_write(self.get(), it.0, text.as_ptr(), text.len()) })
     }
 
-    /// 0 is for nothing yet. `End` says that the peer has closed and all is read.
+    /// 0 is for nothing yet. `Error::End` says that the peer has closed and all is read, also once the connection is over.
+    /// `Error::Closed` says that it is over and the peer hadn't closed, so there may have been more.
     pub fn read(&mut self, it: Connection, buffer: &mut [u8]) -> Result<usize, Error> {
         count(unsafe { sys::rn_tcp_read(self.get(), it.0, buffer.as_mut_ptr(), buffer.len()) })
     }

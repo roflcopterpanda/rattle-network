@@ -1,0 +1,38 @@
+-- SPDX-License-Identifier: MIT
+
+-- `has_fin` is about the peer's FIN: while a connection is open it holds exactly if the FIN came, and it doesn't change when the
+-- connection ends. RCV.NXT counts the FIN, and the receive buffer's `next` counts only the text.
+
+mod End where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from Rattle.ffi.specs.Stack use has_fin
+from Rattle.tcp.specs.Endpoint use Aborts, Follows, Sound, has_ended, is_following
+from Rattle.tcp.specs.State use Is
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint
+from Rattle.tcp.types use receive-Receive as Receive
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true
+from std.List use List
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+use Rattle.tcp.specs.State as state
+
+-- `rcv` is one behind `x` if the FIN came.
+differ : (x rcv : ℕ) (b : Bool) → x + state.one b ≡ rcv → not (eqb (rcv % 4294967296) (x % 4294967296)) ≡ b
+differ x rcv false is = grind only (is)
+differ x rcv true is = grind only (is)
+
+pub while-open : (stream : ℕ → ℕ) (read : ℕ) (e : Endpoint) (ring : List ℕ) (t : state.Tcb) → Is e.connection t → Follows stream read e ring t
+    → is_following t.state ≡ true → has_fin e ≡ has_ended t.state
+while-open stream read e ring t is f open_ =
+  ap₂ (λ a b. not (eqb a b)) (sym is.rcv) f.holds.next ∙ differ (read + e.receive.len) t.rcv (has_ended t.state) (f.next open_)
+
+-- Whatever ends a connection leaves RCV.NXT and the buffer.
+pub stays : (e e' : Endpoint) (t t' : state.Tcb) → Is e.connection t → Is e'.connection t' → t'.rcv ≡ t.rcv → e'.receive.next ≡ e.receive.next
+    → has_fin e' ≡ has_fin e
+stays e e' t t' is is' rcv next = ap₂ (λ a b. not (eqb a b)) (sym is'.rcv ∙ ap (λ n. n % 4294967296) rcv ∙ is.rcv) next
+
+pub aborted : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t : state.Tcb) → Sound c incoming outgoing e t → Aborts e e' → has_fin e' ≡ has_fin e
+aborted c incoming outgoing e e' t sound (ends, _) =
+  let (t', sound', is) = ends.sound c incoming outgoing t sound in
+  stays e e' t t' sound.is sound'.is (ap (λ t. t.rcv) is) (ap (λ r. r.next) ends.buffers.1)

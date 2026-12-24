@@ -674,6 +674,132 @@ static void connections(uint32_t is_ethernet) {
     rn_free(b);
 }
 
+/* A TCP segment without text from 10.0.0.2:7, whoever sends it. */
+static void forge(rn_stack *to, uint16_t port, uint32_t seq, uint8_t flags) {
+    uint8_t it[40] = {0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1, 0, 7, (uint8_t)(port >> 8), (uint8_t)port,
+        (uint8_t)(seq >> 24), (uint8_t)(seq >> 16), (uint8_t)(seq >> 8), (uint8_t)seq, 0, 0, 0, 0, 0x50, flags, 0x10, 0};
+    for (int part = 0; part < 2; part++) {
+        /* The IP header, and then the pseudo-header with the segment. */
+        uint32_t sum = part ? 6 + 20 : 0;
+        for (int i = part ? 12 : 0; i < (part ? 40 : 20); i += 2) sum += (uint32_t)it[i] << 8 | it[i + 1];
+        while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+        it[part ? 36 : 10] = (uint8_t)(~sum >> 8);
+        it[part ? 37 : 11] = (uint8_t)~sum;
+    }
+    IS(rn_receive(to, clock_now, it, sizeof it).status, RN_OK);
+}
+
+/* An attempt that never opened has no whole stream, whatever strangers sent meanwhile. */
+static void never_opened(void) {
+    rn_address to = four(10, 0, 0, 2);
+    uint8_t text[4];
+    /* Way 0: a RST for our SYN. 1: an abort in SYN-SENT. 2: an abort in SYN-RECEIVED. 3 and 4: a stranger's SYN and RST, and then 1 or 0. */
+    for (int way = 0; way < 5; way++) {
+        rn_stack *a = host(1, 0), *b = host(2, 0);
+        uint64_t id = rn_tcp_connect(a, clock_now, &to, 0, 7).id;
+        uint16_t port = rn_tcp_info(a, id).port;
+        if (way >= 2) {
+            while (rn_transmit(a, clock_now, packet, sizeof packet) > 0) {}
+            forge(a, port, 5000, 2);
+            IS(rn_tcp_info(a, id).state, RN_SYN_RECEIVED);
+        }
+        if (way >= 3) {
+            forge(a, port, 5001, 4);
+            IS(rn_tcp_info(a, id).state, RN_SYN_SENT);
+        }
+        IS(rn_tcp_read(a, id, text, sizeof text), 0);
+        if (way == 1 || way == 2 || way == 3) IS(rn_tcp_abort(a, id), RN_OK);
+        else {
+            /* Nobody listens there. */
+            for (int i = 0; i < 100 && rn_tcp_info(a, id).state != RN_STATE_CLOSED; i++) meet(a, b);
+        }
+        IS(rn_tcp_info(a, id).state, RN_STATE_CLOSED);
+        IS(rn_tcp_read(a, id, text, sizeof text), RN_CLOSED);
+        rn_free(a);
+        rn_free(b);
+    }
+}
+
+/* The peer's FIN comes, but not the text before it. Then the connection ends, by us or by the peer. */
+static void fin_behind_a_gap(void) {
+    uint8_t text[8];
+    for (int by_peer = 0; by_peer < 2; by_peer++) {
+        rn_stack *a = host(1, 0), *b = host(2, 0);
+        uint64_t theirs;
+        IS(rn_tcp_listen(b, 0, NULL, 7), RN_OK);
+        uint64_t id = opened(a, b, &theirs).id;
+        IS(rn_tcp_write(a, id, (const uint8_t *)"abc", 3), 3);
+        int lost = 0;
+        while (rn_transmit(a, clock_now, packet, sizeof packet) > 0) lost++;
+        IS(lost, 1);
+        IS(rn_tcp_close(a, id), RN_OK);
+        IS(carry(a, b), 1);
+        CHECK(packet[33] & 1);
+        IS(rn_tcp_info(b, theirs).state, RN_ESTABLISHED);
+        IS(rn_tcp_read(b, theirs, text, sizeof text), 0);
+        IS(rn_tcp_abort(by_peer ? a : b, by_peer ? id : theirs), RN_OK);
+        if (by_peer) carry(a, b);
+        rn_info info = rn_tcp_info(b, theirs);
+        /* The peer's RST is behind the gap too, and we only ask whether it is meant (RFC 5961). */
+        if (by_peer && info.state != RN_STATE_CLOSED) meet(b, a);
+        IS(rn_tcp_info(b, theirs).state, RN_STATE_CLOSED);
+        IS(rn_tcp_read(b, theirs, text, sizeof text), RN_CLOSED);
+        rn_free(a);
+        rn_free(b);
+    }
+}
+
+/* Whoever has read all up to the peer's FIN hears so, however the connection ends then. Without a FIN it is lost. */
+static void ends(void) {
+    uint8_t text[8];
+    for (int way = 0; way < 6; way++) {
+        for (int with_text = 0; with_text < 2; with_text++) {
+            rn_stack *a = host(1, 0), *b = host(2, 0);
+            uint64_t theirs;
+            IS(rn_tcp_listen(b, 0, NULL, 7), RN_OK);
+            uint64_t id = opened(a, b, &theirs).id;
+            if (with_text) IS(rn_tcp_write(a, id, (const uint8_t *)"abc", 3), 3);
+            meet(a, b);
+            int whole = way < 4;
+            if (whole) IS(rn_tcp_close(a, id), RN_OK);
+            meet(a, b);
+            IS(rn_tcp_info(b, theirs).state, whole ? RN_CLOSE_WAIT : RN_ESTABLISHED);
+            if (way == 0) IS(rn_tcp_close(b, theirs), RN_OK);                 /* LAST-ACK, and then the ACK */
+            if (way == 1 || way == 4) IS(rn_tcp_abort(b, theirs), RN_OK);     /* ours */
+            if (way == 2 || way == 5) IS(rn_tcp_abort(a, id), RN_OK);         /* the peer's */
+            if (way == 3) {                                                   /* nobody answers any more */
+                IS(rn_tcp_write(b, theirs, (const uint8_t *)"x", 1), 1);
+                for (int i = 0; i < 3000 && rn_tcp_info(b, theirs).state != RN_STATE_CLOSED; i++) {
+                    while (rn_transmit(b, clock_now, packet, sizeof packet) > 0) {}
+                    clock_now += 1000000;
+                }
+            }
+            meet(a, b);
+            IS(rn_tcp_info(b, theirs).state, RN_STATE_CLOSED);
+            if (with_text) IS(rn_tcp_read(b, theirs, text, sizeof text), 3);
+            IS(rn_tcp_read(b, theirs, text, sizeof text), whole ? RN_END : RN_CLOSED);
+            IS(rn_tcp_read(b, theirs, text, sizeof text), whole ? RN_END : RN_CLOSED);
+            if (way == 0) {
+                IS(rn_tcp_read(a, id, text, sizeof text), RN_END);
+                clock_now += 300000000;
+                meet(a, b);
+                IS(rn_tcp_info(a, id).state, RN_STATE_CLOSED);                /* TIME-WAIT is over */
+                IS(rn_tcp_read(a, id, text, sizeof text), RN_END);
+            }
+            rn_free(a);
+            rn_free(b);
+        }
+    }
+    /* Nobody ever answered. */
+    rn_stack *a = host(1, 0);
+    rn_address to = four(10, 0, 0, 2);
+    uint64_t id = rn_tcp_connect(a, clock_now, &to, 0, 7).id;
+    IS(rn_tcp_read(a, id, text, sizeof text), 0);
+    IS(rn_tcp_abort(a, id), RN_OK);
+    IS(rn_tcp_read(a, id, text, sizeof text), RN_CLOSED);
+    rn_free(a);
+}
+
 /* What `a` sends goes to 10.0.0.2 and 10.0.0.3, or nowhere. It gives how many packets the second got. */
 static int spread(rn_stack *a, rn_stack *two, rn_stack *three) {
     int count = 0;
@@ -802,6 +928,9 @@ int main(void) {
     }
     sources();
     inner();
+    ends();
+    never_opened();
+    fin_behind_a_gap();
     groups();
     cookies();
     rn_settings s = usual();

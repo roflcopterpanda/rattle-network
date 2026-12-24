@@ -26,13 +26,13 @@ from Rattle.net.types use
     connection-Connection as Connection, connection-End as Why, routes-Routes as Routes, streams-Ending as Ending, streams-Streams as Streams
 from Rattle.net.specs.Connection use swapped
 from Rattle.tcp.specs.Endpoint use has_ended
-from Rattle.tcp.types use state-State as State
+from Rattle.tcp.types use endpoint-Endpoint as Endpoint, state-State as State
 from Rattle.tcp.types.state-State use Closed as Is_closed
 from Rattle.tcp.types.state-State use CloseWait, Established, SynReceived, SynSent
 from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, set
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -105,6 +105,10 @@ clock s now = max s.now now
 
 -- ---- TCP
 
+abbrev pub is_closed : State → Bool
+is_closed Is_closed = true
+is_closed _ = false
+
 abbrev pub takes_text : State → Bool
 takes_text Established = true
 takes_text CloseWait = true
@@ -136,12 +140,20 @@ Writes s s' id text (Err Stale) = Is_stale s s' id
 Writes s s' id text (Err Closed) = IsPast s s' id (λ c. takes_text c.end.connection.state ≡ false)
 Writes s s' id text (Err _) = ⊥
 
+-- The peer's FIN has come: RCV.NXT is behind it, and not behind the text (`lemmas/End.antt`).
+abbrev pub has_fin : Endpoint → Bool
+has_fin e = not (eqb e.connection.expected e.receive.next)
+
+-- The peer has sent all, and it came. It may be over since, in whatever way.
+abbrev pub has_all : Endpoint → Bool
+has_all e = has_ended e.connection.state || (is_closed e.connection.state && has_fin e)
+
 abbrev pub Reads : (s s' : Stack) (id : ℕ) (out out' : List ℕ) → Result ℕ Refusal → Type 0
-Reads s s' id out out' (Ok count) = On s s' id (λ c c'. ReadsFrom out out' count c c' × ((c.end.receive.len ≢ 0) ⊎ ((has_ended c.end.connection.state ≡ false) × (c.end.connection.state ≢ Is_closed))))
+Reads s s' id out out' (Ok count) = On s s' id (λ c c'. ReadsFrom out out' count c c' × ((c.end.receive.len ≢ 0) ⊎ ((has_all c.end ≡ false) × (c.end.connection.state ≢ Is_closed))))
     × (s'.places ≡ s.places) × (s'.now ≡ s.now)
 Reads s s' id out out' (Err Stale) = Is_stale s s' id × (out' ≡ out)
-Reads s s' id out out' (Err End) = IsPast s s' id (λ c. (c.end.receive.len ≡ 0) × (has_ended c.end.connection.state ≡ true)) × (out' ≡ out)
-Reads s s' id out out' (Err Closed) = IsPast s s' id (λ c. (c.end.receive.len ≡ 0) × (c.end.connection.state ≡ Is_closed)) × (out' ≡ out)
+Reads s s' id out out' (Err End) = IsPast s s' id (λ c. (c.end.receive.len ≡ 0) × (has_all c.end ≡ true)) × (out' ≡ out)
+Reads s s' id out out' (Err Closed) = IsPast s s' id (λ c. (c.end.receive.len ≡ 0) × (has_all c.end ≡ false) × (c.end.connection.state ≡ Is_closed)) × (out' ≡ out)
 Reads s s' id out out' (Err _) = ⊥
 
 abbrev pub Steps : (s s' : Stack) (id : ℕ) (Step : (c c' : Connection) → Type 0) → Result ⊤ Refusal → Type 0
