@@ -1053,6 +1053,12 @@ pub record Ends (e e' : Endpoint) (Does : Tcb → Tcb → Type 0) : Type 0 where
   -- What is to be sent again, the timestamps, the window's edge and what came twice stay too.
   pub rest : e' ≡ record e { connection = e'.connection; answer = e'.answer }
 
+-- RFC 9293, 3.10.4, deletes a connection in SYN-SENT and gives the writes that wait an error. Ours were answered with their count, so
+-- the text goes out first, and CLOSE comes when the peer has answered. In SYN-RECEIVED, too, the RFC has it wait for ESTABLISHED if
+-- there is text. For an attempt of our own it always does, since the SYN may be a stranger's: only in this state do we go back.
+abbrev pub holds_close : (is_ours : Bool) → Endpoint → Bool
+holds_close is_ours e = (is_syn_sent e.connection.state && not (eqb e.send.len 0)) || (is_ours && is_syn_received e.connection.state)
+
 -- CLOSE forgets no answer that waits.
 abbrev pub Shuts : Endpoint → Endpoint → Type 0
 Shuts e e' = Ends e e' Closes × (e'.answer ≡ e.answer)

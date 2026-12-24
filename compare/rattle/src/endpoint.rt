@@ -19,6 +19,15 @@ pub struct Host {
     end: Endpoint,
     /// Whether we asked for the connection.
     is_ours: bool,
+    /// Whether `close` waits for the peer's answer.
+    is_closing: bool,
+}
+
+fn close(host: &mut Host) {
+    host.is_closing = host.end.holds_close(host.is_ours);
+    if !host.is_closing {
+        host.end.close();
+    }
 }
 
 fn option(n: u64) -> Option<u64> {
@@ -74,7 +83,7 @@ pub unsafe extern "C" fn rattle_end_connect(
 ) {
     let config = read_config(unsafe { &*config });
     let end = Endpoint::connect(&config, now, incoming, iss, base);
-    unsafe { *host = Host { config, end, is_ours: true } };
+    unsafe { *host = Host { config, end, is_ours: true, is_closing: false } };
 }
 
 /// Gives usize::MAX if there is a connection now, and else the length of a RST to send.
@@ -92,7 +101,7 @@ pub unsafe extern "C" fn rattle_end_accept(
     let count = (len - header.header_len as usize) as u32;
     match Endpoint::accept(&config, now, incoming, iss, base, &header, count) {
         Ok(end) => {
-            unsafe { *host = Host { config, end, is_ours: false } };
+            unsafe { *host = Host { config, end, is_ours: false, is_closing: false } };
             usize::MAX
         }
         Err(Some(segment)) => {
@@ -138,7 +147,7 @@ pub unsafe extern "C" fn rattle_end_redeem(
     let Some(end) = cookie::redeem(&config, now, incoming, unsafe { &*key }, &addresses, &header) else {
         return false;
     };
-    unsafe { *host = Host { config, end, is_ours: false } };
+    unsafe { *host = Host { config, end, is_ours: false, is_closing: false } };
     true
 }
 
@@ -161,6 +170,9 @@ pub unsafe extern "C" fn rattle_end_arrives(
     };
     let text = &bytes[header.header_len as usize..];
     let n = host.end.arrives(&host.config, now, outgoing, unsafe { from_raw_parts_mut(ring, size) }, &header, text);
+    if host.is_closing {
+        close(host);
+    }
     unsafe {
         *notices = [
             n.readable, n.acked, n.connected as u32, n.peer_closed as u32, n.reset as u32, n.closed as u32, 0,
@@ -186,6 +198,9 @@ pub unsafe extern "C" fn rattle_end_next(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_end_write(host: *mut Host, ring: *mut u8, size: usize, text: *const u8, len: usize) -> usize {
+    if unsafe { (*host).is_closing } {
+        return 0;
+    }
     unsafe { (*host).end.write(from_raw_parts_mut(ring, size), from_raw_parts(text, len)) }
 }
 
@@ -198,7 +213,7 @@ pub unsafe extern "C" fn rattle_end_read(host: *mut Host, ring: *const u8, size:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_end_call(host: *mut Host, call: u32) {
     let host = unsafe { &mut *host };
-    if call == 0 { host.end.close() } else { host.end.abort() }
+    if call == 0 { close(host) } else { host.end.abort() }
 }
 
 /// What congestion control holds: cwnd, ssthresh, the phase, HighRxt and what is lost from SND.UNA on, and the ranges.

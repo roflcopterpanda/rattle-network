@@ -288,6 +288,7 @@ impl Streams {
         it.began_at = now;
         it.is_left = false;
         it.leave_at = NEVER;
+        it.is_closing = false;
         it.reason = None;
         it.addresses = *addresses;
         it.port = port;
@@ -786,7 +787,7 @@ impl Streams {
         ensures turn { spec.HasTurn self.old self.new i }
     {
         let it = &mut self.connections[i];
-        let count = it.end.write(&mut it.outgoing, text);
+        let count = it.fill(text);
         self.ready.push(i as u32);
         count
     }
@@ -806,7 +807,8 @@ impl Streams {
         count
     }
 
-    /// Nothing more will be written.
+    /// Nothing more will be written. What has been written still goes out, and the FIN behind it, also if the peer has yet to answer
+    /// our SYN. If it hasn't, and nothing was written, the attempt ends here, as [`End::Aborted`].
     pub fn close(&mut self, i: usize)
         requires sound { spec.Sound self.old }
         requires used { spec.InUse_at self.old i }
@@ -816,7 +818,7 @@ impl Streams {
     {
         let it = &mut self.connections[i];
         let was_held = it.is_held();
-        it.end.close();
+        it.close();
         settle(&mut self.places, was_held, i as u32, it);
         self.ready.push(i as u32);
     }
@@ -855,7 +857,7 @@ impl Streams {
             settle(&mut self.places, false, i as u32, it);
             return;
         }
-        it.end.close();
+        it.close();
         it.is_left = true;
         it.leave_at = now.saturating_add(patience);
         settle(&mut self.places, false, i as u32, it);

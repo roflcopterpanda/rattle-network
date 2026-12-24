@@ -235,7 +235,8 @@ int64_t rn_tcp_write(rn_stack *stack, uint64_t id, const uint8_t *text, size_t l
 /* Gives how many bytes it wrote to `buffer`, or 0 if nothing came. RN_END if the peer has closed and all is read, RN_CLOSED
  * if the connection was lost, RN_STALE. The rest of the buffer stays as it was. */
 int64_t rn_tcp_read(rn_stack *stack, uint64_t id, uint8_t *buffer, size_t len);
-/* Nothing more will be written. The peer may go on. A second time it does nothing. */
+/* Nothing more will be written. The peer may go on. A second time it does nothing. If the peer has yet to answer your
+ * connect, what you wrote goes out when it does. If you wrote nothing, the connection is over then, with RN_ABORTED. */
 int32_t rn_tcp_close(rn_stack *stack, uint64_t id);
 /* Ends it at once. The next packet for the peer says so. Release it too. */
 int32_t rn_tcp_abort(rn_stack *stack, uint64_t id);

@@ -5,7 +5,7 @@ mod Connection ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.net.crate.needs use
-    connection-impl-Connection-takes-returns-clause-sound-goal, connection-impl-Connection-starts_over-returns-clause-sound-goal, connection-impl-Connection-arrives-returns-clause-hears-goal, connection-impl-Connection-arrives_unread-returns-clause-hears-goal,
+    connection-impl-Connection-takes-returns-clause-sound-goal, connection-impl-Connection-starts_over-returns-clause-sound-goal, connection-impl-Connection-arrives-returns-clause-hears-goal, connection-impl-Connection-arrives-returns-clause-sound-goal, connection-impl-Connection-arrives_unread-returns-clause-hears-goal,
     connection-impl-Connection-arrives_unread-returns-clause-sound-goal,
     connection-impl-Connection-next_rarely-next-segment-requires-clause-sound-goal,
     connection-impl-Connection-next-returns-then-is_usual-clause-next-goal,
@@ -18,10 +18,10 @@ from Rattle.net.crate.needs use
 from Rattle.net.specs.Lemmas.Refusals use sent-none
 from Rattle.net.specs.Connection use first_reason, is_over, reason_of, tcp_packet
 from Rattle.net.specs.Lemmas.Connection use over-is, over-not
-from Rattle.net.specs.Lemmas.Connection use fronted
+from Rattle.net.specs.Lemmas.Connection use fronted, shuts-sound
 from Rattle.net.specs.Lemmas.Packet use put
 from Rattle.net.specs.Packet use head
-from Rattle.net.specs.Connection use Hears
+from Rattle.net.specs.Connection use Takes
 from Rattle.net.types use connection-Connection as Connection
 from Rattle.tcp.specs.Endpoint use Nexts, Sending, StartsOver, Urges, gives_up, goes_back, same, sends, waited
 from Rattle.tcp.types use endpoint-Endpoint as Endpoint
@@ -59,13 +59,14 @@ pub connection-impl-Connection-arrives_unread-returns-clause-hears {𝓁} : conn
 connection-impl-Connection-arrives_unread-returns-clause-hears known = λ _.
   let n = known.in-Some.field-0 in
   let step = known.arrives_unread-notices.ensures.arrives n known.in-Some.is in
-  record
+  let takes : Takes known.args.config.now known.args.now known.args.header.now known.args.text.now known.args.self.old known.args.self.new = record
     { owner = record { used = grind_qf; began = grind_qf; addresses = grind_qf; ports = grind_qf; sizes = grind_qf }
     ; known = grind_qf
-    ; holder = record { left = grind_qf; until = grind_qf }
+    ; holder = record { left = grind_qf; until = grind_qf; closing = grind_qf }
     ; outgoing = grind_qf
     ; step = (known.args.self.old.end, inr (grind_qf, refl), n, grind_qf, grind_qf, λ t was seq ack near_seq near_ack. grind_qf (step t grind_qf seq ack near_seq near_ack))
-    }
+    } in
+  (known.args.self.new, takes, inl (grind_qf, refl))
 
 pub connection-impl-Connection-arrives_unread-returns-clause-sound {𝓁} : connection-impl-Connection-arrives_unread-returns-clause-sound-goal {𝓁}
 connection-impl-Connection-arrives_unread-returns-clause-sound known =
@@ -217,7 +218,7 @@ connection-impl-Connection-next_rarely-returns-clause-next known =
   rw is_now record
     { owner = record { used = refl; addresses = refl; ports = (refl, refl); began = refl; sizes = (refl, refl) }
     ; known = refl
-    ; holder = (refl, record { left = refl; until = refl })
+    ; holder = (refl, record { left = refl; until = refl; closing = refl })
     ; rings = (refl, refl)
     ; from = from
     ; timely = elim known.after-if-leave_at-now.branch [
@@ -260,7 +261,7 @@ connection-impl-Connection-next-returns-then-is_usual-clause-next known =
   rw is_now record
     { owner = record { used = refl; began = refl; addresses = refl; ports = (refl, refl); sizes = (refl, refl) }
     ; known = refl
-    ; holder = (refl, record { left = refl; until = refl })
+    ; holder = (refl, record { left = refl; until = refl; closing = refl })
     ; rings = (refl, refl)
     ; from = old.end
     ; timely = inl (inl known.if-now-leave_at.is, refl)
@@ -345,13 +346,14 @@ pub connection-impl-Connection-arrives-returns-clause-hears {𝓁} : connection-
 connection-impl-Connection-arrives-returns-clause-hears known =
   let old = known.args.self.old in
   let h = known.args.header.now in
-  let heard = known.takes.ensures.hears in
-  elim known.if-goes_back.branch [
-    | inr way ↦ subst (λ c. Hears known.args.config.now known.args.now h known.args.text.now c known.args.self.new) way.self-is heard
+  let taken = known.borrow-takes.new in
+  let heard = known.takes.ensures.takes in
+  let takes : Takes known.args.config.now known.args.now h known.args.text.now old taken = elim known.if-goes_back.branch [
+    | inr way ↦ subst (λ c. Takes known.args.config.now known.args.now h known.args.text.now c taken) way.self-is heard
     | inl way ↦
         let mid = way.borrow-starts_over.new in
         let is : known.if-goes_back.self ≡ record old { end = mid.end } = way.self-is ∙ way.starts_over.ensures.same in
-        let all = subst (λ c. Hears known.args.config.now known.args.now h known.args.text.now c known.args.self.new) is heard in
+        let all = subst (λ c. Takes known.args.config.now known.args.now h known.args.text.now c taken) is heard in
         let (from, meets, n, new, reason, step) = all.step in
         let from_is : from ≡ mid.end = elim meets [
             | inl (back, _) ↦ absurd (never-back (not old.is_new) mid.end h way.starts_over.ensures.ready back)
@@ -359,11 +361,15 @@ connection-impl-Connection-arrives-returns-clause-hears known =
         record
           { owner = record { used = all.owner.used; addresses = all.owner.addresses; ports = all.owner.ports; began = all.owner.began; sizes = all.owner.sizes }
           ; known = all.known
-          ; holder = record { left = all.holder.left; until = all.holder.until }
+          ; holder = record { left = all.holder.left; until = all.holder.until; closing = all.holder.closing }
           ; outgoing = all.outgoing
           ; step = (from, inl (sym known.goes_back.ensures.value ∙ way.if-goes_back.is, rw from_is way.starts_over.ensures.does), n, new, reason, step)
           }
-  ]
+  ] in
+  (taken, takes, elim known.if-is_closing.branch [
+      | inl way ↦ inr (way.if-is_closing.is, way.close.ensures.value)
+      | inr way ↦ inl (way.if-is_closing.is, way.end-self)
+    ])
   where
     never-back : (is_ours : Bool) (e : Endpoint) (h : Header) → e.connection.state ≡ SynSent → goes_back is_ours e h ≡ true → ⊥
     never-back is_ours e h is back = grind
@@ -379,3 +385,19 @@ connection-impl-Connection-starts_over-returns-clause-sound known =
     ; known = known.requires.sound.known
     ; end = λ _. (t', sound')
     }
+
+pub connection-impl-Connection-arrives-returns-clause-sound {𝓁} : connection-impl-Connection-arrives-returns-clause-sound-goal {𝓁}
+connection-impl-Connection-arrives-returns-clause-sound known =
+  let taken = known.borrow-takes.new in
+  let sound = known.takes.ensures.sound in
+  elim known.if-is_closing.branch [
+    | inl way ↦ shuts-sound known.args.config.now taken known.args.self.new way.close.ensures.value sound
+        (known.takes.ensures.takes.owner.used ∙ used)
+    | inr way ↦ rw way.end-self sound
+  ]
+  where
+    used : known.if-goes_back.self.is_used ≡ true
+    used = elim known.if-goes_back.branch [
+        | inl way ↦ rw way.self-is (rw way.starts_over.ensures.same known.requires.used)
+        | inr way ↦ rw way.self-is known.requires.used
+      ]

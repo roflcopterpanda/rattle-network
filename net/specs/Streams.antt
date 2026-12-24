@@ -5,7 +5,7 @@
 -- they are. So TCP's theorems hold for each connection by itself.
 
 from Prim.Native.Nat use ℕ, min, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌-◌, ◌/◌
-from Rattle.net.specs.Connection use Goes, HasRank, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, family, packet_len, swapped
+from Rattle.net.specs.Connection use Goes, HasRank, Hears, IsHalfOpen, IsSpent, IsNamed, SameButFree, first_reason, Packs, PacksEmpty, Quiets, Shuts, Fills, family, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Heap use earliest, key
 from Rattle.net.specs.Heap use Sound as Heap-is-sound
@@ -28,7 +28,7 @@ from Rattle.net.types.datagrams-BindError use Full as Is_full, InUse, IsBound, N
 from Rattle.net.types.streams-ConnectError use InUse as In_use, NoAddress, NoPort as No_port, NoRoom
 from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Invited, Opened, Unowned
 from Rattle.tcp.specs.Cookie use Invites, Redeems, WasSent, is_cookie, unit
-from Rattle.tcp.specs.Endpoint use Aborts, Accepts, Declines, Connects, IsConfig, IsReset, Reads, Shuts, Writes, refusal_of
+from Rattle.tcp.specs.Endpoint use Aborts, Accepts, Declines, Connects, IsConfig, IsReset, Reads, refusal_of
 from Rattle.tcp.specs.Receive use Delivers
 from Rattle.tcp.specs.State use max, refusal
 from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Segment as Segment
@@ -243,8 +243,9 @@ pub record Begun (s s' : Streams) (i : ℕ) (addresses : Addresses) (port remote
   pub free : (conn s i ≡ some was) × (was.is_used ≡ false)
   pub here : (conn s' i ≡ some now) × (now.is_used ≡ true) × (now.is_known ≡ true)
   pub began : now.began_at ≡ at
-  -- Nobody has let go of it, and no reason has ended it.
+  -- Nobody has let go of it or closed it, and no reason has ended it.
   pub fresh : (now.is_new ≡ is_new) × (now.is_left ≡ false) × (now.leave_at ≡ never) × (now.reason ≡ none)
+    × (now.is_closing ≡ false)
   pub owner : (now.addresses ≡ addresses) × (now.port ≡ port) × (now.remote_port ≡ remote_port)
   pub rings : (now.incoming ≡ was.incoming) × (now.outgoing ≡ was.outgoing)
   pub starts : Starts (length was.incoming) now.end
@@ -630,17 +631,16 @@ pub record Does (s s' : Streams) (i : ℕ) (Step : (c c' : Connection) → Type 
 abbrev pub InUse_at : Streams → ℕ → Type 0
 InUse_at s i = (c : Connection) × (conn s i ≡ some c) × (c.is_used ≡ true)
 
-abbrev pub WritesTo : (text : List ℕ) (count : ℕ) (c c' : Connection) → Type 0
-WritesTo text count c c' = Writes c.end c'.end c.outgoing c'.outgoing text count
-    × (c' ≡ record c { end = c'.end; outgoing = c'.outgoing })
-
 abbrev pub ReadsFrom : (old new : List ℕ) (count : ℕ) (c c' : Connection) → Type 0
 ReadsFrom old new count c c' = Reads (length c.incoming) c.end c'.end count
     × Delivers c.end.receive c'.end.receive c.incoming old new count
     × (c' ≡ record c { end = c'.end })
 
+abbrev pub WritesTo : (text : List ℕ) (count : ℕ) (c c' : Connection) → Type 0
+WritesTo text count c c' = Fills text count c c'
+
 abbrev pub CloseIt : (c c' : Connection) → Type 0
-CloseIt c c' = Shuts c.end c'.end × (c' ≡ record c { end = c'.end })
+CloseIt c c' = Shuts c c'
 
 abbrev pub AbortIt : (c c' : Connection) → Type 0
 AbortIt c c' = Aborts c.end c'.end
@@ -652,8 +652,8 @@ AbortIt c c' = Aborts c.end c'.end
 -- with it any text that was written to it this early.
 abbrev pub Releases : (now patience : ℕ) (c c' : Connection) → Type 0
 Releases now patience c c' = ((c.is_known ≡ false) × (c' ≡ record c { is_used = false }))
-    ⊎ ((c.is_known ≡ true) × Shuts c.end c'.end × (c'.leave_at ≡ min (now + patience) never)
-        × (c' ≡ record c { end = c'.end; is_left = true; leave_at = c'.leave_at }))
+    ⊎ ((c.is_known ≡ true) × (c'.leave_at ≡ min (now + patience) never) × (closed : Connection) × Shuts c closed
+        × (c' ≡ record closed { is_left = true; leave_at = c'.leave_at }))
 
 -- The next that is over. It was the first of those who are, or nobody before it still is.
 abbrev pub IsOver : Streams → (i : ℕ) → End → Type 0

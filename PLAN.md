@@ -248,6 +248,11 @@ that again. `receive` keeps 16 gaps. Urgent data is ordinary data, and the urgen
   end are those of the attempt without a stranger. What remains: each forged SYN gets a SYN-ACK, as at any port that listens. And if two
   open simultaneously and strangers' SYNs come to both before the real ones, neither gets the other's number, until a RST comes or both give
   up.
+- An application may write and close before the peer has answered. RFC 9293, 3.10.4, deletes the connection in SYN-SENT and gives the
+  waiting writes an error. Ours had their answer already, so the attempt goes on, and the close comes with the peer's answer: all text goes
+  out, and then the FIN (`holds_close`). Meanwhile nothing more is taken. A RST, the user timeout, `release`'s patience or an abort end it
+  as they end any attempt, with their own reason. In SYN-RECEIVED of our own attempt it waits too, also without text, so that the way back to
+  SYN-SENT stays open. If nothing was written, closing in SYN-SENT ends the attempt at once, and the reason is `Aborted`.
 - A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - Which window counts isn't decided by SND.WL1 and SND.WL2 alone, as 3.10.7.4 has it. A new ACK always brings its window.

@@ -439,8 +439,23 @@ impl Endpoint {
         count
     }
 
-    /// Nothing more will be written. The FIN goes out behind all text.
+    /// Whether `close` has to wait for the peer's answer: text waits for it, or the SYN that came may be a stranger's. It
+    /// doesn't for a listener's connection (not `is_ours`), nor once our SYN is acknowledged.
+    #[inline(always)]
+    pub fn holds_close(&self, is_ours: bool) -> bool
+        ensures { result ≡ spec.holds_close is_ours self.now }
+    {
+        match self.connection.state {
+            State::SynSent => self.send.len != 0,
+            State::SynReceived => is_ours,
+            _ => false,
+        }
+    }
+
+    /// Nothing more will be written. The FIN goes out behind all text. In SYN-SENT nothing may be left to send, as this ends
+    /// the attempt.
     pub fn close(&mut self)
+        requires { self.old.connection.state ≡ types.state-State.SynSent → self.old.send.len ≡ 0 }
         ensures { spec.Shuts self.old self.new }
     {
         self.connection.close();

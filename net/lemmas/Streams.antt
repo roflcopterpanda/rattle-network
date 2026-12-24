@@ -17,8 +17,9 @@ from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 from Rattle.net.specs.Connection use HasRank, IsHalfOpen, IsSpent, SameButFree, is_held
-from Rattle.net.specs.Connection use ArePair, Goes, Hears, IsNamed, Packs, Quiets, SameHolder, SameOwner, StartsWell, family, forgotten, packet_len, swapped
+from Rattle.net.specs.Connection use ArePair, Goes, Hears, IsNamed, Packs, Quiets, SameHolder, SameOwner, ShutsLate, StartsWell, family, forgotten, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
+from Rattle.net.specs.Lemmas.Connection use shuts-same
 from Rattle.net.specs.Heap use Has as Has_place
 from Rattle.net.specs.Heap use IsFirst as Is_first
 from Rattle.net.specs.Heap use Sound as Heap-is-sound
@@ -1402,9 +1403,23 @@ settled s i c c' places true sound here is keeps same other = rw (same refl)
 settled s i c c' places false sound here is keeps same other = settled-now s i c' places sound (other refl)
 
 -- A segment doesn't take it from the application, and neither does what we send.
+-- What the application did before the peer answered comes after the segment.
+pub late-same : (c c' : Connection) → ShutsLate c c' → c' ≡ record c { end = c'.end; is_closing = c'.is_closing; reason = c'.reason }
+late-same c c' (inl (_, is)) = rw is refl
+late-same c c' (inr (_, shuts)) = shuts-same c c' shuts
+
+shuts-held : (c c' : Connection) → ShutsLate c c' → is_held c ≡ true → is_held c' ≡ true
+shuts-held c c' late was = rw (late-same c c' late) was
+
+pub hears-owner : (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (c c' : Connection) → Hears config now h text c c'
+    → SameOwner c c' × (c'.is_known ≡ c.is_known)
+hears-owner config now h text c c' (heard, takes, late) = rw (late-same heard c' late) (record
+    { used = takes.owner.used; addresses = takes.owner.addresses; ports = takes.owner.ports; began = takes.owner.began; sizes = takes.owner.sizes }
+  , takes.known)
+
 pub hears-held : (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (c c' : Connection) → Hears config now h text c c' → is_held c ≡ true → is_held c' ≡ true
-hears-held config now h text c c' hears was =
-  let (_, _, n, is, _, _) = hears.step in rw hears.holder.left (still c.is_new c'.is_new c.is_left n.connected was is)
+hears-held config now h text c c' (heard, takes, late) was =
+  let (_, _, n, is, _, _) = takes.step in shuts-held heard c' late (rw takes.holder.left (still c.is_new heard.is_new c.is_left n.connected was is))
   where
     never : (b : Bool) → cond b false false ≡ false
     never false = refl
@@ -1554,8 +1569,8 @@ pub opened-by-cookie : (s mid s' : Streams) (now i : ℕ) (key : List ℕ) (a : 
     → h.sequence < 4294967296 → h.acknowledgment < 4294967296 → Sound mid
     → Joins s mid now i (swapped a) h.destination_port h.source_port true (StartsFrom (config_for s a) key a h now)
     → HeardBy mid s' now i a h text → (c : Connection) → conn s' i ≡ some c → c.is_new ≡ false
-opened-by-cookie s mid s' now i key a h text small small' sound (_, _, joined) (c, c', at, at', for, hears, _) d here =
-    ap (λ (c : Connection). c.is_new) (one-item (conn s' i) d c' here at') ∙ elim joined [
+opened-by-cookie s mid s' now i key a h text small small' sound (_, _, joined) (c, last, at, at', for, (c', hears, late), _) d here =
+    ap (λ (c : Connection). c.is_new) (one-item (conn s' i) d last here at' ∙ late-same c' last late) ∙ elim joined [
       | inl b ↦ from s b refl
       | inr (between, evicts, b) ↦ from between b (ap₂ (λ x y. family x y a) evicts.others.setup.configs.0 evicts.others.setup.configs.1)
     ]
