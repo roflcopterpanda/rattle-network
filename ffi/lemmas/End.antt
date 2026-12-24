@@ -1,38 +1,70 @@
 -- SPDX-License-Identifier: MIT
 
--- `has_fin` is about the peer's FIN: while a connection is open it holds exactly if the FIN came, and it doesn't change when the
--- connection ends. RCV.NXT counts the FIN, and the receive buffer's `next` counts only the text.
+-- What `rn_tcp_read` says of the end of a stream. With `End` the application has all that the peer ever wrote, and with `Closed` the peer
+-- may have had more to say. Which of the two it is, is settled when the connection ends, and nothing changes it later.
 
 mod End where
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
-from Rattle.ffi.specs.Stack use has_fin
-from Rattle.tcp.specs.Endpoint use Aborts, Follows, Sound, has_ended, is_following
-from Rattle.tcp.specs.State use Is
-from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint
-from Rattle.tcp.types use receive-Receive as Receive
-from native.Bool use eqb
-from std.Bool use Bool, false, not, true
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.ffi.specs.Stack use HasFin, HasNoFin, Reads, place_of, streams
+from Rattle.ffi.types use stack-Stack as Stack
+from Rattle.ffi.types.status-Refusal use Closed as Is_lost, End as Is_end
+from Rattle.net.specs.Streams use conn
+from Rattle.net.types use connection-Connection as Connection
+from Rattle.tcp.specs.Endpoint use Aborts, Arrived, Nexts, SameFin, Shuts, Sound, has_ended
+from Rattle.tcp.specs.Lemmas.Fin use end-leaves, next-leaves
+from Rattle.tcp.specs.Receive use Holds
+from Rattle.tcp.specs.State use Closes, Tcb, closed, one
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment
+from Rattle.tcp.types.state-State use Closed
+from Rattle.wire.types use tcp-Header as Header
+from RattleGenerated.Prelude use Err, ◌≢◌
+from std.Bool use false, true
 from std.List use List
-from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
-use Rattle.tcp.specs.State as state
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- `rcv` is one behind `x` if the FIN came.
-differ : (x rcv : ℕ) (b : Bool) → x + state.one b ≡ rcv → not (eqb (rcv % 4294967296) (x % 4294967296)) ≡ b
-differ x rcv false is = grind only (is)
-differ x rcv true is = grind only (is)
+-- `read` is the position in the peer's stream up to which the application has read, and `t.rcv` is RCV.NXT, without its 32 bits.
+pub all-read : (s s' : Stack) (id : ℕ) (out out' : List ℕ) → Reads s s' id out out' (Err Is_end)
+    → (c : Connection) × (conn (streams s) (place_of id) ≡ some c)
+      × ((config : Config) (incoming outgoing : ℕ) (t : Tcb) (stream : ℕ → ℕ) (read : ℕ) → Sound config incoming outgoing c.end t
+        → Holds stream read c.end.receive c.incoming
+        → t.rcv % 4294967296 ≡ (read + 1) % 4294967296)
+all-read s s' id out out' (past, _) = (past.it, past.here, λ config incoming outgoing t stream read sound holds.
+  let (empty, came) = past.over in let is = sound.is.rcv in let next = holds.next in grind only (empty, came, is, next))
 
-pub while-open : (stream : ℕ → ℕ) (read : ℕ) (e : Endpoint) (ring : List ℕ) (t : state.Tcb) → Is e.connection t → Follows stream read e ring t
-    → is_following t.state ≡ true → has_fin e ≡ has_ended t.state
-while-open stream read e ring t is f open_ =
-  ap₂ (λ a b. not (eqb a b)) (sym is.rcv) f.holds.next ∙ differ (read + e.receive.len) t.rcv (has_ended t.state) (f.next open_)
+pub broke-off : (s s' : Stack) (id : ℕ) (out out' : List ℕ) → Reads s s' id out out' (Err Is_lost)
+    → (c : Connection) × (conn (streams s) (place_of id) ≡ some c) × (c.end.connection.state ≡ Closed)
+      × ((config : Config) (incoming outgoing : ℕ) (t : Tcb) (stream : ℕ → ℕ) (read : ℕ) → Sound config incoming outgoing c.end t
+        → Holds stream read c.end.receive c.incoming
+        → t.rcv % 4294967296 ≡ read % 4294967296)
+broke-off s s' id out out' (past, _) = (past.it, past.here, past.over.2, λ config incoming outgoing t stream read sound holds.
+  let (empty, none_came, _) = past.over in let is = sound.is.rcv in let next = holds.next in grind only (empty, none_came, is, next))
 
--- Whatever ends a connection leaves RCV.NXT and the buffer.
-pub stays : (e e' : Endpoint) (t t' : state.Tcb) → Is e.connection t → Is e'.connection t' → t'.rcv ≡ t.rcv → e'.receive.next ≡ e.receive.next
-    → has_fin e' ≡ has_fin e
-stays e e' t t' is is' rcv next = ap₂ (λ a b. not (eqb a b)) (sym is'.rcv ∙ ap (λ n. n % 4294967296) rcv ∙ is.rcv) next
+-- All that can end a connection: a segment (a RST, the last ACK, one with malformed options), the time (the peer answers no more, or
+-- TIME-WAIT is over), and the application, which closes an attempt or aborts.
+pub data Passes (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t : Tcb) : Type 0 where
+  hears : (now : ℕ) (ring ring' : List ℕ) (h : Header) (text : List ℕ) (n : Notices) (seq ack : ℕ) (t' : Tcb)
+    → Arrived c now incoming outgoing e e' ring ring' h text n t seq ack t' → Passes c incoming outgoing e e' t
+  sends : (result : Option Segment) (t' : Tcb) → Nexts c incoming outgoing e e' result t t' → Passes c incoming outgoing e e' t
+  shuts : Shuts e e' → Passes c incoming outgoing e e' t
+  aborts : Aborts e e' → Passes c incoming outgoing e e' t
 
-pub aborted : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t : state.Tcb) → Sound c incoming outgoing e t → Aborts e e' → has_fin e' ≡ has_fin e
-aborted c incoming outgoing e e' t sound (ends, _) =
-  let (t', sound', is) = ends.sound c incoming outgoing t sound in
-  stays e e' t t' sound.is sound'.is (ap (λ t. t.rcv) is) (ap (λ r. r.next) ends.buffers.1)
+-- Once it is closed, it shows of the FIN what it showed before, however it was closed, and so on for as long as it is there.
+pub stays : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t : Tcb) → Sound c incoming outgoing e t → Passes c incoming outgoing e e' t
+    → e'.connection.state ≡ Closed → SameFin e e'
+stays c incoming outgoing e e' t was (hears now ring ring' h text n seq ack t' is) over = is.closes (sym is.sound.is.state ∙ over)
+stays c incoming outgoing e e' t was (sends result t' is) over = next-leaves c incoming outgoing e e' result t t' was is
+stays c incoming outgoing e e' t was (shuts (ends, _)) over = end-leaves c incoming outgoing e e' Closes t was ends (λ t t' does. grind only (does))
+stays c incoming outgoing e e' t was (aborts (ends, _)) over = end-leaves c incoming outgoing e e' (λ t u. u ≡ closed t) t was ends (λ t t' is. ap (λ t. t.rcv) is)
+
+-- So `rn_tcp_read` ends with `End` exactly if the FIN had come when the connection ended. Without it, it is `Closed`.
+pub settled : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t : Tcb) → Sound c incoming outgoing e t → e.receive.next < 4294967296
+    → t.state ≢ Closed → Passes c incoming outgoing e e' t → e'.connection.state ≡ Closed
+    → (has_ended t.state ≡ true → HasFin e') × (has_ended t.state ≡ false → HasNoFin e')
+settled c incoming outgoing e e' t was small lives passes over =
+  let kept = stays c incoming outgoing e e' t was passes over in
+  let (came, at, is) = was.fin in
+  let same = is lives in
+  ( (λ ended. let one_more = subst (λ b. e.connection.expected ≡ (e.receive.next + one b) % 4294967296) (same ∙ ended) at in grind only (kept, one_more))
+  , (λ not_ended. let none_more = subst (λ b. e.connection.expected ≡ (e.receive.next + one b) % 4294967296) (same ∙ not_ended) at in grind only (kept, none_more, small)) )

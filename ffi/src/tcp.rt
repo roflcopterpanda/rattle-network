@@ -7,7 +7,6 @@ use crate::status::Refusal;
 use net::connection::{Connection, End};
 use net::datagrams::BindError;
 use net::streams::ConnectError;
-use tcp::endpoint::Endpoint;
 use tcp::state::State;
 use wire::pseudo::{Address, Addresses};
 
@@ -36,19 +35,6 @@ fn takes_text(it: &Connection) -> bool
     ensures { result ≡ spec.can_write it.now }
 {
     !it.is_closing && matches!(it.end.connection.state, State::Established | State::CloseWait | State::SynSent | State::SynReceived)
-}
-
-/// Whether all that the peer sends has come, and with it its FIN. A closed connection still shows it: RCV.NXT is behind the FIN
-/// then, and otherwise behind the text.
-#[inline(always)]
-fn has_all(end: &Endpoint) -> bool
-    ensures { result ≡ spec.has_all end.now }
-{
-    match end.connection.state {
-        State::CloseWait | State::Closing | State::LastAck | State::TimeWait => true,
-        State::Closed => end.connection.expected != end.receive.next,
-        _ => false,
-    }
 }
 
 fn unopened(why: ConnectError) -> Refusal
@@ -94,11 +80,14 @@ impl Stack {
         let streams = &mut self.station.link.host.ip.streams;
         let Some(i) = live(&self.places, &streams.connections, id) else { return Err(Refusal::Stale) };
         let end = &streams.connections[i].end;
-        if end.receive.len == 0 && has_all(end) {
-            return Err(Refusal::End);
-        }
-        if end.receive.len == 0 && end.is_closed() {
-            return Err(Refusal::Closed);
+        if end.receive.len == 0 {
+            // RCV.NXT counts the peer's FIN, and the buffer's own number doesn't. That still shows once the connection is over.
+            if end.connection.expected != end.receive.next {
+                return Err(Refusal::End);
+            }
+            if end.is_closed() {
+                return Err(Refusal::Closed);
+            }
         }
         Ok(streams.read(i, out))
     }
