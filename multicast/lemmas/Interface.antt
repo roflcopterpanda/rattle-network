@@ -7,15 +7,16 @@ from Rattle.multicast.specs.Group use
     CantJoin as Group-cant-join, Clears as Group-clears, Joined as Group-joined, Joins as Group-joins, Leaves as Group-leaves, Left as Group-left, Opens,
     SameSetup, Sound as Group-is-sound, ToldInTurn
 from Rattle.multicast.specs.Interface use
-    Asks, CantJoin, Clears, ClearsAt, Claims, Finds, FindsSpare, Frees, Is, IsFine, IsFresh, Joined, JoinedAt, Joins, Leaves, Left, LeftAt, LeastLoss, NoRoom, Others, Overlaps, Same,
+    Asks, CantJoin, Clears, ClearsAt, Claims, Finds, FindsSpare, Frees, Is, IsFine, IsFresh, Joined, JoinedAt, Joins, Leaves, Left, LeftAt, LeastLoss, NoRoom, Others, Overlaps, Same, SameRoom,
     Sound, Took, Undone, Wants, at, at_list, binding, bindings, no_group, number_of
 from Rattle.multicast.types use group-Group as Group, group-JoinError as JoinError, group-Member as Member, interface-Interface as Interface
 from Rattle.multicast.types.group-JoinError use BadSource, IsMember, ManyGroups, ManyMembers, NeedsSource, NoGroup
 from Rattle.net.specs.Key use IsAddress, bound_key
 from Rattle.net.specs.Lemmas.Lists use item-is
 from Rattle.net.specs.Lemmas.Owners use binds, local-same, unbinds
+from Rattle.net.specs.Lemmas.Table use hash-since, same-hash
 from Rattle.net.specs.Owners use Binding, Keeps
-from Rattle.net.specs.Table use Inserts, IsNew, Removes
+from Rattle.net.specs.Table use Inserts, IsNew, Removes, SameHash
 from Rattle.net.specs.Table use Finds as Table-finds, Has as Table-has
 from Rattle.net.types use table-Table as Table
 from Rattle.wire.types use pseudo-Address as Address
@@ -31,6 +32,20 @@ same_or_not i j = grind
 
 pub at-is : (n : Interface) (i : ℕ) (l : List Group) (g : Group) → l ≡ n.groups → get_elem? l i ≡ some g → at n i ≡ g
 at-is n i l g same is = item-is n.groups i no_group g (ap (λ l. get_elem? l i) (sym same) ∙ is)
+
+-- ---- What was allocated
+
+pub room-same : (old new : Interface) → new ≡ old → SameRoom old new
+room-same old new is = rw is record { members = λ _. refl; table = record { seed = refl; size = refl } }
+
+pub room-since : (a b c : Interface) → SameRoom a b → SameRoom b c → SameRoom a c
+room-since a b c x y = record { members = λ i. y.members i ∙ x.members i; table = hash-since a.table b.table c.table x.table y.table }
+
+pub room-at : (old new : Interface) (i : ℕ) → Others old new i → length (at new i).members ≡ length (at old i).members → SameHash old.table new.table
+    → SameRoom old new
+room-at old new i others here table = record
+  { members = λ j. elim (same_or_not j i) [ | inl is ↦ rw is here | inr ne ↦ ap (λ g. length g.members) (others.same j ne) ]
+  ; table = table }
 
 -- ---- One group changes
 
@@ -169,6 +184,7 @@ pub record ClearedTo (n : ℕ) (old new : Interface) (now socket : ℕ) : Type 0
   pub inside : n ≤ length old.groups
   pub before : (i : ℕ) → i < n → Group-clears (at old i) (at new i) now socket
   pub behind : (i : ℕ) → n ≤ i → at new i ≡ at old i
+  pub room : SameRoom old new
 
 -- One group changes, whose members were `P` of what they were.
 only-there : (old new : Interface) (i : ℕ) (address : Address) (P : Member → Type 0) → Others old new i → Is old i address → Is new i address
@@ -377,8 +393,8 @@ leave-done old new now socket address source r i result asks sound is unchanged 
 -- ---- Taking a socket out of all
 
 pub cleared-more : (n : ℕ) (old mid new : Interface) (now socket : ℕ) → ClearedTo n old mid now socket → n < length old.groups → Sound new
-    → ClearsAt mid new now n socket → ClearedTo (n + 1) old new now socket
-cleared-more n old mid new now socket c lt sound step = record
+    → ClearsAt mid new now n socket → SameRoom mid new → ClearedTo (n + 1) old new now socket
+cleared-more n old mid new now socket c lt sound step room = record
   { sound = sound
   ; count = step.others.count ∙ c.count
   ; inside = omega lt
@@ -387,6 +403,7 @@ cleared-more n old mid new now socket c lt sound step = record
       | inr is ↦ rw is (subst (λ g. Group-clears g (at new n) now socket) (c.behind n omega) step.cleared)
     ]
   ; behind = λ i le. step.others.same i (λ same. omega (same, le)) ∙ c.behind i (omega le)
+  ; room = room-since old mid new c.room room
   }
 
 pub cleared-all : (old new : Interface) (now socket : ℕ) → ClearedTo (length old.groups) old new now socket → Clears old new now socket

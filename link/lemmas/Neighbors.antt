@@ -17,7 +17,7 @@ from native.List use get_elem?, length, length-set, set
 from std.Bool use Bool, cond, false, true, ◌||◌
 from native.Bool use eqb, leb
 from std.List use List, [], ◌∷◌
-from std.Option use Option, none, some
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub Unknown : Neighbors → (now : ℕ) → Hop → (seen : ℕ) → Type 0
@@ -101,11 +101,13 @@ at_either old new k i y is inside = elim (split i k) [
     split : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
     split a b = grind
 
-pub others-set : (old new : Waiting) (i : ℕ) (s : Slot) → i < length old.slots → new.slots ≡ set old.slots i s → Others old new i
-others-set old new i s lt is = record {
+pub others-set : (old new : Waiting) (i : ℕ) (s : Slot) → i < length old.slots → new.slots ≡ set old.slots i s
+    → ((a : Slot) → get_elem? old.slots i ≡ some a → length s.bytes ≡ length a.bytes) → Others old new i
+others-set old new i s lt is room = record {
   inside = lt;
   count = ap length is ∙ length-set old.slots i s;
   same = λ j ne. ap (λ l. get_elem? l j) is ∙ at_set_other old.slots i j s ne;
+  room = λ a b was now. ap (λ x. length x.bytes) (some-injective _ _ (sym now ∙ ap (λ l. get_elem? l i) is ∙ at_set_same old.slots i s lt)) ∙ room a was;
 }
 
 pub set-same : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ some x → set l i x ≡ l

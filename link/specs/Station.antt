@@ -30,7 +30,7 @@ from Rattle.link.types.station-Way use Everyone, Nowhere, Via
 from Rattle.net.specs.Packet use opened, payload
 from Rattle.net.specs.Routes use has, hop, is_broadcast, is_net_broadcast, is_ours, source
 from Rattle.net.types use packet-Opened as Opened, routes-Family as Family, routes-Routes as Routes
-from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
+from Rattle.udp.specs.Queue use SameSize, Datagram, IsFull, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
 from Rattle.wire.specs.Ipv4 use u8_at, u32_at
@@ -116,6 +116,7 @@ pub record SameButLink (s s' : Station) : Type 0 where
   pub mac : s'.mac ≡ s.mac
   pub waiting_is : s'.waiting ≡ s.waiting
   pub lost : s'.lost ≡ s.lost
+  pub had : s'.had_answer ≡ s.had_answer
 
 abbrev pub nobody : Path
 nobody = record { addresses = Both4 0 0; source_port = 0; destination_port = 0 }
@@ -123,6 +124,7 @@ nobody = record { addresses = Both4 0 0; source_port = 0; destination_port = 0 }
 -- One more frame waits, or there is no room for it.
 pub record Queues (q q' : Queue) (frame : List ℕ) : Type 0 where
   pub how : (waiting q' ≡ waiting q ++ [ datagram nobody frame ]) ⊎ ((q' ≡ q) × IsFull q (length frame))
+  pub size : SameSize q q'
 
 pub record Answers (s s' : Station) (frame : List ℕ) : Type 0 where
   pub same : SameButLink s s'
@@ -394,7 +396,8 @@ Puts out frame (Frame n) = (n ≡ length frame) × (take n out ≡ frame)
 -- The first answer that waits goes out. The next one has to wait until the host was asked for a packet (`had_answer`),
 -- so many questions can't keep UDP and TCP from sending.
 abbrev pub SendsAnswer : (s s' : Station) (out : List ℕ) → Sent → Type 0
-SendsAnswer s s' out result = SameButLink s s' × (s'.neighbors ≡ s.neighbors) × (s'.is_released ≡ s.is_released)
+SendsAnswer s s' out result = (s'.host ≡ s.host) × (s'.mac ≡ s.mac) × (s'.waiting ≡ s.waiting) × (s'.lost ≡ s.lost)
+    × SameSize s.answers s'.answers × (s'.neighbors ≡ s.neighbors) × (s'.is_released ≡ s.is_released)
     × (s'.had_answer ≡ true) × (x : Datagram) × (waiting s.answers ≡ x ∷ waiting s'.answers) × Puts out x.payload result
 
 -- Our question who has an address, to all stations, or to the address's own group.
@@ -420,7 +423,6 @@ Questions s next out result = ((question s next ≡ none) × (result ≡ Again))
 
 abbrev pub Asks : (now : ℕ) (s s' : Station) (out : List ℕ) → Sent → Type 0
 Asks now s s' out result = SameButLink s s' × (s'.answers ≡ s.answers) × (s'.is_released ≡ s.is_released)
-    × (s'.had_answer ≡ s.had_answer)
     × ((Requests s.neighbors s'.neighbors now none × (result ≡ Again))
       ⊎ ((next : Hop) × Requests s.neighbors s'.neighbors now (some next) × Questions s next out result))
 

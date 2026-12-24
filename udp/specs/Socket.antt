@@ -3,8 +3,9 @@
 -- A socket's queues. A datagram that has come is taken whole, or dropped whole and counted.
 
 from Prim.Native.Nat use ◌%◌, ◌+◌, ◌^◌, ℕ
-from Rattle.udp.specs.Queue use IsFull, Sound as Queue-is-sound, datagram, waiting
+from Rattle.udp.specs.Queue use IsFull, SameSize, Sound as Queue-is-sound, datagram, waiting
 from Rattle.udp.types use queue-Path as Path, socket-Socket as Socket
+from RattleGenerated.Prelude use ◌≢◌
 from native.List use length
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -13,6 +14,8 @@ from std.Path use ◌≡◌
 pub record Sound (s : Socket) : Type 0 where
   pub incoming : Queue-is-sound s.incoming
   pub outgoing : Queue-is-sound s.outgoing
+  -- "A host MUST NOT send a datagram with a Time-to-Live (TTL) value of zero" (RFC 1122, 3.2.1.7).
+  pub hops : s.hop_limit ≢ 0
 
 pub record Arrives (old new : Socket) (path : Path) (payload : List ℕ) (result : Bool) : Type 0 where
   pub sound : Sound new
@@ -22,3 +25,4 @@ pub record Arrives (old new : Socket) (path : Path) (payload : List ℕ) (result
     → (new.incoming ≡ old.incoming) × (new.dropped ≡ (old.dropped + 1) % 2 ^ 64) × IsFull old.incoming (length payload)
   pub binding : (new.local ≡ old.local) × (new.port ≡ old.port) × (new.hop_limit ≡ old.hop_limit)
   pub outgoing : new.outgoing ≡ old.outgoing
+  pub size : SameSize old.incoming new.incoming

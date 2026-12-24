@@ -131,19 +131,19 @@ arrived x x' now random a bytes (Was_opened i) (h, decoded, free, l, listens, op
   let (c, c', was, now_is, for_it, hears, others) = opens.hears in
   joins-calm x opens.mid now i _ _ _ true _ opens.joins j ne (others-calm i opens.mid x' others j ne on)
 arrived x x' now random a bytes Invited (h, decoded, free, by) = same-calm x x' by.same.3
-arrived x x' now random a bytes Unowned (h, decoded, free, refuses) = same-calm x x' refuses.connections
-arrived x x' now random a bytes Full (h, decoded, free, room, setup, same) = same-calm x x' same
+arrived x x' now random a bytes Unowned (h, decoded, free, refuses) = same-calm x x' refuses.same.connections
+arrived x x' now random a bytes Full (h, decoded, free, room, same) = same-calm x x' same.connections
 
 received : (n n' : Interface) (now random : ℕ) (bytes : List ℕ) (what : Received) → Interface-receives n n' now random bytes what
     → Moves n.streams n'.streams (kind_of (Link (Is_host (Ip what))))
 received n n' now random bytes Is_broken (same, why) = same-calm n.streams n'.streams (ap (λ n. n.streams.connections) same)
 received n n' now random bytes Foreign (o, opens, other, same) = same-calm n.streams n'.streams (ap (λ n. n.streams.connections) same)
 received n n' now random bytes Unknown (o, for_us, tcp, udp, same) = same-calm n.streams n'.streams (ap (λ n. n.streams.connections) same)
-received n n' now random bytes (Udp (Taken i)) (o, for_us, udp, other, setup, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
-received n n' now random bytes (Udp (Dropped i)) (o, for_us, udp, other, setup, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
-received n n' now random bytes (Udp Nobodys) (o, for_us, udp, other, setup, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
-received n n' now random bytes (Udp Bad) (o, for_us, udp, other, setup, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
-received n n' now random bytes (Tcp what) (o, for_us, tcp, other, setup, same, does) = arrived n.streams n'.streams now random _ _ what does
+received n n' now random bytes (Udp (Taken i)) (o, for_us, udp, other, setup, _, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+received n n' now random bytes (Udp (Dropped i)) (o, for_us, udp, other, setup, _, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+received n n' now random bytes (Udp Nobodys) (o, for_us, udp, other, setup, _, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+received n n' now random bytes (Udp Bad) (o, for_us, udp, other, setup, _, same, does) = same-calm n.streams n'.streams (ap (λ x. x.connections) same)
+received n n' now random bytes (Tcp what) (o, for_us, tcp, other, setup, _, same, does) = arrived n.streams n'.streams now random _ _ what does
 
 -- ---- A packet for the host
 
@@ -326,8 +326,8 @@ goes-same config now c c' result goes = grind only (goes.owner.used, goes.holder
 
 quiets-calm : (config : Config) (now : ℕ) (c c' : Connection) → Quiets config now c c' → is_open (some c') ≡ true → is_open (some c) ≡ true
 quiets-calm config now c c' q on = sym (goes-same config now c q.after none q.goes) ∙ elim q.is_now [
-    | inl is ↦ ap (λ c. is_open (some c)) (sym is) ∙ on
-    | inr (is, closed) ↦ grind only (is, on) ]
+    | inl (_, is) ↦ ap (λ c. is_open (some c)) (sym is) ∙ on
+    | inr (closed, known_is, is) ↦ grind only (is, on) ]
 
 stays-calm : (now : ℕ) (x x' : Streams) (j : ℕ) → SameSetup x x' → StaysOrQuiets now x x' j → is_open (conn x' j) ≡ true → is_open (conn x j) ≡ true
 stays-calm now x x' j setup stays on = by (conn x j) refl
@@ -354,7 +354,7 @@ streams-calm now x x' out (some len) (small, setup, inr (inl (turn, was, refusal
     | inr ne ↦ stays-calm now x x' j setup (sends.others j ne) on ]
 
 ip-sends : (now : ℕ) (n n' : Interface) (out : List ℕ) (result : Option ℕ) → Interface-transmits now n n' out result → Calm n.streams n'.streams
-ip-sends now n n' out none (setup, same, unsent, quiet) = streams-calm now n.streams n'.streams out none quiet
+ip-sends now n n' out none (setup, _, same, unsent, quiet) = streams-calm now n.streams n'.streams out none quiet
 ip-sends now n n' out (some len) (small, setup, inl udp) = elim udp.turn [
     | inl (turn, same) ↦ same-calm n.streams n'.streams (ap (λ x. x.connections) same)
     | inr quiet ↦ streams-calm now n.streams n'.streams out none quiet ]
@@ -407,7 +407,7 @@ releases-one now l l' out Asks_again (released, same, does) = hosts-calm l l' sa
 releases-one now l l' out (Frame n) (r, n_is, released, same, does, to) = hosts-calm l l' same.host
 
 link-step : (now : ℕ) (l l' : LinkStation) (out : List ℕ) (result : Sent) → Steps now l l' out result → Link-calm l l'
-link-step now l l' out result (inl (had, answers)) = hosts-calm l l' answers.0.host
+link-step now l l' out result (inl (had, answers)) = hosts-calm l l' answers.0
 link-step now l l' out result (inr (inl (late, asks))) = hosts-calm l l' asks.0.host
 link-step now l l' out result (inr (inr (inl (released, does)))) = releases-one now l l' out result does
 link-step now l l' out result (inr (inr (inr (early, released, turn, does)))) = link-sends now l l' out result does
@@ -655,7 +655,7 @@ ended-stays s s' (Err Has_nothing) (same, places, now_is, ended) = same-stays s 
 ended-stays s s' (Err _) does = absurd does
 
 pub listens-stays : (s s' : Stack) (l : ℕ) (local : Option Address) (port : ℕ) (r : Result ⊤ Refusal) → Listens s s' l local port r → Stays s s'
-listens-stays s s' l local port (Ok _) (inside, bound, same, places, now_is) = same-stays s s' bound.connections places same.rest.2
+listens-stays s s' l local port (Ok _) (inside, bound, same, places, now_is) = same-stays s s' bound.rest.connections places same.rest.2
 listens-stays s s' l local port (Err Index) (outside, same) = nothing-new s s' same
 listens-stays s s' l local port (Err Port) (zero_is, same) = nothing-new s s' same
 listens-stays s s' l local port (Err InUse) (same, inside, why) = nothing-new s s' same
@@ -663,7 +663,7 @@ listens-stays s s' l local port (Err Full_table) (same, why) = nothing-new s s' 
 listens-stays s s' l local port (Err _) does = absurd does
 
 pub unlistens-stays : (s s' : Stack) (l : ℕ) (r : Result ⊤ Refusal) → Unlistens s s' l r → Stays s s'
-unlistens-stays s s' l (Ok _) (inside, unbinds, same, places, now_is) = same-stays s s' unbinds.connections places same.rest.2
+unlistens-stays s s' l (Ok _) (inside, unbinds, same, places, now_is) = same-stays s s' unbinds.rest.connections places same.rest.2
 unlistens-stays s s' l (Err Index) (outside, same) = nothing-new s s' same
 unlistens-stays s s' l (Err _) does = absurd does
 
@@ -747,9 +747,9 @@ limits-stays s s' i hops (Err Setting) (zero_is, same) = nothing-new s s' same
 limits-stays s s' i hops (Err _) does = absurd does
 
 pub hands-out-stays : (s s' : Stack) (i : ℕ) (r : Result (Path × List ℕ) Refusal) → Hands_out s s' i r → Stays s s'
-hands-out-stays s s' i (Ok (path, text)) (has, received, same, now_is) = udp-stays s s' same
+hands-out-stays s s' i (Ok (path, text)) (has, _, same, now_is) = udp-stays s s' same
 hands-out-stays s s' i (Err Index) (outside, same) = nothing-new s s' same
-hands-out-stays s s' i (Err Has_nothing) (has, received, same, now_is) = udp-stays s s' same
+hands-out-stays s s' i (Err Has_nothing) (has, _, same, now_is) = udp-stays s s' same
 hands-out-stays s s' i (Err _) does = absurd does
 
 ip-sent : (n n' : Interface) (i : ℕ) (a : Option Addresses) (port : ℕ) (text : List ℕ) (r : Result ⊤ SendError) → Interface-sent n n' i a port text r

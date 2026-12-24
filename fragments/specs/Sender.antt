@@ -14,7 +14,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.fragments.specs.Idents use counted, number
 from Rattle.fragments.specs.Split use fragment, head_len, part_len
 from Rattle.fragments.types use sender-Sender as Sender, split-Common as Common
-from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
+from Rattle.udp.specs.Queue use Datagram, IsFull, SameSize, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.types use pseudo-Addresses as Addresses
@@ -64,6 +64,7 @@ pub record Pushes (old new : Sender) (path : Path) (payload : List ℕ) (result 
   pub taken : result ≡ true → waiting new.queue ≡ waiting old.queue ++ [ datagram path payload ]
   pub left : result ≡ false → (new.queue ≡ old.queue) × IsFull old.queue (length payload)
   pub same : new ≡ record old { queue = new.queue }
+  pub size : SameSize old.queue new.queue
 
 -- A payload gets its number when its first fragment goes out.
 abbrev pub Numbers : (old new : Sender) → Addresses → Type 0
@@ -83,6 +84,7 @@ pub record Sends (old new : Sender) (out : List ℕ) (len : ℕ) (x : Datagram) 
   pub numbers : Numbers old new x.path.addresses
   pub written : take len out ≡ fragment (common_of x new.ident) old.mtu x.payload old.at
   pub len_is : (len ≡ head_len x.path.addresses + part_len x.path.addresses old.mtu (length x.payload) old.at) × (len ≤ old.mtu)
+  pub size : SameSize old.queue new.queue
   pub goes_on : GoesOn old new x (old.at + part_len x.path.addresses old.mtu (length x.payload) old.at)
 
 abbrev pub Transmits : (old new : Sender) (out : List ℕ) → Option ℕ → Type 0

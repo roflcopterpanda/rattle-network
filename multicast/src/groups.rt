@@ -117,6 +117,7 @@ impl Groups {
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Receives self.old self.new now time routes.now packet.now result }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
     {
         let seen = self.interface.look(routes, packet);
         match &seen {
@@ -135,6 +136,7 @@ impl Groups {
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
         ensures done { spec.HearsAsked self.old self.new now it.now }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
     {
         let wait = it.wait as u64 * 1000;
         let most = if wait < PAUSE { PAUSE } else { wait };
@@ -213,6 +215,7 @@ impl Groups {
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
         ensures done { interface_spec.Joined self.old.interface self.new.interface now socket group.now source.now result }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
         ensures rest { spec.Counts self.old self.new (spec.is_ok result) }
     {
         self.interface.join(now, socket as u32, group, source)?;
@@ -229,6 +232,7 @@ impl Groups {
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
         ensures done { interface_spec.Left self.old.interface self.new.interface now socket group.now source.now result }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
         ensures rest { spec.Counts self.old self.new result }
     {
         if !self.interface.leave(now, socket as u32, group, source) {
@@ -245,6 +249,7 @@ impl Groups {
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Closes self.old self.new now socket }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
     {
         self.interface.clear(now, socket as u32);
         self.changes = self.changes.wrapping_add(1);
@@ -324,6 +329,7 @@ impl Groups {
         requires soon { now < 2 ^ 63 }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Stirs self.old self.new six now }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
     {
         let spread = if six { self.six.fires(now) } else { self.four.fires(now) };
         if let Some(spread) = spread {
@@ -340,6 +346,7 @@ impl Groups {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits self.old self.new now out.new result }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
         ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         if self.had_report && !self.outgoing.is_empty() {
@@ -376,6 +383,7 @@ impl Groups {
         requires room { self.old.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.TransmitsReport self.old self.new now out.new result }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
         ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         self.stir(false, now, random);
@@ -397,6 +405,7 @@ impl Groups {
         requires room { self.old.mtu ≡ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.ReportsIn 3 only self.old self.new now out.new result }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
         ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         if let Some(len) = self.report(only, now, random, out) {
@@ -441,6 +450,7 @@ impl Groups {
         requires room { self.old.mtu ≡ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Reports only self.old self.new now out.new result }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
         ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         let Next { is_v6: six, slot } = self.cursor(only);
@@ -467,6 +477,7 @@ impl Groups {
         requires room { self.old.mtu ≡ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.ReportsOld only self.old self.new oldest now out.new result }
+        ensures room { interface_spec.SameRoom self.old.interface self.new.interface }
         ensures drawn { round_spec.AllDrawn self.old.interface self.new.interface now random }
     {
         let Next { is_v6: six, slot } = self.cursor(only);

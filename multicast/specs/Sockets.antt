@@ -6,7 +6,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.multicast.specs.Group use Admits, member
 from Rattle.multicast.types use group-Group as Group, sockets-Socket as Socket
-from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
+from Rattle.udp.specs.Queue use Datagram, IsFull, SameSize, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
 from RattleGenerated.Prelude use ⊤, ◌≢◌
@@ -44,6 +44,7 @@ pub record SameSetup (old new : Socket) : Type 0 where
 pub record Arrives (old new : Socket) (path : Path) (time : ℕ) (payload : List ℕ) (result : Bool) : Type 0 where
   pub sound : Sound new
   pub same : SameSetup old new
+  pub size : SameSize old.incoming new.incoming
   pub taken : result ≡ true
     → (waiting new.incoming ≡ waiting old.incoming ++ [ datagram path (stamped time payload) ]) × (new.dropped ≡ old.dropped)
   pub lost : result ≡ false
@@ -57,6 +58,7 @@ abbrev pub Receives : (old new : Socket) → Option (Path × ℕ × List ℕ) �
 Receives old new none = (new ≡ old) × (waiting old.incoming ≡ [])
 Receives old new (some (path, time, payload)) =
     (waiting old.incoming ≡ datagram path (stamped time payload) ∷ waiting new.incoming) × SameSetup old new × (new.dropped ≡ old.dropped)
+    × SameSize old.incoming new.incoming
 
 -- ---- Which sockets get a datagram
 

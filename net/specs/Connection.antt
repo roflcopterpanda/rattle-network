@@ -23,7 +23,7 @@ from native.List use length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌
 from std.Option use Option, none, some
-from RattleGenerated.Prelude use ◌⊎◌
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from std.Path use ◌≡◌
 
 abbrev pub is_over : Endpoint → Bool
@@ -138,7 +138,7 @@ reason_of _ = TimedOut
 pub record Goes (config : Config) (now : ℕ) (old new : Connection) (result : Option Segment) : Type 0 where
   pub owner : SameOwner old new
   pub known : new.is_known ≡ old.is_known
-  pub holder : (new.is_new ≡ old.is_new) × (new.is_left ≡ old.is_left)
+  pub holder : (new.is_new ≡ old.is_new) × SameHolder old new
   pub rings : (new.incoming ≡ old.incoming) × (new.outgoing ≡ old.outgoing)
   pub from : Endpoint
   pub timely : Timely now old from
@@ -153,11 +153,12 @@ pub record Goes (config : Config) (now : ℕ) (old new : Connection) (result : O
 abbrev pub forgotten : Connection → Connection
 forgotten c = record c { is_known = false; is_used = c.is_used && is_held c }
 
--- It had nothing to send. If it is over, then nothing finds it any more.
+-- It had nothing to send. If it is over, it is forgotten now, neither later nor before.
 pub record Quiets (config : Config) (now : ℕ) (c c' : Connection) : Type 0 where
   pub after : Connection
   pub goes : Goes config now c after none
-  pub is_now : (c' ≡ after) ⊎ ((c' ≡ forgotten after) × (after.end.connection.state ≡ Closed))
+  pub is_now : (((after.end.connection.state ≢ Closed) ⊎ (after.is_known ≡ false)) × (c' ≡ after))
+      ⊎ ((after.end.connection.state ≡ Closed) × (after.is_known ≡ true) × (c' ≡ forgotten after))
 
 -- ---- Packets
 

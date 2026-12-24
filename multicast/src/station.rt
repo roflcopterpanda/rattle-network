@@ -18,6 +18,7 @@ use wire::ethernet::{self, Header};
 use wire::pseudo::Addresses;
 
 ghost { from native.List use length };
+ghost { use Rattle.multicast.specs.Round as round_spec };
 ghost { use Rattle.multicast.specs.Station as spec };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
 
@@ -191,6 +192,7 @@ impl Station {
         requires room { (14 + self.old.link.host.ip.mtu ≤ length out.old) × (14 + self.old.groups.mtu ≤ length out.old) }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Transmits self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.groups.interface self.new.groups.interface now random }
     {
         if self.had_group {
             self.had_group = false;
@@ -212,6 +214,7 @@ impl Station {
         requires room { 14 + self.old.groups.mtu ≤ length out.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.FromGroups self.old self.new now out.new result }
+        ensures drawn { round_spec.AllDrawn self.old.groups.interface self.new.groups.interface now random }
         ensures size { length out.new ≡ length out.old }
     {
         let (head, packet) = out.split_at_mut(14);

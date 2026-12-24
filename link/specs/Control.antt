@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.link.types use control-Control as Control
 from Rattle.net.specs.Packet use head, head_len
-from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
+from Rattle.udp.specs.Queue use Datagram, IsFull, SameSize, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path
 from Rattle.wire.types use icmp-Header as Header, pseudo-Addresses as Addresses
@@ -50,6 +50,7 @@ pub record Pushes (old new : Control) (a : Addresses) (h : Header) (body : List 
   pub left : result ≡ false → (new.queue ≡ old.queue)
       × ((old.mtu < head_len a + 8 + length body) ⊎ IsFull old.queue (8 + length body))
   pub mtu : new.mtu ≡ old.mtu
+  pub size : SameSize old.queue new.queue
   pub budget : (new.errors ≡ old.errors) × (new.since ≡ old.since) × (new.noise ≡ old.noise)
 
 -- RFC 4443, 2.4(f): "an IPv6 node MUST limit the rate of ICMPv6 error messages it originates". The limit is one for all, and
@@ -83,6 +84,9 @@ packet a message = head a (protocol a) 64 (length message) ++ message
 
 pub record Sends (old new : Control) (out : List ℕ) (len : ℕ) (x : Datagram) : Type 0 where
   pub setup : new.mtu ≡ old.mtu
+  pub size : SameSize old.queue new.queue
+  -- An error has cost its part when it was queued.
+  pub budget : (new.errors ≡ old.errors) × (new.since ≡ old.since) × (new.noise ≡ old.noise)
   pub first : waiting old.queue ≡ x ∷ waiting new.queue
   pub written : take len out ≡ packet x.path.addresses x.payload
   pub len_is : (len ≡ packet_len x) × (len ≤ old.mtu)

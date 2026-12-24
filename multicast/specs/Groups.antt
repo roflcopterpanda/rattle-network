@@ -35,7 +35,7 @@ from Rattle.multicast.types.look-Seen use Asked as Question, Broken, Data, Other
 from Rattle.net.specs.Key use destination
 from Rattle.net.specs.Packet use head_len, udp_packet
 from Rattle.net.types use routes-Routes as Routes
-from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, waiting
+from Rattle.udp.specs.Queue use Datagram, IsFull, SameSize, datagram, waiting
 from Rattle.udp.specs.Queue use Sound as Queue-is-sound
 from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue
 from Rattle.wire.specs.Ipv4 use u8_at
@@ -223,6 +223,7 @@ pub record Closes (old new : Groups) (now socket : ℕ) : Type 0 where
   pub sets : Sets old.sockets new.sockets socket is
   pub closed : (is.port ≡ 0) × (waiting is.incoming ≡ []) × (is.hop_limit ≡ (socket_at old.sockets socket).hop_limit)
       × (is.loops ≡ (socket_at old.sockets socket).loops) × (is.dropped ≡ (socket_at old.sockets socket).dropped)
+      × SameSize (socket_at old.sockets socket).incoming is.incoming
 
 pub record Takes (old new : Groups) (socket : ℕ) (result : Option (Path × ℕ × List ℕ)) : Type 0 where
   pub rest : new ≡ with_sockets old new.sockets
@@ -244,6 +245,7 @@ Echoes old new now path payload =
 pub record Queued (old new : Groups) (now socket : ℕ) (path : Path) (payload : List ℕ) : Type 0 where
   pub mid : Queue
   pub waits : waiting mid ≡ waiting old.outgoing ++ [ datagram path ((socket_at old.sockets socket).hop_limit ∷ payload) ]
+  pub size : SameSize old.outgoing mid
   pub quiet : (socket_at old.sockets socket).loops ≡ false → new ≡ with_outgoing old mid
   pub loops : (socket_at old.sockets socket).loops ≡ true → Echoes (with_outgoing old mid) new now path payload
 
@@ -369,6 +371,7 @@ pub record TransmitsDatagram (old new : Groups) (out : List ℕ) (len : ℕ) : T
   pub hop_limit : ℕ
   pub payload : List ℕ
   pub is_first : waiting old.outgoing ≡ datagram path (hop_limit ∷ payload) ∷ waiting new.outgoing
+  pub size : SameSize old.outgoing new.outgoing
   pub hops : hop_limit ≢ 0
   pub text : take len out ≡ udp_packet path hop_limit payload
   pub len_is : (len ≡ head_len path.addresses + (8 + length payload)) × (len ≤ old.mtu)

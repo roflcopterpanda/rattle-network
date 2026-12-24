@@ -98,6 +98,7 @@ impl Interface {
         requires new { (i : ℕ) → ¬ spec.Is self.old i address.now }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Claims self.old self.new address.now result }
+        ensures room { spec.SameRoom self.old self.new }
     {
         let i = self.spare()?;
         self.free(i);
@@ -113,6 +114,7 @@ impl Interface {
         requires spare { (i < length self.old.groups) × group_spec.IsSpare (spec.at self.old i) }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Frees self.old self.new i }
+        ensures room { spec.SameRoom self.old self.new }
     {
         let it = &self.groups[i];
         if !it.is_used {
@@ -131,6 +133,7 @@ impl Interface {
         requires sound { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Joined self.old self.new now socket address.now source.now result }
+        ensures room { spec.SameRoom self.old self.new }
     {
         let source = source_of(address, source)?;
         let member = Member { socket, source };
@@ -150,6 +153,7 @@ impl Interface {
         requires fits { group_spec.Fits (group_spec.is_v6 (spec.at self.old i)) member.now }
         ensures sound { spec.Sound self.new }
         ensures done { spec.JoinedAt self.old self.new now i member.now result }
+        ensures room { spec.SameRoom self.old self.new }
     {
         let it = &mut self.groups[i];
         it.join(now, member)?;
@@ -168,6 +172,7 @@ impl Interface {
         requires sound { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Left self.old self.new now socket address.now source.now result }
+        ensures room { spec.SameRoom self.old self.new }
     {
         let Ok(source) = source_of(address, source) else {
             return false;
@@ -183,6 +188,7 @@ impl Interface {
         requires inside { (i < length self.old.groups) × ((spec.at self.old i).is_used ≡ true) }
         ensures sound { spec.Sound self.new }
         ensures done { spec.LeftAt self.old self.new now i member.now result }
+        ensures room { spec.SameRoom self.old self.new }
         ensures same { result ≡ false → spec.at self.new i ≡ spec.at self.old i → self.new ≡ self.old }
     {
         let it = &mut self.groups[i];
@@ -202,6 +208,7 @@ impl Interface {
         requires sound { spec.Sound self.old }
         ensures sound { spec.Sound self.new }
         ensures done { spec.Clears self.old self.new now socket }
+        ensures room { spec.SameRoom self.old self.new }
     {
         let mut i = 0;
         while i < self.groups.len() {
@@ -215,6 +222,7 @@ impl Interface {
         requires inside { i < length self.old.groups }
         ensures sound { spec.Sound self.new }
         ensures done { spec.ClearsAt self.old self.new now i socket }
+        ensures room { spec.SameRoom self.old self.new }
     {
         let it = &mut self.groups[i];
         it.clear(now, socket);

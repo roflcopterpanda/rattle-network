@@ -10,7 +10,8 @@ from Rattle.net.specs.Owners use Binding, IsLocal, Keeps, Owns, binding_key, loc
 from Rattle.net.specs.Ready use Pops, Pushes, Waits
 from Rattle.net.specs.Ready use at as at_ready
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
-from Rattle.net.specs.Table use Has
+from Rattle.net.specs.Lemmas.Table use hash-since
+from Rattle.net.specs.Table use Has, SameHash
 from Rattle.net.specs.Table use Sound as Table-is-sound
 from Rattle.net.types use datagrams-Datagrams as Datagrams, key-Key as Key, ready-Ready as Ready, table-Table as Table
 from Rattle.udp.specs.Lemmas.Queue use waiting-length
@@ -47,13 +48,15 @@ pub record Changed (old new : Datagrams) (i : ℕ) (s : Socket) : Type 0 where
   pub inside : i < length old.sockets
   pub mtu : new.mtu ≡ old.mtu
   pub sockets : new.sockets ≡ set old.sockets i s
+  pub hash : SameHash old.table new.table
 
 pub changed-since : (old mid new : Datagrams) (i : ℕ) (s : Socket) → mid.sockets ≡ old.sockets → mid.mtu ≡ old.mtu
-    → Changed mid new i s → Changed old new i s
-changed-since old mid new i s sockets mtu c = record
+    → SameHash old.table mid.table → Changed mid new i s → Changed old new i s
+changed-since old mid new i s sockets mtu hash c = record
   { inside = rw (ap length (sym sockets)) c.inside
   ; mtu = c.mtu ∙ mtu
   ; sockets = c.sockets ∙ ap (λ l. set l i s) sockets
+  ; hash = hash-since old.table mid.table new.table hash c.hash
   }
 
 pub now-at : (old new : Datagrams) (i : ℕ) (s : Socket) → Changed old new i s → at new i ≡ s
@@ -64,6 +67,7 @@ others old new i s c = record
   { mtu = c.mtu
   ; count = ap length c.sockets ∙ length-set old.sockets i s
   ; same = λ j ne. ap (λ l. at_list l j) c.sockets ∙ get_or-set-ne old.sockets i j s no_socket (λ same. ne (sym same))
+  ; hash = c.hash
   }
 
 -- A path between functions, from one for each index.
@@ -266,11 +270,11 @@ line-again n r r' r'' busy busy' i line popped pushed here rest =
     as_before j ne = grind
 
 pub rebound-empty : (old new : Datagrams) (i : ℕ) (s : Socket) → Sound old → Changed old new i s
-    → Queue-is-sound s.incoming → s.outgoing ≡ (at old i).outgoing → new.ready ≡ old.ready → new.last_owner ≡ none
+    → Queue-is-sound s.incoming → s.outgoing ≡ (at old i).outgoing → s.hop_limit ≡ (at old i).hop_limit → new.ready ≡ old.ready → new.last_owner ≡ none
     → Keeps new.table (length old.sockets) (bindings new) → Sound new
-rebound-empty old new i s sound c incoming outgoing ready last table = record
+rebound-empty old new i s sound c incoming outgoing hops ready last table = record
   { mtu = rw c.mtu sound.mtu
-  ; sockets = each old new i s Socket-is-sound c record { incoming = incoming; outgoing = rw outgoing was.outgoing } sound.sockets
+  ; sockets = each old new i s Socket-is-sound c record { incoming = incoming; outgoing = rw outgoing was.outgoing; hops = rw hops was.hops } sound.sockets
   ; table = rw (others old new i s c).count table
   ; line = line-kept old new i s c (ap (λ q. q.count) outgoing) ready sound.line
   ; fit = rw c.mtu (each old new i s (λ s. AllFit old.mtu (waiting s.outgoing)) c (rw outgoing (sound.fit i c.inside)) sound.fit)
@@ -282,10 +286,10 @@ rebound-empty old new i s sound c incoming outgoing ready last table = record
 
 -- One socket gets another binding, or none.
 pub rebound : (old new : Datagrams) (i : ℕ) (s : Socket) → Sound old → Changed old new i s
-    → s.incoming ≡ (at old i).incoming → s.outgoing ≡ (at old i).outgoing → new.ready ≡ old.ready → new.last_owner ≡ none
+    → s.incoming ≡ (at old i).incoming → s.outgoing ≡ (at old i).outgoing → s.hop_limit ≡ (at old i).hop_limit → new.ready ≡ old.ready → new.last_owner ≡ none
     → Keeps new.table (length old.sockets) (bindings new) → Sound new
-rebound old new i s sound c incoming outgoing ready last table =
-  rebound-empty old new i s sound c (rw incoming (sound.sockets i c.inside).incoming) outgoing ready last table
+rebound old new i s sound c incoming outgoing hops ready last table =
+  rebound-empty old new i s sound c (rw incoming (sound.sockets i c.inside).incoming) outgoing hops ready last table
 
 pub taken : (d : Datagrams) (local : Option Address) (port i : ℕ) → Sound d → IsLocal local → port < 65536 → Has d.table (local_key local port) i
     → IsTaken d local port

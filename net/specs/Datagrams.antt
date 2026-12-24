@@ -13,14 +13,14 @@ from Rattle.net.specs.Packet use head_len, udp_packet
 from Rattle.net.specs.Ready use Waits
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
 from Rattle.net.specs.Table use IsFull as IsFull_table
-from Rattle.net.specs.Table use Has
+from Rattle.net.specs.Table use Has, SameHash
 from Rattle.net.types use datagrams-Datagrams as Datagrams, ready-Ready as Ready
 from Rattle.net.types.datagrams-Arrival use Broken, Dropped, Taken, Unowned
 from Rattle.net.types use datagrams-Arrival as Arrival
 from Rattle.net.types use datagrams-BindError as BindError, datagrams-SendError as SendError
 from Rattle.net.types.datagrams-BindError use Full, InUse, IsBound, NoPort
 from Rattle.net.types.datagrams-SendError use Full as Is_full, NoPort as No_port, NotBound, TooLong, NoAddress
-from Rattle.udp.specs.Queue use Datagram, IsFull, datagram, no_path, waiting
+from Rattle.udp.specs.Queue use Datagram, IsFull, SameSize, datagram, no_path, waiting
 from Rattle.udp.specs.Socket use Arrives as Socket-arrives
 from Rattle.udp.specs.Socket use Sound as Socket-is-sound
 from Rattle.udp.types use queue-Path as Path, queue-Queue as Queue, socket-Socket as Socket
@@ -98,6 +98,12 @@ pub record Others (i : ℕ) (old new : Datagrams) : Type 0 where
   pub mtu : new.mtu ≡ old.mtu
   pub count : length new.sockets ≡ length old.sockets
   pub same : (j : ℕ) → j ≢ i → at new j ≡ at old j
+  pub hash : SameHash old.table new.table
+
+-- And nobody's turn to send has changed.
+pub record OnlyAt (i : ℕ) (old new : Datagrams) : Type 0 where
+  pub others : Others i old new
+  pub ready : new.ready ≡ old.ready
 
 -- ---- Coming in
 
@@ -116,13 +122,14 @@ pub record Locates (old new : Datagrams) (a : Addresses) (port : ℕ) (owner : O
   pub mtu : new.mtu ≡ old.mtu
   pub sockets : new.sockets ≡ old.sockets
   pub ready : new.ready ≡ old.ready
+  pub table : new.table ≡ old.table
   pub owner_is : Owns (length old.sockets) (bindings old) (destination a) port owner
 
 abbrev pub IsFor : Datagrams → Datagram → Option ℕ → Type 0
 IsFor d x owner = Owns (length d.sockets) (bindings d) (destination x.path.addresses) x.path.destination_port owner
 
 abbrev pub Unchanged : (old new : Datagrams) → Type 0
-Unchanged old new = (new.sockets ≡ old.sockets) × (new.mtu ≡ old.mtu)
+Unchanged old new = (new.sockets ≡ old.sockets) × (new.mtu ≡ old.mtu) × (new.ready ≡ old.ready) × (new.table ≡ old.table)
 
 abbrev pub Arrived : (old new : Datagrams) → Addresses → (bytes : List ℕ) → Arrival → Type 0
 Arrived old new a bytes Broken = (datagram_in a bytes ≡ none) × Unchanged old new
@@ -130,10 +137,10 @@ Arrived old new a bytes Unowned =
     (x : Datagram) × (datagram_in a bytes ≡ some x) × IsFor old x none × Unchanged old new
 Arrived old new a bytes (Taken i) =
     (x : Datagram) × (datagram_in a bytes ≡ some x) × IsFor old x (some i)
-    × Socket-arrives (at old i) (at new i) x.path x.payload true × Others i old new
+    × Socket-arrives (at old i) (at new i) x.path x.payload true × OnlyAt i old new
 Arrived old new a bytes (Dropped i) =
     (x : Datagram) × (datagram_in a bytes ≡ some x) × IsFor old x (some i)
-    × Socket-arrives (at old i) (at new i) x.path x.payload false × Others i old new
+    × Socket-arrives (at old i) (at new i) x.path x.payload false × OnlyAt i old new
 
 abbrev pub Peeks : Datagrams → (i : ℕ) → Option (Path × List ℕ) → Type 0
 Peeks d i none = received d i ≡ []
@@ -142,9 +149,9 @@ Peeks d i (some (path, payload)) = (rest : List Datagram) × (received d i ≡ d
 -- The first datagram that waits at socket `i` is taken out.
 pub record Receives (old new : Datagrams) (i : ℕ) (path : Path) (payload : List ℕ) : Type 0 where
   pub first : received old i ≡ datagram path payload ∷ received new i
-  pub binding : bindings new i ≡ bindings old i
-  pub outgoing : (at new i).outgoing ≡ (at old i).outgoing
-  pub others : Others i old new
+  pub now : at new i ≡ record (at old i) { incoming = (at new i).incoming }
+  pub size : SameSize (at old i).incoming (at new i).incoming
+  pub others : OnlyAt i old new
 
 abbrev pub Received : (old new : Datagrams) (i : ℕ) → Option (Path × List ℕ) → Type 0
 Received old new i none = (new ≡ old) × (received old i ≡ [])
@@ -159,20 +166,27 @@ outgoing_datagram d i a port payload =
 
 pub record Queues (old new : Datagrams) (i : ℕ) (x : Datagram) : Type 0 where
   pub added : unsent new i ≡ unsent old i ++ [ x ]
-  pub binding : (bindings new i ≡ bindings old i) × ((at new i).hop_limit ≡ (at old i).hop_limit)
-  pub incoming : (at new i).incoming ≡ (at old i).incoming
+  pub now : at new i ≡ record (at old i) { outgoing = (at new i).outgoing }
+  pub size : SameSize (at old i).outgoing (at new i).outgoing
   pub others : Others i old new
+  -- Nobody else has to wait longer for that.
+  pub stay : (j k : ℕ) → Waits old.ready j k → Waits new.ready j k
+
+-- An answer can come back, and it is for somebody. Port 0 is nobody's.
+pub record IsNamed (s : Socket) (x : Datagram) : Type 0 where
+  pub bound : s.port ≢ 0
+  pub port : x.path.destination_port ≢ 0
 
 abbrev pub Refuses : (mtu : ℕ) → Socket → Datagram → SendError → Type 0
 Refuses mtu s x NotBound = s.port ≡ 0
 Refuses mtu s x NoAddress = ⊥
-Refuses mtu s x No_port = x.path.destination_port ≡ 0
-Refuses mtu s x TooLong = mtu < packet_len x
-Refuses mtu s x Is_full = IsFull s.outgoing (length x.payload)
+Refuses mtu s x No_port = (s.port ≢ 0) × (x.path.destination_port ≡ 0)
+Refuses mtu s x TooLong = IsNamed s x × (mtu < packet_len x)
+Refuses mtu s x Is_full = IsNamed s x × (packet_len x ≤ mtu) × IsFull s.outgoing (length x.payload)
 
 abbrev pub Queued : (old new : Datagrams) (i : ℕ) → Addresses → (port : ℕ) → (payload : List ℕ)
     → Result ⊤ SendError → Type 0
-Queued old new i a port payload (Ok _) = Queues old new i (outgoing_datagram old i a port payload)
+Queued old new i a port payload (Ok _) = IsNamed (at old i) (outgoing_datagram old i a port payload) × Queues old new i (outgoing_datagram old i a port payload)
 Queued old new i a port payload (Err e) =
     (new ≡ old) × Refuses old.mtu (at old i) (outgoing_datagram old i a port payload) e
 
@@ -180,8 +194,8 @@ pub record Sends (old new : Datagrams) (out : List ℕ) (len i : ℕ) (x : Datag
   pub turn : Waits old.ready i 0
   pub first : unsent old i ≡ x ∷ unsent new i
   pub packet : take len out ≡ udp_packet x.path (at old i).hop_limit x.payload
-  pub binding : (bindings new i ≡ bindings old i) × ((at new i).hop_limit ≡ (at old i).hop_limit)
-  pub incoming : (at new i).incoming ≡ (at old i).incoming
+  pub now : at new i ≡ record (at old i) { outgoing = (at new i).outgoing }
+  pub size : SameSize (at old i).outgoing (at new i).outgoing
   pub others : Others i old new
   -- All others are one place closer to their turn. So each sends after fewer packets than there are sockets.
   pub closer : (j k : ℕ) → Waits old.ready j (k + 1) → Waits new.ready j k
@@ -193,10 +207,9 @@ Transmits old new out (some len) = (i : ℕ) × (x : Datagram) × (len ≤ old.m
 -- ---- Binding
 
 pub record Binds (old new : Datagrams) (i : ℕ) (b : Binding) : Type 0 where
-  pub now : bindings new i ≡ b
+  pub now : at new i ≡ record (at old i) { local = b.local; port = b.port }
   pub was : (at old i).port ≡ 0
-  pub queues : ((at new i).incoming ≡ (at old i).incoming) × ((at new i).outgoing ≡ (at old i).outgoing)
-  pub others : Others i old new
+  pub others : OnlyAt i old new
 
 abbrev pub CantBind : Datagrams → (i : ℕ) → Binding → BindError → Type 0
 CantBind d i b NoPort = b.port ≡ 0
@@ -210,10 +223,10 @@ Bound old new i b (Err e) = (new ≡ old) × CantBind old i b e
 
 -- What had come is gone. What was sent before still goes out.
 pub record Closes (old new : Datagrams) (i : ℕ) : Type 0 where
-  pub unbound : (at new i).port ≡ 0
+  pub now : at new i ≡ record (at old i) { port = 0; incoming = (at new i).incoming }
   pub incoming : received new i ≡ []
-  pub outgoing : (at new i).outgoing ≡ (at old i).outgoing
-  pub others : Others i old new
+  pub size : SameSize (at old i).incoming (at new i).incoming
+  pub others : OnlyAt i old new
 
 abbrev pub map_ok : {A B E : Type 0} → (A → B) → Result A E → Result B E
 map_ok f (Ok a) = Ok (f a)
@@ -221,13 +234,14 @@ map_ok f (Err e) = Err e
 
 -- `Queued` for a caller that writes the payload afterwards. Whether there was room depends on its length only.
 abbrev pub Granted : (old new : Datagrams) (i : ℕ) → Addresses → (port len : ℕ) → Result (List ℕ) SendError → Type 0
-Granted old new i a port len (Ok payload) = Queues old new i (outgoing_datagram old i a port payload)
+Granted old new i a port len (Ok payload) =
+    IsNamed (at old i) (outgoing_datagram old i a port payload) × Queues old new i (outgoing_datagram old i a port payload)
 Granted old new i a port len (Err e) =
     (new ≡ old) × ((payload : List ℕ) → length payload ≡ len → Refuses old.mtu (at old i) (outgoing_datagram old i a port payload) e)
 
 pub record Limits (old new : Datagrams) (i hop_limit : ℕ) : Type 0 where
   pub now : at new i ≡ record (at old i) { hop_limit = hop_limit }
-  pub others : Others i old new
+  pub others : OnlyAt i old new
 
 abbrev pub IsTaken : Datagrams → Option Address → (port : ℕ) → Type 0
 IsTaken d local port = (i : ℕ) × (i < length d.sockets) × (bindings d i ≡ record { local = local; port = port })

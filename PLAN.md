@@ -442,8 +442,10 @@ the application can write and read in place.
 - `close` is half a close, without a limit, as the peer may send on (RFC 9293, 3.6). `release` is for an application that is
   done: it closes too, and aborts after a time that the caller gives (`PATIENCE` is a minute), whatever the peer does.
   Until then what is left still goes out, and nobody gets the place, unless the connection is in TIME-WAIT or its handshake isn't
-  over. Proved is the exact time (`Releases`): not later, and not earlier either.
-- `ended` tells the application once of each connection that is over, and why. Its place stays taken until `release`.
+  over. Proved is the exact time: not later, and not earlier either. `Releases` sets it, and nothing that comes in or goes out moves it
+  (`SameHolder` in `Hears`, `Goes` and `Quiets`).
+- `ended` tells the application once of each connection that is over, and why. Its place stays taken until `release`. Proved is
+  that nothing else drops what `ended` has still to tell (`StillTells`).
 - RSTs and SYN-ACKs with a cookie wait in one queue, with a size from the setup (`REPLIES`, 256). Every segment that comes takes a
   place, also one for a connection, and so a reply is lost after as many others have come as there are places, whatever became of those (`others-leave-it`). With places for replies only, whoever forged a segment
   right after one of his own saw in his RST whether the other was for a connection, and so found others' ports.
@@ -1414,7 +1416,7 @@ it turns null, freed stacks and C's addresses into errors, and answers into C's 
 - **Random numbers.** C gives 32 bytes. SipHash-2-4 makes the seeds of the tables from the first half and all later numbers (ports, sequence
   numbers, delays of reports) from the second. So C can't forget to pass a new one.
 - **SYN cookies** (section 8) are always on. Their key is two numbers from the first half that nothing else gets (`HasSeeds.cookies`), so each stack
-  has its own if C gives each its own bytes, which the header asks for. A connection that a cookie opens goes to `rn_tcp_accept` at once
+  has its own if C gives each its own bytes, which the header asks for. No later call changes it (`net/lemmas/Secrets.antt`). A connection that a cookie opens goes to `rn_tcp_accept` at once
   (`Notes`, `Fresh_open`). 256 replies can wait, `net`'s `REPLIES`.
 - **Settings** have a version, and limits with which everything can be made (`specs/Settings.antt`, `IsValid`). A valid one gives a stack that is as large as
   was asked for and behaves so (`Builds`).
@@ -1464,6 +1466,8 @@ tests in C or Rust caught each.
 
 Six more came with SYN cookies. An old id that stays good, a connection that is never offered to `rn_tcp_accept`, one that is handled as if
 it had been there before, and one that is taken for half open are refused by `Notes` and `kind_of`. No key, and a fixed key, are refused by `HasSeeds.cookies`.
+That is only about `rn_new`. A review of the contracts found in December 2026 that `rn_tcp_listen` could still put a fixed key in its place, since its contract
+left out what isn't the listener's. It says now that all else stays, as every contract of `net` does or says what may change.
 `misuse.c` has a client that gets in by a cookie, with all places taken by open connections and with a flood.
 
 A later look at the contracts found two that left something open. `rn_new` could ignore `memory_limit`. Four bugs are refused now: no limit, an
