@@ -8,16 +8,18 @@ from Rattle.ffi.crate.needs use
     tcp-impl-Stack-open-returns-in-Err-clause-done-goal,
     tcp-impl-Stack-open-returns-then-i-len-clause-done-goal, tcp-impl-Stack-accept-loop-self-preserved-goal, tcp-impl-Stack-accept-returns-goal,
     tcp-impl-Stack-accept-returns-then-may_accept-goal,
-    tcp-impl-Stack-may_accept-returns-else-get-2-goal, tcp-impl-Stack-may_accept-returns-else-get-goal
+    tcp-impl-Stack-may_accept-returns-else-get-2-goal, tcp-impl-Stack-may_accept-returns-else-get-goal,
+    tcp-impl-Stack-read-returns-then-expected-next-goal
 from Rattle.ffi.specs.Lemmas.Accept use finds, may-same, nobody, skips
 from Rattle.ffi.specs.Lemmas.Dial use SameButIp, opened, ready, unopened-is
-from Rattle.ffi.specs.Stack use Gives, OpensFrom, Picks, ip, may_accept, routes
+from Rattle.ffi.specs.Stack use Gives, HasFin, OpensFrom, Picks, ip, is_live, may_accept, place_of, routes, streams
 from Rattle.net.specs.Interface use Opens
 from Rattle.net.specs.Routes use addresses_to
-from Rattle.net.specs.Streams use Connected
+from Rattle.net.specs.Streams use Connected, conn
 from RattleGenerated.Prelude use Ok, inr
 from native.List use get_elem?-eq-none, length
 from std.Bool use false, true
+from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub tcp-impl-Stack-may_accept-returns-else-get {𝓁} : tcp-impl-Stack-may_accept-returns-else-get-goal {𝓁}
@@ -103,3 +105,17 @@ tcp-impl-Stack-connect-returns-clause-done known early some_port =
     , ready s t mid known.args.now to known.args.asked known.args.remote_port (Ok known.in-Ok.field-0) early known.tick.ensures.same right.1 known.pick.ensures.same
         (subst (Picks t (addresses_to (routes t) to) known.args.asked known.args.remote_port) known.in-Ok.is known.pick.ensures.picks)
     , subst (λ x. OpensFrom mid known.args.self.new to (addresses_to x to) known.in-Ok.field-0 known.args.remote_port known.open.result) routes_is known.open.ensures.done)
+
+pub tcp-impl-Stack-read-returns-then-expected-next {𝓁} : tcp-impl-Stack-read-returns-then-expected-next-goal {𝓁}
+tcp-impl-Stack-read-returns-then-expected-next known =
+  let s = known.args.self.old in
+  let it = known.element-value.value in
+  let here : conn (streams s) (place_of known.args.id) ≡ some it =
+      grind only (known.live-i.ensures, known.in-Some.is, known.deref-2.ensures, known.deref-end.ensures, known.element-value.is) in
+  let live : is_live s known.args.id ≡ true =
+      grind only (known.live-i.ensures, known.in-Some.is, known.deref.ensures, known.deref-2.ensures) in
+  let used : it.is_used ≡ true = grind only (live, here) in
+  let sound = known.ranges.self-invariant.sound.link_sound.host_sound.base.ip_sound.streams.each (place_of known.args.id) it here in
+  let fin = (sound.end used).1.fin in
+  let over : HasFin it.end = grind only (fin, known.if-expected-next.is, known.ranges-end.end-receive-next) in
+  rw known.end-self (record { live = live; it = it; here = here; over = (known.if-len-eq0.is, over); same = rw known.end-streams refl }, known.end-out)
