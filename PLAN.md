@@ -1435,7 +1435,8 @@ starts again at `rn_tcp_connect`, `rn_tcp_accept`, `rn_udp_bind`, `rn_udp_unbind
 **Nobody is forgotten.** `Accepts` says that `rn_tcp_accept` gives the first in line that can be had, that whoever it drops before that one couldn't be, and
 that all behind it still wait in the same order. `RN_NOTHING` means that nobody in line could be had. `ffi/lemmas/Line.antt` has the rest: from `rn_new` on,
 whatever C calls and whatever comes, each open connection of a listener that C hasn't got is in line (`in-line`). So `rn_tcp_accept` doesn't say
-`RN_NOTHING` while there is one (`never-missed`). It is a theorem about the contracts, whose list of calls (`Call`) is written by hand.
+`RN_NOTHING` while there is one (`never-missed`). It is a theorem about the contracts, whose list of calls (`Call`) is written by hand. `accept` that clears
+the line, drops the next one too, gives a later one or says `RN_NOTHING` with one waiting is refused, and so is a `receive` that doesn't put an open connection in line.
 
 **What isn't proved.**
 - That `rn_new` asks the system for as much as its estimate, and what the system says. The contract has the estimate as a formula, `bytes_of`, and a stack is
