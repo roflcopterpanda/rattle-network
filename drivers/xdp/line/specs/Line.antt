@@ -19,9 +19,11 @@ from Rattle.line.specs.Linux use Want
 from Rattle.line.types use filter-Filter as Filter, line-Line as Line, line-Step as Step, linux-Linux as Linux
 from Rattle.link.types use neighbors-Hop as Hop
 from Rattle.line.types.line-Step use Done, Nothing, Stuck
+from Rattle.multicast.specs.Round use AllDrawn
 from Rattle.multicast.specs.Station use IsDeadline, Transmits
 from Rattle.multicast.specs.Station use Receives as Station-receives
 from Rattle.multicast.types use station-Got as Got, station-Station as Station
+from Rattle.random.specs.Pool use Draws
 from Rattle.rings.specs.Data use Chunk
 from Rattle.rings.specs.Port use Arrival, Lends, MakesRoom, Port, Reclaims, Refills, Sends, Starves, Unsent, with_free
 from Rattle.rings.specs.Port use Receives as Port-receives
@@ -159,12 +161,15 @@ next n = (n + 1) % 18446744073709551616
 abbrev pub Follows : (old new : Line) (s s' : Station) (now : ℕ) → Type 0
 Follows old new s s' now = Linux-follows old.linux new.linux s s' now × (new ≡ record old { linux = new.linux })
 
+-- Each frame that the station gets, and each that it is asked for, has a random number of its own: the next of the pool, whose
+-- bytes Linux gave (`drivers/random/specs/Pool.antt`). It starts connections with it, so nobody may guess it.
+
 -- The station gets just the frame: the bytes from `start` on, `len` of them, of the chunk that the entry names.
 abbrev pub TakesAs : (old new : Line) (mid : Port) (s s' : Station) (now : ℕ) → Arrival → (result : Bool) → Type 0
 TakesAs old new mid s s' now NoFrame result = (result ≡ false) × (s' ≡ s) × (new ≡ record old { port = mid })
 TakesAs old new mid s s' now Bad result =
     (result ≡ true) × (s' ≡ s) × (new ≡ record old { port = mid; counts = record old.counts { bad = next old.counts.bad } })
-TakesAs old new mid s s' now (Frame f) result = (result ≡ true) × (random : ℕ) × (got : Got) × (back : Chunk)
+TakesAs old new mid s s' now (Frame f) result = (result ≡ true) × (random : ℕ) × Draws old.pool new.pool random × (got : Got) × (back : Chunk)
     × Station-receives s s' now now random (between f.chunk.bytes f.start (f.start + f.len)) got
     × (new ≡ record old { port = with_free mid [ back ]; pool = new.pool; counts = record old.counts {
       received = next old.counts.received; broken = cond (is_broken got) (next old.counts.broken) old.counts.broken } })
@@ -188,7 +193,7 @@ TakesAll old new s s' now count = (taken : Line) × (t : Station) × TakesSo cou
 
 -- A frame from a packet socket.
 abbrev pub HeardOne : (old new : Line) (s s' : Station) (now : ℕ) → ℤ → (result : Bool) → Type 0
-HeardOne old new s s' now (pos (suc n)) result = (result ≡ true) × (random : ℕ) × (got : Got)
+HeardOne old new s s' now (pos (suc n)) result = (result ≡ true) × (random : ℕ) × Draws old.pool new.pool random × (got : Got)
     × Station-receives s s' now now random (take (suc n) new.buffer) got × (new ≡ record old { buffer = new.buffer; pool = new.pool })
 HeardOne old new s s' now _ result = (result ≡ false) × (s' ≡ s) × (new ≡ record old { buffer = new.buffer })
 
@@ -269,11 +274,16 @@ Goes old new now out len =
     ⊎ ((0 < len) × (len ≤ 2048) × (is_talk (take len out) ≡ false) × PutsFrame old.port new.port out len
       × (new ≡ record old { port = new.port; pool = new.pool; is_due = true; counts = record old.counts { sent = next old.counts.sent } }))
 
+-- The station is asked for a frame, with a random number of its own.
+abbrev pub Asks : (old new : Line) (s s' : Station) (now : ℕ) (out : List ℕ) → Option ℕ → Type 0
+Asks old new s s' now out len =
+    (random : ℕ) × Draws old.pool new.pool random × Transmits s s' now out len × AllDrawn s.groups.interface s'.groups.interface now random
+
 abbrev pub WritesInto : (old new : Line) (s s' : Station) (now : ℕ) → Step → Type 0
 WritesInto old new s s' now Stuck = ⊥
-WritesInto old new s s' now Nothing = (out : List ℕ) × Transmits s s' now out none × PutsNothing old.port new.port
+WritesInto old new s s' now Nothing = (out : List ℕ) × Asks old new s s' now out none × PutsNothing old.port new.port
     × (new ≡ record old { port = new.port; pool = new.pool })
-WritesInto old new s s' now Done = (out : List ℕ) × (len : ℕ) × Transmits s s' now out (some len) × Goes old new now out len
+WritesInto old new s s' now Done = (out : List ℕ) × (len : ℕ) × Asks old new s s' now out (some len) × Goes old new now out len
 
 -- There is room for a frame, and a chunk was taken for it.
 abbrev pub IsReady : (old ready : Port) → Type 0

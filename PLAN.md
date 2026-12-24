@@ -1227,6 +1227,10 @@ some 45 planted bugs of this kind are refused:
   counts it. For the stack that is a loss on the wire.
 - An entry names just the bytes that the station wrote for that frame (`PutsFrame`). A chunk has had other connections' frames before, and none of
   it goes out. The stack's contracts say what each of these bytes is.
+- Each frame that the station gets, and each that it is asked for, has a random number of its own (`Draws`): the next eight bytes of a pool of 4096, which
+  is filled with what `getrandom` gave and nothing else (`Refills` in `drivers/random/specs/Pool.antt`). A constant, one number for two frames, and one that is
+  drawn and not used are refused. That Linux's bytes are hard to guess is trusted. `Refills` is about `draw`. `next` calls it and ends the
+  program if Linux gives nothing, and rattle+ has no contract about IO for what may do that. So `next` promises only `Draws`.
 - `wait` says when the device has gone away. It asks each second, also while something else wakes it all the time, as Linux wakes nobody then. The chunks in the rings are lost, and the
   process has to end.
 

@@ -1,0 +1,46 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.random.types use Pool
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, Gave, request
+from RattleGenerated.Prelude use ◌⊎◌
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.List use drop, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- How many bytes Linux says that it gave.
+abbrev pub given : (answer : ℤ) → ℕ
+given (pos n) = n
+given (negsuc _) = 0
+
+-- One call for all bytes that are still missing. `was` and `now` are their places before it and after it.
+pub record Asks (was now : List ℕ) (answer : ℤ) (before after : List Exchange) : Type 0 where
+  pub call : Appends (request "getrandom" [ length was, 0 ] []) before after
+  pub gave : Gave call.call [ (was, now) ] answer
+  pub fits : given answer ≤ length was
+
+-- `got` has the bytes that Linux gave from `before` to `after`, all of them and nothing else, in their order.
+pub data Fetches (size : ℕ) (before : List Exchange) : (after : List Exchange) (got : List ℕ) → Type 0 where
+  nothing_yet : Fetches size before before []
+  one_more : (middle after : List Exchange) (got was now : List ℕ) (answer : ℤ)
+      → Fetches size before middle got
+      → length got + length was ≡ size
+      → Asks was now answer middle after
+      → Fetches size before after (got ++ take (given answer) now)
+
+abbrev pub eight : (bytes : List ℕ) (from : ℕ) → ℕ
+eight bytes from = of_little_endian (drop from (take (from + 8) bytes))
+
+-- The next eight bytes, if there are so many, and those aren't used again. Otherwise the first of a new batch.
+abbrev pub Draws : (old new : Pool) (random : ℕ) → Type 0
+Draws old new random =
+    ((old.used + 8 ≤ 4096) × (random ≡ eight old.bytes old.used) × (new ≡ record old { used = old.used + 8 }))
+    ⊎ ((4096 < old.used + 8) × (random ≡ eight new.bytes 0) × (new.used ≡ 8))
+
+-- A new batch is Linux's, and it is only asked for one if the last is used up.
+abbrev pub Refills : (old new : Pool) (before after : List Exchange) → Type 0
+Refills old new before after =
+    ((old.used + 8 ≤ 4096) × (after ≡ before)) ⊎ ((4096 < old.used + 8) × Fetches 4096 before after new.bytes)

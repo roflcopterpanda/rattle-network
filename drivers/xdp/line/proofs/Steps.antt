@@ -9,15 +9,18 @@ from Rattle.core.specs.slice use between
 from Rattle.line.specs.Lemmas.Basics use there
 use Rattle.line.crate.needs as needs
 from Rattle.line.specs.Lemmas.Basics use positive
-from Rattle.line.specs.Line use Fits, GoesOn, HearsRouters, IsReady, Takes, TakesSo, Writes, WritesInto, WritesSo
+from Rattle.multicast.specs.Station use Transmits as Station-transmits
+from Rattle.line.specs.Line use Fits, GoesOn, HearsRouters, IsReady, PutsFrame, Takes, TakesSo, Writes, WritesInto, WritesSo, next
+from Rattle.line.specs.Hops use is_talk
 from Rattle.line.types use line-Line as Line, line-Step as Step
 from Rattle.line.types.line-Step use Done, Nothing, Stuck
 from Rattle.multicast.specs.Station use Receives as Station-receives
 from Rattle.multicast.types use station-Station as Station
 from Rattle.rings.specs.Port use Port
+from Rattle.rings.specs.Port use Sends as Port-sends
 from RattleIntegers.Integer use pos
 from native.List use take, take_of_length-le
-from std.Bool use true
+from std.Bool use false, true
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub line-impl-Line-take_all-loop-count-preserved {𝓁} : needs.line-impl-Line-take_all-loop-count-preserved-goal {𝓁}
@@ -48,7 +51,7 @@ line-impl-Line-take-returns-clause-done known = record {
   does = elim known.match-receive.branch [
     | inl way ↦ rw way.in-Bad.is (refl, way.end-station, grind_qf)
     | inr way ↦ rw way.in-Frame.is
-        (refl, way.next.result, way.receive-got.result, way.borrow-bytes_mut.new, subst (λ bytes. Station-receives known.args.station.old known.args.station.new known.args.now known.args.now way.next.result bytes way.receive-got.result)
+        (refl, way.next.result, grind_qf, way.receive-got.result, way.borrow-bytes_mut.new, subst (λ bytes. Station-receives known.args.station.old known.args.station.new known.args.now known.args.now way.next.result bytes way.receive-got.result)
           ((way.index.ensures.value ∙ ap (λ bytes. between bytes way.in-Frame.field-0.start (way.in-Frame.field-0.start + way.in-Frame.field-0.len)) way.bytes_mut-bytes.ensures.before)) way.receive-got.ensures.done, grind_qf)
   ];
 }
@@ -86,7 +89,7 @@ line-impl-Line-hear_one-returns-clause-done known =
       | inl way ↦ picked ∙ ap (λ n. take n buffer) (way.len-is ∙ way.len-2.is ∙ as_number)
       | inr way ↦ picked ∙ take_of_length-le buffer {i = known.if-len-len.len} grind_qf ∙ sym (take_of_length-le buffer {i = suc n} grind_qf)
     ] in
-    (known.read-len.result, grind_qf, rw is (refl, known.next.result, known.receive.result, grind_qf only (frame, known.receive.ensures.done, known.end-self), grind_qf only known.end-self))
+    (known.read-len.result, grind_qf, rw is (refl, known.next.result, grind_qf, known.receive.result, grind_qf only (frame, known.receive.ensures.done, known.end-self), grind_qf only known.end-self))
 
 pub line-impl-Line-write_all-returns-clause-done {𝓁} : needs.line-impl-Line-write_all-returns-clause-done-goal {𝓁}
 line-impl-Line-write_all-returns-clause-done known =
@@ -97,3 +100,35 @@ line-impl-Line-write_all-returns-clause-done known =
       | inr way ↦ (known.loop-count.count, known.loop-count.self, known.loop-count.station, so,
           inr (rw (known.end-self ∙ way.self-is, known.end-station ∙ way.station-is) (rw way.if-goes_on.is at way.goes_on.ensures.done)))
     ]
+
+pub line-impl-Line-write_into-returns-then-len-gt2048-clause-done {𝓁} : needs.line-impl-Line-write_into-returns-then-len-gt2048-clause-done-goal {𝓁}
+line-impl-Line-write_into-returns-then-len-gt2048-clause-done known =
+    let len = known.in-Some.field-0 in
+    let sends = subst (Station-transmits known.args.station.old known.args.station.new known.args.now known.borrow.new) known.in-Some.is known.transmit-len.ensures.done in
+    (known.borrow.new, len, (known.next-random.result, rw known.end-self known.next-random.ensures.value, sends, known.transmit-len.ensures.drawn), grind_qf)
+
+pub line-impl-Line-write_into-returns-then-is_talk-clause-done {𝓁} : needs.line-impl-Line-write_into-returns-then-is_talk-clause-done-goal {𝓁}
+line-impl-Line-write_into-returns-then-is_talk-clause-done known =
+    let len = known.in-Some.field-0 in
+    let sends = subst (Station-transmits known.args.station.old known.args.station.new known.args.now known.borrow.new) known.in-Some.is known.transmit-len.ensures.done in
+    (known.borrow.new, len, (known.next-random.result, rw known.end-self known.next-random.ensures.value, sends, known.transmit-len.ensures.drawn), grind_qf)
+
+pub line-impl-Line-write_into-returns-clause-done {𝓁} : needs.line-impl-Line-write_into-returns-clause-done-goal {𝓁}
+line-impl-Line-write_into-returns-clause-done known =
+    let old = known.args.self.old in
+    let len = known.in-Some.field-0 in
+    let out = known.borrow.new in
+    let sends = subst (Station-transmits known.args.station.old known.args.station.new known.args.now out) known.in-Some.is known.transmit-len.ensures.done in
+    let wrote : known.borrow-bytes_mut.new.bytes ≡ out =
+        grind_qf only (known.bytes_mut-bytes.ensures.after, known.end-bytes, known.index.ensures.value, known.end-value) in
+    let seen : known.index-frame.result.now ≡ take len out = grind_qf only (known.index-frame.ensures.value, known.index.ensures.value, known.end-value) in
+    let is_out : is_talk (take len out) ≡ false = ap is_talk (sym seen) ∙ sym known.is_talk.ensures.value ∙ known.if-is_talk.is in
+    let port : PutsFrame old.port known.after-match-send.self-port out len = elim known.after-match-send.branch [
+      | inl way ↦ absurd (grind only (known.requires.room, known.send.ensures.done, way.in-Some-send.is))
+      | inr way ↦ record
+          { before = old.port; same = inl refl; chunk = known.borrow-bytes_mut.new; bytes = wrote
+          ; sends = rw way.self-port-is (subst (Port-sends old.port known.borrow-send.new known.borrow-bytes_mut.new 0 len) way.in-None-send.is known.send.ensures.done) } ] in
+    let port_is : known.args.self.new.port ≡ known.after-match-send.self-port = ap (λ l. l.port) known.end-self in
+    let count : known.wrapping_add-sent.result ≡ next old.counts.sent = grind_qf only (known.wrapping_add-sent.ensures, known.target) in
+    (out, len, (known.next-random.result, rw known.end-self known.next-random.ensures.value, sends, known.transmit-len.ensures.drawn),
+      inr (inr (omega known.if-len-eq0.is, omega known.if-len-gt2048.is, is_out, rw port_is port, rw (known.end-self, count) refl)))

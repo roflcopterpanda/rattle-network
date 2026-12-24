@@ -3,3 +3,101 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌, ◌<◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.random.crate.needs use
+    fill-io-loop-done-init-goal, fill-io-loop-done-preserved-goal, fill-io-returns-goal, impl-Pool-draw-io-returns-goal,
+    impl-Pool-draw-returns-clause-done-goal
+from Rattle.random.specs.Pool use Draws, Fetches, eight, given, nothing_yet, one_more
+from Rattle.random.types use Pool
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from RattleIntegers.Integer use negsuc, pos, ℤ, positive_part
+from native.List use drop, length, length-drop, length-take, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+draws : (old : Pool) (bytes : List ℕ) (used random : ℕ) → random ≡ eight bytes used
+    → ((4088 < old.used) × (used ≡ 0)) ⊎ ((old.used ≤ 4088) × (bytes ≡ old.bytes) × (used ≡ old.used))
+    → Draws old (record { bytes = bytes; used = used + 8 }) random
+draws old bytes used random value way = elim way [
+    | inl (late, first) ↦ inr (omega late, value ∙ ap (eight bytes) first, omega first)
+    | inr (early, same, on) ↦ inl (omega early, value ∙ ap₂ eight same on, ap₂ (λ b u. record { bytes = b; used = u + 8 }) same on)
+  ]
+
+pub impl-Pool-draw-returns-clause-done {𝓁} : impl-Pool-draw-returns-clause-done-goal {𝓁}
+impl-Pool-draw-returns-clause-done known = λ random is.
+  let bytes = known.if-used.self-bytes in
+  let used = known.if-used.self-used in
+  let text : known.index.result.now ≡ drop used (take (used + 8) bytes) = known.index.ensures.value in
+  let value : random ≡ eight bytes used =
+      sym (grind_qf only (is)) ∙ known.from_le_bytes.ensures.value.0 ∙ ap of_little_endian (known.copy_from_slice.ensures.value ∙ text) in
+  rw known.end-self (draws known.args.self.old bytes used random value (elim known.if-used.branch [
+    | inl way ↦ inl (omega way.if-used.is, way.self-used-is)
+    | inr way ↦ inr (omega way.if-used.is, way.self-bytes-is, way.self-used-is)
+  ]))
+
+pub impl-Pool-draw-io-returns {𝓁} : impl-Pool-draw-io-returns-goal {𝓁}
+impl-Pool-draw-io-returns known =
+  let bytes = known.if-used.self-bytes in
+  let used = known.if-used.self-used in
+  record {
+    plain = record { done = λ random is.
+      let text : known.index.result.now ≡ drop used (take (used + 8) bytes) = known.index.ensures.value in
+      let value : random ≡ eight bytes used =
+          sym (grind_qf only (is)) ∙ known.from_le_bytes.ensures.value.0 ∙ ap of_little_endian (known.copy_from_slice.ensures.value ∙ text) in
+      rw known.end-self (draws known.args.self.old bytes used random value (elim known.if-used.branch [
+        | inl way ↦ inl (omega way.if-used.is, way.self-used-is)
+        | inr way ↦ inr (omega way.if-used.is, way.self-bytes-is, way.self-used-is)
+      ])) };
+    io = λ random is. rw known.end-self (elim known.if-used.branch [
+      | inl way ↦ inr (omega way.if-used.is, rw way.self-bytes-is (rw way.io-is
+          (subst (λ size. Fetches size known.io.old way.fill.io way.borrow-fill.new) known.ranges.self-bytes-length
+            (way.fill.ensures.io (grind_qf only (way.in_ok-fill.is))))))
+      | inr way ↦ inl (omega way.if-used.is, way.io-is)
+    ]);
+  }
+
+pub fill-io-loop-done-init {𝓁} : fill-io-loop-done-init-goal {𝓁}
+fill-io-loop-done-init known = nothing_yet
+
+given-is : (answer : ℤ) → positive_part answer ≡ given answer
+given-is (pos n) = refl
+given-is (negsuc n) = refl
+
+more : (done n : ℕ) (bytes got : List ℕ) → done ≤ length bytes → take (done + n) (take done bytes ++ got) ≡ take done bytes ++ take n got
+more zero n bytes got le = let same : 0 + n ≡ n = omega in ap (λ n. take n got) same
+more (suc done) n [] got le = absurd (omega le)
+more (suc done) n (b ∷ bytes) got le = let next : suc done + n ≡ suc (done + n) = omega in rw next (ap (λ l. b ∷ l) (more done n bytes got (omega le)))
+
+whole : (n : ℕ) (bytes : List ℕ) → length bytes ≤ n → take n bytes ≡ bytes
+whole zero [] le = refl
+whole zero (b ∷ bytes) le = absurd (omega le)
+whole (suc n) [] le = refl
+whole (suc n) (b ∷ bytes) le = ap (λ l. b ∷ l) (whole n bytes (omega le))
+
+pub fill-io-loop-done-preserved {𝓁} : fill-io-loop-done-preserved-goal {𝓁}
+fill-io-loop-done-preserved known =
+  let done = known.loop-done.done in
+  let bytes = known.loop-done.bytes in
+  let was = known.index-rest.result.old in
+  let now = known.borrow-getrandom.new in
+  let answer = known.getrandom-got.result in
+  let (is, all) = known.index-rest.ensures.value in
+  let (it, gave) = known.getrandom-got.ensures.io in
+  let le : done ≤ length bytes = omega (known.loop-done-test.is, known.len.ensures.value) in
+  let len : length bytes ≡ length known.args.bytes.old = known.loop-done.bytes-keeps_length in
+  let on : (known.after-if-got-gt0.done ≡ done + given answer) × (given answer ≤ length was) = elim known.after-if-got-gt0.branch [
+      | inl way ↦ (way.done-is ∙ way.done.is ∙ ap (λ n. done + n) (given-is answer),
+          omega (given-is answer, way.if-got-most.is, known.len-most.ensures.value))
+      | inr way ↦ let none : given answer ≡ 0 = ap given way.if-got-ne.is in (omega (way.done-is, none), omega none)
+    ] in
+  let next : Fetches (length known.args.bytes.old) known.io.old known.getrandom-got.io (take done bytes ++ take (given answer) now) =
+      one_more _ _ _ was now answer known.loop-done.invariant
+        (omega (ap length is, length-take done bytes, length-drop done bytes, le, len))
+        record { call = it; gave = gave; fits = on.1 } in
+  rw (on.0, all, known.end-rest, more done (given answer) bytes now le) next
+
+pub fill-io-returns {𝓁} : fill-io-returns-goal {𝓁}
+fill-io-returns known =
+  record { plain = record { size = rw known.end-bytes known.loop-done.bytes-keeps_length }; io = λ _. rw known.end-bytes (subst (Fetches _ _ _) (whole known.loop-done.done known.loop-done.bytes (omega (known.loop-done-test.is, known.len.ensures.value))) known.loop-done.invariant) }
