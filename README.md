@@ -17,6 +17,40 @@ specifications say, and these can be incomplete: a review in December 2026 found
 the interface had allowed. They are fixed, and the specifications now forbid them, but nobody outside has audited it.
 [PLAN.md](PLAN.md), section 15, says who may attack, and what is proved, tested or open against each.
 
+## Speed
+
+We compare with [smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.14.0, as we want to be no slower. Version 0.2.0 is well
+ahead with UDP, with TCP in packets of 1500 bytes, with many connections, and with small TCP messages over IP. Over Ethernet
+these lead by little. It is level with big packets, and **behind with datagrams in few fragments**.
+
+| IPv4, median | smoltcp, IP | ours, IP | smoltcp, Ethernet | ours, Ethernet |
+|---|---|---|---|---|
+| TCP round trip, 64 bytes, ns | 320 | 207 | 368 | 353 |
+| UDP round trip, 18 bytes, ns | 204 | 106 | 261 | 185 |
+| UDP one way, 18 bytes, million/s | 10.8 | 22.3 | 8.2 | 15.6 |
+| TCP bulk, MTU 1500, Gbit/s | 31.2 | 40.8 | 30.4 | 39.0 |
+| TCP bulk, MTU 9000, Gbit/s | 32.5 | 32.2 | 28.2 | 28.3 |
+| TCP bulk, MTU 65535, Gbit/s | 29.1 | 31.6 | 27.4 | 28.1 |
+| 256 connections: TCP round trip, 64 bytes, µs | 14.0 | 0.27 | 14.2 | 0.39 |
+| 256 connections: TCP bulk, MTU 1500, Gbit/s | 12.4 | 25.7 | 13.2 | 27.0 |
+
+Less is better for round trips, and more for the rest. IPv6 looks much the same, but we didn't time it
+with 256 connections.
+
+- **How it was measured:** `tools/compare.sh whole` and `ethernet`, 24 December 2026, on a virtual machine with 4 cores of an
+  Intel Xeon at 2.3 GHz. Both sides do the same work with packets in memory, in processes of their own that take turns.
+  Ours is the proved program. Each number is the middle one of three runs' medians. Runs differ, by a third for some bulk rates.
+- **TCP round trips over Ethernet** vary most: ours was behind by the median in one of the three runs, and ahead by 10% by best times.
+- **Big packets:** at MTU 9000 and 65535 both wait for memory, and the differences are within the noise.
+- **Fragments:** with UDP over IPv4 at an MTU of 1500, called through C, 2000 bytes in 2 fragments go at 36.8 Gbit/s against
+  smoltcp's 58.7, and 8000 bytes in 6 at 62.9 against 78.1. With 65507 bytes in 45 we are level: 57.6 against 54.4.
+- **Many connections:** smoltcp looks through a list of its sockets, which is fine for the few that it is mostly used with.
+  We have a hash table.
+- **With a real device** the system calls outweigh the stack: over a Linux TAP device both were level when we last measured,
+  on 22 December.
+
+[PLAN.md](PLAN.md) has all numbers, in sections 8 to 11.
+
 ## Building
 
 You need x86-64 Linux with AVX2, 16 GiB of memory, gcc, rustup, and
