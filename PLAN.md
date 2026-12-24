@@ -556,6 +556,12 @@ At the two largest MTUs every byte comes from memory, as the packets on their wa
 - The search for our sole address keeps its place, not the address. Taking 16 bytes round a loop cost IPv6 11% of its rate.
 - An emptied datagram queue starts again at its front. Before, 256 sockets walked through all entries of all their
   queues, and nearly each one missed the cache.
+- A segment that is next in order on an open connection, with an ACK or text and nothing else, is asked for first
+  (`is_next`). All else takes a copy of the same code that isn't inlined, so the likely one has no jump tables, and the
+  compiler drops the tests that `is_next` answers. A TCP header is written field by field, and its rare options come by value, so
+  that the header stays in registers. `Interface::transmit` asks TCP in one place, or the copies would be too much to inline.
+  Together: 11 to 13% off a TCP round trip (208 to 184 ns over plain IP, 308 to 267 over Ethernet), the same with 256
+  sockets, and 5 to 9% off mixed traffic with up to 1000. UDP takes 9% less over Ethernet, but 3 to 4% more over plain IP.
 
 ## 9. Design: Ethernet, ICMP and routes (M2, M2b)
 
