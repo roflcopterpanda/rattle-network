@@ -565,8 +565,8 @@ with one connection, 222 to 249 with 256, 295 to 400 with 1000, and 883 to 1200 
 with many rounds.
 
 **Our round trips got slower since 22 December**, while smoltcp's hardly changed: one of TCP with 64 bytes over IPv4 took 181 / 182 ns
-then, and one of UDP over IPv6 109 / 115. Over Ethernet (section 9) it is more. It may be another machine now, as smoltcp's bulk
-rates are higher than then, so only old and new code side by side can say how much of it is ours. Section 9 has that.
+then, and one of UDP over IPv6 109 / 115. Over Ethernet it was more. Old and new code side by side
+say that it is ours, and not the machine: section 9 has the numbers, the causes, and what is won back.
 
 The medians of bulk TCP move most. In one of the three runs smoltcp's best at MTU 9000 was ahead by 8%.
 At the two largest MTUs every byte comes from memory, as the packets on their way are more than the cache holds.
