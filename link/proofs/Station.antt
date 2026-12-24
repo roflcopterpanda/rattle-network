@@ -12,6 +12,7 @@ from Rattle.link.crate.needs use
 from Prim.Native.Nat use suc, ◌<◌
 from Rattle.link.specs.Host use Receives as Host-receives
 from Rattle.link.specs.Host use Transmits as Host-transmits
+from Rattle.link.specs.Lemmas.Neighbors use wants-guards
 from Rattle.link.specs.Neighbors use Knows, Wants
 from Rattle.link.specs.Waiting use Keeps
 from Rattle.link.specs.Station use Carries, Discovers, IsPart, IsTo, Quiet, Resolves, Steps, ether_type, is_answer, way
@@ -70,7 +71,7 @@ station-impl-Station-send-returns-else-resolve-clause-done known =
   let on_way : way known.args.self.old.host.ip.routes (take known.in-Some.field-0 out) ≡ Via known.in-Via.field-0 known.in-Via.field-1 =
       rw packet_is (rw (sym known.transmit-len.ensures.setup.1) (sym known.way.ensures.value ∙ known.in-Via.is)) in
   let ours : known.is_ours.result ≡ not (is_answer (take known.in-Some.field-0 out)) = rw packet_is (grind_qf only (known.is_ours.is, known.is_answer.ensures.value)) in
-  let either = (let is : known.after-if-is_ours-in-Via.value ≡ (known.is_ours.result || known.in-Via.field-1) = grind in is ∙ ap (λ o. o || known.in-Via.field-1) ours) in
+  let either = (let is : known.after-if-is_ours-else-ready.value ≡ (known.is_ours.result || known.in-Via.field-1) = grind in is ∙ ap (λ o. o || known.in-Via.field-1) ours) in
   rw known.end-self (inr ( record { mac = refl; answers = refl; released = refl; had = refl }, out, known.in-Some.field-0, sends
     , inl (known.in-Via.field-0, known.in-Via.field-1, known.keep.result, on_way
         , subst (Knows known.args.self.old.neighbors known.args.now known.in-Via.field-0) known.in-None-resolve.is known.resolve-mac.ensures.known
@@ -104,14 +105,23 @@ station-impl-Station-send-returns-clause-done known =
   let header : IsTo old known.args.out.new known.match-way.to = rw known.end-out known.put_header.ensures.value.header in
   let carries : Carries known.args.now old known.args.self.new known.args.out.new (take n out) =
     elim known.match-way.branch [ inl it ↦ inl (way_is ∙ it.in-Everyone.is, subst (IsTo old known.args.out.new) it.to-is header, rw (ap (λ s. s.neighbors) known.end-self) it.self-neighbors-is)
-    | inr it ↦ inr (it.in-Via.field-0, it.in-Via.field-1, it.in-Some-resolve.field-0, way_is ∙ it.in-Via.is
-        , subst (Knows old.neighbors known.args.now it.in-Via.field-0) it.in-Some-resolve.is it.resolve-mac.ensures.known
-        , subst (IsTo old known.args.out.new) it.to-is header
-        , ( let ours : it.is_ours.result ≡ not (is_answer (take n out)) = rw packet_is (grind_qf only (it.is_ours.is, it.is_answer.ensures.value)) in
-            let either = (let is : it.after-if-is_ours-in-Via.value ≡ (it.is_ours.result || it.in-Via.field-1) = grind in is ∙ ap (λ o. o || it.in-Via.field-1) ours) in
-            rw (ap (λ s. s.neighbors) known.end-self) (rw it.self-neighbors-is
-              (subst (λ o. Wants old.neighbors it.borrow-resolve.new known.args.now o it.in-Via.field-1 it.in-Via.field-0) either it.resolve-mac.ensures.done)) )
-        , rw (ap (λ s. s.neighbors) known.end-self) (rw it.self-neighbors-is it.resolve-mac.ensures.guards)) ] in
+    | inr it ↦ elim it.after-match-ready.branch [
+      | inl on ↦
+        let wants = it.ready.ensures.same on.in-Some-ready.field-0 on.in-Some-ready.is (not (is_answer (take n out)) || it.in-Via.field-1) in
+        inr (it.in-Via.field-0, it.in-Via.field-1, on.in-Some-ready.field-0, way_is ∙ it.in-Via.is
+        , it.ready.ensures.known on.in-Some-ready.field-0 on.in-Some-ready.is
+        , subst (IsTo old known.args.out.new) (it.to-is ∙ on.to-is) header
+        , rw (ap (λ s. s.neighbors) known.end-self) (rw it.self-neighbors-is (rw on.self-neighbors-is wants))
+        , rw (ap (λ s. s.neighbors) known.end-self) (rw it.self-neighbors-is (rw on.self-neighbors-is
+            (wants-guards old.neighbors old.neighbors known.args.now _ it.in-Via.field-1 it.in-Via.field-0 wants))))
+      | inr on ↦ inr (it.in-Via.field-0, it.in-Via.field-1, on.in-Some-resolve.field-0, way_is ∙ it.in-Via.is
+        , subst (Knows old.neighbors known.args.now it.in-Via.field-0) on.in-Some-resolve.is on.resolve-mac.ensures.known
+        , subst (IsTo old known.args.out.new) (it.to-is ∙ on.to-is) header
+        , ( let ours : on.is_ours.result ≡ not (is_answer (take n out)) = rw packet_is (grind_qf only (on.is_ours.is, on.is_answer.ensures.value)) in
+            let either = (let is : on.after-if-is_ours-else-ready.value ≡ (on.is_ours.result || it.in-Via.field-1) = grind in is ∙ ap (λ o. o || it.in-Via.field-1) ours) in
+            rw (ap (λ s. s.neighbors) known.end-self) (rw it.self-neighbors-is (rw on.self-neighbors-is
+              (subst (λ o. Wants old.neighbors on.borrow-resolve.new known.args.now o it.in-Via.field-1 it.in-Via.field-0) either on.resolve-mac.ensures.done))) )
+        , rw (ap (λ s. s.neighbors) known.end-self) (rw it.self-neighbors-is (rw on.self-neighbors-is on.resolve-mac.ensures.guards))) ] ] in
   ( rw known.end-self (record { mac = refl; answers = refl; released = refl; had = refl })
   , n, refl
   , rw rest (rw known.end-self sends)

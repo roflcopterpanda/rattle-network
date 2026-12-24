@@ -193,6 +193,28 @@ impl Neighbors {
         None
     }
 
+    /// The Ethernet address of `hop`, if we know it now and `resolve` would change nothing, whoever the packet is for. So most
+    /// packets needn't be looked at for that.
+    #[inline(always)]
+    pub fn ready(&self, now: u64, hop: &Hop, is_gate: bool) -> Option<[u8; 6]>
+        ensures known { (mac : _) → result ≡ Some mac → spec.Knows self.now now hop.now (Some mac) }
+        ensures same { (mac : _) → result ≡ Some mac → (is_ours : _) → spec.Wants self.now self.now now is_ours is_gate hop.now }
+    {
+        let mut i = 0;
+        while i < self.all.len() {
+            let it = &self.all[i];
+            if it.is_used && it.hop.is(hop) {
+                let is_known = now < it.until && it.is_ours && (it.is_gate || !is_gate);
+                if is_known && !(it.until - now <= RENEWAL && it.tries == 0 && it.ask_at <= now) {
+                    return Some(it.mac);
+                }
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Where `hop` is.
     fn find(&self, hop: &Hop) -> Option<usize>
         ensures { spec.Finds self.now hop.now result }
@@ -209,7 +231,7 @@ impl Neighbors {
 
     /// Like `lookup`, but it makes us ask for an address that we don't know, or that we soon won't. `is_ours` says that it is
     /// for something of our own, and not only for an answer to somebody, and `is_gate` that the packet goes on from there.
-    #[inline(always)]
+    #[inline(never)]
     pub fn resolve(&mut self, now: u64, hop: &Hop, is_ours: bool, is_gate: bool) -> Option<[u8; 6]>
         requires { spec.Sound self.old }
         ensures sound { spec.Sound self.new }

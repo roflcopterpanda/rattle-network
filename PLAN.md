@@ -541,7 +541,7 @@ best of all / the middle one of the three medians. There is no run of 256 connec
 
 **Our round trips got slower since 22 December**, while smoltcp's hardly changed: one of TCP with 64 bytes over IPv4 took 181 / 182 ns
 then, and one of UDP over IPv6 109 / 115. Over Ethernet (section 9) it is more. It may be another machine now, as smoltcp's bulk
-rates are higher than then, so only old and new code side by side can say how much of it is ours. That is still to be done.
+rates are higher than then, so only old and new code side by side can say how much of it is ours. Section 9 has that.
 
 The medians of bulk TCP move most. In one of the three runs smoltcp's best at MTU 9000 was ahead by 8%.
 At the two largest MTUs every byte comes from memory, as the packets on their way are more than the cache holds.
@@ -642,7 +642,21 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
 | 256 sockets: UDP round trip, 18 bytes, ns | 4343 / 4411 | 279 / 287 |  |  |
 
 At MTU 9000 and 65535 both wait for memory, and which is ahead changes from run to run. On 22 December our round trips were
-shorter: 236 ns by best times for TCP over IPv4, 227 over IPv6, and 145 and 143 for UDP.
+shorter: 236 ns by best times for TCP over IPv4, 227 over IPv6, and 145 and 143 for UDP. Old and new programs side by side, in turns
+on one machine, say that this was our code. Medians of 11 rounds, over IPv4:
+
+| Round trip over Ethernet, ns | 22 December (258d01d) | 0.2.0 | now |
+|---|---|---|---|
+| TCP, 64 bytes | 247 | 326 | 306 |
+| UDP, 18 bytes | 148 | 184 | 165 |
+| UDP, 2000 bytes in 2 fragments | 670 | 942 | 762 |
+
+- Fragments: the number of each datagram goes through two permutations since then, which weren't inlined and so divided by a variable.
+  Now they are, and the divisors are constants.
+- The rest came with the rules that keep strangers from pushing out our neighbors. Rattle's O3 inlines only so much into one function,
+  even with `inline(always)`, and the new code was too much: `transmit` became a function of its own. `Neighbors::ready` now answers for
+  whoever is known and needs no change, whoever the packet is for, and what it can't answer is never inlined.
+- Over IP a TCP round trip is about 20 ns longer than on 22 December. That came in small steps, with what TCP has learned since.
 
 With Linux over TAP (`tools/interop.sh bulk`), at MTU 1500, without offloads and in turns, the median of 5 rounds:
 
@@ -802,7 +816,7 @@ can be joined at a time and wait to be split, and nothing is allocated after tha
 | 65507 bytes, 45 fragments | 54.4 | 57.6 |
 
 There we are 19 to 37% behind with a few fragments. On 22 December it was 12 to 17%, with 49.5 Gbit/s for 2000 bytes: a fixed
-22 to 25 ns for each fragment, and not the bytes. What has been added since isn't known yet. Leaving out the second
+22 to 25 ns for each fragment, and not the bytes. Section 9 says what was added, and most of that is gone since. Leaving out the second
 reading of the header, or summing while copying, gained nothing. But that is our library, compiled apart. In a proved
 program, a round trip of datagrams over Ethernet in fragments is faster than smoltcp's, best / median of 9 rounds, 22 December 2026 (`compare/ethernet`
 with `udp 4 1500 262144 LENGTH 1`, and for smoltcp a loop that polls once for each fragment):

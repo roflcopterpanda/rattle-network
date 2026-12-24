@@ -8,6 +8,7 @@ from Rattle.link.crate.needs use
     neighbors-impl-Neighbors-next_request-returns-else-found-clause-done-goal,
     neighbors-impl-Neighbors-next_request-returns-else-found-clause-sound-goal, neighbors-impl-Neighbors-set-returns-clause-sound-goal,
     neighbors-impl-Neighbors-free-returns-goal, neighbors-impl-Neighbors-victim-loop-i-preserved-goal, neighbors-impl-Neighbors-victim-returns-goal,
+    neighbors-impl-Neighbors-ready-returns-else-until-le15000000-clause-same-goal,
     neighbors-impl-Neighbors-resolve-returns-then-now-until-clause-done-goal, neighbors-impl-Neighbors-resolve-returns-then-now-until-clause-guards-goal,
     neighbors-impl-Neighbors-want-returns-clause-guards-goal, neighbors-impl-Neighbors-want-returns-in-Some-clause-guards-goal
 from Rattle.link.specs.Lemmas.Neighbors use Least, asked-sound, in_class, least-next, least-victim, set-same, set-sound, unwanted, wants-guards
@@ -15,7 +16,7 @@ from Rattle.link.specs.Neighbors use IsAt, IsAtMost, rank
 from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌≤◌, ◌<◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
 from native.List use get_elem?, length, set
-from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from RattleGenerated.Prelude use inl, inr, true, ◌⊎◌
 from std.Bool use cond
 from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -70,6 +71,20 @@ neighbors-impl-Neighbors-free-returns known = λ j x at.
   let past : length known.args.self.now.all ≤ known.loop-i.i = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
   let lt = at_bound known.args.self.now.all j at in
   known.loop-i.invariant j x (omega (lt, past)) at
+
+pub neighbors-impl-Neighbors-ready-returns-else-until-le15000000-clause-same {𝓁} : neighbors-impl-Neighbors-ready-returns-else-until-le15000000-clause-same-goal {𝓁}
+neighbors-impl-Neighbors-ready-returns-else-until-le15000000-clause-same known = λ mac is is_ours.
+  let old = known.args.self.now in
+  let i = known.loop-i.i in
+  let x = known.element-value.value in
+  let inside : i < length old.all = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
+  let at : get_elem? old.all i ≡ some x = grind_qf only (known.element-value.is, known.deref-it.ensures.value) in
+  let there : IsAt old i known.args.hop.now x = record { inside = inside; at = at; used = known.if-is_used.is; hop_is = known.is.ensures.value.0 known.if-is.is } in
+  let until : known.args.now < x.until = grind_qf only (known.after-if-now-until, known.if-is_known.is) in
+  let ours : x.is_ours ≡ true = grind_qf only (known.after-if-now-until, known.if-is_known.is) in
+  let gate : known.args.is_gate ≡ true → x.is_gate ≡ true = grind_qf only (known.after-if-now-until, known.if-is_known.is) in
+  inl (i, x, there, record { inside = inside; was = at
+    ; now_is = sym (rw (unwanted known.args.now is_ours known.args.is_gate x until grind (λ _. ours) gate) (set-same old.all i x at)) })
 
 pub neighbors-impl-Neighbors-resolve-returns-then-now-until-clause-done {𝓁} : neighbors-impl-Neighbors-resolve-returns-then-now-until-clause-done-goal {𝓁}
 neighbors-impl-Neighbors-resolve-returns-then-now-until-clause-done known =

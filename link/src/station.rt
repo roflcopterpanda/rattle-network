@@ -135,6 +135,7 @@ fn destination6(packet: &[u8]) -> [u8; 16]
 
 /// Whether a packet of ours is only an answer to somebody, who may be anybody: ICMP's but for a ping of our own, a RST, or a
 /// SYN-ACK.
+#[inline(never)]
 fn is_answer(packet: &[u8]) -> bool
     ensures { result ≡ spec.is_answer packet.now }
 {
@@ -588,12 +589,16 @@ impl Station {
         let to = match way(&self.host.ip.routes, packet) {
             Way::Everyone => BROADCAST,
             Way::Via(hop, is_gate) => {
-                let is_ours = !is_answer(packet);
-                let Some(mac) = self.neighbors.resolve(now, &hop, is_ours || is_gate, is_gate) else {
-                    self.waiting.keep(now, &hop, is_ours, packet);
-                    return Sent::Again;
-                };
-                mac
+                if let Some(mac) = self.neighbors.ready(now, &hop, is_gate) {
+                    mac
+                } else {
+                    let is_ours = !is_answer(packet);
+                    let Some(mac) = self.neighbors.resolve(now, &hop, is_ours || is_gate, is_gate) else {
+                        self.waiting.keep(now, &hop, is_ours, packet);
+                        return Sent::Again;
+                    };
+                    mac
+                }
             }
             Way::Nowhere => {
                 self.lost = self.lost.saturating_add(1);
