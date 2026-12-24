@@ -4,6 +4,8 @@
 
 from Rattle.tcp.specs.Endpoint use Moves, Owes, age_of, has_moved
 from Rattle.tcp.specs.Timer use Hears
+from Rattle.tcp.specs.Congestion use Repeats as RepeatsCongestion
+from Rattle.tcp.specs.Endpoint use IsDuplicate
 from Rattle.tcp.crate.needs use endpoint-impl-Endpoint-answers-returns-clause-moves-goal
 from Rattle.tcp.specs.Lemmas.Endpoint use moves-all
 from Rattle.tcp.specs.Endpoint use shown
@@ -1068,31 +1070,64 @@ endpoint-impl-Endpoint-hears-returns known = λ t was seq ack near_seq near_ack.
     (λ none_. omega (known.wrapping_sub-count.ensures.low_bits, none_, ap (λ d. d.unacked) conn, passes.0, known.ranges.self-connection-unacked, known.ranges-returned-self.self-connection-unacked)
     , λ some_ same_. some_ (omega (known.wrapping_sub-count.ensures.low_bits, known.wrapping_sub-count.range, ap (λ d. d.unacked) conn, same_))) in
   let state-of : b.connection.state ≢ SynSent → t.state ≢ SynSent = λ old. grind only (was.is.state, passes.0, old) in
-  let hastens : b.connection.state ≢ SynSent → Hastens now b w' h (length text) out = λ old. record {
-    third = λ is off phase twice. 
-      let none_new : count ≡ 0 = omega (known.wrapping_sub-count.ensures.low_bits, known.wrapping_sub-count.range, ap (λ d. d.unacked) conn, is.same.0) in
-      resend ∙ ap (λ e. e.resend) (plain old off) ∙ elim known.if-count-ne0.branch [
-        | inl way ↦ absurd (way.if-count-ne0.is none_new)
-        | inr way ↦ rw way.self-is (elim way.after-if-len-eq0.branch [
-            | inl other ↦ rw other.self-is (other.repeated.ensures.third
-                (let there = settled (record { tcb = t; sound = rw passes.0 was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) in
-                  duplicate-heard t (segment h (length text) seq ack) there.arrived out there.step (state-of old) is.plain.0 is.plain.1 is.plain.3 is.plain.5)
+  let hastens : b.connection.state ≢ SynSent → Hastens now b w' h (length text) out = λ old.
+    let there = settled (record { tcb = t; sound = rw passes.0 was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) in
+    let sack_x : x.congestion.is_sack ≡ b.congestion.is_sack = ap (λ g. g.is_sack) (congestion old) in
+    let counts_ : IsDuplicate b w'.connection h (length text) out → b.congestion.is_sack ≡ false
+        → (is_third : Bool) × RepeatsCongestion b.congestion (flight_of w'.connection) w'.congestion is_third × (is_third ≡ true → w'.resend ≡ true) =
+      λ is off. elim known.if-count-ne0.branch [
+        | inl way ↦ absurd (way.if-count-ne0.is (still_ is.same.0))
+        | inr way ↦ elim way.after-if-len-eq0.branch [
+            | inl other ↦
+              let same_z0 : z0 ≡ other.borrow-repeated.new = way.self-is ∙ other.self-is in
+              let (is_third, repeats_, raises) = other.repeated.ensures.counts
+                (duplicate-heard t (segment h (length text) seq ack) there.arrived out there.step (state-of old) is.plain.0 is.plain.1 is.plain.3 is.plain.5)
                 is.plain.0 (is.same.1 ∙ ap (λ d. d.unacked) conn) is.plain.1 is.plain.2
-                is.plain.3 is.plain.5 (sym (ap (λ d. d.syn_acked) conn) ∙ is.busy.0) (ap (λ g. g.phase) (congestion old) ∙ phase) (ap (λ g. g.is_sack) (congestion old) ∙ off)
-                (ap (λ g. g.duplicates) (congestion old) ∙ twice))
+                is.plain.3 is.plain.5 (sym (ap (λ d. d.syn_acked) conn) ∙ is.busy.0) (sack_x ∙ off) in
+              (is_third,
+                subst (λ g. RepeatsCongestion b.congestion (flight_of w'.connection) g is_third) (sym (cong ∙ ap (λ e. e.congestion) (plain old off ∙ same_z0)))
+                  (subst (λ d. RepeatsCongestion b.congestion (flight_of d) other.borrow-repeated.new.congestion is_third) (sym conn)
+                    (subst (λ g. RepeatsCongestion g (flight_of x.connection) other.borrow-repeated.new.congestion is_third) (congestion old) repeats_)),
+                λ yes. resend ∙ ap (λ e. e.resend) (plain old off ∙ same_z0) ∙ raises yes)
             | inr other ↦ elim other.not-then-len-eq0.branch [
-                | inl off ↦ absurd (off.if-len-eq0.is (len ∙ is.plain.4))
+                | inl some_ ↦ absurd (some_.if-len-eq0.is (len ∙ is.plain.4))
                 | inr on ↦ elim on [
-                    | inl off ↦ absurd (off.if-window-send_window.is (sym is.same.2 ∙ ap (λ d. d.send_window) conn))
-                    | inr off ↦
-                      let there = settled (record { tcb = t; sound = rw passes.0 was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) in
+                    | inl moved_ ↦ absurd (moved_.if-window-send_window.is (sym is.same.2 ∙ ap (λ d. d.send_window) conn))
+                    | inr none_ ↦
                       let un = there.stored.heeds.is in
-                      let none_there : there.tcb.nxt - there.tcb.una ≡ 0 = sym (off.flight.ensures.value there.tcb un) ∙ off.if-flight-ne0.is in
+                      let none_there : there.tcb.nxt - there.tcb.una ≡ 0 = sym (none_.flight.ensures.value there.tcb un) ∙ none_.if-flight-ne0.is in
                       absurd (grind only (is.busy, conn, none_there, un.una, un.nxt, un.valid.sent))
                   ]
               ]
-          ])
-      ];
+          ]
+      ] in
+    let resend_x : x.resend ≡ b.resend = elim known.if-keep-ne0.branch [
+        | inl way ↦ rw way.self-is (way.take-readable.ensures.value.same.6 ∙ (known.heeds-out.ensures.rest old).1)
+        | inr way ↦ rw way.self-is (known.heeds-out.ensures.rest old).1
+      ] in
+    record {
+    counts = counts_;
+    plain = λ off same_ no_. elim known.if-count-ne0.branch [
+      | inl way ↦ absurd (way.if-count-ne0.is (still_ same_))
+      | inr way ↦
+        let same_z0 : z0 ≡ x = way.self-is ∙ elim way.after-if-len-eq0.branch [
+          | inl other ↦ other.self-is ∙ elim other.repeated.ensures.others [
+              | inl nothing ↦ nothing
+              | inr is ↦
+                let un = there.stored.heeds.is in
+                let busy_ : there.tcb.nxt - there.tcb.una ≢ 0 = λ none_. other.if-flight-ne0.is (other.flight.ensures.value there.tcb un ∙ none_) in
+                absurd (no_ (record {
+                  plain = (is.0, is.2, is.3, is.4, sym len ∙ other.if-len-eq0.is, is.5);
+                  busy = (ap (λ d. d.syn_acked) conn ∙ is.6, λ none_. busy_ (grind only (none_, conn, un.una, un.nxt, un.valid.sent)));
+                  same = (same_, is.1 ∙ sym (ap (λ d. d.unacked) conn), ap (λ d. d.send_window) conn ∙ sym other.if-window-send_window.is)
+                }))
+            ]
+          | inr other ↦ other.self-is
+        ] in
+        (cong ∙ ap (λ e. e.congestion) (plain old off ∙ same_z0) ∙ congestion old,
+          resend ∙ ap (λ e. e.resend) (plain old off ∙ same_z0) ∙ resend_x)
+    ];
+    third = λ is off phase twice. let (_, repeats_, raises) = counts_ is off in raises (repeats_.third phase twice).1;
     partial = λ n low some_ fits acked off phase less. 
       let same_n : n ≡ count = omega (known.wrapping_sub-count.ensures.low_bits, known.wrapping_sub-count.range, ap (λ d. d.unacked) conn, low, fits) in
       resend ∙ ap (λ e. e.resend) (plain old off) ∙ elim known.if-count-ne0.branch [

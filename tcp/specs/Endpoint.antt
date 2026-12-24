@@ -25,7 +25,7 @@ from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, agree, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use Closes, aborts_with, closed as closed_tcb
-from Rattle.tcp.specs.Timer use Repeats as RepeatsTimer
+from Rattle.tcp.specs.Timer use Repeats as RepeatsTimer, Starts as StartsTimer
 from Rattle.tcp.specs.Timer use Acknowledges as AcknowledgesTimer, Challenges, Hears, Receives, StartsFor, hurried
 from Rattle.tcp.specs.Timer use tail_of, is_flight, IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, Learns, counted, is_owed
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
@@ -388,6 +388,12 @@ is_quiet e d h count len = eqb count 0 && (eqb len 0 && (not h.fin && eqb d.send
 pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   -- RFC 5681, 3.2: with the third duplicate ACK.
   pub third : IsDuplicate e e'.connection h len out → e.congestion.is_sack ≡ false → e.congestion.phase ≡ Open → e.congestion.duplicates ≡ 2 → e'.resend ≡ true
+  -- RFC 5681, 3.2: every one of them counts, and halves the window with the third. No other ACK of nothing new does.
+  pub counts : IsDuplicate e e'.connection h len out → e.congestion.is_sack ≡ false
+    → (is_third : Bool) × RepeatsCongestion e.congestion (flight_of e'.connection) e'.congestion is_third
+      × (is_third ≡ true → e'.resend ≡ true)
+  pub plain : e.congestion.is_sack ≡ false → e'.connection.unacked ≡ e.connection.unacked → (IsDuplicate e e'.connection h len out → ⊥)
+    → (e'.congestion ≡ e.congestion) × (e'.resend ≡ e.resend)
   -- RFC 6582, 3.2: with an ACK of a part of what was in flight then.
   pub partial : (count : ℕ) → (count + e.connection.unacked) % 4294967296 ≡ e'.connection.unacked → 0 < count → count < 4294967296
     → e.connection.syn_acked ≡ true → e.congestion.is_sack ≡ false → e.congestion.phase ≡ Recovery → count < e.congestion.recover → e'.resend ≡ true
@@ -1034,6 +1040,9 @@ HasPatience c is_ours now e =
 pub record Untouched (c : Config) (e : Endpoint) : Type 0 where
   pub limits : e.timer.limits ≡ record { challenge_at = 0; repeats_until = 0; repeats = 0; }
   pub timer : (e.timer.ack_at ≡ never) × (e.timer.is_timing ≡ false) × (e.timer.wait ≡ Flight)
+  -- RFC 6298, 2.1: no round trip was measured yet, so RTO is a second, and nothing else is on record either.
+  pub fresh : (first : Timer) × StartsTimer c.timers first
+      × (e.timer ≡ record first { wait = Flight; at = e.timer.at; give_up_at = e.timer.give_up_at })
   pub congestion : IsNewCongestion c.is_congestion_on c.is_cubic e.connection.terms.sack (longest_of c e.connection.terms) e.congestion
   pub trip : e.trip ≡ 0
   pub repeat : e.repeat ≡ none

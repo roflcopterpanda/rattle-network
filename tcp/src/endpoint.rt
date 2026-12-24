@@ -808,6 +808,18 @@ impl Endpoint {
             → self.old.connection.syn_acked ≡ true → self.old.congestion.phase ≡ types.congestion-Phase.Open
             → self.old.congestion.is_sack ≡ false → self.old.congestion.duplicates ≡ 2 → self.new.resend ≡ true
         }
+        ensures counts {
+            out.now.heard ≡ true → header.now.ack ≡ true → header.now.acknowledgment ≡ self.old.connection.unacked
+            → header.now.syn ≡ false → header.now.fin ≡ false → header.now.rst ≡ false → out.now.reply ≡ types.state-Reply.NoReply
+            → self.old.connection.syn_acked ≡ true → self.old.congestion.is_sack ≡ false
+            → (is_third : Bool) × congestion_spec.Repeats self.old.congestion (spec.flight_of self.old.connection) self.new.congestion is_third
+              × (is_third ≡ true → self.new.resend ≡ true)
+        }
+        ensures others {
+            (self.new ≡ self.old) ⊎ ((header.now.ack ≡ true) × (header.now.acknowledgment ≡ self.old.connection.unacked)
+              × (header.now.syn ≡ false) × (header.now.fin ≡ false) × (header.now.rst ≡ false) × (out.now.reply ≡ types.state-Reply.NoReply)
+              × (self.old.connection.syn_acked ≡ true))
+        }
         ensures heard {
             (self.new.congestion ≡ self.old.congestion)
               ⊎ ((is_third : Bool) × congestion_spec.Repeats self.old.congestion (spec.flight_of self.old.connection) self.new.congestion is_third)

@@ -138,6 +138,7 @@ pub record Starts (s : Settings) (t : Timer) : Type 0 where
   pub timeout : t.timeout ≡ max s.min_timeout 1000000
   pub fresh : (t.is_timing ≡ false) × (t.estimate.is_measured ≡ false) × (t.syn_resent ≡ false) × (t.was_shut ≡ false)
   pub tail : (t.tail_at ≡ never) × (t.is_probed ≡ false)
+  pub unused : (t.probe_delay ≡ t.timeout) × (t.sent_at ≡ 0)
   -- No limit is used up yet, and none waits for a time to come.
   pub limits : t.limits ≡ record { challenge_at = 0; repeats_until = 0; repeats = 0; }
 
@@ -249,7 +250,8 @@ pub record OpensFor (s : Settings) (is_ours : Bool) (old : Timer) (now : ℕ) (n
   pub wait : new.wait ≡ Flight
   pub at : (new.at ≡ now + old.timeout) × (new.timeout ≡ old.timeout)
   pub ends : new.give_up_at ≡ opening_end s is_ours now
-  pub rest : (new.ack_at ≡ old.ack_at) × (new.limits ≡ old.limits) × (new.is_timing ≡ old.is_timing) × (new.is_probed ≡ old.is_probed)
+  -- Nothing was measured yet, and so RTO stays what `Starts` says.
+  pub rest : new ≡ record old { wait = Flight; at = new.at; give_up_at = new.give_up_at }
 
 -- A timer that is running for the same reason goes on, so that nothing can put a deadline off for ever.
 pub record WaitsFor (s : Settings) (old : Timer) (now : ℕ) (w : Wait) (new : Timer) : Type 0 where
