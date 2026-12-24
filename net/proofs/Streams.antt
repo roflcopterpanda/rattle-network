@@ -17,8 +17,10 @@ from Rattle.net.specs.Streams use IsShort
 from Rattle.net.specs.Streams use Answered
 from Rattle.net.specs.Lemmas.Streams use answered-is
 from Rattle.net.specs.Streams use reply_to
-from Rattle.net.specs.Streams use HasNoCookie
-from Rattle.net.specs.Lemmas.Streams use opened-by-cookie, returned-is
+from Rattle.net.specs.Streams use HasNoCookie, has_number, is_used_up, using, with_number
+from Rattle.net.crate.needs use streams-impl-Cookies-is_used-returns-goal
+from Rattle.net.specs.Key use hash
+from Rattle.net.specs.Lemmas.Streams use opened-by-cookie, place-with, returned-is
 from RattleGenerated.Prelude use ThisTarget
 mod Streams ⦃this_target : ThisTarget⦄ where
 
@@ -2091,10 +2093,12 @@ streams-impl-Streams-redeem-returns-then-rank-ge3-clause-some known =
   λ event is. elim known.if-is_right.branch [
     | inl way ↦
         let full : event ≡ Full = grind_qf only (way.value-is, is) in
+        let first_one : is_used_up old a h ≡ false =
+            (sym (ap (λ n. has_number old.cookies.used n h.acknowledgment) (known.hash-hash.ensures.value ∙ ap (hash old.known.seed) known.requires.key)) ∙ sym known.is_used.ensures.value ∙ known.if-is_used.is) in
         let right : cookie_for old v key a h known.args.now ≡ true =
             ap₂ (λ g n. is_cookie g n key a h known.args.now) (sym config) (sym size) ∙ sym known.is_right.ensures.value ∙ way.if-is_right.is in
         rw full
-          ( (known.requires.until, key, known.in_ok-self.is, i, v, at_v, right)
+          ( (known.requires.until, key, known.in_ok-self.is, i, v, at_v, right, first_one)
           , no-place-by old sound (λ j lt. omega (known.if-rank-ge3.is, first_of.3 j lt)), known.end-self)
     | inr way ↦ absurd (grind_qf only (way.value-is, is))
   ]
@@ -2125,7 +2129,7 @@ streams-impl-Streams-redeem-join-requires-clause-place known =
           ; sent = known.redeem-end.ensures.sent end known.in_ok-end.is
           ; redeems = (known.redeem-end.ensures.opens end known.in_ok-end.is).1 }) in
   let (from, r) = starts.redeems in
-  rw known.swapped.ensures.value (c, place, rw (family-swapped old.config4 old.config6 a)
+  rw known.swapped.ensures.value (c, place-with old known.borrow-uses.new i c place, rw (family-swapped old.config4 old.config6 a)
     (redeems-well (config_for old a) c key a h known.args.now from end (sound.each i c place.here).sizes.1 r))
 
 pub streams-impl-Streams-redeem-hears-requires-clause-whose {𝓁} : streams-impl-Streams-redeem-hears-requires-clause-whose-goal {𝓁}
@@ -2153,11 +2157,15 @@ streams-impl-Streams-redeem-hears-requires-clause-whose known =
           { right = (known.redeem-end.ensures.opens end known.in_ok-end.is).0
           ; sent = known.redeem-end.ensures.sent end known.in_ok-end.is
           ; redeems = (known.redeem-end.ensures.opens end known.in_ok-end.is).1 }) in
-  let joins : Joins old known.borrow-join.new known.args.now i (swapped a) h.destination_port h.source_port true (StartsFrom (config_for old a) key a h known.args.now) =
-      rw (sym known.swapped.ensures.value) (joins-by old known.borrow-join.new i known.swapped.result h.destination_port h.source_port true known.args.now end
+  let noted : known.borrow-uses.new ≡ (using old a h).cookies = known.uses.ensures.value ∙ ap (λ n. record {
+        key = old.cookies.key; until = old.cookies.until; used = with_number old.cookies.used n h.acknowledgment;
+      }) (known.hash-hash.ensures.value ∙ ap (hash old.known.seed) known.requires.key) in
+  let joins : Joins (using old a h) known.borrow-join.new known.args.now i (swapped a) h.destination_port h.source_port true (StartsFrom (config_for old a) key a h known.args.now) =
+      subst (λ k. Joins (record old { cookies = k }) known.borrow-join.new known.args.now i (swapped a) h.destination_port h.source_port true (StartsFrom (config_for old a) key a h known.args.now)) noted
+      (rw (sym known.swapped.ensures.value) (joins-by (record old { cookies = known.borrow-uses.new }) known.borrow-join.new i known.swapped.result h.destination_port h.source_port true known.args.now end
         (StartsFrom (config_for old a) key a h known.args.now) known.join.ensures.joins
-        (λ d at. subst (λ c. StartsFrom (config_for old a) key a h known.args.now (length c.incoming) end) (one-item (conn old i) c d place.here at) starts)) in
-  joined-for old known.borrow-join.new known.args.now i a h.destination_port h.source_port joins
+        (λ d at. subst (λ c. StartsFrom (config_for old a) key a h known.args.now (length c.incoming) end) (one-item (conn old i) c d place.here at) starts))) in
+  joined-for (using old a h) known.borrow-join.new known.args.now i a h.destination_port h.source_port joins
 
 pub streams-impl-Streams-redeem-returns-clause-some {𝓁} : streams-impl-Streams-redeem-returns-clause-some-goal {𝓁}
 streams-impl-Streams-redeem-returns-clause-some known =
@@ -2184,14 +2192,20 @@ streams-impl-Streams-redeem-returns-clause-some known =
           { right = (known.redeem-end.ensures.opens end known.in_ok-end.is).0
           ; sent = known.redeem-end.ensures.sent end known.in_ok-end.is
           ; redeems = (known.redeem-end.ensures.opens end known.in_ok-end.is).1 }) in
-  let joins : Joins old known.borrow-join.new known.args.now i (swapped a) h.destination_port h.source_port true (StartsFrom (config_for old a) key a h known.args.now) =
-      rw (sym known.swapped.ensures.value) (joins-by old known.borrow-join.new i known.swapped.result h.destination_port h.source_port true known.args.now end
+  let noted : known.borrow-uses.new ≡ (using old a h).cookies = known.uses.ensures.value ∙ ap (λ n. record {
+        key = old.cookies.key; until = old.cookies.until; used = with_number old.cookies.used n h.acknowledgment;
+      }) (known.hash-hash.ensures.value ∙ ap (hash old.known.seed) known.requires.key) in
+  let joins : Joins (using old a h) known.borrow-join.new known.args.now i (swapped a) h.destination_port h.source_port true (StartsFrom (config_for old a) key a h known.args.now) =
+      subst (λ k. Joins (record old { cookies = k }) known.borrow-join.new known.args.now i (swapped a) h.destination_port h.source_port true (StartsFrom (config_for old a) key a h known.args.now)) noted
+      (rw (sym known.swapped.ensures.value) (joins-by (record old { cookies = known.borrow-uses.new }) known.borrow-join.new i known.swapped.result h.destination_port h.source_port true known.args.now end
         (StartsFrom (config_for old a) key a h known.args.now) known.join.ensures.joins
-        (λ d at. subst (λ c. StartsFrom (config_for old a) key a h known.args.now (length c.incoming) end) (one-item (conn old i) c d place.here at) starts)) in
-  let ready = opened-by-cookie old known.borrow-join.new known.args.self.new known.args.now i key a h known.args.text.now
+        (λ d at. subst (λ c. StartsFrom (config_for old a) key a h known.args.now (length c.incoming) end) (one-item (conn old i) c d place.here at) starts))) in
+  let first_one : is_used_up old a h ≡ false =
+      (sym (ap (λ n. has_number old.cookies.used n h.acknowledgment) (known.hash-hash.ensures.value ∙ ap (hash old.known.seed) known.requires.key)) ∙ sym known.is_used.ensures.value ∙ known.if-is_used.is) in
+  let ready = opened-by-cookie (using old a h) known.borrow-join.new known.args.self.new known.args.now i key a h known.args.text.now
       known.ranges.header-sequence known.ranges.header-acknowledgment known.join.ensures.sound joins known.hears.ensures.done in
   λ event is. subst (Redeemed old known.args.self.new known.args.now a h known.args.text.now) (some-injective _ _ is) record
-    { soon = known.requires.until; key = key; secret = known.in_ok-self.is; mid = known.borrow-join.new; joins = joins; hears = known.hears.ensures.done; ready = ready }
+    { soon = known.requires.until; key = key; secret = known.in_ok-self.is; mid = known.borrow-join.new; first = first_one; joins = joins; hears = known.hears.ensures.done; ready = ready }
 
 pub streams-impl-Streams-wake_up-returns-clause-notes {𝓁} : streams-impl-Streams-wake_up-returns-clause-notes-goal {𝓁}
 streams-impl-Streams-wake_up-returns-clause-notes known = λ j c c' at at'.
@@ -2261,3 +2275,18 @@ streams-impl-Streams-transmit-returns-clause-notes known =
     ] in
   notes-after s woken new first.0 first.1
     (λ j c c' at at'. rw last.1 (known.serve.ensures.notes j c c' at (sym (ap (λ all. get_elem? all j) last.0) ∙ at')))
+
+pub streams-impl-Cookies-is_used-returns {𝓁} : streams-impl-Cookies-is_used-returns-goal {𝓁}
+streams-impl-Cookies-is_used-returns known =
+  let used = known.args.self.now.used in
+  let v = known.element-value.value in
+  let list : known.deref.result.now ≡ used = grind_qf in
+  let here : get_elem? used (known.args.hash % length used) ≡ some v =
+      sym (ap₂ (λ l n. get_elem? l (known.args.hash % n)) list known.len-size.ensures.value) ∙ known.element-value.is in
+  let got : get_or used (known.args.hash % length used) none ≡ v = item-is used (known.args.hash % length used) none v here in
+  let says : has_number used known.args.hash known.args.number ≡ elim v [ none ↦ false | some other ↦ eqb other known.args.number ] =
+      ap (λ o. elim o [ none ↦ false | some other ↦ eqb other known.args.number ]) got in
+  elim known.match-deref.branch [
+    | inl way ↦ way.value-is ∙ sym (says ∙ ap (λ o. elim o [ none ↦ false | some other ↦ eqb other known.args.number ]) way.in-Some.is)
+    | inr way ↦ way.value-is ∙ sym (says ∙ ap (λ o. elim o [ none ↦ false | some other ↦ eqb other known.args.number ]) way.in-None.is)
+  ]

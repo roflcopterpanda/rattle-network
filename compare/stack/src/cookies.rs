@@ -13,6 +13,7 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("what a cookie opens", test_ack),
     ("an ACK that nobody can read opens nothing", test_malformed),
     ("the same cookie again", test_replay),
+    ("a cookie opens one connection", test_once),
     ("a right cookie without a place", test_full),
     ("a wrong cookie", test_wrong),
     ("a lost reply tells nothing", test_silence),
@@ -255,8 +256,8 @@ fn test_malformed(calls: Calls) {
     assert_eq!(host.state(0), 2);
 }
 
-/// The second finds the connection of the first. Once that is gone, the same ACK opens one again as long as the cookie is good,
-/// as with Linux. It gets nothing later.
+/// The second finds the connection of the first. Once that is gone, the same ACK gets a RST: another connection would have the
+/// same ISS, and Linux makes one. A new SYN gets in.
 fn test_replay(calls: Calls) {
     let mut host = filled(calls, 4, 32);
     let iss = invited(&mut host, 2);
@@ -268,11 +269,54 @@ fn test_replay(calls: Calls) {
     let minute = 60_000_000;
     // The application lets go of it.
     unsafe { (calls.release)(host.it, 7, 0, minute) };
-    assert_eq!(answers(&mut host, minute, iss.wrapping_add(1), ACK, b"") & 0x70000, OPENED);
-    host.receive(minute + 1, 77, &segment(&CLIENT, 1000, &OWN, 80, [1001, 0], RST, b""));
-    drain(&mut host, minute + 1);
-    unsafe { (calls.release)(host.it, minute + 2, 0, minute) };
-    assert_eq!(answers(&mut host, 135_000_000, iss.wrapping_add(1), ACK, b""), UNOWNED);
+    for now in [8, minute, 135_000_000] {
+        assert_eq!(answers(&mut host, now, iss.wrapping_add(1), ACK + PSH, b"hello"), UNOWNED);
+        drain(&mut host, now);
+    }
+    let mut host = filled(calls, 1, 32);
+    let mut last = 0;
+    for now in [2, 1 << 26, 2 << 26] {
+        // The place is taken again.
+        drain(&mut host, now);
+        syn(&mut host, now, [10, 9, 8, 1], 5);
+        drain(&mut host, now);
+        let iss = invited(&mut host, now);
+        assert_ne!(iss, last);
+        last = iss;
+        assert_eq!(answers(&mut host, now + 1, iss.wrapping_add(1), ACK, b""), OPENED, "the same client with a new cookie");
+        drain(&mut host, now + 1);
+        host.receive(now + 2, 77, &segment(&CLIENT, 1000, &OWN, 80, [1001, 0], RST, b""));
+        drain(&mut host, now + 2);
+        unsafe { (calls.release)(host.it, now + 3, 0, minute) };
+    }
+}
+
+/// In a flood our application writes to a client and then aborts. The client has all but the first segment, and hears of no RST.
+/// What it sends next opens nothing, so nobody's text can take the place of what it lacks. It gets the RST again.
+fn test_once(calls: Calls) {
+    let mut host = filled(calls, 4, 32);
+    let iss = invited(&mut host, 2);
+    let ack = iss.wrapping_add(1);
+    let got = answers(&mut host, 3, ack, ACK, b"");
+    assert_eq!(got & 0x70000, OPENED);
+    let i = got & 0xffff;
+    assert_eq!(unsafe { (calls.write)(host.it, i, [b'A'; 3000].as_ptr(), 3000) }, 3000);
+    drain(&mut host, 4);
+    unsafe {
+        (calls.end)(host.it, i, 1);
+        (calls.release)(host.it, 5, i, 1);
+    }
+    let lost: Vec<_> = drain(&mut host, 5).iter().filter_map(|p| read_reply(p, &CLIENT, 1000)).collect();
+    assert!(lost.iter().any(|r| r.0 & RST != 0), "a RST: {lost:?}");
+    for n in 0..2000u32 {
+        let now = 1000 + n as u64 * 50;
+        syn(&mut host, now, [11, 1, (n >> 8) as u8, n as u8], n);
+        drain(&mut host, now);
+    }
+    let now = 200 * MS;
+    assert_eq!(answers(&mut host, now, ack, ACK + PSH, b"GET /"), UNOWNED);
+    let told: Vec<_> = drain(&mut host, now).iter().filter_map(|p| read_reply(p, &CLIENT, 1000)).collect();
+    assert_eq!(told, [(RST, ack, 0, vec![])], "exactly what the client waits for, so it ends there");
 }
 
 /// All places have an established connection. The ACK gets no answer, and none of them goes. The client's next segment gets in

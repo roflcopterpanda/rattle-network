@@ -9,7 +9,7 @@ from Rattle.net.specs.Connection use Goes, HasRank, Hears, IsHalfOpen, IsSpent, 
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Heap use earliest, key
 from Rattle.net.specs.Heap use Sound as Heap-is-sound
-from Rattle.net.specs.Key use IsUnicast, destination, exact_key, is_unspecified
+from Rattle.net.specs.Key use IsUnicast, destination, exact_key, hash, is_unspecified
 from Rattle.net.specs.Owners use Binding, IsFirstFree, Keeps, Owns, unbound
 from Rattle.net.specs.Ready use Waits
 from Rattle.net.specs.Ready use Sound as Ready-is-sound
@@ -35,7 +35,7 @@ from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoi
 from Rattle.tcp.types.state-State use Closed
 from Rattle.wire.specs.Tcp use decode
 from Rattle.wire.types use pseudo-Address as Address, pseudo-Addresses as Addresses, tcp-Header as Header
-from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌, ◌↔◌
+from RattleGenerated.Prelude use eqb, Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌, ◌↔◌
 from native.List use drop, get_elem?, get_or, length, set, take
 from std.Bool use Bool, false, true
 from std.List use List, []
@@ -135,7 +135,7 @@ pub record SameSetup (old new : Streams) : Type 0 where
   pub configs : (new.config4 ≡ old.config4) × (new.config6 ≡ old.config6)
   pub listeners : new.listeners ≡ old.listeners
   pub count : length new.connections ≡ length old.connections
-  -- A cookie that goes out changes this too, but nothing changes the key.
+  -- A cookie that goes out or comes back changes this too, but nothing changes the key.
   pub cookies : new.cookies ≡ old.cookies
   pub listening : new.listening ≡ old.listening
   pub hash : SameHash old.known new.known
@@ -280,14 +280,33 @@ IsShort s = IsCrowded s × NoneIs IsSpent s
 abbrev pub cookie_for : Streams → Connection → (key : List ℕ) → Addresses → Header → (now : ℕ) → Bool
 cookie_for s c key a h now = is_cookie (family s.config4 s.config6 a) (length c.incoming) key a h now
 
+-- A cookie opens one connection. After that connection's end the same ACK, or the client's next segment, would open another with the
+-- same ISS. A client that has some text of the first one, and lost what came before it, would then take the second's text for
+-- that. So the last cookie that was used is noted for each hash of a connection's key.
+abbrev pub has_number : (used : List (Option ℕ)) → (hash number : ℕ) → Bool
+has_number used hash number = elim (get_or used (hash % length used) none) [ none ↦ false | some other ↦ eqb other number ]
+
+abbrev pub with_number : (used : List (Option ℕ)) → (hash number : ℕ) → List (Option ℕ)
+with_number used hash number = set used (hash % length used) (some number)
+
+abbrev pub hash_for : Streams → Addresses → Header → ℕ
+hash_for s a h = hash s.known.seed (exact_key a h.source_port h.destination_port)
+
+abbrev pub is_used_up : Streams → Addresses → Header → Bool
+is_used_up s a h = has_number s.cookies.used (hash_for s a h) h.acknowledgment
+
+abbrev pub using : Streams → Addresses → Header → Streams
+using s a h = record s { cookies = record { key = s.cookies.key; until = s.cookies.until; used = with_number s.cookies.used (hash_for s a h) h.acknowledgment } }
+
 abbrev pub HasCookie : Streams → Addresses → Header → (now : ℕ) → Type 0
 HasCookie s a h now = (now < s.cookies.until) × (key : List ℕ) × (s.cookies.key ≡ some key)
-    × (i : ℕ) × (c : Connection) × (conn s i ≡ some c) × (cookie_for s c key a h now ≡ true)
+    × (i : ℕ) × (c : Connection) × (conn s i ≡ some c) × (cookie_for s c key a h now ≡ true) × (is_used_up s a h ≡ false)
 
--- Nothing that went out is good any more, or this isn't one.
+-- Nothing that went out is good any more, or this isn't one, or it has opened a connection.
 abbrev pub HasNoCookie : Streams → Addresses → Header → (now : ℕ) → Type 0
 HasNoCookie s a h now = (s.cookies.until ≤ now) ⊎ (s.cookies.key ≡ none) ⊎ (length s.connections ≡ 0)
     ⊎ ((key : List ℕ) × (s.cookies.key ≡ some key) × (i : ℕ) × (c : Connection) × (conn s i ≡ some c) × (cookie_for s c key a h now ≡ false))
+    ⊎ (is_used_up s a h ≡ true)
 
 -- What `now` a new connection from a cookie is before the ACK arrives there.
 pub record StartsFrom (config : Config) (key : List ℕ) (a : Addresses) (h : Header) (now incoming : ℕ) (e : Endpoint) : Type 0 where
@@ -308,7 +327,8 @@ pub record Opens (s s' : Streams) (now i : ℕ) (a : Addresses) (h : Header) (te
   pub key : List ℕ
   pub secret : s.cookies.key ≡ some key
   pub mid : Streams
-  pub joins : Joins s mid now i (swapped a) h.destination_port h.source_port true (StartsFrom (family s.config4 s.config6 a) key a h now)
+  pub first : is_used_up s a h ≡ false
+  pub joins : Joins (using s a h) mid now i (swapped a) h.destination_port h.source_port true (StartsFrom (family s.config4 s.config6 a) key a h now)
   pub hears : HeardBy mid s' now i a h text
   pub ready : (c : Connection) → conn s' i ≡ some c → c.is_new ≡ false
 
@@ -335,7 +355,7 @@ pub record Invited_by (s s' : Streams) (now : ℕ) (a : Addresses) (h : Header) 
       × (segment : Segment) × Invites (family s.config4 s.config6 a) (length c.incoming) key a h now segment
       × (s'.refusals ≡ after (refused a h (some segment)))
   -- As long as it is good, ACKs are looked at.
-  pub cookies : s'.cookies ≡ record { key = some key; until = now + 2 * unit; }
+  pub cookies : s'.cookies ≡ record { key = some key; until = now + 2 * unit; used = s.cookies.used; }
   pub same : (s'.mtu ≡ s.mtu) × (s'.config4 ≡ s.config4) × (s'.config6 ≡ s.config6) × (s'.connections ≡ s.connections)
       × (s'.listeners ≡ s.listeners) × (s'.known ≡ s.known) × (s'.listening ≡ s.listening) × (s'.ready ≡ s.ready)
       × (s'.places ≡ s.places) × (s'.over ≡ s.over) × (s'.deadlines ≡ s.deadlines) × (s'.was_refusal ≡ s.was_refusal)
@@ -533,7 +553,7 @@ Unknown s s' now random a h text Full = HasNoRoom s now a h × NothingFor s s'
 abbrev pub Answered : (s s' : Streams) → (now i : ℕ) → (key : List ℕ) → Addresses → Header → (len : ℕ) → Event → Type 0
 Answered s s' now i key a h len Invited = (c : Connection) × (conn s i ≡ some c) × (segment : Segment)
     × Invites (family s.config4 s.config6 a) (length c.incoming) key a h now segment
-    × (s' ≡ record s { refusals = putting s.refusals (refused a h (some segment)); cookies = record { key = s.cookies.key; until = now + 2 * unit; } })
+    × (s' ≡ record s { refusals = putting s.refusals (refused a h (some segment)); cookies = record { key = s.cookies.key; until = now + 2 * unit; used = s.cookies.used; } })
 Answered s s' now i key a h len Unowned = (r : Option Segment) × Declines h len r × (s' ≡ refusing s (refused a h r))
 Answered s s' now i key a h len (Was_changed j) = ⊥
 Answered s s' now i key a h len (Began j) = ⊥

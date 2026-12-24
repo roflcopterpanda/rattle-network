@@ -26,7 +26,7 @@ from Rattle.net.specs.Heap use Lowers
 from Rattle.net.specs.Heap use key as key_at
 from Rattle.net.specs.Heap use Sets, weight
 from Rattle.net.specs.Lemmas.Heap use earliest-least
-from Rattle.net.specs.Key use destination, exact_key, source
+from Rattle.net.specs.Key use destination, exact_key, hash, source
 from Rattle.net.specs.Lemmas.Ready use trues-le
 from Rattle.net.specs.Lemmas.Refusals use latest-is, set-twice
 from Rattle.net.specs.Lemmas.Table use has-room, hash-since, same-hash
@@ -38,7 +38,7 @@ from Rattle.net.specs.Refusals use latest, one, putting, taking
 from Rattle.net.specs.Refusals use at as at_reply
 from Rattle.net.specs.Refusals use Sound as Refusals-is-sound
 from Rattle.net.specs.Streams use
-    HasCookie, HasNoCookie, HeardBy, IsShort, NothingFor, StartsFrom, StillTells,
+    HasCookie, HasNoCookie, HeardBy, Opens, has_number, hash_for, is_used_up, using, with_number, IsShort, NothingFor, StartsFrom, StillTells,
     Arrived, Asked, Asks, Begun, Changed, Evicts, GivesWay, IsFirst, Joins, NoneIs, IsPlace, began, waits_until, IsQuiet, NoPlace, SendsRefusal, ServesTimers, Settles, TellsEnd, IsOver, HasNothing, IsFor, Knows, LastIsRight, ListensTo, Ranks, Locates, Nobody, Others, Rests, SameButLast, SameButLists, SameSetup, Sends, Serves, Sleeps, Sound,
     LeavesRefusals, MayNote, Notes, StaysOrQuiets, TakesPlace, Transmits, Unknown, Wakes, wake, binding_of, config_for, config_of, conn, base_of, iss_of, key_of, listener_at, listeners_of,
     no_listener, refused, refusing, reply_to
@@ -46,7 +46,7 @@ from Rattle.net.specs.Table use Finds, Has, Inserts, IsFull, Removes, SameHash
 from Rattle.net.specs.Table use Sound as Table-is-sound
 from Rattle.net.types use connection-End as End
 from Rattle.net.types use
-    connection-Connection as Connection, heap-Entry as Entry_of, heap-Heap as Heap, key-Key as Key, ready-Ready as Ready, streams-Event as Event, streams-Listener as Listener, refusals-Refusal as Refusal, refusals-Refusals as Refusals, streams-Streams as Streams,
+    connection-Connection as Connection, heap-Entry as Entry_of, heap-Heap as Heap, key-Key as Key, ready-Ready as Ready, streams-Cookies as Cookies, streams-Event as Event, streams-Listener as Listener, refusals-Refusal as Refusal, refusals-Refusals as Refusals, streams-Streams as Streams,
     table-Table as Table
 from Rattle.net.types.streams-Event use Began, Broken, Changed as Was_changed, Full, Invited, Opened, Unowned
 from Rattle.tcp.specs.Cookie use Invites, is_cookie
@@ -1086,18 +1086,38 @@ configs-are old mid a same = ap₂ (λ x y. family x y a) same.setup.configs.0 s
 secret-was : (old mid : Streams) {o : Option (List ℕ)} → SameButLast old mid → mid.cookies.key ≡ o → old.cookies.key ≡ o
 secret-was old mid same is = ap (λ c. c.key) (sym same.setup.cookies) ∙ is
 
+used-same : (old mid : Streams) (a : Addresses) (h : Header) → SameButLast old mid → is_used_up mid a h ≡ is_used_up old a h
+used-same old mid a h same = ap₂ (λ k t. has_number k.used (hash t.seed (exact_key a h.source_port h.destination_port)) h.acknowledgment) same.setup.cookies same.known
+
 cookie-was : (old mid : Streams) (a : Addresses) (h : Header) (now : ℕ) → SameButLast old mid → HasCookie mid a h now → HasCookie old a h now
-cookie-was old mid a h now same (soon, key, secret, i, c, at, is) =
+cookie-was old mid a h now same (soon, key, secret, i, c, at, is, first) =
   (subst (λ c. now < c.until) same.setup.cookies soon, key, secret-was old mid same secret, i, c, ap (λ l. get_elem? l i) (sym same.connections) ∙ at,
-    ap (λ g. is_cookie g (length c.incoming) key a h now) (sym (configs-are old mid a same)) ∙ is)
+    ap (λ g. is_cookie g (length c.incoming) key a h now) (sym (configs-are old mid a same)) ∙ is, sym (used-same old mid a h same) ∙ first)
+
+using-same : (old mid : Streams) (a : Addresses) (h : Header) → SameButLast old mid → SameButLast (using old a h) (using mid a h)
+using-same old mid a h same = record
+  { setup = record
+      { mtu = same.setup.mtu; configs = same.setup.configs; listeners = same.setup.listeners; count = same.setup.count
+      ; cookies = ap₂ (λ k t. record { key = k.key; until = k.until; used = with_number k.used (hash t.seed (exact_key a h.source_port h.destination_port)) h.acknowledgment })
+          same.setup.cookies same.known
+      ; listening = same.setup.listening; hash = record { seed = same.setup.hash.seed; size = same.setup.hash.size } }
+  ; connections = same.connections
+  ; known = same.known
+  ; listening = same.listening
+  ; ready = same.ready
+  ; places = same.places
+  ; refusals = same.refusals
+  ; over = same.over
+  }
 
 no-cookie-was : (old mid : Streams) (a : Addresses) (h : Header) (now : ℕ) → SameButLast old mid → HasNoCookie mid a h now → HasNoCookie old a h now
 no-cookie-was old mid a h now same (inl over) = inl (subst (λ c. c.until ≤ now) same.setup.cookies over)
 no-cookie-was old mid a h now same (inr (inl never)) = inr (inl (secret-was old mid same never))
 no-cookie-was old mid a h now same (inr (inr (inl empty))) = inr (inr (inl (ap length (sym same.connections) ∙ empty)))
-no-cookie-was old mid a h now same (inr (inr (inr (key, secret, i, c, at, is)))) =
-  inr (inr (inr (key, secret-was old mid same secret, i, c, ap (λ l. get_elem? l i) (sym same.connections) ∙ at,
-    ap (λ g. is_cookie g (length c.incoming) key a h now) (sym (configs-are old mid a same)) ∙ is)))
+no-cookie-was old mid a h now same (inr (inr (inr (inl (key, secret, i, c, at, is))))) =
+  inr (inr (inr (inl (key, secret-was old mid same secret, i, c, ap (λ l. get_elem? l i) (sym same.connections) ∙ at,
+    ap (λ g. is_cookie g (length c.incoming) key a h now) (sym (configs-are old mid a same)) ∙ is))))
+no-cookie-was old mid a h now same (inr (inr (inr (inr is)))) = inr (inr (inr (inr (sym (used-same old mid a h same) ∙ is))))
 
 pub unknown-is : (old mid new : Streams) (now random : ℕ) (a : Addresses) (h : Header) (bytes text : List ℕ) (e : Event)
     → Refusals-is-sound old.refusals → SameButLast old mid → decode a bytes ≡ some h → Nobody old a h.source_port h.destination_port → text ≡ drop h.header_len bytes
@@ -1115,8 +1135,9 @@ unknown-is old mid new now random a h bytes text (Opened i) sound same reads non
     ; key = o.key
     ; secret = secret-was old mid same o.secret
     ; mid = o.mid
-    ; joins = subst (λ g. Joins old o.mid now i (swapped a) h.destination_port h.source_port true (StartsFrom g o.key a h now)) (configs-are old mid a same)
-        (joins-since old mid o.mid now i (swapped a) h.destination_port h.source_port same o.joins)
+    ; first = sym (used-same old mid a h same) ∙ o.first
+    ; joins = subst (λ g. Joins (using old a h) o.mid now i (swapped a) h.destination_port h.source_port true (StartsFrom g o.key a h now)) (configs-are old mid a same)
+        (joins-since (using old a h) (using mid a h) o.mid now i (swapped a) h.destination_port h.source_port (using-same old mid a h same) o.joins)
     ; hears = subst (HeardBy o.mid new now i a h) text_is o.hears
     ; ready = o.ready
     })
@@ -1130,7 +1151,7 @@ unknown-is old mid new now random a h bytes text Invited sound same reads none_f
     ; any = (i, c, ap (λ l. get_elem? l i) (sym same.connections) ∙ at, segment,
         subst (λ g. Invites g (length c.incoming) v.key a h now segment) (configs-are old mid a same) invites,
         is ∙ ap (λ r. putting r (refused a h (some segment))) same.refusals.0 ∙ taken-then-put old.refusals (refused a h (some segment)) sound)
-    ; cookies = v.cookies
+    ; cookies = v.cookies ∙ ap (λ c. record { key = some v.key; until = now + 2 * unit; used = c.used; }) same.setup.cookies
     ; same = let (mtu, four, six, connections, listeners, known, listening, ready, places, over, wake, was) = v.same in
         (mtu ∙ same.setup.mtu, four ∙ same.setup.configs.0, six ∙ same.setup.configs.1, connections ∙ same.connections, listeners ∙ same.setup.listeners,
           known ∙ same.known, listening ∙ same.listening, ready ∙ same.ready.0, places ∙ same.places, over ∙ same.over, wake ∙ same.ready.1, was ∙ same.refusals.1)
@@ -1591,7 +1612,7 @@ answered-is s s' now random i key a h text l Invited no_ack owns short secret (c
   ; key = key
   ; secret = secret
   ; any = (i, c, at, segment, invites, ap (λ s. s.refusals) is)
-  ; cookies = ap (λ s. s.cookies) is ∙ ap (λ k. record { key = k; until = now + 2 * unit; }) secret
+  ; cookies = ap (λ s. s.cookies) is ∙ ap (λ k. record { key = k; until = now + 2 * unit; used = s.cookies.used; }) secret
   ; same = (ap (λ s. s.mtu) is, ap (λ s. s.config4) is, ap (λ s. s.config6) is, ap (λ s. s.connections) is, ap (λ s. s.listeners) is, ap (λ s. s.known) is,
       ap (λ s. s.listening) is, ap (λ s. s.ready) is, ap (λ s. s.places) is, ap (λ s. s.over) is, ap (λ s. s.deadlines) is, ap (λ s. s.was_refusal) is)
   }
@@ -1605,16 +1626,50 @@ answered-is s s' now random i key a h text l (Was_changed j) no_ack owns short s
 answered-is s s' now random i key a h text l (Began j) no_ack owns short secret there = absurd there
 answered-is s s' now random i key a h text l Broken no_ack owns short secret there = absurd there
 
+-- A cookie that is noted takes nobody's place.
+pub place-with : (s : Streams) (k : Cookies) (i : ℕ) (c : Connection) → IsPlace s i c → IsPlace (record s { cookies = k }) i c
+place-with s k i c is = record { here = is.here; free = elim is.free [
+    | inl free ↦ inl free
+    | inr (crowded, inl f) ↦ inr (crowded, inl record { it = f.it; here = f.here; is = f.is; first = f.first })
+    | inr (crowded, inr (none_is, f)) ↦ inr (crowded, inr (none_is, record { it = f.it; here = f.here; is = f.is; first = f.first }))
+  ] }
+
+joined-setup : (s s' : Streams) (at i : ℕ) (a : Addresses) (p rp : ℕ) (is_new : Bool) {S : ℕ → Endpoint → Type 0} → Joins s s' at i a p rp is_new S
+    → (s'.cookies ≡ s.cookies) × SameHash s.known s'.known
+joined-setup s s' at i a p rp is_new (_, _, inl b) = (b.others.setup.cookies, b.others.setup.hash)
+joined-setup s s' at i a p rp is_new (_, _, inr (_, e, b)) = (b.others.setup.cookies ∙ e.others.setup.cookies,
+    record { seed = b.others.setup.hash.seed ∙ e.others.setup.hash.seed; size = b.others.setup.hash.size ∙ e.others.setup.hash.size })
+
+-- A cookie opens no more than one connection, until another one with the same hash is used.
+pub used-once : (s s' : Streams) (now i : ℕ) (a : Addresses) (h : Header) (text : List ℕ) → 0 < length s.cookies.used → Opens s s' now i a h text
+    → is_used_up s' a h ≡ true
+used-once s s' now i a h text some_place o =
+  let (_, _, _, _, _, _, others) = o.hears in
+  let (cookies, same_hash) = joined-setup (using s a h) o.mid _ _ _ _ _ _ o.joins in
+  ap₂ (λ used seed. has_number used (hash seed (exact_key a h.source_port h.destination_port)) h.acknowledgment)
+      (ap (λ c. c.used) (others.setup.cookies ∙ cookies)) (others.setup.hash.seed ∙ same_hash.seed)
+    ∙ noted s.cookies.used (hash_for s a h) h.acknowledgment some_place
+  where
+    same-one : (n : ℕ) → eqb n n ≡ true
+    same-one n = grind
+    noted : (used : List (Option ℕ)) (at number : ℕ) → 0 < length used → has_number (with_number used at number) at number ≡ true
+    noted used at number room =
+      let inside : at % length used < length used = omega in
+      let there : get_or (with_number used at number) (at % length (with_number used at number)) none ≡ some number =
+          ap (λ n. get_or (with_number used at number) (at % n) none) (length-set used (at % length used) (some number))
+            ∙ get_or-set_same used (at % length used) (some number) none inside in
+      ap (λ o. elim o [ none ↦ false | some other ↦ eqb other number ]) there ∙ same-one number
+
 -- What the cookies are for. We answered a client's SYN with a cookie less than 67 seconds ago, and it answers that. Then it has
--- a connection at once, or all places have connections that go on, and then it hears nothing, and its next segment may find a
+-- a connection at once, if this cookie has opened none before, or all places have connections that go on, and then it hears nothing, and its next segment may find a
 -- place. So it is never refused. `s` is how we are now, and since the SYN only another cookie can have changed `until`, to later.
 pub who-answers-gets-in : (s s' : Streams) (now random sent : ℕ) (a : Addresses) (syn h : Header) (segment : Segment) (bytes key : List ℕ) (incoming : ℕ) (e : Event)
     → Invites (config_for s a) incoming key a syn sent segment → Answers (config_for s a) syn segment h → sent ≤ now → now < sent + unit
     → s.cookies.key ≡ some key → sent + 2 * unit ≤ s.cookies.until → ((i : ℕ) (c : Connection) → conn s i ≡ some c → length c.incoming ≡ incoming)
     → 0 < length s.connections → decode a bytes ≡ some h → Nobody s a h.source_port h.destination_port → ¬ ListensTo s a h.destination_port none
-    → h.sequence < 4294967296 → Arrived s s' now random a bytes e
+    → h.sequence < 4294967296 → is_used_up s a h ≡ false → Arrived s s' now random a bytes e
     → ((i : ℕ) × (e ≡ Opened i)) ⊎ ((e ≡ Full) × NoPlace s)
-who-answers-gets-in s s' now random sent a syn h segment bytes key incoming e invites answers from to secret until sizes some_place reads none_for listens small arrived =
+who-answers-gets-in s s' now random sent a syn h segment bytes key incoming e invites answers from to secret until sizes some_place reads none_for listens small first arrived =
     by-event e arrived
   where
     same : (h' : Header) → decode a bytes ≡ some h' → h' ≡ h
@@ -1636,7 +1691,8 @@ who-answers-gets-in s s' now random sent a syn h segment bytes key incoming e in
     wrong (inl over) = omega (over, until, to)
     wrong (inr (inl never)) = none-ne-some _ (sym never ∙ secret)
     wrong (inr (inr (inl empty))) = omega (some_place, empty)
-    wrong (inr (inr (inr (key', secret', i, c, at, isnt)))) =
+    wrong (inr (inr (inr (inr used)))) = no-both (is_used_up s a h) used first
+    wrong (inr (inr (inr (inl (key', secret', i, c, at, isnt))))) =
       let one_key : key' ≡ key = some-injective _ _ (sym secret' ∙ secret) in
       no-both (is_cookie (config_for s a) incoming key a h now) right
         (ap₂ (λ n k. is_cookie (config_for s a) n k a h now) (sym (sizes i c at)) (sym one_key) ∙ isnt)

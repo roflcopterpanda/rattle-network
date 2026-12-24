@@ -413,7 +413,7 @@ or else that of the oldest half-open connection.
   The connection is the application's at once (`Opens.ready`). An ACK with malformed options opens none, takes no place, and gets
   the RST of any ACK without a connection.
   A SYN that gets a cookie changes no connection and no table. A listener with a free place never sends one. And it has to work:
-  whoever answers a cookie of the last 67 seconds isn't refused (`who-answers-gets-in`).
+  whoever answers a cookie of the last 67 seconds isn't refused, unless it was used (`who-answers-gets-in`).
 - *Not proved.* That nobody can guess the hash. That is an assumption about SipHash, and that the key is random.
 - *What is lost.* The MSS is rounded down to one of four. Without timestamps there is no window scale and no SACK. If the client's
   ACK and its first text are both lost, or overtaken by more text, then that has another sequence number than the cookie wants,
@@ -422,9 +422,16 @@ or else that of the oldest half-open connection.
   Linux, whose cookies have 24 bits for the hash and accept four values for the MSS and two of 256 for the time. Such a connection
   has a forged address, and whoever made it can't read what we answer. But an application mustn't take an address as proof of
   who it is.
-- *The same ACK again* finds the connection that the first one made. Once that is gone, the ACK makes another one, with its
-  text, while its cookie is good, as with Linux. So whoever can read a client's packets can repeat a short request for two minutes
-  after a flood. A place in TIME-WAIT prevents it while it lasts.
+- *Once.* A cookie opens one connection (`Opens.first`, `used-once`). While that lasts, the same ACK finds it. After it, a second
+  one would have the same ISS, and Linux makes it. But the client may hear nothing of the first one's end: its RST can be lost. If it
+  has text of the first one behind a gap, then the second one's text would fill the gap, and the client would read a mix of both. And
+  whoever can read a client's packets could repeat a short request for two minutes. So the ACK gets a RST instead, which also tells the
+  client. To know a used cookie we keep its number, at a place that the hash of the addresses and ports gives.
+- *What remains of that.* There are 8 such places for each connection that there can be, and 256 more, of 8 bytes each. A cookie that is
+  used takes the place of the one before it. With 1000 connections, and 100 that begin with a cookie in a second, one is forgotten after
+  80 seconds on average, and 67 to 134 would be enough. A flood of SYNs or of wrong ACKs takes none of these places: only a client that
+  answers a cookie does. Whoever has many real addresses can have them forgotten sooner, but also take all connections. A client is
+  refused by mistake if its cookie is the last one at its place, which is as likely as to guess one. Then its next SYN gets another.
 - *No place.* If all are established, a right cookie gets no answer and changes nothing. The client sends again, and may find a place then.
   A wrong or old cookie gets the RST that every ACK for a listener gets.
 - *Tested* (`compare/stack/src/cookies.rs`) with 64 places, 100,000 forged SYNs a second, and 40 clients that are 1 and 200 ms away. With as

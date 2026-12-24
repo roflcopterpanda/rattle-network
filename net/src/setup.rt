@@ -46,6 +46,10 @@ pub struct Sizes {
 /// For `Sizes::replies`, if up to 64 packets come between two calls of `transmit`.
 pub const REPLIES: usize = 256;
 
+/// How many cookies that were used are remembered for each connection that there can be, and how many more.
+const USED: usize = 8;
+const USED_MORE: usize = 256;
+
 /// A list of `count` values.
 pub fn repeat<T: Copy>(value: T, count: usize) -> Vec<T>
     ensures { setup_spec.AreAll value result × (length result ≡ count) }
@@ -134,6 +138,7 @@ pub fn interface(
     ensures quiet { setup_spec.IsQuiet result }
     ensures configs { (result.streams.config4 ≡ config4) × (result.streams.config6 ≡ config6) }
     ensures cookies { result.streams.cookies.key ≡ cookies }
+    ensures used { setup_spec.RemembersCookies sizes.now result.streams.cookies.used }
     // Each table has a seed of its own.
     ensures seeds { seeds ≡ result.datagrams.table.seed ∷ result.streams.known.seed ∷ result.streams.listening.seed ∷ [] }
 {
@@ -146,6 +151,7 @@ pub fn interface(
         mtu, config4, config6, connections, listeners, table(second, sizes.connections), table(third, sizes.listeners),
         ready(sizes.connections), ready(sizes.connections), heap(sizes.connections, 0, 0),
         heap(sizes.connections, 0, NEVER), repeat(None, sizes.replies), cookies,
+        repeat(None, USED * sizes.connections + USED_MORE),
     );
     Interface::new(mtu, routes, datagrams, streams)
 }

@@ -43,12 +43,40 @@ pub struct Listener {
 }
 
 /// SYN cookies: when there is no place for a SYN, its answer has all that has to be known in it, and nothing is kept.
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 pub struct Cookies {
     /// Nobody else may know it. With `None` there are no cookies, and the half-open connection that began first gives way.
     pub key: Option<[u64; 2]>,
     /// No cookie that went out is good any more from then on.
     pub until: u64,
+    /// The cookies that have opened a connection: the last one with each hash.
+    pub used: Vec<Option<u32>>,
+}
+
+impl Cookies {
+    /// Whether this one, for a connection whose key has this hash, has opened one already.
+    fn is_used(&self, hash: u32, number: u32) -> bool
+        ensures { result ≡ spec.has_number self.now.used hash number }
+    {
+        let size = self.used.len();
+        if size == 0 {
+            return false;
+        }
+        match self.used[hash as usize % size] {
+            Some(other) => other == number,
+            None => false,
+        }
+    }
+
+    /// Notes that it has.
+    fn uses(&mut self, hash: u32, number: u32)
+        ensures { self.new ≡ record self.old { used = spec.with_number self.old.used hash number } }
+    {
+        let size = self.used.len();
+        if size != 0 {
+            self.used[hash as usize % size] = Some(number);
+        }
+    }
 }
 
 #[derive(Drop)]
@@ -132,7 +160,7 @@ impl Streams {
     pub fn new(
         mtu: usize, config4: Config, config6: Config, connections: Vec<Connection>, listeners: Vec<Listener>, known: Table,
         listening: Table, ready: Ready, over: Ready, places: Heap, deadlines: Heap,
-        replies: Vec<Option<Refusal>>, key: Option<[u64; 2]>,
+        replies: Vec<Option<Refusal>>, key: Option<[u64; 2]>, used: Vec<Option<u32>>,
     ) -> Streams
         requires mtu { mtu ≤ 65535 }
         requires configs { spec.FitsIn mtu 20 config4 × spec.FitsIn mtu 40 config6 }
@@ -152,12 +180,12 @@ impl Streams {
         ensures configs { (result.config4 ≡ config4) × (result.config6 ≡ config6) }
         ensures lines { (result.ready ≡ ready) × (result.over ≡ over) × (result.places ≡ places) × (result.deadlines ≡ deadlines) × (result.refusals.count ≡ 0) }
         ensures replies { result.refusals.places ≡ replies }
-        ensures cookies { result.cookies ≡ record { key = key; until = 0; } }
+        ensures cookies { result.cookies ≡ record { key = key; until = 0; used = used; } }
     {
         Streams {
             mtu, config4, config6, connections, listeners, known, listening, ready, places, refusals: Refusals::new(replies), was_refusal: false,
             over, deadlines, last: Key::any(0), last_owner: None,
-            cookies: Cookies { key, until: 0 },
+            cookies: Cookies { key, until: 0, used },
         }
     }
 
@@ -525,7 +553,8 @@ impl Streams {
         Event::Unowned
     }
 
-    /// The connection for an ACK with a cookie of ours. `None` if it has none, and then nothing has happened.
+    /// The connection for an ACK with a cookie of ours. `None` if it has none, or one that has opened a connection before, and then
+    /// nothing has happened.
     fn redeem(&mut self, now: u64, addresses: &Addresses, key: &Key, header: &Header, text: &[u8]) -> Option<Event>
         requires sound { spec.Sound self.old }
         requires soon { now < timer_spec.latest }
@@ -541,6 +570,11 @@ impl Streams {
         ensures refusals { self.new.refusals ≡ self.old.refusals }
     {
         let secret = self.cookies.key?;
+        let hash = key.hash(&self.known.seed);
+        if self.cookies.is_used(hash, header.acknowledgment) {
+            // Its connection is gone, and another would have the same ISS (`Opens`). So the client gets a RST.
+            return None;
+        }
         let first = self.places.first()?;
         let i = first.who as usize;
         let config = family(&self.config4, &self.config6, addresses);
@@ -550,6 +584,7 @@ impl Streams {
             return if cookie::is_right(config, now, size, &secret, addresses, header) { Some(Event::Full) } else { None };
         }
         let end = cookie::redeem(config, now, size, &secret, addresses, header)?;
+        self.cookies.uses(hash, header.acknowledgment);
         self.join(now, i, key, end, &swapped(addresses), header.destination_port, header.source_port, true);
         self.hears(now, i, addresses, header, text);
         Some(Event::Opened(i))
