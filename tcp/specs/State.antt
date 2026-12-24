@@ -683,16 +683,18 @@ after_close Closed = Closed
 abbrev pub Closes : Tcb → Tcb → Type 0
 Closes t t' = Same t t' × SameSent t t' × SameReceived t t' × (t'.state ≡ after_close t.state)
 
--- 3.10.5, ABORT: <SEQ=SND.NXT><CTL=RST> in these states.
+-- 3.10.5, ABORT: <SEQ=SND.NXT><CTL=RST> in these states. The RFC has none in CLOSING and LAST-ACK, where its FIN is out. Ours are entered
+-- when the user closes, and the FIN and text before it may still wait for the window. Without a RST the peer would wait for them for ever.
+-- If the FIN is out, one more RST does no harm.
 abbrev pub aborts_with : State → (nxt : ℕ) → Reply
 aborts_with SynReceived nxt = Reset nxt
 aborts_with Established nxt = Reset nxt
 aborts_with FinWait1 nxt = Reset nxt
 aborts_with FinWait2 nxt = Reset nxt
 aborts_with CloseWait nxt = Reset nxt
+aborts_with Closing nxt = Reset nxt
+aborts_with LastAck nxt = Reset nxt
 aborts_with SynSent _ = NoReply
-aborts_with Closing _ = NoReply
-aborts_with LastAck _ = NoReply
 aborts_with TimeWait _ = NoReply
 aborts_with Closed _ = NoReply
 

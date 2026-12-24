@@ -88,6 +88,8 @@ pub const RULES: &[(&str, fn(Calls))] = &[
     ("old segments draw few ACKs", test_repeats_have_a_limit),
     ("somebody else's SYN ends no connect", test_forged_syn_ends_no_connect),
     ("somebody else's RST ends no connect", test_forged_rst_ends_no_connect),
+    ("what was written before the peer's answer goes out after close", test_close_before_the_answer),
+    ("a peer hears of an abort in every state but TIME-WAIT", test_abort_is_told),
     ("two that connect to each other get one connection", test_simultaneous_open),
     ("thousands of places give way in their order", test_order_of_places),
     ("thousands of timers are served in time in a flood", test_timers_in_flood),
@@ -675,7 +677,8 @@ fn malformed(from: &[u8], from_port: u16, to: &[u8], port: u16, numbers: [u32; 2
 }
 
 /// The SYN's sender knows the next number too, so what has only that ends no attempt of ours. A server that refuses us or is
-/// gone still does, and so does time. Nothing that is forged makes us send more SYNs, or go on for longer.
+/// gone still does, and so does time. Our own SYNs go out when they would have, and the attempt goes on for no longer. What is
+/// forged gets a packet of ours for each of its own, and no more.
 fn test_forged_rst_ends_no_connect(calls: Calls) {
     let (server, us) = ([10, 0, 0, 2], [10, 0, 0, 3]);
     let new = |own: &[u8]| Host::new(calls, own, 1500, [1, 4, 4096, 4, 4096, 1]);
@@ -723,43 +726,132 @@ fn test_forged_rst_ends_no_connect(calls: Calls) {
         }
         assert_eq!(host.state(i), if listens { 2 } else { 9 }, "the server listens: {listens}");
     }
-    // Nobody answers but the stranger, 100 times a second.
-    let attempt = |is_attacked: bool| {
+    // Our own SYN is lost, the stranger has one SYN before each of our timers, and a filter before the server drops SYN-ACKs
+    // without a word.
+    let (mut other, mut host) = (new(&server), new(&us));
+    assert_eq!(unsafe { (calls.listen)(other.it, 0, std::ptr::null(), 0, 80) }, 0);
+    let i = connect(&mut host, 1, &server, 50_000);
+    assert_eq!(drain(&mut host, 1).len(), 1);
+    for now in (10..3_000_000).step_by(10_000) {
+        if host.state(i) == 0 {
+            host.receive(now, 77, &forged);
+        }
+        for packet in drain(&mut host, now) {
+            if packet[33] != SYN + ACK {
+                other.receive(now, 99, &packet);
+            }
+        }
+        for packet in drain(&mut other, now) {
+            host.receive(now, 77, &packet);
+        }
+    }
+    assert_eq!(host.state(i), 2, "our SYN goes out again");
+    // Nobody answers but the stranger, 100 times a second, with a SYN and then something that sends us back. We may send
+    // between the two, or not.
+    let attempt = |is_attacked: bool, sends_between: bool| {
         let mut host = new(&us);
         let i = connect(&mut host, 1, &server, 50_000);
-        let (mut syns, mut others, mut end) = (vec![], 0, 0);
+        let (mut syns, mut others, mut forgeries, mut end) = (vec![], 0, 0, 0);
         for now in (1..400_000_000).step_by(10_000) {
-            if is_attacked && host.state(i) == 1 {
+            // First what is due without anybody.
+            syns.extend(drain(&mut host, now).iter().filter(|packet| packet[33] == SYN).map(|_| now));
+            if is_attacked && host.state(i) <= 1 {
                 host.receive(now, 77, &forged);
-                others += drain(&mut host, now).iter().filter(|p| p[33] == SYN + ACK).count();
-                host.receive(now, 77, &enders[now as usize / 10_000 % 4]);
-            }
-            for packet in drain(&mut host, now) {
-                if packet[33] == SYN {
-                    syns.push(now);
+                if sends_between {
+                    others += drain(&mut host, now).len();
                 }
+                host.receive(now, 77, &enders[now as usize / 10_000 % 4]);
+                others += drain(&mut host, now).len();
+                forgeries += 2;
             }
-            if host.state(i) == 1 {
+            if host.state(i) <= 1 {
                 end = now;
             }
         }
-        (syns, end, others)
+        (syns, end, others, forgeries)
     };
-    let (alone, attacked) = (attempt(false), attempt(true));
-    assert_eq!((&alone.0, alone.1), (&attacked.0, attacked.1), "the same SYNs, and the same end");
-    assert!(alone.0.len() > 3 && attacked.2 as u64 <= attacked.1 / 10_000 + 1, "a SYN-ACK at most for each forged SYN: {}", attacked.2);
+    let alone = attempt(false, false);
+    assert!(alone.0.len() > 3, "SYNs at {:?}", alone.0);
+    for sends_between in [true, false] {
+        let attacked = attempt(true, sends_between);
+        assert!(attacked.3 > 1000, "the stranger got in");
+        assert_eq!((&alone.0, alone.1), (&attacked.0, attacked.1), "the same SYNs, and the same end");
+        assert!(attacked.2 <= attacked.3, "{} packets for {} forged ones", attacked.2, attacked.3);
+    }
 }
 
-/// Both connect to each other (RFC 9293, 3.5), and any of the first 8 packets are lost.
+/// `abort`, and a `release` whose patience is over, send one RST where the peer still has a connection, whether our text and FIN
+/// have gone out or wait for the window. Without it the peer would wait for them for ever.
+fn test_abort_is_told(calls: Calls) {
+    let client = [10, 5, 5, 1];
+    // How far the peer is: it sent nothing more, it sent its FIN, both sent theirs at once, or it also has our FIN and we wait.
+    for (peer, is_written, window, is_closed, way) in
+        (0..96).map(|n| (n % 4, n / 4 % 2 == 1, [0, 4096][n / 8 % 2], n / 16 % 2 == 1, n / 32))
+    {
+        let mut host = listening(calls, 4);
+        let from_peer = |numbers, flags| {
+            let packet = segment(&client, 1000, &HOST, 80, numbers, flags, b"");
+            let mut head = inside(&packet).to_vec();
+            head[14..18].copy_from_slice(&[u16::to_be_bytes(window), [0, 0]].concat());
+            ip(&client, &HOST, 6, &[], &sealed(&client, &HOST, 6, head, 16))
+        };
+        host.receive(1, 77, &segment(&client, 1000, &HOST, 80, [5, 0], SYN, b""));
+        drain(&mut host, 1);
+        host.receive(1, 77, &from_peer([6, 78], ACK));
+        let end = |host: &mut Host, how: u32| unsafe { (calls.end)(host.it, 0, how) };
+        if is_written && peer != 3 {
+            assert_eq!(unsafe { (calls.write)(host.it, 0, b"answer".as_ptr(), 6) }, 6);
+        }
+        if peer >= 2 {
+            end(&mut host, 0);
+            drain(&mut host, 1);
+        }
+        if peer >= 1 {
+            host.receive(1, 77, &from_peer([6, if peer == 3 { 79 } else { 78 }], ACK | FIN));
+            drain(&mut host, 1);
+        }
+        if is_closed {
+            end(&mut host, 0);
+        }
+        let state = host.state(0);
+        match way {
+            0 => _ = end(&mut host, 1),
+            1 => unsafe { (calls.release)(host.it, 1, 0, 0) },
+            _ => unsafe { (calls.release)(host.it, 1, 0, 1000) },
+        }
+        let mut sent = vec![];
+        for now in [1, 1000, 1001, 1002, 5_000_000] {
+            sent.extend(drain(&mut host, now));
+        }
+        let case = format!("peer: {peer}, written: {is_written}, window: {window}, closed: {is_closed}, way: {way}, state {state}");
+        let flags = |packet: &Vec<u8>| inside(packet)[13];
+        let resets: Vec<_> = sent.iter().filter(|packet| flags(packet) & RST != 0).collect();
+        if state == 8 {
+            assert_eq!(resets.len(), 0, "{case}");
+            continue;
+        }
+        assert_eq!(resets.len(), 1, "{case}");
+        // Nothing comes after it.
+        assert_eq!(flags(sent.last().unwrap()), RST, "{case}");
+    }
+}
+
+/// Both connect to each other (RFC 9293, 3.5), and any of the first 8 packets are lost. A stranger's SYN comes to none or one of
+/// them, before anything else does or a little later.
 fn test_simultaneous_open(calls: Calls) {
     let names = [[10, 0, 0, 2], [10, 0, 0, 3]];
-    for lost in 0..256u32 {
+    for (lost, stranger) in (0..256u32 * 7).map(|n| (n % 256, n / 256)) {
         let mut hosts = names.map(|name| Host::new(calls, &name, 1500, [1, 4, 4096, 4, 4096, 1]));
         assert_eq!(connect(&mut hosts[0], 1, &names[1], 80), 0);
         assert_eq!(connect(&mut hosts[1], 1, &names[0], 80), 0);
         let mut count = 0;
         for now in (1..60_000_000).step_by(100_000) {
             let sent = hosts.each_mut().map(|host| drain(host, now));
+            // 1 to 3 is for the first host, and 4 to 6 for the second.
+            if stranger > 0 && now / 100_000 == u64::from((stranger - 1) % 3) {
+                let to = (stranger as usize - 1) / 3;
+                hosts[to].receive(now, 77, &segment(&names[1 - to], 80, &names[to], 80, [5000, 0], SYN, b""));
+            }
             for (from, packets) in sent.iter().enumerate() {
                 for packet in packets {
                     if count >= 8 || lost >> count & 1 == 0 {
@@ -769,8 +861,118 @@ fn test_simultaneous_open(calls: Calls) {
                 }
             }
         }
-        assert_eq!([hosts[0].state(0), hosts[1].state(0)], [2, 2], "lost: {lost:08b}");
+        assert_eq!([hosts[0].state(0), hosts[1].state(0)], [2, 2], "lost: {lost:08b}, stranger: {stranger}");
     }
+}
+
+/// The application writes and closes, or releases, before the peer has answered. The peer gets all of the text and then the FIN,
+/// whatever strangers send meanwhile. Without text the attempt ends, and that was the application's doing.
+fn test_close_before_the_answer(calls: Calls) {
+    let (server, us) = ([10, 0, 0, 2], [10, 0, 0, 3]);
+    let new = |own: &[u8], ends: u64| Host::with_timeout(calls, own, 1500, [1, 4, 4096, 4, 4096, 1], ends);
+    let forged = segment(&server, 80, &us, 50_000, [7, 0], SYN, b"");
+    let write = |host: &mut Host, i: usize, text: &[u8]| unsafe { (calls.write)(host.it, i, text.as_ptr(), text.len()) };
+    let close = |host: &mut Host, i: usize| unsafe { (calls.end)(host.it, i, 0) };
+    // What happens before the server answers: nothing, a stranger's SYN, that and a RST, or both with the close in between.
+    for (is_released, stranger, is_lost) in (0..16).map(|n| (n & 1 == 1, n / 2 % 4, n >= 8)) {
+        let (mut other, mut host) = (new(&server, 0), new(&us, 0));
+        assert_eq!(unsafe { (calls.listen)(other.it, 0, std::ptr::null(), 0, 80) }, 0);
+        let i = connect(&mut host, 1, &server, 50_000);
+        let syn = drain(&mut host, 1);
+        if stranger == 3 {
+            host.receive(1, 77, &forged);
+            drain(&mut host, 1);
+        }
+        assert_eq!(write(&mut host, i, b"last words"), 10);
+        if is_released {
+            unsafe { (calls.release)(host.it, 1, i, 60_000_000) };
+        } else {
+            close(&mut host, i);
+            assert_eq!(write(&mut host, i, b"more"), 0, "nothing is taken after close");
+            close(&mut host, i);
+        }
+        if stranger == 1 || stranger == 2 {
+            host.receive(1, 77, &forged);
+            drain(&mut host, 1);
+        }
+        if stranger >= 2 {
+            host.receive(1, 77, &segment(&server, 80, &us, 50_000, [8, 0], RST, b""));
+            drain(&mut host, 1);
+        }
+        if !is_lost {
+            other.receive(2, 99, &syn[0]);
+        }
+        for now in (10..20_000_000).step_by(10_000) {
+            for packet in drain(&mut host, now) {
+                other.receive(now, 99, &packet);
+            }
+            for packet in drain(&mut other, now) {
+                host.receive(now, 77, &packet);
+            }
+        }
+        let case = format!("released: {is_released}, stranger: {stranger}, lost: {is_lost}");
+        assert_eq!((read(&mut other, 0), other.state(0), host.state(i)), (b"last words".to_vec(), 5, 4), "{case}");
+        assert_eq!(unsafe { (calls.ended)(host.it) }, usize::MAX, "{case}");
+        close(&mut other, 0);
+        for now in (20_000_000..40_000_000).step_by(10_000) {
+            for packet in drain(&mut other, now) {
+                host.receive(now, 77, &packet);
+            }
+            for packet in drain(&mut host, now) {
+                other.receive(now, 99, &packet);
+            }
+        }
+        assert_eq!(unsafe { (calls.ended)(host.it) }, if is_released { usize::MAX } else { i }, "{case}");
+    }
+    // Both open at once, and both close before they hear of each other.
+    let names = [server, us];
+    let mut hosts = names.map(|name| new(&name, 0));
+    for n in 0..2 {
+        assert_eq!(connect(&mut hosts[n], 1, &names[1 - n], 80), 0);
+        assert_eq!(write(&mut hosts[n], 0, &names[n]), 4);
+        close(&mut hosts[n], 0);
+    }
+    let mut got = [vec![], vec![]];
+    for now in (1..5_000_000).step_by(10_000) {
+        let sent = hosts.each_mut().map(|host| drain(host, now));
+        for (from, packets) in sent.iter().enumerate() {
+            packets.iter().for_each(|packet| _ = hosts[1 - from].receive(now, 77, packet));
+        }
+        (0..2).for_each(|n| got[n].extend(read(&mut hosts[n], 0)));
+    }
+    assert_eq!((got, hosts.each_ref().map(|host| host.state(0))), ([us.to_vec(), server.to_vec()], [8, 8]));
+    // How it ends if the text can't go out: 0 without any, 1 by a refusal, 2 by the user timeout, 3 by an abort. The numbers are the reasons.
+    for (way, reason) in [(0, 3), (1, 1), (2, 2), (3, 3)] {
+        let mut host = new(&us, 180_000_000);
+        let i = connect(&mut host, 1, &server, 50_000);
+        let syn = drain(&mut host, 1);
+        if way > 0 {
+            assert_eq!(write(&mut host, i, b"last words"), 10);
+        }
+        close(&mut host, i);
+        assert_eq!(host.state(i), if way == 0 { 9 } else { 0 });
+        match way {
+            1 => {
+                let next = u32::from_be_bytes(inside(&syn[0])[4..8].try_into().unwrap()).wrapping_add(1);
+                host.receive(2, 77, &segment(&server, 80, &us, 50_000, [0, next], RST + ACK, b""));
+            }
+            3 => _ = unsafe { (calls.end)(host.it, i, 1) },
+            _ => {}
+        }
+        for now in (2..200_000_000).step_by(100_000) {
+            drain(&mut host, now);
+        }
+        assert_eq!(unsafe { (calls.ended)(host.it) }, reason * 65536 + i, "way {way}");
+    }
+    // A patience that is over ends the attempt.
+    let mut host = new(&us, 0);
+    let i = connect(&mut host, 1, &server, 50_000);
+    write(&mut host, i, b"last words");
+    unsafe { (calls.release)(host.it, 1, i, 5_000_000) };
+    drain(&mut host, 5_000_000);
+    assert_eq!(host.state(i), 0);
+    drain(&mut host, 5_000_001);
+    assert_eq!(host.state(i), 99);
 }
 
 /// What an unproved caller gets that breaks a `requires`: each in a process of its own, since it may crash.

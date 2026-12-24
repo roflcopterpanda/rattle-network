@@ -30,6 +30,7 @@ ghost { use Rattle.wire.specs.Checksum as sums };
 ghost { use Rattle.wire.specs.Tcp as tcp_spec };
 ghost { use Rattle.wire.types as tcp_types };
 ghost { from native.Bool use eqb, leb };
+ghost { from std.Bool use cond };
 
 /// What many connections may share.
 #[derive(Clone, Copy)]
@@ -339,7 +340,7 @@ impl Endpoint {
 
     /// Whether a segment in SYN-RECEIVED shows that the SYN before it was somebody else's, or may have been. It does if it is the
     /// answer to our own SYN. An attempt of our own (`is_ours`) doesn't end by a RST that has only that SYN's number: whoever
-    /// forged the one can forge the other.
+    /// forged the one can forge the other. And it goes on if the peer has got our SYN, but has other numbers than that SYN.
     #[inline(always)]
     pub fn goes_back(&self, header: &Header, is_ours: bool) -> bool
         ensures { result ≡ spec.goes_back is_ours self.now header.now }
@@ -351,7 +352,9 @@ impl Endpoint {
         if header.rst || header.options.is_none() {
             return is_ours && header.sequence == self.connection.expected && !is_right;
         }
-        header.syn && is_right
+        // Or an ACK of our SYN from somebody who counts from elsewhere.
+        is_right && (header.syn
+            || is_ours && header.sequence.wrapping_add(1).wrapping_sub(self.connection.expected) > self.connection.receive_window)
     }
 
     /// Goes back to SYN-SENT, with the same ISS and all that the application has written.
@@ -436,8 +439,23 @@ impl Endpoint {
         count
     }
 
-    /// Nothing more will be written. The FIN goes out behind all text.
+    /// Whether `close` has to wait for the peer's answer: text waits for it, or the SYN that came may be a stranger's. It
+    /// doesn't for a listener's connection (not `is_ours`), nor once our SYN is acknowledged.
+    #[inline(always)]
+    pub fn holds_close(&self, is_ours: bool) -> bool
+        ensures { result ≡ spec.holds_close is_ours self.now }
+    {
+        match self.connection.state {
+            State::SynSent => self.send.len != 0,
+            State::SynReceived => is_ours,
+            _ => false,
+        }
+    }
+
+    /// Nothing more will be written. The FIN goes out behind all text. In SYN-SENT nothing may be left to send, as this ends
+    /// the attempt.
     pub fn close(&mut self)
+        requires { self.old.connection.state ≡ types.state-State.SynSent → self.old.send.len ≡ 0 }
         ensures { spec.Shuts self.old self.new }
     {
         self.connection.close();
@@ -767,6 +785,7 @@ impl Endpoint {
         ensures learns { timer_spec.Learns config.now.timers self.old.timer self.new.timer (spec.shown self.old.timer self.old.stamps now header.now) }
         ensures restarts { self.old.timer.wait ≡ types.timer-Wait.Flight → self.new.timer.at ≡ now + self.new.timer.timeout }
         ensures opening { was_opening ≡ true → self.new.congestion ≡ self.old.congestion }
+        ensures moves { (echoed : _) × timer_spec.Acknowledges config.now.timers self.old.timer now header.now.acknowledgment echoed self.new.timer }
     {
         self.send.free(outgoing, acked);
         let is_over = self.timer.is_timing && header.acknowledgment.wrapping_sub(self.timer.timed_end) < 2147483648;
@@ -806,6 +825,18 @@ impl Endpoint {
             → header.now.syn ≡ false → header.now.fin ≡ false → header.now.rst ≡ false → out.now.reply ≡ types.state-Reply.NoReply
             → self.old.connection.syn_acked ≡ true → self.old.congestion.phase ≡ types.congestion-Phase.Open
             → self.old.congestion.is_sack ≡ false → self.old.congestion.duplicates ≡ 2 → self.new.resend ≡ true
+        }
+        ensures counts {
+            out.now.heard ≡ true → header.now.ack ≡ true → header.now.acknowledgment ≡ self.old.connection.unacked
+            → header.now.syn ≡ false → header.now.fin ≡ false → header.now.rst ≡ false → out.now.reply ≡ types.state-Reply.NoReply
+            → self.old.connection.syn_acked ≡ true → self.old.congestion.is_sack ≡ false
+            → (is_third : Bool) × congestion_spec.Repeats self.old.congestion (spec.flight_of self.old.connection) self.new.congestion is_third
+              × (is_third ≡ true → self.new.resend ≡ true)
+        }
+        ensures others {
+            (self.new ≡ self.old) ⊎ ((header.now.ack ≡ true) × (header.now.acknowledgment ≡ self.old.connection.unacked)
+              × (header.now.syn ≡ false) × (header.now.fin ≡ false) × (header.now.rst ≡ false) × (out.now.reply ≡ types.state-Reply.NoReply)
+              × (self.old.connection.syn_acked ≡ true))
         }
         ensures heard {
             (self.new.congestion ≡ self.old.congestion)
@@ -922,6 +953,7 @@ impl Endpoint {
         ensures repeat { self.new.repeat ≡ self.old.repeat }
         ensures probed { (self.new.timer.is_probed ≡ self.old.timer.is_probed) × timer_spec.SameRtt self.old.timer self.new.timer }
         ensures replies { spec.Replies config.now now self.old.timer self.new out.now }
+        ensures moves { (h : tcp_types.tcp-Header) → spec.Moves config.now now self.old.timer false h readable self.new out.now }
         ensures lasts {
             out.now.heard ≡ false → out.now.time_wait ≡ false
             → timer_spec.SameRtt self.old.timer self.new.timer × timer_spec.SameTiming self.old.timer self.new.timer
@@ -966,9 +998,9 @@ impl Endpoint {
     // ---- What goes out
 
     /// The next segment to send, which the caller has to send now. Call this until it gives `None`.
-    /// `incoming` is the size of the ring for what is received.
+    /// `incoming` is the size of the ring for what is received, and `is_ours` whether `connect` made this and not a listener.
     #[inline(always)]
-    pub fn next(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment>
+    pub fn next(&mut self, config: &Config, now: u64, incoming: usize, is_ours: bool) -> Option<Segment>
         requires config { spec.IsConfig config.now }
         requires soon { now < timer_spec.latest }
         requires size { incoming ≤ 1073741824 }
@@ -978,8 +1010,9 @@ impl Endpoint {
             → (t' : state_spec.Tcb) × spec.Nexts config.now incoming outgoing self.old self.new result t t'
         }
         ensures len { self.new.send.len ≡ self.old.send.len }
-        ensures urges { spec.Urges config.now now incoming self.old self.new result }
+        ensures urges { spec.Urges config.now now incoming is_ours self.old self.new result }
         ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures winds { self.new.connection.state ≢ types.state-State.Closed → spec.Winds config.now now self.old self.new result }
         ensures stays { spec.IsCalm now self.old → self.new.connection.state ≢ types.state-State.Closed }
         ensures paces { spec.Paces now self.old self.new }
         ensures times { spec.Times now self.old self.new result }
@@ -995,7 +1028,7 @@ impl Endpoint {
         }
         ensures less { (s : types.endpoint-Segment) → result ≡ Some s → spec.work config.now now incoming self.new < spec.work config.now now incoming self.old }
     {
-        let segment = self.step(config, now, incoming);
+        let segment = self.step(config, now, incoming, is_ours);
         if segment.is_some() || self.is_closed() {
             return segment;
         }
@@ -1041,6 +1074,7 @@ impl Endpoint {
             → (t' : state_spec.Tcb) × parts.Unusually config.now incoming outgoing self.old self.new (Some result) t t'
         }
         ensures probes { spec.IsProbe now self.old self.new result }
+        ensures winds { self.old.timer.is_probed ≡ false → spec.Turns now self.old.timer self.old self.new (Some result) }
         ensures same {
             (self.new.send.len ≡ self.old.send.len) × (self.new.trip ≡ self.old.trip) × (self.new.answer ≡ self.old.answer)
               × (self.new.resend ≡ self.old.resend) × (self.new.connection.state ≡ self.old.connection.state)
@@ -1074,6 +1108,7 @@ impl Endpoint {
         requires sound { (config : types.endpoint-Config) × (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config incoming outgoing self.old }
         requires may { spec.may_probe self.old ≡ true }
         ensures picks { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some result) }
+        ensures winds { parts.Winding now true self.old self.new (Some result) }
         ensures probes { parts.Probes now self.old self.new result }
     {
         let flight = self.flight();
@@ -1099,7 +1134,7 @@ impl Endpoint {
 
     /// The same, but for tail loss probes.
     #[inline(always)]
-    fn step(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment>
+    fn step(&mut self, config: &Config, now: u64, incoming: usize, is_ours: bool) -> Option<Segment>
         requires config { spec.IsConfig config.now }
         requires soon { now < timer_spec.latest }
         requires size { incoming ≤ 1073741824 }
@@ -1109,8 +1144,9 @@ impl Endpoint {
             → (t' : state_spec.Tcb) × spec.Nexts config.now incoming outgoing self.old self.new result t t'
         }
         ensures len { self.new.send.len ≡ self.old.send.len }
-        ensures urges { spec.Urges config.now now incoming self.old self.new result }
+        ensures urges { spec.Urges config.now now incoming is_ours self.old self.new result }
         ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures winds { self.new.connection.state ≢ types.state-State.Closed → spec.Winds config.now now self.old self.new result }
         ensures stays { spec.IsCalm now self.old → self.new.connection.state ≢ types.state-State.Closed }
         ensures paces { spec.Paces now self.old self.new }
         ensures times { spec.Times now self.old self.new result }
@@ -1130,7 +1166,7 @@ impl Endpoint {
                 let sequence = self.connection.unacked.wrapping_add(offset);
                 return Some(self.segment(config, now, incoming, sequence, offset, count, fin));
             }
-        } else if let Some(segment) = self.unusual(config, now, incoming) {
+        } else if let Some(segment) = self.unusual(config, now, incoming, is_ours) {
             return Some(segment);
         }
         if self.is_closed() {
@@ -1182,7 +1218,7 @@ impl Endpoint {
     }
 
     #[inline(never)]
-    fn unusual(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment>
+    fn unusual(&mut self, config: &Config, now: u64, incoming: usize, is_ours: bool) -> Option<Segment>
         requires config { spec.IsConfig config.now }
         requires soon { now < timer_spec.latest }
         requires size { incoming ≤ 1073741824 }
@@ -1192,8 +1228,10 @@ impl Endpoint {
             → (t' : state_spec.Tcb) × parts.Unusually config.now size outgoing self.old self.new result t t'
         }
         ensures len { self.new.send.len ≡ self.old.send.len }
-        ensures urges { spec.Urges config.now now incoming self.old self.new result }
+        ensures urges { spec.Urges config.now now incoming is_ours self.old self.new result }
         ensures minds { spec.Minds config.now now self.old self.new result }
+        ensures winds { self.new.connection.state ≢ types.state-State.Closed → spec.Winds config.now now self.old self.new result }
+        ensures settled { result ≡ None → self.new.connection.state ≢ types.state-State.Closed → self.new.timer.wait ≡ spec.waits_for self.new }
         ensures slows { pace.Slows now self.old self.new }
         ensures times { spec.Times now self.old self.new result }
         ensures rests { result ≡ None → parts.HasRested config.now now self.old self.new }
@@ -1213,6 +1251,7 @@ impl Endpoint {
         }
         self.settle(config, now);
         let mut is_forced = false;
+        let mut is_plain = matches!(self.connection.state, State::SynSent);
         match self.timer.due(now) {
             Due::NotYet | Due::SendAck => {}
             Due::Override => {
@@ -1234,10 +1273,14 @@ impl Endpoint {
                 let (count, fin) = self.probe();
                 return Some(self.segment(config, now, incoming, self.connection.unacked, 0, count, fin));
             }
-            Due::Resend => self.timed_out(config, now),
+            Due::Resend => {
+                self.timed_out(config, now);
+                // The SYN that came may be a stranger's, so ours goes out again and no SYN-ACK.
+                is_plain = is_plain || is_ours && matches!(self.connection.state, State::SynReceived);
+            }
         }
         if !self.connection.syn_acked {
-            return self.syn(config, now);
+            return self.syn(config, now, incoming, is_plain);
         }
         self.answer = Answer::Nothing;
         let (offset, count, fin) = self.lost(config, now, is_forced)?;
@@ -1263,6 +1306,7 @@ impl Endpoint {
               × (self.new.timer.at ≡ now + self.new.timer.timeout) × (self.new.timer.give_up_at ≡ self.old.timer.give_up_at)
               × (self.new.timer.ack_at ≡ self.old.timer.ack_at) × (now < self.new.timer.at)
         }
+        ensures timer { timer_spec.Resends config.now.timers self.old.timer now (not self.old.connection.syn_acked) self.new.timer }
         ensures told { parts.TellsSame self.old self.new }
         ensures collapses {
             self.old.connection.syn_acked ≡ true
@@ -1272,6 +1316,7 @@ impl Endpoint {
             self.old.connection.syn_acked ≡ false
             → congestion_spec.Shrinks self.old.congestion self.new.congestion self.old.congestion.mss
         }
+        ensures done { self.new.resend ≡ false }
         ensures untimed { (self.new.timer.is_timing ≡ false) × (self.new.trip ≡ self.old.trip) }
         ensures costs { self.old.connection.syn_acked ≡ true → spec.spend self.new ≤ spec.flight_of self.old.connection + spec.unsent self.old }
         ensures costs_syn { self.old.connection.syn_acked ≡ false → spec.spend self.new ≤ spec.spend self.old }
@@ -1287,17 +1332,30 @@ impl Endpoint {
         self.timer.resent(now, &config.timers, is_syn);
     }
 
-    /// The SYN or the SYN-ACK, if it has to go out now.
-    fn syn(&mut self, config: &Config, now: u64) -> Option<Segment>
+    /// The SYN or the SYN-ACK, if it has to go out now. It is the SYN if `is_plain`, with all that we offer.
+    fn syn(&mut self, config: &Config, now: u64, incoming: usize, is_plain: bool) -> Option<Segment>
         requires { self.old.connection.syn_acked ≡ false }
+        requires size { incoming ≤ 1073741824 }
+        requires first { self.old.connection.state ≡ types.state-State.SynSent → is_plain ≡ true }
         ensures next { (size outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now size outgoing self.old t → parts.Unusually config.now size outgoing self.old self.new result t t }
         ensures syn { self.old.answer ≡ types.endpoint-Answer.Syn → (s : types.endpoint-Segment) × (result ≡ Some s) × (s.control.syn ≡ true) }
-        ensures options { (s : types.endpoint-Segment) → result ≡ Some s → (s.control.syn ≡ true) × spec.HasOptions config.now self.old.connection s }
+        ensures options {
+            (s : types.endpoint-Segment) → result ≡ Some s → (s.control.syn ≡ true) × (s.control.ack ≡ not is_plain)
+              × (is_plain ≡ false ⊎ self.old.connection.state ≡ types.state-State.SynSent → spec.HasOptions config.now self.old.connection s)
+              × (is_plain ≡ true → self.old.connection.state ≢ types.state-State.SynSent
+                → (ours : types.state-Terms) × spec.IsOffer config.now incoming ours
+                  × spec.HasOptions config.now (record self.old.connection { terms = ours; state = types.state-State.SynSent }) s)
+        }
+        ensures stamps {
+            (s : types.endpoint-Segment) → result ≡ Some s → (value echo : ℕ) → s.timestamps ≡ Some (value, echo)
+            → (value ≡ (now / 1024 + self.old.stamps.base) % 4294967296) × (echo ≡ cond s.control.ack self.old.stamps.recent 0)
+        }
+        ensures winds { spec.Turns now self.old.timer self.old self.new result }
         ensures same { (self.new.send ≡ self.old.send) × (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
         ensures asks { parts.Asks self.old self.new result }
         // A SYN-ACK acknowledges what an ACK would, and the first SYN has its round trip taken.
         ensures acks {
-            self.old.answer ≡ types.endpoint-Answer.Syn → self.old.connection.state ≢ types.state-State.SynSent
+            self.old.answer ≡ types.endpoint-Answer.Syn → is_plain ≡ false
             → self.new.timer.ack_at ≡ timer_spec.never
         }
         ensures times { (self.new.trip ≡ self.old.trip) × parts.TimesSyn now self.old self.new result }
@@ -1312,24 +1370,26 @@ impl Endpoint {
             return None;
         }
         self.answer = Answer::Nothing;
-        let terms = self.connection.terms;
-        let is_first = matches!(self.connection.state, State::SynSent);
+        let is_again = is_plain && !matches!(self.connection.state, State::SynSent);
+        // What a stranger's SYN left of our offer is no offer to the peer.
+        let terms = if is_again { offer(config, incoming as u32) } else { self.connection.terms };
         // The peer scales its windows if we have this option, so a SYN-ACK has it only if the SYN did.
-        let scales = is_first || terms.send_scale != 0 || terms.receive_scale != 0;
-        let control = self.connection.control(if is_first { Reply::Syn } else { Reply::SynAck });
-        if !is_first {
+        let scales = is_plain || terms.send_scale != 0 || terms.receive_scale != 0;
+        let control = self.connection.control(if is_plain { Reply::Syn } else { Reply::SynAck });
+        if !is_plain {
             self.timer.ack_sent();
         }
         if !self.timer.syn_resent {
             self.timer.sent(now, self.connection.next);
         }
+        let (value, echo) = self.stamp(now);
         Some(Segment {
             control,
             fin: false,
             window: self.connection.window(true),
             mss: Some(config.mss),
             window_scale: if scales { Some(terms.receive_scale) } else { None },
-            timestamps: if terms.timestamps { Some(self.stamp(now)) } else { None },
+            timestamps: if terms.timestamps { Some((value, if is_plain { 0 } else { echo })) } else { None },
             sack_permitted: terms.sack,
             blocks: 0,
             edges: [0; 8],
@@ -1388,6 +1448,7 @@ impl Endpoint {
         ensures picks { parts.Pick config.now self.old self.new result }
         ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
         ensures told { parts.TellsSame self.old self.new }
+        ensures winds { parts.Winding now false self.old self.new result }
         ensures limits { parts.SameLimits self.old.congestion self.new.congestion }
         ensures spends { parts.Spends now self.old self.new result }
         ensures sent { result ≡ None → congestion_spec.is_repeating self.new.congestion ≡ false → spec.HasSent config.now self.new }
@@ -1454,6 +1515,7 @@ impl Endpoint {
         ensures picks { parts.Pick config.now self.old self.new result }
         ensures careful { parts.IsCareful config.now.nagle is_forced self.old self.new result }
         ensures told { parts.TellsSame self.old self.new }
+        ensures winds { parts.Winding now false self.old self.new result }
         ensures limits { parts.SameLimits self.old.congestion self.new.congestion }
         ensures spends { parts.Spends now self.old self.new result }
         ensures sent { result ≡ None → spec.HasSent config.now self.new }
@@ -1519,6 +1581,7 @@ impl Endpoint {
         ensures news { spec.is_news config.now incoming self.new.edge self.new.connection ≡ false }
         ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) }
         ensures probed { self.new.timer.is_probed ≡ self.old.timer.is_probed }
+        ensures timer { (self.new.timer ≡ self.old.timer) ⊎ (self.new.timer ≡ timer_spec.answered self.old.timer) }
         ensures backed_off { self.new.timer.timeout ≡ self.old.timer.timeout }
         requires config { spec.IsConfig config.now }
     {

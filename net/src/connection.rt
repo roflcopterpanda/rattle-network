@@ -50,6 +50,8 @@ pub struct Connection {
     /// Whether the application has let go of it. It is gone at `leave_at` at the latest.
     pub is_left: bool,
     pub leave_at: u64,
+    /// Whether the application has closed it before the peer answered. It takes no more text, and closes with the answer.
+    pub is_closing: bool,
     /// Why it is over, once it is.
     pub reason: Option<End>,
     /// Ours and the peer's.
@@ -90,7 +92,7 @@ impl Connection {
         ensures rings { (result.incoming ≡ incoming) × (result.outgoing ≡ outgoing) }
     {
         Connection {
-            end, is_used: false, is_known: false, is_new: false, is_left: false, leave_at: NEVER, reason: None, began_at: 0,
+            end, is_used: false, is_known: false, is_new: false, is_left: false, leave_at: NEVER, is_closing: false, reason: None, began_at: 0,
             addresses: Addresses::V4(0, 0), port: 0, remote_port: 0, incoming, outgoing,
         }
     }
@@ -156,6 +158,30 @@ impl Connection {
         }
     }
 
+    /// Takes as much of `text` as there is room for, and gives how much that was. It is 0 after `close`.
+    #[inline(always)]
+    pub fn fill(&mut self, text: &[u8]) -> usize
+        requires { send_spec.Sound (length self.old.outgoing) self.old.end.send }
+        ensures { spec.Fills text.now result self.old self.new }
+    {
+        if self.is_closing { 0 } else { self.end.write(&mut self.outgoing, text) }
+    }
+
+    /// Nothing more will be written. If text waits for the peer's answer, or that may have been a stranger's, this comes again with
+    /// what arrives next. In SYN-SENT without any text it ends the attempt.
+    pub fn close(&mut self)
+        ensures { spec.Shuts self.old self.new }
+    {
+        self.is_closing = self.end.holds_close(!self.is_new);
+        if self.is_closing {
+            return;
+        }
+        self.end.close();
+        if self.end.is_closed() {
+            self.ends(End::Aborted);
+        }
+    }
+
     #[inline(always)]
     pub fn arrives(&mut self, config: &Config, now: u64, header: &Header, text: &[u8])
         requires config { endpoint_spec.IsConfig config.now }
@@ -170,6 +196,9 @@ impl Connection {
             self.starts_over(config, now);
         }
         self.takes(config, now, header, text);
+        if self.is_closing {
+            self.close();
+        }
     }
 
     /// The SYN that came was somebody else's, or may have been: now comes the answer to ours, or a RST that shows no more.
@@ -197,7 +226,7 @@ impl Connection {
         requires used { self.old.is_used ≡ true }
         requires ready { endpoint_spec.goes_back (not self.old.is_new) self.old.end header.now ≡ false }
         ensures sound { spec.Sound config.now self.new }
-        ensures hears { spec.Hears config.now now header.now text.now self.old self.new }
+        ensures takes { spec.Takes config.now now header.now text.now self.old self.new }
     {
         let size = self.outgoing.len();
         let notices = self.end.arrives(config, now, size, &mut self.incoming, header, text);
@@ -223,8 +252,8 @@ impl Connection {
         ensures hears { result ≡ true → spec.Hears config.now now header.now text.now self.old self.new }
         ensures refuses { result ≡ false → spec.SameButFree self.old self.new }
     {
-        if header.syn || header.rst || header.options.is_none() {
-            // It isn't text that comes next.
+        if header.syn || header.rst || header.options.is_none() || self.is_closing || self.end.goes_back(header, !self.is_new) {
+            // It isn't text that comes next, or there is more to do.
             if !checksum::is_right(front, checksum::sum(text)) {
                 return false;
             }
@@ -261,7 +290,7 @@ impl Connection {
     {
         if now < self.leave_at && self.end.is_usual(now) {
             // It isn't over, and won't be.
-            return self.end.next(config, now, self.incoming.len());
+            return self.end.next(config, now, self.incoming.len(), !self.is_new);
         }
         self.next_rarely(config, now)
     }
@@ -286,7 +315,7 @@ impl Connection {
         if self.leave_at <= now && !self.end.is_closed() {
             self.end.abort();
         }
-        let segment = self.end.next(config, now, size);
+        let segment = self.end.next(config, now, size, !self.is_new);
         if self.end.is_closed() {
             self.ends(if is_done { End::Done } else { End::TimedOut });
         }

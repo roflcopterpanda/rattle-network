@@ -25,6 +25,8 @@ from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
 from Rattle.tcp.specs.State use
     Declined, agree, Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_receiving, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
 from Rattle.tcp.specs.State use Closes, aborts_with, closed as closed_tcb
+from Rattle.tcp.specs.Timer use Repeats as RepeatsTimer, Starts as StartsTimer
+from Rattle.tcp.specs.Timer use Acknowledges as AcknowledgesTimer, Challenges, Hears, Receives, SameAck, SameRtt, StartsFor, WaitsFor, hurried, is_shut, rung
 from Rattle.tcp.specs.Timer use tail_of, is_flight, IsAllowed, Needs, SameTiming, SameWait, is_stale, after, latest, max_timeout, never, opening_end, wait_of, SameRtt, Learns, counted, is_owed
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
@@ -84,6 +86,16 @@ text_at t = t.una + one (eqb t.una t.iss) - one (t.fin_sent && eqb t.una t.nxt)
 abbrev pub IsBehind : (g : Congestion) → (flight : ℕ) → Type 0
 IsBehind g flight = IsWithin g flight
 
+-- The peer's FIN has a number but no text. So RCV.NXT is one ahead of the receive buffer's own number once it came, and otherwise they are
+-- the same. While the connection is open its state says which, and once it is closed this alone does.
+abbrev pub CountsFin : Endpoint → State → Type 0
+CountsFin e state = (came : Bool) × (e.connection.expected ≡ (e.receive.next + one came) % 4294967296)
+    × (state ≢ Closed → came ≡ has_ended state)
+
+-- Whatever closes a connection leaves both numbers.
+abbrev pub SameFin : (old new : Endpoint) → Type 0
+SameFin old new = (new.connection.expected ≡ old.connection.expected) × (new.receive.next ≡ old.receive.next)
+
 pub record Sound (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb) : Type 0 where
   pub is : Is e.connection t
   pub send : IsSoundSend outgoing e.send
@@ -91,6 +103,7 @@ pub record Sound (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb)
   -- The FIN is behind all text.
   pub last : t.fin_sent ≡ true → e.send.sent ≡ e.send.len
   pub receive : IsSoundReceive incoming e.receive
+  pub fin : CountsFin e t.state
   -- Nothing comes before the peer's SYN.
   pub early : t.state ≡ SynSent → e.receive.len ≡ 0
   -- The window is never more than what is free, and never less by more than what a header can't say.
@@ -264,6 +277,35 @@ pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Ou
   pub heard : out.heard ≡ true → m.wait ≡ Idle → out.time_wait ≡ false
     → (e.timer.at ≡ after now c.timers.keep_alive) × (e.timer.give_up_at ≡ never)
 
+-- What a reply makes of the timers, event by event. `m` are those from before, `readable` is how much text came in order, and
+-- `is_urgent` whether that filled a gap or left one. What isn't here draws no ACK and moves no deadline: two hosts that answer
+-- each other's ACKs never end, and a limit that never lets go keeps an ACK from who needs it.
+abbrev pub Owes : (c : Config) (now readable : ℕ) (is_urgent heard : Bool) → Reply → (m n : Timer) → Type 0
+Owes c now readable is_urgent heard NoReply m n = n ≡ m
+Owes c now readable is_urgent heard types.state-Reply.Syn m n = n ≡ m
+Owes c now readable is_urgent heard SynAck m n = n ≡ m
+Owes c now readable is_urgent heard (Reset sequence) m n = n ≡ m
+Owes c now readable is_urgent heard (ResetAck acknowledgment) m n = n ≡ m
+Owes c now readable is_urgent heard Later m n =
+    (r : Timer) × Receives c.timers m now readable c.mss r × (n ≡ cond is_urgent (hurried r now) r)
+Owes c now readable is_urgent true Ack m n = n ≡ hurried m now
+Owes c now readable is_urgent false Ack m n = (r : Timer) × (may : Bool) × RepeatsTimer m now r may × (n ≡ cond may (hurried r now) r)
+Owes c now readable is_urgent heard Challenge m n = (r : Timer) × (may : Bool) × Challenges m now r may × (n ≡ cond may (hurried r now) r)
+
+-- What a segment does to the timers, and nothing else does anything to them. `l` are those after its ACK, `m` once the peer
+-- was heard, and `n` with what the reply asks for.
+pub record Moves (c : Config) (now : ℕ) (old : Timer) (is_new : Bool) (h : Header) (readable : ℕ) (e' : Endpoint) (out : Outcome) : Type 0 where
+  pub l : Timer
+  pub m : Timer
+  pub n : Timer
+  pub acknowledged : is_new ≡ true → (echoed : Option ℕ) × AcknowledgesTimer c.timers old now h.acknowledgment echoed l
+  pub not_acknowledged : is_new ≡ false → l ≡ old
+  pub heard : out.heard ≡ true → Hears c.timers l now m
+  pub unheard : out.heard ≡ false → m ≡ l
+  pub owes : Owes c now readable (e'.receive.has_runs || not (eqb readable out.part.keep)) out.heard out.reply m n
+  -- RFC 9293, 3.10.7.4: "restart the 2 MSL timeout".
+  pub lingers : out.time_wait ≡ true → StartsFor c.timers n now Linger e'.timer
+  pub goes_on : out.time_wait ≡ false → e'.timer ≡ n
 
 -- A duplicate ACK by RFC 5681, 2: nothing new in it, while something is in flight. `d` is the connection after it.
 pub record IsDuplicate (e : Endpoint) (d : Connection) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
@@ -357,6 +399,12 @@ is_quiet e d h count len = eqb count 0 && (eqb len 0 && (not h.fin && eqb d.send
 pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   -- RFC 5681, 3.2: with the third duplicate ACK.
   pub third : IsDuplicate e e'.connection h len out → e.congestion.is_sack ≡ false → e.congestion.phase ≡ Open → e.congestion.duplicates ≡ 2 → e'.resend ≡ true
+  -- RFC 5681, 3.2: every one of them counts, and halves the window with the third. No other ACK of nothing new does.
+  pub counts : IsDuplicate e e'.connection h len out → e.congestion.is_sack ≡ false
+    → (is_third : Bool) × RepeatsCongestion e.congestion (flight_of e'.connection) e'.congestion is_third
+      × (is_third ≡ true → e'.resend ≡ true)
+  pub plain : e.congestion.is_sack ≡ false → e'.connection.unacked ≡ e.connection.unacked → (IsDuplicate e e'.connection h len out → ⊥)
+    → (e'.congestion ≡ e.congestion) × (e'.resend ≡ e.resend)
   -- RFC 6582, 3.2: with an ACK of a part of what was in flight then.
   pub partial : (count : ℕ) → (count + e.connection.unacked) % 4294967296 ≡ e'.connection.unacked → 0 < count → count < 4294967296
     → e.connection.syn_acked ≡ true → e.congestion.is_sack ≡ false → e.congestion.phase ≡ Recovery → count < e.congestion.recover → e'.resend ≡ true
@@ -407,8 +455,10 @@ pub record IsOpened (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) : Ty
   pub stamps : e'.stamps ≡ learned (with_acked e.stamps e'.connection.expected) now e'.connection.terms.timestamps h
   pub edge : e'.edge ≡ (e'.connection.expected + min e'.connection.receive_window 65535) % 4294967296
 
-pub record Answers (c : Config) (now incoming : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
+pub record Answers (c : Config) (now incoming : ℕ) (e e' : Endpoint) (h : Header) (len readable : ℕ) (out : Outcome) : Type 0 where
   pub replies : Replies c now e.timer e' out
+  -- A peer that acknowledges nothing new puts nothing off, but for a window that stays 0 (`Hears`).
+  pub moves : Moves c now e.timer (has_moved e e') h readable e' out
   pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h incoming (is_credible out)
   pub dropped : is_credible out ≡ false → out.closed ≡ false → Lasts e e'
   pub opens : e.connection.state ≡ SynSent → e'.connection.state ≢ SynSent → e'.connection.state ≢ Closed → IsOpened c now e e' h
@@ -435,6 +485,8 @@ pub record Drops (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
   pub silent : has_times h ≡ false → e' ≡ e
   pub limit : now < e.timer.limits.challenge_at → e' ≡ e
   pub asks : has_times h ≡ true → e.timer.limits.challenge_at ≤ now → e'.timer.ack_at ≤ now
+  pub limits : has_times h ≡ true → e.timer.limits.challenge_at ≤ now
+    → (m : Timer) × Challenges e.timer now m true × (e'.timer ≡ hurried m now)
   pub lasts : Lasts e e'
 
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
@@ -446,7 +498,7 @@ pub data Advances (c : Config) (now incoming : ℕ) (e e' : Endpoint) (t : Tcb) 
         readable = n.readable; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed;
         reset = out.reset; closed = out.closed;
       }
-    → Answers c now incoming e e' h len out → Advances c now incoming e e' t h len seq ack t' n
+    → Answers c now incoming e e' h len n.readable out → Advances c now incoming e e' t h len seq ack t' n
 
 pub record Arrived (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
     (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb) : Type 0 where
@@ -457,6 +509,7 @@ pub record Arrived (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) 
   -- Nothing can be read before the peer's SYN, and nothing more once the connection is closed.
   pub unheard : t.state ≡ SynSent → (t'.state ≡ SynSent) ⊎ (t'.state ≡ Closed) → e'.receive.len ≡ 0
   pub over : t.state ≡ Closed → (t'.state ≡ Closed) × (n.readable ≡ 0)
+  pub closes : t'.state ≡ Closed → SameFin e e'
   pub acked : e'.send.len + n.acked ≡ e.send.len
   pub ours : (stream : ℕ → ℕ) (out : List ℕ) → length out ≡ outgoing → Speaks stream e out t → Speaks stream e' out t'
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (read : ℕ)
@@ -639,6 +692,26 @@ is_closed_state LastAck = false
 is_closed_state TimeWait = false
 is_closed_state Closed = true
 
+abbrev pub is_syn_received : State → Bool
+is_syn_received SynReceived = true
+is_syn_received _ = false
+
+-- In SYN-RECEIVED after our own OPEN the SYN that came may be a stranger's, and then a SYN-ACK is no use: the peer has no
+-- connection that it would fit, or a filter before the peer drops it. If our SYN was lost too, nothing would ever open. So when the
+-- timer expires, our SYN goes out as it first did. A peer that listens answers with its SYN-ACK (`is_our_answer`). One that
+-- opens simultaneously (RFC 9293, 3.5) has our SYN already, or takes this one, and acknowledges it either way. That
+-- opens us. The SYN-ACK that acknowledges its SYN went out when that came, and if it was lost, then the peer sends its own
+-- SYN again, and we answer. (The timer is `Flight` then. If it were `Shut`, its time would stay, by `starts_at`.)
+abbrev pub asks_again : (is_ours : Bool) → (now : ℕ) → Endpoint → Bool
+asks_again is_ours now e = is_ours && (is_syn_received e.connection.state && ((is_flight e.timer.wait || is_shut e.timer.wait) && leb e.timer.at now))
+
+-- What we offer in a SYN, if the ring for what we receive has this size.
+pub record IsOffer (c : Config) (incoming : ℕ) (ours : Terms) : Type 0 where
+  pub mss : ours.mss ≡ c.usual_mss
+  pub scales : IsScaleFor incoming ours.receive_scale × (ours.send_scale ≡ 0)
+  pub timestamps : ours.timestamps ≡ c.timestamps
+  pub sack : ours.sack ≡ c.sack
+
 abbrev pub is_refusal : Answer → Bool
 is_refusal Nothing = false
 is_refusal types.endpoint-Answer.Syn = false
@@ -681,6 +754,27 @@ pub record Minds (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Seg
   -- What is sent again early gets a whole RTO from then on (RFC 6298, 5).
   pub rearms : Awaits e Flight → e.resend ≡ true → e.connection.syn_acked ≡ true → now < e.timer.at → now < e.timer.give_up_at
     → (e'.timer.timeout ≡ e.timer.timeout) × (e'.timer.at ≡ now + e'.timer.timeout)
+
+-- What a segment that goes out makes of the timers `r`, or `next` if it has none: nothing but this.
+pub record Turns (now : ℕ) (r : Timer) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+  pub rest : (e'.timer.wait ≡ r.wait) × (e'.timer.give_up_at ≡ r.give_up_at) × SameRtt r e'.timer × (e'.timer.probe_delay ≡ r.probe_delay)
+      × (e'.timer.limits ≡ r.limits) × (e'.timer.was_shut ≡ r.was_shut)
+  -- Only what is sent again early and a tail loss probe start the retransmission timer anew. Each is for something that came,
+  -- so no number of calls puts a deadline off.
+  pub at : (e'.timer.at ≡ r.at) ⊎ ((e'.timer.at ≡ now + r.timeout) × (r.wait ≡ Flight)
+      × (((e.resend ≡ true) × (e'.resend ≡ false)) ⊎ ((e.timer.is_probed ≡ false) × (e'.timer.is_probed ≡ true))))
+  -- An ACK that is due stays due until a segment has it. In SYN-SENT there is nothing to acknowledge.
+  pub acks : SameAck r e'.timer ⊎ ((e'.timer.ack_at ≡ never) × (e'.timer.unanswered ≡ 0)
+      × ((e'.connection.state ≡ SynSent) ⊎ ((s : Segment) × (result ≡ some s) × (s.control.ack ≡ true))))
+  pub sent_at : (e'.timer.sent_at ≡ r.sent_at) ⊎ ((e'.timer.sent_at ≡ now) × (s : Segment) × (result ≡ some s)
+      × ((s.control.syn ≡ true) ⊎ ((0 < s.count + one s.fin) × (s.offset ≡ flight_of e.connection))))
+
+-- How `next` treats the timers. First they are for what there is to wait for now, as `m`. If the time of that has come, it
+-- does what `rung` says. A call before that moves no deadline. A RST that waits to go out goes before all this.
+abbrev pub Winds : Config → (now : ℕ) → (e e' : Endpoint) → Option Segment → Type 0
+Winds c now e e' result = ((is_refusal e.answer ≡ true) × (e'.timer ≡ e.timer) × (s : Segment) × (result ≡ some s))
+    ⊎ ((m : Timer) × (((now < e.timer.at) × (m ≡ e.timer)) ⊎ WaitsFor c.timers e.timer now (waits_for e) m)
+      × Turns now (rung c.timers m now (not e.connection.syn_acked)) e e' result)
 
 -- When the time of a segment is taken, by which `Measures` goes.
 pub record Times (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
@@ -881,10 +975,13 @@ pub record HasBlocks (c : Config) (e e' : Endpoint) (s : Segment) : Type 0 where
   pub tells : s.count + one s.fin ≡ 0 → has_to_tell e ≡ true
     → TellsRuns c e s.blocks s.edges × (e'.repeat ≡ left_to_tell s.blocks e.repeat)
 
-pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+pub record Urges (c : Config) (now incoming : ℕ) (is_ours : Bool) (e e' : Endpoint) (result : Option Segment) : Type 0 where
   pub refuses : (reply : Reply) (s : Segment) → e.answer ≡ Refusal reply → refusal_of reply ≡ some s → result ≡ some s
   pub syn : e.connection.syn_acked ≡ false → e.connection.state ≢ Closed → e.answer ≡ types.endpoint-Answer.Syn
     → now < e.timer.give_up_at → (s : Segment) × (result ≡ some s) × (s.control.syn ≡ true)
+  -- The SYN or the SYN-ACK is the earliest until it is acknowledged.
+  pub syn_again : e.connection.syn_acked ≡ false → Awaits e Flight → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (s : Segment) × (result ≡ some s) × (s.control.syn ≡ true)
   -- RFC 6298, 5.4: "retransmit the earliest segment that has not been acknowledged by the TCP receiver".
   pub again : e.connection.syn_acked ≡ true → e.connection.state ≢ Closed → is_time_wait e.connection.state ≡ false
     → ((reply : Reply) → e.answer ≢ Refusal reply)
@@ -897,7 +994,14 @@ pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : O
     → e.connection.unacked ≢ e.connection.next → 0 < e.connection.send_window
     → now < e.timer.at → now < e.timer.give_up_at
     → (s : Segment) × (result ≡ some s) × (s.offset ≡ 0) × (0 < s.count + one s.fin)
-  pub options : (s : Segment) → result ≡ some s → s.control.syn ≡ true → HasOptions c e.connection s
+  pub kind : (s : Segment) → result ≡ some s → s.control.syn ≡ true → s.control.ack ≡ not (is_syn_sent e.connection.state || asks_again is_ours now e)
+  pub options : (s : Segment) → result ≡ some s → s.control.syn ≡ true → asks_again is_ours now e ≡ false → HasOptions c e.connection s
+  -- Our own offer, and not what is left of it after the options of a SYN that may be a stranger's.
+  pub offers : (s : Segment) → result ≡ some s → s.control.syn ≡ true → asks_again is_ours now e ≡ true
+    → (ours : Terms) × IsOffer c incoming ours × HasOptions c (record e.connection { terms = ours; state = SynSent }) s
+  -- RFC 7323, 3.2: TSecr is "only valid if the ACK bit is set", and otherwise it is 0.
+  pub syn_stamps : (s : Segment) → result ≡ some s → s.control.syn ≡ true → (value echo : ℕ) → s.timestamps ≡ some (value, echo)
+    → (value ≡ (now / 1024 + e.stamps.base) % 4294967296) × (echo ≡ cond s.control.ack e.stamps.recent 0)
   -- RFC 9293, 3.7.4 and 3.8.6.2.1: new text waits, unless it fills a segment or half of the largest window so far, or it
   -- is all that there is, with nothing in flight or without Nagle's algorithm, or the FIN is behind it, or it has waited
   -- for the override timeout, or the window opened a little when a probe was due. A probe of a window of 0 is another matter.
@@ -961,6 +1065,12 @@ pub record Ends (e e' : Endpoint) (Does : Tcb → Tcb → Type 0) : Type 0 where
   -- What is to be sent again, the timestamps, the window's edge and what came twice stay too.
   pub rest : e' ≡ record e { connection = e'.connection; answer = e'.answer }
 
+-- RFC 9293, 3.10.4, deletes a connection in SYN-SENT and gives the writes that wait an error. Ours were answered with their count, so
+-- the text goes out first, and CLOSE comes when the peer has answered. In SYN-RECEIVED, too, the RFC has it wait for ESTABLISHED if
+-- there is text. For an attempt of our own it always does, since the SYN may be a stranger's: only in this state do we go back.
+abbrev pub holds_close : (is_ours : Bool) → Endpoint → Bool
+holds_close is_ours e = (is_syn_sent e.connection.state && not (eqb e.send.len 0)) || (is_ours && is_syn_received e.connection.state)
+
 -- CLOSE forgets no answer that waits.
 abbrev pub Shuts : Endpoint → Endpoint → Type 0
 Shuts e e' = Ends e e' Closes × (e'.answer ≡ e.answer)
@@ -999,18 +1109,14 @@ HasPatience c is_ours now e =
 pub record Untouched (c : Config) (e : Endpoint) : Type 0 where
   pub limits : e.timer.limits ≡ record { challenge_at = 0; repeats_until = 0; repeats = 0; }
   pub timer : (e.timer.ack_at ≡ never) × (e.timer.is_timing ≡ false) × (e.timer.wait ≡ Flight)
+  -- RFC 6298, 2.1: no round trip was measured yet, so RTO is a second, and nothing else is on record either.
+  pub fresh : (first : Timer) × StartsTimer c.timers first
+      × (e.timer ≡ record first { wait = Flight; at = e.timer.at; give_up_at = e.timer.give_up_at })
   pub congestion : IsNewCongestion c.is_congestion_on c.is_cubic e.connection.terms.sack (longest_of c e.connection.terms) e.congestion
   pub trip : e.trip ≡ 0
   pub repeat : e.repeat ≡ none
   pub edge : e.edge ≡ (e.connection.expected + min e.connection.receive_window 65535) % 4294967296
   pub resend : e.resend ≡ false
-
--- What we offer in a SYN, if the ring for what we receive has this size.
-pub record IsOffer (c : Config) (incoming : ℕ) (ours : Terms) : Type 0 where
-  pub mss : ours.mss ≡ c.usual_mss
-  pub scales : IsScaleFor incoming ours.receive_scale × (ours.send_scale ≡ 0)
-  pub timestamps : ours.timestamps ≡ c.timestamps
-  pub sack : ours.sack ≡ c.sack
 
 -- What came of our offer and the options of the peer's SYN.
 abbrev pub HasAgreed : (c : Config) (incoming : ℕ) → Header → Terms → Type 0
@@ -1044,10 +1150,6 @@ Accepts c incoming iss base h (Ok e) = (e.stamps.base ≡ base) × (
 -- SYN-ACK has our ISS, which only the peer has seen. If it comes in SYN-RECEIVED, then it is an answer to a SYN of ours that
 -- the peer got, and it is taken as in SYN-SENT: with its own sequence number, options and window.
 -- For a peer that opens simultaneously this makes no difference. Its SYN-ACK has the numbers and options of its SYN.
-abbrev pub is_syn_received : State → Bool
-is_syn_received SynReceived = true
-is_syn_received _ = false
-
 abbrev pub is_our_answer : Endpoint → Header → Bool
 is_our_answer e h = h.syn && (h.ack && (not h.rst && (is_some h.options && (is_syn_received e.connection.state
     && eqb h.acknowledgment e.connection.next))))
@@ -1058,13 +1160,21 @@ abbrev pub is_doubtful_end : Endpoint → Header → Bool
 is_doubtful_end e h = is_syn_received e.connection.state && ((h.rst || not (is_some h.options)) && (eqb h.sequence e.connection.expected
     && not (h.ack && eqb h.acknowledgment e.connection.next)))
 
+-- An ACK of our SYN whose number is nowhere near that of the SYN that came. Only the peer has seen ours, so the SYN was
+-- somebody else's, and the peer opens simultaneously. It sends its own SYN again, and we take that in SYN-SENT. Here we would answer
+-- each of its ACKs with ours, and neither would ever be right.
+abbrev pub is_from_elsewhere : Endpoint → Header → Bool
+is_from_elsewhere e h = is_syn_received e.connection.state && (h.ack && (not h.syn && (not h.rst && (is_some h.options
+    && (eqb h.acknowledgment e.connection.next
+      && ltb e.connection.receive_window ((h.sequence + 4294967297 - e.connection.expected) % 4294967296))))))
+
 -- When we go back to SYN-SENT before we look at a segment. An attempt of our own (`is_ours`) doesn't end by a doubtful end. RFC 9293
 -- closes it (3.10.7.4: "the connection was refused"), but our SYN then goes out again when its timer says so, and a peer that has
 -- no connection answers that with a RST that has our number. The timers go on, so the attempt ends no later and sends no more SYNs.
 -- That also helps if our own SYN was lost: the peer knows nothing of it and answers our SYN-ACK with a RST, and gets a new SYN.
 -- A listener's half-open connection ends by any exact RST: who never sent the SYN has no other way to say so.
 abbrev pub goes_back : (is_ours : Bool) → Endpoint → Header → Bool
-goes_back is_ours e h = is_our_answer e h || (is_ours && is_doubtful_end e h)
+goes_back is_ours e h = is_our_answer e h || (is_ours && (is_doubtful_end e h || is_from_elsewhere e h))
 
 -- `e'` is as OPEN made it, with the same ISS. It keeps what the application has written, and the timer: a handshake ends no
 -- later for this.

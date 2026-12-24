@@ -1,0 +1,61 @@
+-- SPDX-License-Identifier: MIT
+
+-- Whether the peer's FIN came can still be seen once the connection is closed: RCV.NXT is then one ahead of the receive buffer's own
+-- number (`Sound.fin`), and nothing that closes a connection changes either (`Arrived.closes`, and the lemmas here). So `rn_tcp_read` of
+-- the C interface can tell the end of a stream from one that broke off.
+
+mod Fin where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from RattleGenerated.Prelude use ◌≢◌
+from Rattle.tcp.specs.Endpoint use Arrived, CountsFin, Ends, Nexts, SameFin, Sending, Sound, gives_up, has_ended, same, sends, waited
+from Rattle.tcp.specs.State use Is, Tcb
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment
+from Rattle.tcp.types use state-State as State
+from Rattle.tcp.types.state-State use Closed
+from Rattle.wire.types use tcp-Header as Header
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true
+from std.List use List
+from std.Option use Option
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub has_fin : Endpoint → Bool
+has_fin e = not (eqb e.connection.expected e.receive.next)
+
+-- While it is open.
+pub fin-is : (e : Endpoint) (state : State) → CountsFin e state → e.receive.next < 4294967296 → state ≢ Closed → has_fin e ≡ has_ended state
+fin-is e state (false, at, is) small lives = grind only (at, small, is lives)
+fin-is e state (true, at, is) small lives = grind only (at, small, is lives)
+
+fin-same : (e e' : Endpoint) → SameFin e e' → has_fin e' ≡ has_fin e
+fin-same e e' same_fin = grind only (same_fin)
+
+leaves : (e e' : Endpoint) (t t' : Tcb) → Is e.connection t → Is e'.connection t' → t'.rcv ≡ t.rcv → e'.receive ≡ e.receive → SameFin e e'
+leaves e e' t t' is is' rcv receive = (sym is'.rcv ∙ ap (λ n. n % 4294967296) rcv ∙ is.rcv, ap (λ r. r.next) receive)
+
+sending-leaves : (t t' : Tcb) → Sending t t' → t'.rcv ≡ t.rcv
+sending-leaves t t' (same is) = ap (λ t. t.rcv) is
+sending-leaves t t' (sends count fin may does) = grind only (does)
+sending-leaves t t' (gives_up is) = ap (λ t. t.rcv) is
+sending-leaves t t' (waited state is) = ap (λ t. t.rcv) is
+
+-- `next`, whether it sends, gives up or ends TIME-WAIT.
+pub next-leaves : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (result : Option Segment) (t t' : Tcb)
+    → Sound c incoming outgoing e t → Nexts c incoming outgoing e e' result t t' → SameFin e e'
+next-leaves c incoming outgoing e e' result t t' was is = leaves e e' t t' was.is is.sound.is (sending-leaves t t' is.does) is.theirs
+
+-- `close` and `abort`.
+pub end-leaves : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (Does : Tcb → Tcb → Type 0) (t : Tcb)
+    → Sound c incoming outgoing e t → Ends e e' Does → ((t t' : Tcb) → Does t t' → t'.rcv ≡ t.rcv) → SameFin e e'
+end-leaves c incoming outgoing e e' Does t was ends still =
+  let (t', sound, does) = ends.sound c incoming outgoing t was in
+  leaves e e' t t' was.is sound.is (still t t' does) ends.buffers.1
+
+-- A segment that ends the connection, by a RST, a last ACK or bad options: the FIN shows afterwards exactly if it had come before.
+pub ended-by : (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ) (n : Notices)
+      (t : Tcb) (seq ack : ℕ) (t' : Tcb)
+    → Sound c incoming outgoing e t → Arrived c now incoming outgoing e e' ring ring' h text n t seq ack t' → e.receive.next < 4294967296
+    → t.state ≢ Closed → t'.state ≡ Closed → has_fin e' ≡ has_ended t.state
+ended-by c now incoming outgoing e e' ring ring' h text n t seq ack t' was is small lives ended =
+  fin-same e e' (is.closes ended) ∙ fin-is e t.state was.fin small lives

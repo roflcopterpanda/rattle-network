@@ -1,11 +1,12 @@
 -- SPDX-License-Identifier: MIT
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.net.specs.Connection use is_over
+from Rattle.net.specs.Connection use Fills, SameOwner, Shuts, Sound, is_over
+from Rattle.net.types use connection-Connection as Connection
 from Rattle.net.specs.Lemmas.Packet use put
-from Rattle.tcp.types use endpoint-Endpoint as Endpoint
+from Rattle.tcp.types use endpoint-Config as Config, endpoint-Endpoint as Endpoint
 from Rattle.tcp.types.state-State use Closed
-from RattleGenerated.Prelude use ◌↔◌
+from RattleGenerated.Prelude use inl, inr, ◌↔◌
 from Rattle.wire.specs.Lemmas.Ipv6 use drop-front, take-front
 from Rattle.wire.specs.Tcp use Writes, encode
 from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header
@@ -26,3 +27,42 @@ over-is e is = grind_qf only (is)
 
 pub over-not : (e : Endpoint) (b : Bool) → (b ≡ true ↔ e.connection.state ≡ Closed) → b ≡ false → is_over e ≡ false
 over-not e b means not_closed = grind (means, not_closed)
+
+-- ---- What the application does
+
+pub shuts-same : (c c' : Connection) → Shuts c c' → c' ≡ record c { end = c'.end; is_closing = c'.is_closing; reason = c'.reason }
+shuts-same c c' (inl (_, is)) = rw is refl
+shuts-same c c' (inr (_, _, is)) = is ∙ rw (sym (ap (λ (c : Connection). c.is_closing) is), sym (ap (λ (c : Connection). c.reason) is)) refl
+
+pub shuts-owner : (c c' : Connection) → Shuts c c' → SameOwner c c'
+shuts-owner c c' shuts = rw (shuts-same c c' shuts) record { used = refl; addresses = refl; ports = (refl, refl); began = refl; sizes = (refl, refl) }
+
+pub shuts-sound : (config : Config) (c c' : Connection) → Shuts c c' → Sound config c → c.is_used ≡ true → Sound config c'
+shuts-sound config c c' (inl (_, is)) sound used = rw is record { sizes = sound.sizes; known = sound.known; end = sound.end }
+shuts-sound config c c' (inr (_, shut, is)) sound used =
+  let (t, end) = sound.end used in
+  let (t', end', _) = shut.0.sound config (length c.incoming) (length c.outgoing) t end in
+  rw is record { sizes = sound.sizes; known = sound.known; end = λ _. (t', end') }
+
+pub fills-owner : (text : List ℕ) (count : ℕ) (c c' : Connection) → Fills text count c c' → SameOwner c c'
+fills-owner text count c c' (inl (_, _, is)) = rw is record { used = refl; addresses = refl; ports = (refl, refl); began = refl; sizes = (refl, refl) }
+fills-owner text count c c' (inr (_, wrote, is)) = rw is record { used = refl; addresses = refl; ports = (refl, refl); began = refl; sizes = (refl, wrote.size) }
+
+pub fills-sound : (config : Config) (text : List ℕ) (count : ℕ) (c c' : Connection) → Fills text count c c' → Sound config c → c.is_used ≡ true
+    → Sound config c'
+fills-sound config text count c c' (inl (_, _, is)) sound used = rw is sound
+fills-sound config text count c c' (inr (_, wrote, is)) sound used =
+  let (t, end) = sound.end used in
+  rw is record
+    { sizes = (sound.sizes.0, rw wrote.size sound.sizes.1); known = sound.known
+    ; end = λ _. (t, rw wrote.size (wrote.sound config (length c.incoming) t end)) }
+
+-- What says how soon the place can go to another.
+pub fills-same : (config : Config) (text : List ℕ) (count : ℕ) (c c' : Connection) → Fills text count c c' → Sound config c → c.is_used ≡ true
+    → ((c'.is_used ≡ c.is_used) × (c'.is_known ≡ c.is_known) × (c'.is_new ≡ c.is_new) × (c'.is_left ≡ c.is_left) × (c'.began_at ≡ c.began_at))
+      × (c'.end.connection.state ≡ c.end.connection.state) × (c'.end.timer ≡ c.end.timer)
+fills-same config text count c c' (inl (_, _, is)) sound used = rw is ((refl, refl, refl, refl, refl), refl, refl)
+fills-same config text count c c' (inr (_, wrote, is)) sound used =
+  let (t, end) = sound.end used in
+  ( (rw is refl, rw is refl, rw is refl, rw is refl, rw is refl)
+  , ((wrote.sound config (length c.incoming) t end).is).state ∙ sym end.is.state, wrote.pace.0)

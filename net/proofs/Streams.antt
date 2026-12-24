@@ -155,7 +155,7 @@ from Rattle.net.crate.needs use
     streams-impl-Streams-write-push-requires-clause-inside-goal,
     streams-impl-Streams-write-returns-clause-done-goal,
     streams-impl-Streams-write-returns-clause-sound-goal
-from Rattle.net.specs.Connection use ArePair, Goes, Hears, SameButFree, StartsWell, is_held, first_reason, SameOwner, family, forgotten, packet_len, swapped
+from Rattle.net.specs.Connection use ArePair, Fills, Goes, Hears, Shuts, SameButFree, StartsWell, is_held, first_reason, SameOwner, family, forgotten, packet_len, swapped
 from Rattle.net.specs.Connection use Sound as Connection-is-sound
 from Rattle.net.specs.Heap use IsFirst as Is_first
 from Rattle.net.specs.Heap use IsDue, Lowers, Sets
@@ -165,8 +165,9 @@ from Rattle.net.specs.Lemmas.Heap use dues-less, later-all, lowers-later
 from Rattle.net.specs.Key use exact_key
 from Rattle.net.specs.Lemmas.Lists use item-is, next-is, next-port, tried-all, tried-more
 from Rattle.net.specs.Lemmas.Owners use binds, unbinds
+from Rattle.net.specs.Lemmas.Connection use fills-owner, fills-same, fills-sound, shuts-owner, shuts-same, shuts-sound
 from Rattle.net.specs.Lemmas.Streams use
-    accepts-well, again-rests, all-free, can-settle, goes-held, hears-held, no-place-by, place-is, settled, settled-now, settled-same, begun, begun-by, table-has-room, surely, both-setups, changed-since, config-same, discarded, owner-of, conn-of, connects-well, count-few, family-swapped,
+    accepts-well, again-rests, all-free, can-settle, goes-held, hears-held, hears-owner, no-place-by, place-is, settled, settled-now, settled-same, begun, begun-by, table-has-room, surely, both-setups, changed-since, config-same, discarded, owner-of, conn-of, connects-well, count-few, family-swapped,
     config-for-same, dropped, evicted, held, nobody-told, over-sound, quiet-after, same_or_not, sends-after, sends-turned, setup-turned, joins-by, starts-as, told-more, turned,
     fits-mtu, forgotten-sound, found, inside, is-nobody, is-owner, kept, kept-by, knows-gone, knows-kept, listener-now, listener-other, listeners-kept, located, looked,
     no-both, nobody, nobody-has, not-woken, nothing-new, now-here, one-item, others, place-taken, popped-rests, refusals-sound, refusing-nothing, nothing-for, still-tells, sent-text, served-none, served-sends, served-step, set-itself, sleeps-until, small, unknown-is, waking-more, waking-none, all-sleep, nothing-due, may-note, there-or-not, notes-after, notes-asked, notes-lowered, notes-same, Waking
@@ -179,7 +180,7 @@ from Rattle.net.specs.Streams use
 from Rattle.net.specs.Table use Finds, Has, Inserts, Removes, SameHash
 from Rattle.net.types.connection-End use Aborted
 from Rattle.net.types use connection-End as End, connection-Connection as Connection, streams-Listener as Listener, streams-Streams as Streams
-from Rattle.tcp.specs.Endpoint use Accepts, Reads, Writes, refusal_of
+from Rattle.tcp.specs.Endpoint use Accepts, Reads, refusal_of
 from Rattle.tcp.specs.Timer use never, IsNext
 from Rattle.tcp.types.state-State use Closed
 from RattleLanguage.Target use address_space
@@ -269,22 +270,19 @@ streams-impl-Streams-write-returns-clause-sound known =
   let sound = known.requires.sound in
   let was = sound.each i c here in
   let (t, end) = was.end used in
-  let c' : Connection = record { end = known.borrow-write.new; is_used = c.is_used; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = known.borrow-deref_mut-2.new; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; reason = c.reason } in
+  let c' = known.borrow-it.new in
+  let fills : Fills known.args.text.now known.fill-count.result c c' = known.fill-count.ensures.value in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
       ; hash = same-hash old.known new.known (ap (λ s. s.known) known.end-self); over = still-tells old new (ap (λ s. s.over) known.end-self); order = ap (λ s. s.was_refusal) known.end-self } in
-  let ring : known.borrow-deref_mut-2.new ≡ known.deref_mut.result.new = grind_qf in
-  let was_ring : known.deref_mut.result.old ≡ c.outgoing = grind_qf in
-  let wrote : Writes c.end c'.end c.outgoing c'.outgoing known.args.text.now known.write-count.result = rw ring (rw (sym was_ring) known.write-count.ensures.value) in
-  let right : Connection-is-sound (config_of old c) c' = record
-      { sizes = (was.sizes.0, rw wrote.size was.sizes.1); known = was.known
-      ; end = λ _. (t, rw wrote.size (wrote.sound (config_of old c) (length c.incoming) t end)) } in
-  let owner : SameOwner c c' = record { used = refl; addresses = refl; ports = (refl, refl); began = refl; sizes = (refl, wrote.size) } in
-  kept old new i c c' sound x right owner refl (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
+  let right = fills-sound (config_of old c) known.args.text.now known.fill-count.result c c' fills was used in
+  let owner = fills-owner known.args.text.now known.fill-count.result c c' fills in
+  let same = fills-same (config_of old c) known.args.text.now known.fill-count.result c c' fills was used in
+  kept old new i c c' sound x right owner same.0.1 (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
     (ap (λ s. s.deadlines) known.end-self) (ap (λ s. s.refusals) known.end-self, ap (λ s. s.over) known.end-self) (ap (λ s. s.last) known.end-self)
     (ap (λ s. s.last_owner) known.end-self)
-    (rw (ap (λ s. s.places) known.end-self) (settled-same old i c c' sound here (refl, refl, refl, refl, refl) (((wrote.sound (config_of old c) (length c.incoming) t end).is).state ∙ sym end.is.state) wrote.pace.0))
+    (rw (ap (λ s. s.places) known.end-self) (settled-same old i c c' sound here same.0 same.1 same.2))
     (rw (ap (λ s. s.ready) known.end-self) known.push.ensures.value)
 
 pub streams-impl-Streams-write-returns-clause-done {𝓁} : streams-impl-Streams-write-returns-clause-done-goal {𝓁}
@@ -299,19 +297,17 @@ streams-impl-Streams-write-returns-clause-done known =
   let sound = known.requires.sound in
   let was = sound.each i c here in
   let (t, end) = was.end used in
-  let c' : Connection = record { end = known.borrow-write.new; is_used = c.is_used; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = known.borrow-deref_mut-2.new; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; reason = c.reason } in
+  let c' = known.borrow-it.new in
+  let fills : Fills known.args.text.now known.fill-count.result c c' = known.fill-count.ensures.value in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
       ; hash = same-hash old.known new.known (ap (λ s. s.known) known.end-self); over = still-tells old new (ap (λ s. s.over) known.end-self); order = ap (λ s. s.was_refusal) known.end-self } in
-  let ring : known.borrow-deref_mut-2.new ≡ known.deref_mut.result.new = grind_qf in
-  let was_ring : known.deref_mut.result.old ≡ c.outgoing = grind_qf in
-  let wrote : Writes c.end c'.end c.outgoing c'.outgoing known.args.text.now known.write-count.result = rw ring (rw (sym was_ring) known.write-count.ensures.value) in
   record
     { was = c
     ; now = c'
     ; here = (here, now-here old new i c c' x)
-    ; step = (wrote, refl)
+    ; step = fills
     ; others = others old new i c c' x
     ; turns = λ j k w. rw (ap (λ s. s.ready) known.end-self) (known.push.ensures.value.stay j k w)
     ; replies = ap (λ s. s.refusals) known.end-self
@@ -329,7 +325,7 @@ streams-impl-Streams-read-returns-clause-sound known =
   let sound = known.requires.sound in
   let was = sound.each i c here in
   let (t, end) = was.end used in
-  let c' : Connection = record { end = known.borrow-read-2.new; is_used = c.is_used; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; reason = c.reason } in
+  let c' : Connection = record { end = known.borrow-read-2.new; is_used = c.is_used; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; is_closing = c.is_closing; reason = c.reason } in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
@@ -357,7 +353,7 @@ streams-impl-Streams-read-returns-clause-done known =
   let sound = known.requires.sound in
   let was = sound.each i c here in
   let (t, end) = was.end used in
-  let c' : Connection = record { end = known.borrow-read-2.new; is_used = c.is_used; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; reason = c.reason } in
+  let c' : Connection = record { end = known.borrow-read-2.new; is_used = c.is_used; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; is_closing = c.is_closing; reason = c.reason } in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
@@ -386,18 +382,19 @@ streams-impl-Streams-close-returns-clause-sound known =
   let sound = known.requires.sound in
   let was = sound.each i c here in
   let (t, end) = was.end used in
-  let c' : Connection = record { end = known.borrow-close.new; is_used = c.is_used; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; reason = c.reason } in
+  let c' = known.borrow-close.new in
+  let shuts : Shuts c c' = known.close.ensures.value in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
       ; hash = same-hash old.known new.known (ap (λ s. s.known) known.end-self); over = still-tells old new (ap (λ s. s.over) known.end-self); order = ap (λ s. s.was_refusal) known.end-self } in
-  let (t', end', _) = known.close.ensures.value.0.sound (config_of old c) (length c.incoming) (length c.outgoing) t end in
-  let right : Connection-is-sound (config_of old c) c' = record { sizes = was.sizes; known = was.known; end = λ _. (t', end') } in
-  let owner : SameOwner c c' = record { used = refl; addresses = refl; ports = (refl, refl); began = refl; sizes = (refl, refl) } in
-  kept old new i c c' sound x right owner refl (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
+  let right = shuts-sound (config_of old c) c c' shuts was used in
+  let owner = shuts-owner c c' shuts in
+  let same = shuts-same c c' shuts in
+  kept old new i c c' sound x right owner (rw same refl) (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
     (ap (λ s. s.deadlines) known.end-self) (ap (λ s. s.refusals) known.end-self, ap (λ s. s.over) known.end-self) (ap (λ s. s.last) known.end-self)
     (ap (λ s. s.last_owner) known.end-self)
-    (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle.new known.is_held-was_held.result sound here known.is_held-was_held.ensures.value (λ kept_it. (kept_it, refl)) known.settle.ensures.held known.settle.ensures.other))
+    (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle.new known.is_held-was_held.result sound here known.is_held-was_held.ensures.value (λ kept_it. (rw same kept_it, rw same refl)) known.settle.ensures.held known.settle.ensures.other))
     (rw (ap (λ s. s.ready) known.end-self) known.push.ensures.value)
 
 pub streams-impl-Streams-close-returns-clause-done {𝓁} : streams-impl-Streams-close-returns-clause-done-goal {𝓁}
@@ -412,7 +409,8 @@ streams-impl-Streams-close-returns-clause-done known =
   let sound = known.requires.sound in
   let was = sound.each i c here in
   let (t, end) = was.end used in
-  let c' : Connection = record { end = known.borrow-close.new; is_used = c.is_used; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; reason = c.reason } in
+  let c' = known.borrow-close.new in
+  let shuts : Shuts c c' = known.close.ensures.value in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
@@ -421,7 +419,7 @@ streams-impl-Streams-close-returns-clause-done known =
     { was = c
     ; now = c'
     ; here = (here, now-here old new i c c' x)
-    ; step = (known.close.ensures.value, refl)
+    ; step = shuts
     ; others = others old new i c c' x
     ; turns = λ j k w. rw (ap (λ s. s.ready) known.end-self) (known.push.ensures.value.stay j k w)
     ; replies = ap (λ s. s.refusals) known.end-self
@@ -494,7 +492,7 @@ streams-impl-Streams-release-returns-then-not-is_known-clause-sound known =
   let sound = known.requires.sound in
   let was = sound.each i c here in
   let (t, end) = was.end used in
-  let c' : Connection = record { end = c.end; is_used = false; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; reason = c.reason } in
+  let c' : Connection = record { end = c.end; is_used = false; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; is_closing = c.is_closing; reason = c.reason } in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
@@ -524,15 +522,19 @@ streams-impl-Streams-release-returns-clause-sound known =
   let was = sound.each i c here in
   let (t, end) = was.end used in
   let c' = known.borrow-it.new in
-  let is : c' ≡ record c { end = known.borrow-close.new; is_left = true; leave_at = known.saturating_add-leave_at.result } = known.end-it in
+  let closed = known.borrow-close.new in
+  let shuts : Shuts c closed = known.close.ensures.value in
+  let is : c' ≡ record closed { is_left = true; leave_at = known.saturating_add-leave_at.result } = known.end-it in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
       ; hash = same-hash old.known new.known (ap (λ s. s.known) known.end-self); over = still-tells old new (ap (λ s. s.over) known.end-self); order = ap (λ s. s.was_refusal) known.end-self } in
-  let (t', end', _) = known.close.ensures.value.0.sound (config_of old c) (length c.incoming) (length c.outgoing) t end in
-  let right : Connection-is-sound (config_of old c) c' = record { sizes = rw is was.sizes; known = rw is was.known; end = λ _. rw is (t', end') } in
-  let owner : SameOwner c c' = record { used = rw is refl; addresses = rw is refl; ports = (rw is refl, rw is refl); began = rw is refl; sizes = (rw is refl, rw is refl) } in
-  kept old new i c c' sound x right owner (rw is refl) (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
+  let good = shuts-sound (config_of old c) c closed shuts was used in
+  let right : Connection-is-sound (config_of old c) c' = rw is record { sizes = good.sizes; known = good.known; end = good.end } in
+  let mine = shuts-owner c closed shuts in
+  let owner : SameOwner c c' = rw is record { used = mine.used; addresses = mine.addresses; ports = mine.ports; began = mine.began; sizes = mine.sizes } in
+  let known_is : closed.is_known ≡ c.is_known = rw (shuts-same c closed shuts) refl in
+  kept old new i c c' sound x right owner (rw is known_is) (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
     (ap (λ s. s.deadlines) known.end-self) (ap (λ s. s.refusals) known.end-self, ap (λ s. s.over) known.end-self) (ap (λ s. s.last) known.end-self)
     (ap (λ s. s.last_owner) known.end-self)
     (rw (ap (λ s. s.places) known.end-self) (settled-now old i c' known.borrow-settle-2.new sound (rw is (known.settle-2.ensures.other refl))))
@@ -550,7 +552,7 @@ streams-impl-Streams-release-returns-then-not-is_known-clause-done known =
   let sound = known.requires.sound in
   let was = sound.each i c here in
   let (t, end) = was.end used in
-  let c' : Connection = record { end = c.end; is_used = false; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; reason = c.reason } in
+  let c' : Connection = record { end = c.end; is_used = false; is_known = c.is_known; addresses = c.addresses; port = c.port; remote_port = c.remote_port; incoming = c.incoming; outgoing = c.outgoing; is_new = c.is_new; began_at = c.began_at; is_left = c.is_left; leave_at = c.leave_at; is_closing = c.is_closing; reason = c.reason } in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
@@ -578,7 +580,9 @@ streams-impl-Streams-release-returns-clause-done known =
   let was = sound.each i c here in
   let (t, end) = was.end used in
   let c' = known.borrow-it.new in
-  let is : c' ≡ record c { end = known.borrow-close.new; is_left = true; leave_at = known.saturating_add-leave_at.result } = known.end-it in
+  let closed = known.borrow-close.new in
+  let shuts : Shuts c closed = known.close.ensures.value in
+  let is : c' ≡ record closed { is_left = true; leave_at = known.saturating_add-leave_at.result } = known.end-it in
   let x : Changed old new i c c' = record
       { here = here; connections = grind_qf; mtu = ap (λ s. s.mtu) known.end-self
       ; configs = (ap (λ s. s.config4) known.end-self, ap (λ s. s.config6) known.end-self); listeners = ap (λ s. s.listeners) known.end-self; cookies = ap (λ s. s.cookies) known.end-self; listening = ap (λ s. s.listening) known.end-self
@@ -587,7 +591,7 @@ streams-impl-Streams-release-returns-clause-done known =
     { was = c
     ; now = c'
     ; here = (here, now-here old new i c c' x)
-    ; step = inr (known.if-not-is_known.is, rw is known.close.ensures.value, rw is (grind only (known.saturating_add-leave_at.ensures, known.saturating_add-leave_at.range)), rw is refl)
+    ; step = inr (known.if-not-is_known.is, rw is (grind only (known.saturating_add-leave_at.ensures, known.saturating_add-leave_at.range)), closed, shuts, rw is refl)
     ; others = others old new i c c' x
     ; turns = λ j k w. rw (ap (λ s. s.ready) known.end-self) (known.push.ensures.value.stay j k w)
     ; replies = ap (λ s. s.refusals) known.end-self
@@ -978,7 +982,7 @@ streams-impl-Streams-begin-returns-clause-begun known =
     ; free = (here, free)
     ; here = (now-here old new i c c' x, ap (λ c. c.is_used) known.end-it, ap (λ c. c.is_known) known.end-it)
     ; began = ap (λ c. c.began_at) known.end-it
-    ; fresh = (ap (λ c. c.is_new) known.end-it, ap (λ c. c.is_left) known.end-it, ap (λ c. c.leave_at) known.end-it, ap (λ c. c.reason) known.end-it)
+    ; fresh = (ap (λ c. c.is_new) known.end-it, ap (λ c. c.is_left) known.end-it, ap (λ c. c.leave_at) known.end-it, ap (λ c. c.reason) known.end-it, ap (λ c. c.is_closing) known.end-it)
     ; owner = (a, p, rp)
     ; rings = (ap (λ c. c.incoming) known.end-it ∙ ap (λ c. c.incoming) c_is, ap (λ c. c.outgoing) known.end-it ∙ ap (λ c. c.outgoing) c_is)
     ; starts = ap (λ c. c.end) known.end-it
@@ -1179,11 +1183,11 @@ streams-impl-Streams-arrives_long-returns-clause-sound known =
       rw (sym config) (rw (sym c_is) (known.arrives_unread.ensures.hears known.if-not-arrives_unread.is)) in
   let mid : Streams = record new { refusals = old.refusals } in
   let x' : Changed old mid i c c' = record { here = x.here; connections = x.connections; mtu = x.mtu; configs = x.configs; listeners = x.listeners; cookies = x.cookies; listening = x.listening; hash = x.hash; over = x.over; order = x.order } in
-  let before : Sound mid = kept old mid i c c' sound x' (rw (sym config) known.arrives_unread.ensures.sound) hears.owner hears.known (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
+  let before : Sound mid = kept old mid i c c' sound x' (rw (sym config) known.arrives_unread.ensures.sound) (hears-owner (config_of old c) known.args.now h known.index-text.result.now c c' hears).0 (hears-owner (config_of old c) known.args.now h known.index-text.result.now c c' hears).1 (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
     (ap (λ s. s.deadlines) known.end-self) (refl, ap (λ s. s.over) known.end-self) (ap (λ s. s.last) known.end-self)
     (ap (λ s. s.last_owner) known.end-self)
     (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle.new known.is_held-was_held.result sound here (known.is_held-was_held.ensures.value ∙ ap is_held c_is)
-      (λ kept_it. (hears-held (config_of old c) known.args.now h known.index-text.result.now c c' hears kept_it, hears.owner.used)) known.settle.ensures.held known.settle.ensures.other))
+      (λ kept_it. (hears-held (config_of old c) known.args.now h known.index-text.result.now c c' hears kept_it, (hears-owner (config_of old c) known.args.now h known.index-text.result.now c c' hears).0.used)) known.settle.ensures.held known.settle.ensures.other))
     (rw (ap (λ s. s.ready) known.end-self) known.push.ensures.value) in
   refusals-sound mid new.refusals before (rw (ap (λ s. s.refusals) known.end-self) known.pass.ensures.sound)
 
@@ -1861,11 +1865,11 @@ streams-impl-Streams-hears-returns-clause-sound known =
   let config : known.family-config.result.now ≡ config_of old c = known.family-config.ensures.value
       ∙ sym (ap (config_for old) for.addresses ∙ family-swapped old.config4 old.config6 a) in
   let hears : Hears (config_of old c) known.args.now h known.args.text.now c c' = rw (sym config) (rw (sym c_is) known.arrives.ensures.hears) in
-  kept old new i c c' sound x (rw (sym config) known.arrives.ensures.sound) hears.owner hears.known (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
+  kept old new i c c' sound x (rw (sym config) known.arrives.ensures.sound) (hears-owner (config_of old c) known.args.now h known.args.text.now c c' hears).0 (hears-owner (config_of old c) known.args.now h known.args.text.now c c' hears).1 (ap (λ s. s.known) known.end-self) (ap (λ s. s.listening) known.end-self)
     (ap (λ s. s.deadlines) known.end-self) (ap (λ s. s.refusals) known.end-self, ap (λ s. s.over) known.end-self) (ap (λ s. s.last) known.end-self)
     (ap (λ s. s.last_owner) known.end-self)
     (rw (ap (λ s. s.places) known.end-self) (settled old i c c' known.borrow-settle.new known.is_held-was_held.result sound here (known.is_held-was_held.ensures.value ∙ ap is_held c_is)
-      (λ kept_it. (hears-held (config_of old c) known.args.now h known.args.text.now c c' hears kept_it, hears.owner.used)) known.settle.ensures.held known.settle.ensures.other))
+      (λ kept_it. (hears-held (config_of old c) known.args.now h known.args.text.now c c' hears kept_it, (hears-owner (config_of old c) known.args.now h known.args.text.now c c' hears).0.used)) known.settle.ensures.held known.settle.ensures.other))
     (rw (ap (λ s. s.ready) known.end-self) known.push.ensures.value)
 
 pub streams-impl-Streams-hears-returns-clause-done {𝓁} : streams-impl-Streams-hears-returns-clause-done-goal {𝓁}

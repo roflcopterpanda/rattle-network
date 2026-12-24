@@ -7,8 +7,8 @@ from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.net.specs.Key use IsAddress, destination, source
 from Rattle.net.specs.Packet use head, head_len
 from Rattle.net.types use connection-Connection as Connection, connection-End as End
-from Rattle.net.types.connection-End use Done, Reset, TimedOut
-from Rattle.tcp.specs.Endpoint use Aborts, Arrived, HeaderOf, IsSize, IsSound, Meets, Nexts, Urges, header_len
+from Rattle.net.types.connection-End use Aborted, Done, Reset, TimedOut
+from Rattle.tcp.specs.Endpoint use Aborts, Arrived, HeaderOf, IsSize, IsSound, Meets, Nexts, Shuts as Shuts-endpoint, Urges, Writes, header_len, holds_close
 from Rattle.tcp.specs.Endpoint use Sound as Endpoint-is-sound
 from Rattle.tcp.specs.Receive use HoldsSame
 from Rattle.tcp.specs.Send use Carries
@@ -98,13 +98,31 @@ first_reason (some was) reason = some was
 abbrev pub reason_after : Notices → Option End → Option End
 reason_after n was = cond n.closed (first_reason was (cond n.reset Reset Done)) was
 
+-- ---- What the application does
+
+-- Nothing is taken after `Shuts`, also while that waits.
+abbrev pub Fills : (text : List ℕ) (count : ℕ) (c c' : Connection) → Type 0
+Fills text count c c' = ((c.is_closing ≡ true) × (count ≡ 0) × (c' ≡ c))
+    ⊎ ((c.is_closing ≡ false) × Writes c.end c'.end c.outgoing c'.outgoing text count
+      × (c' ≡ record c { end = c'.end; outgoing = c'.outgoing }))
+
+-- While TCP holds it back (`holds_close`) it is only noted, and the attempt goes on with all that was written. So a write that gave a
+-- count comes to the peer, or the end says why not. Without text in SYN-SENT it is over at once, and that was the application's doing.
+abbrev pub Shuts : (c c' : Connection) → Type 0
+Shuts c c' = ((holds_close (not c.is_new) c.end ≡ true) × (c' ≡ record c { is_closing = true }))
+    ⊎ ((holds_close (not c.is_new) c.end ≡ false) × Shuts-endpoint c.end c'.end
+      × (c' ≡ record c { end = c'.end; is_closing = false; reason = cond (is_over c'.end) (first_reason c.reason Aborted) c.reason }))
+
+-- ---- What arrives and what goes out
+
 -- What a call can't change unless it says so.
 pub record SameHolder (old new : Connection) : Type 0 where
   pub left : new.is_left ≡ old.is_left
   pub until : new.leave_at ≡ old.leave_at
+  pub closing : new.is_closing ≡ old.is_closing
 
 -- A segment has come, by the contract of TCP's `arrives`.
-pub record Hears (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (old new : Connection) : Type 0 where
+pub record Takes (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (old new : Connection) : Type 0 where
   pub owner : SameOwner old new
   pub known : new.is_known ≡ old.is_known
   pub holder : SameHolder old new
@@ -119,6 +137,14 @@ pub record Hears (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (o
     → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
     → (t' : Tcb) × Arrived config now (length old.incoming) (length old.outgoing) from new.end old.incoming new.incoming
         h text n t seq ack t')
+
+-- After the segment comes what the application has closed before the peer answered. It is tried with each, so it waits no longer than TCP
+-- wants.
+abbrev pub ShutsLate : (c c' : Connection) → Type 0
+ShutsLate c c' = ((c.is_closing ≡ false) × (c' ≡ c)) ⊎ ((c.is_closing ≡ true) × Shuts c c')
+
+abbrev pub Hears : (config : Config) (now : ℕ) (h : Header) (text : List ℕ) (old new : Connection) → Type 0
+Hears config now h text old new = (heard : Connection) × Takes config now h text old heard × ShutsLate heard new
 
 -- Its room for what arrives may hold other free bytes. All that it can read, and all else, is as it was.
 pub record SameButFree (old new : Connection) : Type 0 where
@@ -146,7 +172,8 @@ pub record Goes (config : Config) (now : ℕ) (old new : Connection) (result : O
   pub step : (outgoing : ℕ) (t : Tcb) → Endpoint-is-sound config (length old.incoming) outgoing old.end t
     → (u : Tcb) × Endpoint-is-sound config (length old.incoming) outgoing from u
       × (t' : Tcb) × Nexts config (length old.incoming) outgoing from new.end result u t'
-  pub urges : Urges config now (length old.incoming) from new.end result
+  -- An attempt of the application's own sends its SYN again in SYN-RECEIVED too.
+  pub urges : Urges config now (length old.incoming) (not old.is_new) from new.end result
   -- What is over has a reason.
   pub reason : new.reason ≡ cond (is_over new.end) (first_reason old.reason (reason_of old.end.connection.state)) old.reason
 
