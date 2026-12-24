@@ -387,6 +387,83 @@ static void sources(void) {
     rn_free(a);
 }
 
+static uint32_t sum_of(uint32_t sum, const uint8_t *bytes, size_t len) {
+    for (size_t i = 0; i < len; i++) sum += i % 2 ? bytes[i] : (uint32_t)bytes[i] << 8;
+    return sum;
+}
+
+/* An IPv6 packet, in a frame if `mac` isn't null, with the right checksum at `at` of its last `len` bytes. */
+static size_t put6(const uint8_t *mac, const uint8_t *from, const uint8_t *to, uint8_t protocol, uint8_t hops, const uint8_t *body, size_t len,
+                   size_t start, size_t at) {
+    uint8_t *it = packet;
+    if (mac) {
+        memcpy(it, mac, 6);
+        memcpy(it + 6, "\x02\0\0\0\0\x09\x86\xdd", 8);
+        it += 14;
+    }
+    uint8_t head[8] = {0x60, 0, 0, 0, 0, (uint8_t)len, start ? 0 : protocol, hops};
+    memcpy(it, head, 8);
+    memcpy(it + 8, from, 16);
+    memcpy(it + 24, to, 16);
+    memcpy(it + 40, body, len);
+    uint32_t sum = sum_of(protocol + (uint32_t)(len - start), it + 8, 32);
+    sum = sum_of(sum, it + 40 + start, len - start);
+    while (sum >> 16) sum = (sum & 65535) + (sum >> 16);
+    it[40 + start + at] = (uint8_t)(~sum >> 8);
+    it[41 + start + at] = (uint8_t)~sum;
+    return (size_t)(it - packet) + 40 + len;
+}
+
+/* What `s` sends in the next 20 s. */
+static int sends(rn_stack *s) {
+    int count = 0;
+    static uint8_t out[1514];
+    for (int i = 0; i < 200; i++, clock_now += 100000)
+        while (rn_transmit(s, clock_now, out, sizeof out) > 0) count++;
+    return count;
+}
+
+/* Nobody sends from ::ffff:10.0.0.9, as an answer to it would go nowhere. So nothing that says so is heard or answered, on any way in. */
+static void inner_sources(uint32_t is_ethernet) {
+    rn_address to = {6, {0xfe, 0x80, [15] = 1}}, none = {6, {0}}, gate = {6, {0xfe, 0x80, [15] = 9}}, group = {6, {0xff, 0x12, [15] = 0x99}};
+    const uint8_t all[16] = {0xff, 2, [15] = 1};
+    const uint8_t own[] = {2, 0, 0, 0, 0, 1}, all_mac[] = {0x33, 0x33, 0, 0, 0, 1}, group_mac[] = {0x33, 0x33, 0, 0, 0, 0x99};
+    const uint8_t udp[9] = {0x13, 0x88, 0, 9, 0, 9, 0, 0, 'x'}, syn[20] = {0x13, 0x88, 0, 9, [12] = 0x50, 2, 16}, echo[12] = {128, [7] = 1};
+    const uint8_t query[36] = {58, 0, 5, 2, 0, 0, 1, 0, 130, 0, 0, 0, 0, 100, [33] = 60};
+    uint8_t asks[32] = {135};
+    memcpy(asks + 8, to.bytes, 16);
+    memcpy(asks + 24, "\1\1\2\0\0\0\0\x09", 8);
+    for (int inner = 0; inner < 2; inner++) {
+        /* The same from a neighbor's address is heard. */
+        const uint8_t *from = inner ? (const uint8_t[16]){[10] = 255, 255, 10, 0, 0, 9} : gate.bytes;
+        const uint8_t *mac = is_ethernet ? own : NULL;
+        rn_stack *a = host(1, is_ethernet);
+        IS(rn_add_route(a, &none, 0, &gate), RN_OK);
+        IS(rn_udp_bind(a, 0, NULL, 9), 9);
+        IS(rn_tcp_listen(a, 0, NULL, 9), RN_OK);
+        IS(rn_group_bind(a, 0, 9), RN_OK);
+        IS(rn_group_join(a, clock_now, 0, &group, NULL), RN_OK);
+        sends(a);
+        rn_receive(a, clock_now, packet, put6(mac, from, to.bytes, 17, 64, udp, sizeof udp, 0, 6));
+        IS(rn_udp_receive(a, 0).status, inner ? RN_NOTHING : RN_OK);
+        IS(sends(a) > 0, 0);
+        rn_receive(a, clock_now, packet, put6(is_ethernet ? group_mac : NULL, from, group.bytes, 17, 64, udp, sizeof udp, 0, 6));
+        IS(rn_group_receive(a, 0).status, inner ? RN_NOTHING : RN_OK);
+        IS(sends(a) > 0, 0);
+        if (is_ethernet) {
+            rn_receive(a, clock_now, packet, put6(mac, from, to.bytes, 58, 255, asks, sizeof asks, 0, 2));
+            IS(sends(a) > 0, !inner);
+        }
+        rn_receive(a, clock_now, packet, put6(mac, from, to.bytes, 6, 64, syn, sizeof syn, 0, 16));
+        IS(sends(a) > 0, !inner);
+        rn_receive(a, clock_now, packet, put6(mac, from, to.bytes, 58, 64, echo, sizeof echo, 0, 2));
+        IS(sends(a) > 0, !inner);
+        rn_receive(a, clock_now, packet, put6(is_ethernet ? all_mac : NULL, from, all, 58, 1, query, sizeof query, 8, 2));
+        IS(sends(a) > 0, !inner);
+        rn_free(a);
+    }
+}
+
 static void groups(void) {
     rn_stack *a = host(1, 1), *b = host(2, 1);
     rn_address group = four(239, 1, 2, 3), ssm = four(232, 1, 2, 3), one = four(10, 0, 0, 1), five = {5, {1}};
@@ -685,6 +762,7 @@ int main(void) {
     for (uint32_t is_ethernet = 0; is_ethernet < 2; is_ethernet++) {
         packets(is_ethernet);
         destinations(is_ethernet);
+        inner_sources(is_ethernet);
         connections(is_ethernet);
     }
     sources();

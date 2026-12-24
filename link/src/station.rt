@@ -220,12 +220,16 @@ fn is_near(family: &Family, address: u128) -> bool
     }
 }
 
-/// Whether somebody who asks says who he is, and whether his station can be one.
+/// Whether somebody who asks says who he is, and whether his station can be one. An IPv4 address in an IPv6 one can't be his.
 fn can_answer(from: &[u8; 6], it: &Discovery) -> bool
     ensures { result ≡ spec.can_answer from.now it.now }
 {
-    if u128::from_be_bytes(it.source) == 0 {
+    let source = u128::from_be_bytes(it.source);
+    if source == 0 {
         return it.neighbor.options.source_mac.is_none();
+    }
+    if source / 4294967296 == 65535 {
+        return false;
     }
     match it.neighbor.options.source_mac {
         Some(mac) => is_station(&mac),

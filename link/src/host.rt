@@ -77,8 +77,8 @@ pub struct Report {
     pub quote: Quote,
 }
 
-/// Whether one host can have sent from this address, as far as it says so itself: not nobody, a loopback address, or a
-/// group.
+/// Whether one host can have sent from this address, as far as it says so itself: not nobody, a loopback address, a
+/// group, or an IPv4 address in an IPv6 one.
 #[inline(always)]
 pub fn is_single(address: &Address) -> bool
     ensures { result ≡ spec.is_single address.now }
@@ -88,7 +88,10 @@ pub fn is_single(address: &Address) -> bool
             let net = *it / 16777216;
             net != 0 && net != 127 && net < 224
         }
-        Address::V6(it) => it[0] != 255 && u128::from_be_bytes(*it) > 1,
+        Address::V6(it) => {
+            let number = u128::from_be_bytes(*it);
+            it[0] != 255 && number > 1 && number / 4294967296 != 65535
+        }
     }
 }
 

@@ -655,7 +655,9 @@ MTU than ours isn't found, so lower the MTU by hand there until M6 does it safel
 - The old form of a broadcast address, with zeros for the host, is an address like others.
 - Short frames aren't padded to 60 bytes. Linux and network cards do that.
 - There is no loopback. Packets to our own addresses go out to the network. What never leaves a host is refused: 0.0.0.0/8, 127.0.0.0/8
-  (RFC 1122, 3.2.1.3), `::`, `::1`, and ::ffff:0:0/96, which are IPv4 addresses in IPv6's form.
+  (RFC 1122, 3.2.1.3), `::`, `::1`, and ::ffff:0:0/96, which are IPv4 addresses in IPv6's form. A packet that says it comes from there is
+  dropped too, by UDP, TCP, ICMP, groups and neighbor discovery (`IsUnicast`, `is_single`, `can_answer`): we never send there, so no answer
+  would arrive. Only a host without an address yet asks from `::` or 0.0.0.0, and is answered where the RFCs want it.
 
 **Differences from smoltcp 0.14.0** that random frames show: smoltcp answers ARP and echo requests from or to a directed broadcast
 address, takes frames to any group, and says that it doesn't know a protocol or an option. It learns from any ARP packet
