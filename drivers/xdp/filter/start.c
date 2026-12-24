@@ -19,11 +19,16 @@
 // for it), @filter (the socket to us), @asks4 and @asks6 (packet sockets that see questions about groups), @routes (a
 // netlink socket that hears of all changes to interfaces, addresses, routes, rules and neighbors), @neighbors (a socket for
 // what has Linux look for a neighbor, which takes a capability).
+//
+// QUEUE is the only one that we get frames from. On virtio_net we refuse what would lose some without a word. If Linux adds queues
+// for a native program, we have the card lead all to ours, and undo that when we end (but not if somebody kills us). Other cards
+// may have flow rules for this, which we can't judge. So there we only warn. Only one start can use a device at a time.
 
 #include <arpa/inet.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <grp.h>
 #include <linux/capability.h>
 #include <linux/bpf.h>
@@ -50,7 +55,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "maps.h"
@@ -84,8 +91,9 @@ static struct holder {
 } holders[MOST_PORTS];
 static int holder_count;
 
-static int sockets, ports, groups, members;
+static int sockets, ports, groups, members, link_fd = -1;
 static unsigned interface;
+static int is_virtio;  // The device's driver is virtio_net.
 
 static void fail(const char *what) {
   fprintf(stderr, "start: %s: %s\n", what, strerror(errno));
@@ -285,32 +293,204 @@ unknown:
   return 1;
 }
 
+static int ethtool(const char *name, void *what) {
+  struct ifreq ask = {.ifr_data = what};
+  strncpy(ask.ifr_name, name, IFNAMSIZ - 1);
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0), status = fd < 0 ? -1 : ioctl(fd, SIOCETHTOOL, &ask), error = errno;
+  if (fd >= 0) close(fd);
+  errno = error;
+  return status;
+}
+
+// ---- virtio_net
+
+// The longest frame that the card itself speaks of, less its Ethernet header, or 0. This isn't the MTU that is set now.
+static __u32 longest(void) {
+  struct {
+    struct nlmsghdr head;
+    struct ifinfomsg what;
+  } ask = {.head = {.nlmsg_len = sizeof ask, .nlmsg_type = RTM_GETLINK, .nlmsg_flags = NLM_F_REQUEST}, .what = {.ifi_index = interface}};
+  static __u32 answer[1 << 14];
+  int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (fd < 0) return 0;
+  ssize_t size = send(fd, &ask, sizeof ask, 0) < 0 ? -1 : recv(fd, answer, sizeof answer, 0);
+  close(fd);
+  struct nlmsghdr *head = (void *)answer;
+  if (size < 0 || !NLMSG_OK(head, size) || head->nlmsg_type != RTM_NEWLINK) return 0;
+  int left = IFLA_PAYLOAD(head);
+  for (struct rtattr *it = IFLA_RTA(NLMSG_DATA(head)); RTA_OK(it, left); it = RTA_NEXT(it, left))
+    if (it->rta_type == IFLA_MAX_MTU) return *(__u32 *)RTA_DATA(it);
+  return 0;
+}
+
+// Refuses cards that Linux gives no native program, or gives one and then never runs it (virtnet_xdp_set, virtnet_set_big_packets
+// and receive_big in drivers/net/virtio_net.c). `bus` is the card's name on its bus. The one of the interface wouldn't do, as
+// /sys may show another network namespace.
+static void check_features(const char *name, const char *bus) {
+  enum { CSUM = 1, CTRL_OFFLOADS = 2, MTU = 3, TSO4 = 7, TSO6, ECN, UFO, MERGES = 15, USO4 = 54, USO6 };
+  char path[128], bits[65] = "";
+  glob_t found;
+  snprintf(path, sizeof path, "/sys/bus/*/devices/%s/virtio*/features", bus);
+  FILE *file = !glob(path, 0, NULL, &found) ? fopen(found.gl_pathv[0], "re") : NULL;
+  int is_known = file && fscanf(file, "%64[01]", bits) == 1 && strlen(bits) == 64;
+  if (file) fclose(file);
+  if (!is_known) {
+    fprintf(stderr, "start: can't see what %s can do. If no frame comes to us, take generic mode\n", name);
+    return;
+  }
+#define HAS(bit) (bits[bit] == '1')
+  int is_joined = HAS(TSO4) || HAS(TSO6) || HAS(ECN) || HAS(UFO);
+  if (!HAS(CTRL_OFFLOADS) && (is_joined || HAS(CSUM) || HAS(USO4) || HAS(USO6))) {
+    fprintf(stderr, "start: %s can't stop to leave out checksums and to join segments, so Linux gives it no program in native mode. In the "
+                    "hypervisor, turn ctrl_guest_offloads on, or guest_csum and guest_tso4 and the like off. Or take generic mode\n", name);
+    exit(1);
+  }
+  if (!HAS(MERGES) && (is_joined || (HAS(USO4) && HAS(USO6)) || (HAS(MTU) && longest() > ETH_DATA_LEN))) {
+    fprintf(stderr, "start: %s takes long frames but can't spread one over buffers, and then Linux never runs a program in native mode. Turn "
+                    "mrg_rxbuf on in the hypervisor, or take generic mode\n", name);
+    exit(1);
+  }
+#undef HAS
+}
+
+// How often the machine slept or tried to, and for how long. Not each way to sleep shows in both.
+static void sleeps(__s64 it[2]) {
+  static const char *const files[] = {"/sys/power/suspend_stats/success", "/sys/power/suspend_stats/fail"};
+  struct timespec before, all, after;
+  __s64 took;
+  it[0] = 0;
+  for (int i = 0; i < 2; i++) {
+    unsigned count = 0;
+    FILE *file = fopen(files[i], "re");
+    if (file && fscanf(file, "%u", &count) == 1) it[0] += count;
+    if (file) fclose(file);
+  }
+  do {  // We may have to wait for a processor in between.
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    clock_gettime(CLOCK_BOOTTIME, &all);  // This one goes on while the machine sleeps.
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    took = (after.tv_sec - before.tv_sec) * 1000000000ll + after.tv_nsec - before.tv_nsec;
+  } while (took > 100000000);
+  it[1] = (all.tv_sec - before.tv_sec) * 1000000000ll + all.tv_nsec - before.tv_nsec;
+}
+
+// ---- The queues that the card receives by. Linux gets what comes to another than ours.
+
+static __u32 receivers(const char *name) {
+  struct ethtool_channels it = {.cmd = ETHTOOL_GCHANNELS};
+  return ethtool(name, &it) ? 0 : it.rx_count + it.combined_count;  // 0 if the driver doesn't say.
+}
+
+static struct {
+  struct ethtool_rxfh_indir head;
+  __u32 queues[1 << 14];
+} table;  // By a hash of the addresses and ports
+
+// Whether the table names no queue but ours. A card may have none.
+static int leads(const char *name, __u32 queue) {
+  table.head = (struct ethtool_rxfh_indir){.cmd = ETHTOOL_GRXFHINDIR, .size = sizeof table.queues / 4};
+  if (ethtool(name, &table) || !table.head.size || table.head.size > sizeof table.queues / 4) return 0;
+  for (__u32 i = 0; i < table.head.size; i++)
+    if (table.queues[i] != queue) return 0;
+  return 1;
+}
+
+static int set_table(const char *name, __u32 queue) {
+  table.head = (struct ethtool_rxfh_indir){.cmd = ETHTOOL_GRXFHINDIR};
+  if (ethtool(name, &table) || !table.head.size || table.head.size > sizeof table.queues / 4) return -1;
+  table.head.cmd = ETHTOOL_SRXFHINDIR;
+  for (__u32 i = 0; i < table.head.size; i++) table.queues[i] = queue;
+  return ethtool(name, &table);
+}
+
+// Before 6.12, virtio_net tells the card another number of queues along with the table, and forgets the table when the machine sleeps.
+// Then a queue gets what belongs to another, though ethtool shows what we set.
+static int obeys_table(void) {
+  struct utsname it;
+  unsigned major, minor;
+  return !uname(&it) && sscanf(it.release, "%u.%u", &major, &minor) == 2 && (major > 6 || (major == 6 && minor >= 12));
+}
+
+static struct {
+  pid_t starter;
+  __u32 queue;
+  int is_set, was_led;  // We set the table, and before it was the same.
+} led;
+
+// Linux forgets the card's table when a native program comes or goes, but not its own copy. So one that was there is set again.
+static void put_back(void) {
+  char name[IFNAMSIZ];
+  if (!led.is_set || getpid() != led.starter || !if_indextoname(interface, name)) return;
+  close(link_fd);
+  struct ethtool_rxfh_indir usual = {.cmd = ETHTOOL_SRXFHINDIR};
+  if (led.was_led ? set_table(name, led.queue) : ethtool(name, &usual))
+    fprintf(stderr, "start: the table of %s stays as we set it. To undo that: ethtool -X %s default\n", name, name);
+}
+
+static __u32 judged;  // How many queues there were when we last looked whether they lead to us
+
+// Whether we get all of our frames, as far as can be told. `may_set` says that the table is ours to set.
+static int is_led(const char *name, __u32 queue, int may_set, __u32 before) {
+  __u32 now = judged = receivers(name);
+  if (now <= 1) return 1;
+  if (!is_virtio) {
+    if (!leads(name, queue))
+      fprintf(stderr, "start: %s has %u queues, and we get only what the card leads to queue %u, by flow rules or its table (ethtool -N and -X). "
+                      "Linux gets the rest\n", name, now, queue);
+    return 1;
+  }
+  // What we read back is Linux's copy. Whether the card took it, Linux writes to its log only.
+  if (may_set && obeys_table() && !set_table(name, queue)) {
+    led.is_set = 1;
+    if (leads(name, queue)) return 1;
+  }
+  if (before == 1 && now > 1)
+    fprintf(stderr, "start: for a program in native mode, Linux has %s receive by %u queues instead of one, and we would get only a part. Give the "
+                    "card no more queues in the hypervisor than this machine has processors, or take generic mode%s\n", name, now,
+            obeys_table() ? ". Or give the card a table (rss=on)" : "");
+  else if (obeys_table())
+    fprintf(stderr, "start: %s has %u queues, and we would get only what comes to queue %u. Take one: ethtool -L %s combined 1. Or, if the card can: "
+                    "ethtool -X %s start %u equal 1\n", name, now, queue, name, name, queue);
+  else
+    fprintf(stderr, "start: %s has %u queues, and we would get only what comes to queue %u. Take one: ethtool -L %s combined 1\n", name, now, queue, name);
+  return 0;
+}
+
 // Refuses devices that would break an assumption.
 static void check_device(const char *name, int is_native) {
   struct ethtool_drvinfo driver = {.cmd = ETHTOOL_GDRVINFO};
-  struct ifreq ask = {.ifr_data = (void *)&driver};
-  strncpy(ask.ifr_name, name, IFNAMSIZ - 1);
-  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) fail("a socket");
   // Whoever writes to a tun device runs the program himself, so two writers could fill one ring at once.
-  int is_unknown = ioctl(fd, SIOCETHTOOL, &ask);
+  int is_unknown = ethtool(name, &driver);
   if (is_native && is_unknown) fail("the driver's name");
   if (is_native && !strcmp(driver.driver, "tun")) {
     fprintf(stderr, "start: %s is a tun device, which is only safe in generic mode\n", name);
     exit(1);
   }
-  close(fd);
+  is_virtio = !is_unknown && !strcmp(driver.driver, "virtio_net");
+  if (is_virtio && is_native) check_features(name, driver.bus_info);
   if (hides_tags(name)) exit(1);
 }
 
-static void attach(int program, __u32 mode) {
+static void attach(const char *name, int program, int is_native) {
   union bpf_attr it;
   memset(&it, 0, sizeof it);
   it.link_create.prog_fd = program;
   it.link_create.target_ifindex = interface;
   it.link_create.attach_type = BPF_XDP;
-  it.link_create.flags = mode;
-  if (bpf(BPF_LINK_CREATE, &it) < 0) fail("attach");  // It is attached as long as we live.
+  it.link_create.flags = is_native ? XDP_FLAGS_DRV_MODE : XDP_FLAGS_SKB_MODE;
+  link_fd = bpf(BPF_LINK_CREATE, &it);
+  if (link_fd >= 0) return;  // It is attached as long as we live.
+  int error = errno;
+  struct ifreq ask = {0};
+  strncpy(ask.ifr_name, name, IFNAMSIZ - 1);
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  int mtu = fd >= 0 && !ioctl(fd, SIOCGIFMTU, &ask) ? ask.ifr_mtu : 0;
+  if (is_native && error == EOPNOTSUPP) fprintf(stderr, "start: the driver of %s has no native mode, or not with these settings. Take generic mode\n", name);
+  // Linux gives its reason to nobody. Most drivers want a frame to fit into a page, with some room before and after it.
+  if (is_native && (error == EINVAL || error == ERANGE || error == EOPNOTSUPP) && mtu > ETH_DATA_LEN)
+    fprintf(stderr, "start: %s has an MTU of %d, which may be too much for native mode: ip link set %s mtu 1500\n", name, mtu, name);
+  errno = error;
+  fail("attach");
 }
 
 // A packet socket for what Linux gets of one protocol, but only for what `code` lets through. As it isn't for all protocols,
@@ -495,7 +675,7 @@ static void end(int child) {
 }
 
 // Does what the program asks for until it ends.
-static void serve(const char *name, int child, int filter, int neighbors, int netlink, int signals) {
+static void serve(__u32 queue, int is_native, int child, int filter, int neighbors, int netlink, int signals) {
   enum { CHILD, SIGNALS, FILTER, NEIGHBORS };
   struct pollfd wait[] = {
       [CHILD] = {.fd = child, .events = POLLIN},
@@ -504,12 +684,29 @@ static void serve(const char *name, int child, int filter, int neighbors, int ne
       [NEIGHBORS] = {.fd = neighbors, .events = POLLIN},
   };
   struct message it;
+  struct timespec now, last = {0};
+  char at[IFNAMSIZ];
+  __s64 slept[2], sleeping[2];
+  sleeps(slept);
   while (1) {
     int count = poll(wait, 4, 1000);
     if (count < 0 && errno != EINTR) fail("poll");
     if (wait[CHILD].revents) return;
-    // Somebody may have turned it on since.
-    if (wait[SIGNALS].revents || (!count && hides_tags(name))) return end(child);
+    if (wait[SIGNALS].revents) return end(child);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    // Each second we look whether somebody has changed what we need. If the device is gone, the program ends by itself.
+    if (now.tv_sec != last.tv_sec && if_indextoname(interface, at)) {
+      last = now;
+      if (hides_tags(at) && if_indextoname(interface, at)) return end(child);
+      // This also sees what changed while we started.
+      if (receivers(at) != judged && !is_led(at, queue, 0, 0)) return end(child);
+      // Linux then makes the card's queues anew, and forgets their program (virtnet_restore). It still calls it attached.
+      sleeps(sleeping);
+      if (is_virtio && is_native && (sleeping[0] != slept[0] || sleeping[1] - slept[1] > 500000000)) {
+        fprintf(stderr, "start: the machine has slept, or tried to. After that no frame comes to us from %s in native mode, so we end\n", at);
+        return end(child);
+      }
+    }
     // It may have closed its end, and lives on without more ports.
     for (int i = FILTER; i <= NEIGHBORS; i++)
       if (wait[i].revents & (POLLHUP | POLLERR)) wait[i].fd = -1;
@@ -557,7 +754,12 @@ int main(int count, char **words) {
   sockets = new_map(BPF_MAP_TYPE_XSKMAP, 4, 4, queue + 1);
   ports = new_map(BPF_MAP_TYPE_HASH, sizeof(struct port_key), 4, MOST_PORTS);
   groups = new_map(BPF_MAP_TYPE_HASH, 16, 4, MOST_GROUPS);
-  attach(load(words[4]), is_native ? XDP_FLAGS_DRV_MODE : XDP_FLAGS_SKB_MODE);
+  __u32 had = receivers(name);
+  led.queue = queue, led.starter = getpid();
+  led.was_led = had > 1 && obeys_table() && leads(name, queue);
+  if (atexit(put_back)) fail("atexit");
+  attach(name, load(words[4]), is_native);
+  if (!is_led(name, queue, led.was_led || (had == 1 && !queue), had)) exit(1);
   members = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, 0);  // Protocol 0: it gets no frames.
   if (members < 0) fail("a packet socket");
   int four = asks4(), six = asks6(), tables = routes(), filter[2], neighbors[2];
@@ -619,7 +821,7 @@ int main(int count, char **words) {
   keep(needed, 0);
   int process = syscall(SYS_pidfd_open, child, 0);
   if (process < 0) fail("the program's number");
-  serve(name, process, filter[0], neighbors[0], netlink, signals);
+  serve(queue, is_native, process, filter[0], neighbors[0], netlink, signals);
   int status = 1;
   waitpid(child, &status, 0);
   return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);

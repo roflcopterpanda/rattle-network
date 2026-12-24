@@ -10,17 +10,21 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <linux/ethtool.h>
 #include <linux/if_packet.h>
 #include <linux/if_xdp.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -101,17 +105,39 @@ static int seen_bind(int fd, const struct sockaddr *address, socklen_t length) {
   return bind(fd, address, length);
 }
 
+// What a card of virtio_net with four queues would say, on a Linux of this version, or NULL
+static const char *release;
+
+static int seen_uname(struct utsname *it) {
+  int status = uname(it);
+  if (release) strcpy(it->release, release);
+  return status;
+}
+
+static int seen_ioctl(int fd, unsigned long what, struct ifreq *ask) {
+  uint32_t *it = (void *)ask->ifr_data;
+  if (!release || what != SIOCETHTOOL) return ioctl(fd, what, ask);
+  if (*it == ETHTOOL_GDRVINFO) strcpy(((struct ethtool_drvinfo *)it)->driver, "virtio_net");
+  if (*it == ETHTOOL_GCHANNELS) ((struct ethtool_channels *)it)->combined_count = 4;
+  if (*it == ETHTOOL_PERQUEUE) ((struct ethtool_coalesce *)((struct ethtool_per_queue_op *)it)->data)->tx_max_coalesced_frames = 1;
+  return 0;
+}
+
 #define mmap seen_mmap
 #define munmap seen_munmap
 #define getsockopt seen_getsockopt
 #define setsockopt seen_setsockopt
 #define bind seen_bind
+#define uname seen_uname
+#define ioctl seen_ioctl
 #include "../../drivers/xdp/open.c"
 #undef mmap
 #undef munmap
 #undef getsockopt
 #undef setsockopt
 #undef bind
+#undef uname
+#undef ioctl
 #include "setup.h"
 
 #define TYPE 0x88b5
@@ -396,6 +422,17 @@ static void check_open(uint32_t device, uint32_t map) {
   NEED(refused(device, 0, some_map(BPF_MAP_TYPE_HASH, 4096), SLOTS, CHUNKS) == EINVAL, "a map that takes more than a number");
   NEED(refused(device, 0, 0, SLOTS, CHUNKS), "no map at all");
   NEED(refused(1 << 30, 0, map, SLOTS, CHUNKS), "no such device");
+  // The map is wrong as well, but is looked at later.
+  int plain = some_map(BPF_MAP_TYPE_ARRAY, 4);
+  release = "5.15.0-1-generic";
+  NEED(refused(device, 0, plain, SLOTS, CHUNKS) == EOPNOTSUPP, "a kernel before 6.6");
+  release = "6.6.1-1-generic";
+  NEED(refused(device, 1, plain, SLOTS, CHUNKS) == EOPNOTSUPP, "K7: virtio_net of 6.6 says nothing of queue 1");
+  NEED(refused(device, 0, plain, SLOTS, CHUNKS) == EINVAL, "queue 0 is fine there");
+  release = "6.8.0-1-generic";
+  NEED(refused(device, 1, plain, SLOTS, CHUNKS) == EINVAL, "queue 1 is fine later");
+  release = NULL;
+  close(plain);
   for (wrong_offset = 0; wrong_offset < 12; wrong_offset++)
     NEED(refused(device, 0, map, SLOTS, CHUNKS) == EPROTO, "offset %d isn't aligned", wrong_offset);
   wrong_offset = -1;

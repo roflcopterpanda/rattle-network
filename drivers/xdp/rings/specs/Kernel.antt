@@ -37,7 +37,8 @@
 --     [xsk.c: __xsk_rcv, xsk_destruct_skb, xsk_cq_submit_addr_locked. xsk_buff_pool.c: xp_alloc, xp_free]
 --     For virtio_net with the option napi_tx=0 this is false: it has the device read a chunk that has come back
 --     (IFF_TX_SKB_NO_LINEAR in xsk_build_skb, skb_orphan in start_xmit). open.c refuses such a queue. Linux lets
---     that change only while the device is down, so nobody may do that while we run.
+--     that change only while the device is down, so nobody may do that while we run. Early versions of 6.6 answer for the
+--     first queue only (virtnet_get_per_queue_coalesce), so open.c takes no other one of virtio_net on 6.6.
 --
 -- K9. Frames reach the socket only from the NAPI of its own queue, or in generic mode. The way for native mode takes no lock
 --     and relies on there being one writer, while the generic one has the pool's rx_lock. Two writers at once would break K2
@@ -71,7 +72,7 @@
 --   never comes back. [xskq_cons_read_desc, xp_aligned_validate_desc]
 -- * We never store to the kernel's indices, since it reads its own back from this memory. [xskq_prod_submit_n]
 -- And open.c sees to the rest: one socket for a queue, no XDP_SHARED_UMEM, aligned chunks, no headroom of ours, and the
--- flag XDP_COPY. Nothing here was checked for zero-copy, or for a kernel before 6.6, which open.c refuses.
+-- flag XDP_COPY. None of this is claimed for zero-copy, or for a kernel before 6.6, which open.c refuses.
 mod Kernel {𝓁} where
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
 from Rattle.rings.specs.Data use Setup, completed, fill, received, sending, fresh_of, hand_of, setup_at, unused

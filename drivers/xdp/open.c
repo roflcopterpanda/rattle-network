@@ -4,7 +4,7 @@
 // rings/specs/Kernel.antt, and no proof checks that. So this file keeps to what makes that true:
 // - The memory is new, only this process has it, and what is handed over is never unmapped or given to a child.
 // - The chunks are aligned, no socket shares them, and no metadata is asked for.
-// - Frames are copied. No statement was checked for zero-copy, which Linux would choose by itself if not told.
+// - Frames are copied. No statement is claimed for zero-copy, which Linux would choose by itself if not told.
 // - No two calls share a socket. Either a call opens one itself, or it gets one that has no buffer yet: Linux refuses a second
 //   buffer (XDP_UMEM_REG), and a second ring of a kind. That needs what K8 asks of the rest: that nobody closes or replaces a
 //   descriptor that isn't his while this runs, and that no other process has the socket that is given, as it could map the
@@ -136,6 +136,12 @@ static int check_virtio(int fd, struct ifreq *ask, uint32_t queue) {
   // A few virtual devices have no driver's name. None of them is virtio_net.
   if (ioctl(fd, SIOCETHTOOL, ask)) return errno == EOPNOTSUPP ? 0 : -errno;
   if (strncmp(driver.driver, "virtio_net", sizeof driver.driver)) return 0;
+  // 6.6 answers for the first queue, whichever we ask about. Later versions of 6.6 are right, but don't look different.
+  struct utsname name;
+  if (queue && (uname(&name) || !strncmp(name.release, "6.6.", 4))) {
+    fprintf(stderr, "xdp: Linux 6.6 doesn't say whether queue %u of %s sends by NAPI. Take queue 0, or a later Linux\n", queue, ask->ifr_name);
+    return -EOPNOTSUPP;
+  }
   ask->ifr_data = (void *)&one;
   if (ioctl(fd, SIOCETHTOOL, ask)) {
     fprintf(stderr, "xdp: %s doesn't say whether queue %u sends by NAPI: %s\n", ask->ifr_name, queue, strerror(errno));
