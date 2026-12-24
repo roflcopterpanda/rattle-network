@@ -277,6 +277,17 @@ pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Ou
   pub heard : out.heard ≡ true → m.wait ≡ Idle → out.time_wait ≡ false
     → (e.timer.at ≡ after now c.timers.keep_alive) × (e.timer.give_up_at ≡ never)
 
+-- And what of the answer that waits. A segment that is fine asks for no RST, and leaves one that has yet to go out.
+abbrev pub noted : Reply → Answer → Answer
+noted NoReply waiting = waiting
+noted types.state-Reply.Syn waiting = types.endpoint-Answer.Syn
+noted SynAck waiting = types.endpoint-Answer.Syn
+noted Later waiting = waiting
+noted Ack waiting = waiting
+noted Challenge waiting = waiting
+noted (Reset sequence) waiting = Refusal (Reset sequence)
+noted (ResetAck acknowledgment) waiting = Refusal (ResetAck acknowledgment)
+
 -- What a reply makes of the timers, event by event. `m` are those from before, `readable` is how much text came in order, and
 -- `is_urgent` whether that filled a gap or left one. What isn't here draws no ACK and moves no deadline: two hosts that answer
 -- each other's ACKs never end, and a limit that never lets go keeps an ACK from who needs it.
@@ -395,14 +406,14 @@ spared g d h quiet = cond (is_spare g d h quiet) (excused g) g
 abbrev pub is_quiet : (e : Endpoint) → (d : Connection) → Header → (count len : ℕ) → Bool
 is_quiet e d h count len = eqb count 0 && (eqb len 0 && (not h.fin && eqb d.send_window e.connection.send_window))
 
--- When to send the segment at SND.UNA again before its timer says so.
+-- When to send the segment at SND.UNA again before its timer says so, and for nothing else.
 pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   -- RFC 5681, 3.2: with the third duplicate ACK.
   pub third : IsDuplicate e e'.connection h len out → e.congestion.is_sack ≡ false → e.congestion.phase ≡ Open → e.congestion.duplicates ≡ 2 → e'.resend ≡ true
   -- RFC 5681, 3.2: every one of them counts, and halves the window with the third. No other ACK of nothing new does.
   pub counts : IsDuplicate e e'.connection h len out → e.congestion.is_sack ≡ false
     → (is_third : Bool) × RepeatsCongestion e.congestion (flight_of e'.connection) e'.congestion is_third
-      × (is_third ≡ true → e'.resend ≡ true)
+      × (is_third ≡ true → e'.resend ≡ true) × (is_third ≡ false → e'.resend ≡ e.resend)
   pub plain : e.congestion.is_sack ≡ false → e'.connection.unacked ≡ e.connection.unacked → (IsDuplicate e e'.connection h len out → ⊥)
     → (e'.congestion ≡ e.congestion) × (e'.resend ≡ e.resend)
   -- RFC 6582, 3.2: with an ACK of a part of what was in flight then.
@@ -416,9 +427,10 @@ pub record Hastens (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out :
       × ((o : Options) → e.congestion.is_sack ≡ true → IsSelective e'.connection h o out
         → (resend : Bool)
           × Selects (spared x e'.connection h (is_quiet e e'.connection h count len)) o.sack_edges o.sack_blocks e'.connection.unacked (flight_of e'.connection) e'.congestion resend
-          × (resend ≡ true → e'.resend ≡ true))
+          × (resend ≡ true → e'.resend ≡ true) × (resend ≡ false → e'.resend ≡ cond (eqb count 0) e.resend early))
       × (((o : Options) → e.congestion.is_sack ≡ true → IsSelective e'.connection h o out → ⊥)
-        → e'.congestion ≡ cond (out.heard && e.congestion.is_sack) (spared x e'.connection h (is_quiet e e'.connection h count len)) x)
+        → (e'.congestion ≡ cond (out.heard && e.congestion.is_sack) (spared x e'.connection h (is_quiet e e'.connection h count len)) x)
+          × ((0 < count) ⊎ (e.congestion.is_sack ≡ true) → e'.resend ≡ cond (eqb count 0) e.resend early))
 
 -- Text at `sequence` came, which isn't what was expected next, and `runs` waited before it. RFC 2883, 4.1 and 4.2, tells of
 -- what came once more: all of it that is before RCV.NXT, or all of the segment if a run has it. What only in part lies in a
@@ -459,6 +471,9 @@ pub record Answers (c : Config) (now incoming : ℕ) (e e' : Endpoint) (h : Head
   pub replies : Replies c now e.timer e' out
   -- A peer that acknowledges nothing new puts nothing off, but for a window that stays 0 (`Hears`).
   pub moves : Moves c now e.timer (has_moved e e') h readable e' out
+  pub note : e'.answer ≡ noted out.reply e.answer
+  -- How much was offered is ours to know. `next` goes by it when it offers more.
+  pub edge : e.connection.state ≢ SynSent → e'.edge ≡ e.edge
   pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h incoming (is_credible out)
   pub dropped : is_credible out ≡ false → out.closed ≡ false → Lasts e e'
   pub opens : e.connection.state ≡ SynSent → e'.connection.state ≢ SynSent → e'.connection.state ≢ Closed → IsOpened c now e e' h
@@ -488,6 +503,7 @@ pub record Drops (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
   pub limits : has_times h ≡ true → e.timer.limits.challenge_at ≤ now
     → (m : Timer) × Challenges e.timer now m true × (e'.timer ≡ hurried m now)
   pub lasts : Lasts e e'
+  pub note : e'.answer ≡ e.answer
 
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
 -- segment before that.
@@ -776,6 +792,20 @@ Winds c now e e' result = ((is_refusal e.answer ≡ true) × (e'.timer ≡ e.tim
     ⊎ ((m : Timer) × (((now < e.timer.at) × (m ≡ e.timer)) ⊎ WaitsFor c.timers e.timer now (waits_for e) m)
       × Turns now (rung c.timers m now (not e.connection.syn_acked)) e e' result)
 
+-- What else `next` leaves, or has done once it sends it.
+pub record Leaves (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+  pub answer : (e'.answer ≡ e.answer) ⊎ (e'.answer ≡ types.endpoint-Answer.Nothing)
+  pub resend : e'.resend ≡ true → e.resend ≡ true
+  pub repeat : (e'.repeat ≡ e.repeat) ⊎ ((e'.repeat ≡ none) × (s : Segment) × (result ≡ some s) × (s.blocks ≢ 0))
+  -- Only the ACK that goes out is noted. TS.Recent is the peer's, and `base` is a secret.
+  pub stamps : (e'.stamps.is_on ≡ e.stamps.is_on) × (e'.stamps.base ≡ e.stamps.base)
+      × (e'.stamps.recent ≡ e.stamps.recent) × (e'.stamps.recent_at ≡ e.stamps.recent_at)
+  -- A SYN and a RST offer nothing that `edge` would have.
+  pub edge : (s : Segment) → result ≡ some s → (s.control.syn ≡ true) ⊎ (s.control.rst ≡ true) → e'.edge ≡ e.edge
+  -- A connection ends here only when it is given up, or after TIME-WAIT.
+  pub ends : e'.connection.state ≡ Closed
+    → (e.connection.state ≡ Closed) ⊎ ((e.timer.give_up_at ≤ now) ⊎ ((e.connection.state ≡ TimeWait) × (e.timer.wait ≡ Linger) × (e.timer.at ≤ now)))
+
 -- When the time of a segment is taken, by which `Measures` goes.
 pub record Times (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
   pub trip : e'.trip ≡ e.trip
@@ -971,7 +1001,7 @@ left_to_tell blocks repeat = cond (eqb blocks 0) repeat none
 -- `e` is what sends the segment `s`, and `e'` what is left.
 pub record HasBlocks (c : Config) (e e' : Endpoint) (s : Segment) : Type 0 where
   pub usual : s.sack_permitted ≡ false
-  pub silent : has_to_tell e ≡ false → s.blocks ≡ 0
+  pub silent : has_to_tell e ≡ false → (s.blocks ≡ 0) × (e'.repeat ≡ e.repeat)
   -- Text goes without blocks, and the ACK that has them stays due. RFC 2018, 4: "the data receiver SHOULD include [them] in
   -- all ACKs which do not ACK the highest sequence number in the data receiver's queue".
   pub text : 0 < s.count + one s.fin → has_to_tell e ≡ true
@@ -1050,6 +1080,7 @@ pub record Writes (e e' : Endpoint) (ring ring' text : List ℕ) (count : ℕ) :
     → ((i : ℕ) → i < count → get_or text i 0 ≡ stream (text_at t + e.send.len + i)) → Speaks stream e' ring' t
   pub theirs : e'.receive ≡ e.receive
   pub pace : SamePace e e'
+  pub rest : e' ≡ record e { send = e'.send }
 
 -- The user has read `count` bytes, and the window may grow.
 pub record Reads (incoming : ℕ) (e e' : Endpoint) (count : ℕ) : Type 0 where
@@ -1059,6 +1090,7 @@ pub record Reads (incoming : ℕ) (e e' : Endpoint) (count : ℕ) : Type 0 where
         → Follows stream read e ring t → Follows stream (read + count) e' ring t')
   pub ours : e'.send ≡ e.send
   pub pace : SamePace e e'
+  pub rest : e' ≡ record e { connection = e'.connection; receive = e'.receive }
 
 -- CLOSE or ABORT, which don't touch the buffers.
 pub record Ends (e e' : Endpoint) (Does : Tcb → Tcb → Type 0) : Type 0 where
