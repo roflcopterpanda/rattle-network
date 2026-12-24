@@ -3,9 +3,9 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.multicast.specs.Address use is_silent
 from Rattle.multicast.specs.Group use
-    Clash, Clears, Differs, Fits, Has, IsAny, IsIdle, IsTold, FindsSocket, Knows, Leaves, Left, Lists, Meet, Notes, SameButReports, SameReports, SameSetup, Sound, ToldInTurn,
+    Clash, Clears, Differs, Fits, Has, IsAny, IsIdle, IsTold, FindsSocket, Knows, Leaves, Left, Lists, Meet, Notes, SameButReports, SameReports, SameSetup, Sound, LeaveInTurn,
     change_of, member, merged, never, no_member
-from Rattle.multicast.specs.Group.ToldInTurn use done, step
+from Rattle.multicast.specs.Group.LeaveInTurn use done, step
 from Rattle.multicast.types use group-Change as Change, group-Group as Group, group-Member as Member
 from Rattle.multicast.types.group-Change use Source, Whole
 from Rattle.net.specs.Lemmas.Lists use item-is
@@ -293,7 +293,8 @@ noted old mid new now change setup reports notes differs = record
       { setup = (notes.same.setup.0 ∙ setup.setup.0, notes.same.setup.1 ∙ setup.setup.1, ap length notes.same.members.0 ∙ setup.setup.2)
       ; answer_from = notes.same.answers.1 ∙ setup.answer_from }
   ; told = record
-      { what = some change
+      { address = notes.same.setup.1 ∙ address
+      ; what = some change
       ; differs = differs-same old mid new change notes.same differs
       ; tells =
           ( (λ silent. let r = notes.silent (ap is_silent address ∙ silent) in
@@ -320,7 +321,7 @@ pub record Clearing (old new : Group) (now socket : ℕ) : Type 0 where
   pub same : SameSetup old new
   pub fewer : (x : Member) → Has new x → Has old x
   pub stay : (x : Member) → Has old x → x.socket ≢ socket → Has new x
-  pub told : ToldInTurn now old new
+  pub told : LeaveInTurn now socket old new
   pub idle : IsIdle old → new ≡ old
   pub answers : (new.answer_at ≡ old.answer_at) ⊎ ((new.count ≡ 0) × (new.answer_at ≡ never))
 
@@ -337,7 +338,7 @@ clearing-more old mid new now socket m c sound is l = record
       ; answer_from = l.same.answer_from ∙ c.same.answer_from }
   ; fewer = λ x h. c.fewer x ((l.has x).0 h).0
   ; stay = λ x h ne. (l.has x).1 (c.stay x h ne, λ same. ne (ap (λ m. m.socket) same ∙ is))
-  ; told = step old mid new c.told l.told
+  ; told = step old mid new m c.told is l
   ; idle = λ idle. let h = c.fewer m l.was in let lt = h.inside in absurd (omega (lt, idle.nobody))
   ; answers = elim l.answers [
       | inl (_, kept) ↦ elim c.answers [ | inl was ↦ inl (kept ∙ was) | inr (nobody, _) ↦ (let lt = l.was.inside in absurd (omega (lt, nobody))) ]

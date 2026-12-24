@@ -186,8 +186,9 @@ TellsOf old new now none = SameReports old new
 TellsOf old new now (some change) =
     (is_silent old.address ≡ true → SameReports old new) × (is_silent old.address ≡ false → Tells old new now change)
 
--- All that differs is told, and nothing else.
+-- All that differs is told, and nothing else. It is the same group: of some addresses nothing is ever told.
 pub record IsTold (old new : Group) (now : ℕ) : Type 0 where
+  pub address : new.address ≡ old.address
   pub what : Option Change
   pub differs : Differs old new what
   pub tells : TellsOf old new now what
@@ -242,15 +243,16 @@ abbrev pub Left : (old new : Group) (now : ℕ) → Member → Bool → Type 0
 Left old new now m true = Leaves old new now m
 Left old new now m false = (new ≡ old) × ¬ Has old m
 
--- A socket is closed, and its members go, one after the other.
-pub data ToldInTurn (now : ℕ) : (old new : Group) → Type 0 where
-  done : (g : Group) → ToldInTurn now g g
-  step : (old mid new : Group) → ToldInTurn now old mid → IsTold mid new now → ToldInTurn now old new
+-- A socket is closed, and its members leave, one after the other. Each of them is told, and nothing else happens in between.
+pub data LeaveInTurn (now socket : ℕ) : (old new : Group) → Type 0 where
+  done : (g : Group) → LeaveInTurn now socket g g
+  step : (old mid new : Group) (m : Member) → LeaveInTurn now socket old mid → m.socket ≡ socket → Leaves mid new now m
+      → LeaveInTurn now socket old new
 
 pub record Clears (old new : Group) (now socket : ℕ) : Type 0 where
   pub same : SameSetup old new
   pub has : (x : Member) → Has new x ↔ (Has old x × (x.socket ≢ socket))
-  pub told : ToldInTurn now old new
+  pub told : LeaveInTurn now socket old new
   pub idle : IsIdle old → new ≡ old
   -- An answer is dropped only if nobody is left.
   pub answers : (new.answer_at ≡ old.answer_at) ⊎ ((new.count ≡ 0) × (new.answer_at ≡ never))
