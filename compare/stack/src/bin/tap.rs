@@ -2,21 +2,107 @@
 
 //! smoltcp's side of `tools/interop.sh bulk`: the servers of `examples/host` that it times, on the same TAP device, with
 //! the same buffers. `tap DEVICE ADDRESS`. For `tools/xdp/timing.py` it also echoes datagrams at port 7, and prints those that
-//! come to port 5000 of the group 239.1.2.3.
+//! come to port 5000 of the group 239.1.2.3. With `busy` as a third argument it never sleeps, and with the feature `fastcp`
+//! it runs that fork of smoltcp (`tools/rivals/path.py`).
 
-use smoltcp::iface::{Config, Interface, SocketSet};
-use smoltcp::phy::{Medium, TunTapInterface, wait};
+#[cfg(feature = "fastcp")]
+extern crate fastcp as smoltcp;
+
+use smoltcp::iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
-use std::io::Write;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 
 const BUFFER: usize = 1 << 20;
+const FRAME: usize = 1514;
+
+unsafe extern "C" {
+    fn ioctl(descriptor: i32, request: u64, ...) -> i32;
+    fn poll(entries: *mut Entry, count: u64, millis: i32) -> i32;
+}
+
+#[repr(C)]
+struct Entry {
+    descriptor: i32,
+    wanted: i16,
+    got: i16,
+}
+
+/// The TAP device, with one buffer for each direction. `smoltcp::phy::TunTapInterface` allocates one for each frame, which isn't
+/// for a comparison of stacks.
+struct Tap {
+    file: File,
+    from: [u8; FRAME],
+    to: [u8; FRAME],
+}
+
+impl Tap {
+    fn open(name: &str) -> Tap {
+        let file = File::options().read(true).write(true).open("/dev/net/tun").unwrap();
+        let mut request = [0u8; 40];
+        request[..name.len()].copy_from_slice(name.as_bytes());
+        // IFF_TAP and IFF_NO_PI
+        request[16..18].copy_from_slice(&0x1002u16.to_ne_bytes());
+        let mut yes = 1i32;
+        // TUNSETIFF and FIONBIO
+        assert!(unsafe { ioctl(file.as_raw_fd(), 0x4004_54ca, request.as_mut_ptr()) } >= 0, "{}", std::io::Error::last_os_error());
+        assert!(unsafe { ioctl(file.as_raw_fd(), 0x5421, &mut yes as *mut i32) } >= 0);
+        Tap { file, from: [0; FRAME], to: [0; FRAME] }
+    }
+
+    fn wait(&self, delay: Duration) {
+        let mut entry = Entry { descriptor: self.file.as_raw_fd(), wanted: 1, got: 0 };
+        unsafe { poll(&mut entry, 1, delay.total_micros().div_ceil(1000) as i32) };
+    }
+}
+
+struct Rx<'a>(&'a [u8]);
+struct Tx<'a>(&'a File, &'a mut [u8; FRAME]);
+
+impl RxToken for Rx<'_> {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, read: F) -> R {
+        read(self.0)
+    }
+}
+
+impl TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(mut self, len: usize, write: F) -> R {
+        let result = write(&mut self.1[..len]);
+        // A frame that the device doesn't take is lost, as on any link.
+        if let Err(error) = self.0.write(&self.1[..len]) {
+            assert!(error.kind() == ErrorKind::WouldBlock || error.raw_os_error() == Some(5), "{error}");
+        }
+        result
+    }
+}
+
+impl Device for Tap {
+    type RxToken<'a> = Rx<'a>;
+    type TxToken<'a> = Tx<'a>;
+
+    fn receive(&mut self, _: Instant) -> Option<(Rx<'_>, Tx<'_>)> {
+        let len = (&self.file).read(&mut self.from).ok()?;
+        Some((Rx(&self.from[..len]), Tx(&self.file, &mut self.to)))
+    }
+    fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
+        Some(Tx(&self.file, &mut self.to))
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = FRAME;
+        caps
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mut device = TunTapInterface::new(&args[1], Medium::Ethernet).unwrap();
+    let mut device = Tap::open(&args[1]);
+    let is_busy = args.get(3).is_some_and(|it| it == "busy");
     let mac = HardwareAddress::Ethernet(EthernetAddress([2, 0, 0, 0, 0, 9]));
     let mut iface = Interface::new(Config::new(mac), &mut device, Instant::now());
     iface.update_ip_addrs(|all| all.push(IpCidr::new(args[2].parse::<IpAddress>().unwrap(), 24)).unwrap());
@@ -24,7 +110,11 @@ fn main() {
     let ports = [7, 9, 80];
     let handles = ports.map(|_| {
         let [rx, tx] = [0, 0].map(|_| tcp::SocketBuffer::new(vec![0; BUFFER]));
-        sockets.add(tcp::Socket::new(rx, tx))
+        #[allow(unused_mut)]
+        let mut socket = tcp::Socket::new(rx, tx);
+        #[cfg(feature = "fastcp")]
+        socket.set_dispatch_burst_limit(64);
+        sockets.add(socket)
     });
     let datagrams = [7, 5000].map(|port| {
         let [rx, tx] = [0, 0].map(|_| udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 256], vec![0; 1 << 18]));
@@ -38,7 +128,9 @@ fn main() {
     let (mut pending, mut left, mut made) = (vec![], None::<usize>, 0);
     let mut head = vec![];
     loop {
-        iface.poll(Instant::now(), &mut device, &mut sockets);
+        // What `poll` does, but with the application between what comes and what goes. So its answer goes out at once.
+        iface.poll_maintenance(Instant::now());
+        while iface.poll_ingress_single(Instant::now(), &mut device, &mut sockets) != PollIngressSingleResult::None {}
         let echo = sockets.get_mut::<udp::Socket>(datagrams[0]);
         while echo.can_recv() && echo.can_send() {
             let (n, from) = echo.recv_slice(&mut buffer).unwrap();
@@ -99,7 +191,13 @@ fn main() {
                 socket.close();
             }
         }
+        while iface.poll_egress(Instant::now(), &mut device, &mut sockets) != PollResult::None {}
+        if is_busy {
+            continue;
+        }
         let delay = iface.poll_delay(Instant::now(), &sockets).unwrap_or(Duration::from_secs(1));
-        wait(device.as_raw_fd(), Some(delay)).unwrap();
+        if delay != Duration::ZERO {
+            device.wait(delay);
+        }
     }
 }

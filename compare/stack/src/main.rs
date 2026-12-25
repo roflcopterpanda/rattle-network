@@ -4,12 +4,19 @@
 //! `cargo run --release`, and with RATTLE_SO it also runs ours (`tools/compare.sh stack`), whose hosts are in
 //! `../rattle/src/stack.rt`. Both do the same work: IP headers and addresses, finding the socket, and serving sockets in turn. All checksums are computed and checked. The clock is virtual, so no time is spent
 //! waiting or reading it, and a time here is the work of both hosts.
+//! With the feature `fastcp` the same code runs that fork of smoltcp, and `linux.rs` has Linux's own sockets.
+
+#[cfg(feature = "fastcp")]
+extern crate fastcp as smoltcp;
 
 #[cfg(feature = "frames")]
 mod fragments;
 #[cfg(feature = "frames")]
 mod frames;
+mod linux;
 mod mix;
+mod rivals;
+#[cfg(not(feature = "fastcp"))]
 mod tests;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -28,11 +35,14 @@ struct Wire {
     lens: Vec<usize>,
     first: usize,
     count: usize,
+    /// How many of them were received, but are still borrowed by a socket.
+    #[cfg(feature = "fastcp-borrows")]
+    borrowed: usize,
 }
 
 impl Wire {
     fn new(mtu: usize, slots: usize) -> Self {
-        Wire { packets: vec![vec![0; mtu]; slots], lens: vec![0; slots], first: 0, count: 0 }
+        Wire { packets: vec![vec![0; mtu]; slots], lens: vec![0; slots], first: 0, count: 0, #[cfg(feature = "fastcp-borrows")] borrowed: 0 }
     }
 }
 
@@ -137,13 +147,25 @@ impl Pair {
     }
 
     fn connected(v6: bool, mtu: usize, buffer: usize, count: usize) -> Pair {
-        let mut pair = Pair::new(v6, mtu, count, |sockets| {
+        let mut pair = Pair::closed(v6, mtu, buffer, count);
+        pair.open();
+        pair
+    }
+
+    fn closed(v6: bool, mtu: usize, buffer: usize, count: usize) -> Pair {
+        Pair::new(v6, mtu, count, |sockets| {
             let [rx, tx] = [0, 0].map(|_| tcp::SocketBuffer::new(vec![0; buffer]));
             let mut socket = tcp::Socket::new(rx, tx);
             socket.set_nagle_enabled(false);
+            rivals::tune(&mut socket);
             sockets.add(socket)
-        });
-        for i in 0..count {
+        })
+    }
+
+    /// Opens all connections, one after the other.
+    fn open(&mut self) {
+        let (v6, pair) = (self.v6, self);
+        for i in 0..pair.hosts[0].2.len() {
             pair.tcp(1, i).listen(80).unwrap();
             let (iface, sockets, handles) = &mut pair.hosts[0];
             let socket = sockets.get_mut::<tcp::Socket>(handles[i]);
@@ -153,7 +175,6 @@ impl Pair {
                 pair.poll(1);
             }
         }
-        pair
     }
 
     fn bound(v6: bool, count: usize) -> Pair {
@@ -199,7 +220,11 @@ impl Hosts for Pair {
         let (from, to) = if side == 0 { (a, b) } else { (b, a) };
         let (iface, sockets, _) = &mut self.hosts[side];
         let now = if self.is_slow { self.now / 16 } else { self.now };
-        iface.poll(Instant::from_micros(now), &mut Port { from, to, mtu: self.mtu }, sockets);
+        let now = Instant::from_micros(now);
+        #[cfg(feature = "fastcp-borrows")]
+        rivals::borrow(iface, sockets, now, side, from, to, self.mtu);
+        #[cfg(not(feature = "fastcp-borrows"))]
+        iface.poll(now, &mut Port { from, to, mtu: self.mtu }, sockets);
     }
     #[inline(always)]
     fn write(&mut self, side: usize, i: usize, text: &[u8]) {
@@ -207,6 +232,9 @@ impl Hosts for Pair {
     }
     #[inline(always)]
     fn read(&mut self, side: usize, i: usize, out: &mut [u8]) -> usize {
+        #[cfg(feature = "fastcp-borrows")]
+        return rivals::take(self.tcp(side, i), out);
+        #[cfg(not(feature = "fastcp-borrows"))]
         self.tcp(side, i).recv_slice(out).unwrap()
     }
     #[inline(always)]
@@ -427,9 +455,13 @@ impl Case {
             "bulk" => bulk(pair, self.buffer, self.count),
             "tcp" => tcp_trips(pair, self.len, self.count),
             "udp" => udp_trips(pair, self.len, self.count),
-            "mix" | "mix-udp" | "mix-both" => mix::run(pair, self),
+            "mix" | "mix-udp" | "mix-both" => mix::run(pair, self, false),
             _ => udp_rate(pair, self.len, self.count),
         }
+    }
+
+    fn is_rate(self) -> bool {
+        matches!(self.kind, "bulk" | "rate")
     }
 
     fn is_udp(self) -> bool {
@@ -439,6 +471,12 @@ impl Case {
     fn smoltcp(self) -> f64 {
         if self.kind.starts_with("mix") {
             return self.run(mix::pair(self));
+        }
+        if self.kind == "open" {
+            let mut pair = Pair::closed(self.v6, self.mtu, self.buffer, self.count);
+            let start = Clock::now();
+            pair.open();
+            return start.elapsed().as_nanos() as f64 / self.count as f64;
         }
         self.run(if self.is_udp() { Pair::bound(self.v6, self.count) } else { Pair::connected(self.v6, self.mtu, self.buffer, self.count) })
     }
@@ -464,17 +502,24 @@ impl Case {
     /// From what `one` was given.
     fn read(args: &[String]) -> Case {
         let n = |i: usize| args[i].parse::<usize>().unwrap();
-        let kind = ["bulk", "tcp", "udp", "rate", "mix", "mix-udp", "mix-both"].into_iter().find(|kind| *kind == args[0]).unwrap();
+        let kind = ["bulk", "tcp", "udp", "rate", "open", "call", "mix", "mix-udp", "mix-both"].into_iter().find(|kind| *kind == args[0]).unwrap();
         Case { kind, v6: n(1) == 6, mtu: n(2), buffer: n(3), len: n(4), count: n(5) }
     }
 
     /// What a program that takes a case as its arguments measures. It prints thousandths.
-    fn elsewhere(self, mut program: impl std::borrow::BorrowMut<std::process::Command>) -> f64 {
+    fn elsewhere(self, program: impl std::borrow::BorrowMut<std::process::Command>) -> f64 {
+        let text = self.print(program);
+        text.trim().parse::<f64>().unwrap_or_else(|_| panic!("{text}")) / 1e3
+    }
+
+    fn print(self, mut program: impl std::borrow::BorrowMut<std::process::Command>) -> String {
         let numbers = [if self.v6 { 6 } else { 4 }, self.mtu, self.buffer, self.len, self.count];
         let output =
             program.borrow_mut().arg(self.kind).args(numbers.map(|n| n.to_string())).output().unwrap();
-        let text = String::from_utf8(output.stdout).unwrap();
-        text.trim().parse::<f64>().unwrap_or_else(|_| panic!("{text}")) / 1e3
+        if !output.status.success() {
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+        String::from_utf8(output.stdout).unwrap()
     }
 }
 
@@ -483,31 +528,40 @@ fn compare(name: String, case: Case, calls: Option<Calls>) {
     if !std::env::args().nth(1).is_none_or(|part| name.contains(&part)) {
         return;
     }
-    let is_rate = matches!(case.kind, "bulk" | "rate");
     let (mut theirs, mut own) = (vec![], vec![]);
     for _ in 0..ROUNDS {
         theirs.push(if std::env::var("RATTLE_WHOLE").is_ok() { case.alone() } else { case.smoltcp() });
         own.extend(calls.map(|calls| case.ours(calls)).or_else(|| case.proved()));
     }
-    let own = if own.is_empty() { String::new() } else { sum_up(own, is_rate) };
-    println!("{name:54} {} {own}", sum_up(theirs, is_rate));
+    let own = if own.is_empty() { String::new() } else { sum_up(own, case.is_rate()) };
+    println!("{name:54} {} {own}", sum_up(theirs, case.is_rate()));
 }
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("one") {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        println!("{}", (Case::read(&args).smoltcp() * 1e3) as u64);
-        return;
+        return rivals::answer(Case::read(&args));
     }
+    if std::env::args().nth(1).as_deref() == Some("linux") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return linux::answer(args[0] == "on", Case::read(&args[1..]));
+    }
+    if std::env::args().nth(1).as_deref() == Some("rivals") {
+        return rivals::table(&std::env::args().nth(2).unwrap_or_default());
+    }
+    #[cfg(not(feature = "fastcp"))]
     if std::env::args().nth(1).as_deref() == Some("test") {
         return tests::run();
     }
+    #[cfg(not(feature = "fastcp"))]
     if std::env::args().nth(1).as_deref() == Some("tails") {
         return tests::tails::table(tests::Calls::load());
     }
+    #[cfg(not(feature = "fastcp"))]
     if std::env::args().nth(1).as_deref() == Some("attacks") {
         return tests::attacks::run();
     }
+    #[cfg(not(feature = "fastcp"))]
     if std::env::args().nth(1).as_deref() == Some("strangers") {
         tests::strangers::run();
         return;

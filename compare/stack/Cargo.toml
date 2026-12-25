@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+# With the feature `fastcp` this fork takes smoltcp's place, with the same features (`tools/compare.sh rivals`).
+fastcp = { version = "=0.13.2", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 
 [profile.release]
 lto = true
@@ -17,11 +19,14 @@ codegen-units = 1
 [workspace]
 
 [features]
-ethernet = ["smoltcp/medium-ethernet"]
+ethernet = ["smoltcp/medium-ethernet", "fastcp?/medium-ethernet"]
 fragments = ["smoltcp/proto-ipv4-fragmentation", "smoltcp/fragmentation-buffer-size-65536", "smoltcp/reassembly-buffer-size-65536", "smoltcp/reassembly-buffer-count-4"]
 groups = ["ethernet", "smoltcp/multicast", "smoltcp/iface-max-multicast-group-count-1024"]
 frames = ["ethernet", "fragments", "smoltcp/auto-icmp-echo-reply"]
-tap = ["ethernet", "smoltcp/multicast", "smoltcp/phy-tuntap_interface"]
+tap = ["ethernet", "smoltcp/multicast", "fastcp?/multicast"]
+fastcp = ["dep:fastcp"]
+# Received segments stay in the packets that they came in, until the application takes them.
+fastcp-borrows = ["fastcp", "fastcp/socket-tcp-zero-copy-rx"]
 
 [[bin]]
 name = "tap"

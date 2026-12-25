@@ -46,6 +46,10 @@ with 256 connections.
   smoltcp's 58.7, and 8000 bytes in 6 at 62.9 against 78.1. With 65507 bytes in 45 we are level: 57.6 against 54.4.
 - **Many connections:** smoltcp looks through a list of its sockets, which is fine for the few that it is mostly used with.
   We have a hash table.
+- **Linux's own TCP** takes 2.1 µs of work for a round trip of 64 bytes that takes us 0.30 over Ethernet, system calls included (one thread, both hosts, a veth
+  pair). But **with its offloads Linux is faster at bulk**: 94 Gbit/s against our 48. And on one path with TAP or AF_XDP, where each side has system calls, Linux
+  needs less CPU time for a byte than we do, and smoltcp answers slightly sooner. PLAN.md, section 8, has both tables, and says what they can't.
+- **fastcp** 0.13.2, a fork of smoltcp for low latency, was slower than smoltcp 0.14.0 with TCP in memory, and faster with many UDP sockets.
 - **With a real device** the system calls outweigh the stack: over a Linux TAP device both were level when we last measured,
   on 22 December.
 
@@ -87,6 +91,7 @@ tools/compare.sh multicast                # time groups: ours in a proved progra
 tools/compare.sh stack                    # the same with ours unproved, and in one program
 tools/compare.sh stack tails              # how long messages take whose last segments get lost
 sudo tools/tails.py                       # the same with Linux, as sender and receiver
+sudo tools/compare.sh rivals              # time whole stacks against fastcp and Linux's own too
 ```
 
 ## Using it from your own project
