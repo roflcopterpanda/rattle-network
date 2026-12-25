@@ -430,11 +430,13 @@ check "gateway: we get a file of 10 MB from behind it" fetch $FAR4 8000 file "$D
 check "gateway: nobody at the address" no_host 10.2.0.77
 
 # Here Linux has to cut our long frames, since the link to the second namespace takes only single segments.
+# /sys still has the devices of the namespace that we came from.
+sent_by() { ip -s -j link show "$1" | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["stats64"]["tx"]["packets"])'; }
 cut_by_linux() {
   local before after
-  before=$(cat /sys/class/net/v0/statistics/tx_packets)
+  before=$(sent_by v0) || return 1
   far curl -sS -m 60 -o "$DIR/got" http://$OURS4/50000000 && cmp "$DIR/got" <(body 50000000) || return 1
-  after=$(cat /sys/class/net/v0/statistics/tx_packets)
+  after=$(sent_by v0) || return 1
   echo "$((after - before)) segments"
   [ $((after - before)) -ge $((50000000 / 1460)) ]
 }
