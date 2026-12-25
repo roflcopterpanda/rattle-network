@@ -338,7 +338,7 @@ products with secret words from the caller, so a peer can't aim at one slot. Tha
 search takes: tables from `setup.rt` are at most half full, and the last result is kept, which most packets hit. Proved
 is that a removal leaves no trace, so a table is as fast after a million connections as after the first ones: a search ends
 at the first empty slot, and `remove` moves back what would be cut off. Shortcuts that change only the speed aren't
-promised either: `is_usual` in `endpoint.rt` may send any call the long way, and `copying.rt` reads ahead for the cache.
+promised either: `is_usual` in `endpoint.rt` may send any call the long way, and `copying.rt` and `ahead.rt` read ahead for the cache.
 
 **The start.** An invariant also holds for a stack that never says a word: with a limit that is used up already, a time far in the
 future, a window of nothing or queues of size 0. So what makes something promises each of its sizes and start values, apart from
@@ -1277,6 +1277,37 @@ A verdict lists the axiom, and a binary has to name it in `axioms`. `wire`, `tcp
 - `receive` gives a frame if there is one, and `reclaim` frees all that came back. `refill` keeps a reserve for sending, and stops only
   if no more than that is left or a new look showed the ring to be full. An address or a length that makes no sense is checked,
   not trusted. The check is one comparison each.
+
+**Batches.** The driver had them before: a step takes and sends up to 64 frames, and an index is published only at the end of a step or when the ring looks empty. So the clock, the index and the
+wake-up cost each frame next to nothing. What was left are the cache misses of many connections. If the interface has room for 8192 connections or more, `take_some` first takes up to 32 entries from the ring, and
+`net/src/ahead.rt` reads what each segment will need: the table's slot, its connection's lines and its timer. So these misses overlap. Then the station gets the frames one by one.
+
+- **Proved:** this is the same as to take one, give it to the station, and take the next. `receive` has the contract that it had (`TakesAll`), and `gives_takes` and `so_append` in `proofs/Batch.antt` lead back to it. A step
+  still stops after 64 frames, so who waits to send is asked as often as before. Between two steps no frame is left in the driver's hands (`Sound.came`).
+- **Refused:** a frame of the batch that is skipped, one that is received twice, frames out of order, a step that ends after 32 with more in the ring, and one that leaves taken frames for the next step.
+- **Looking ahead** promises nothing. It only borrows the interface by `&`, and a wrong guess costs time.
+
+Best / median. The first rows are mixed TCP traffic in memory (`compare/whole`), in ns a message, with 64 messages on their way at once. The last two are echoes over AF_XDP
+with 38,000 connections, 11 rounds in turns, in ns of our program's own time and of the clock:
+
+| | one by one | looked up ahead |
+|---|---|---|
+| 1000 connections | 240 / 245 | 242 / 255 |
+| 4096 connections | 350 / 363 | 343 / 356 |
+| 10,000 connections | 556 / 770 | 516 / 678 |
+| 40,000 connections | 932 / 1102 | 711 / 848 |
+| 40,000 connections, of which 1000 are busy | 267 / 277 | 255 / 264 |
+| 10,000 connections, of which 1000 are busy | 266 / 368 | 288 / 372 |
+| AF_XDP, 38,000 connections, our own time | 813 / 1015 | 510 / 865 |
+| AF_XDP, 38,000 connections, by the clock | 12,523 / 13,036 | 11,193 / 11,649 |
+
+So it helps when most of many thousand connections are busy. Below that it gains nothing, which is why there is a limit. Linux's own work is most of the time over AF_XDP.
+
+**What wasn't built,** as its estimate was too small:
+
+- *A call of the interface that takes many packets.* All that a batch could share is the clock, which is one argument already, and a few branches on whose turn it is, which are predicted.
+- *`recvmmsg` for TAP.* A TAP device gives one frame a `read` and has no such call. For sockets Rattle leaves `recvmmsg` and `sendmmsg` out of its model of Linux: a call's buffers have to follow from its
+  operands and at most two loads. So an `AF_PACKET` driver can't have them without a new axiom. `sendmsg` and `recvmsg` are there.
 
 **What is proved of the loop** (`drivers/xdp/line`). A review found in December 2026 that the first contracts allowed a loop that does nothing. Now they say what is done, and
 some 45 planted bugs of this kind are refused. A second review found four that still passed. Each was in a field of a record within a record, or in

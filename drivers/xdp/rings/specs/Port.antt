@@ -11,8 +11,9 @@ from Rattle.rings.specs.Data use
     unused
 from Rattle.rings.specs.Queue use LooksAgain, Queue, Renews, flushed, named, part
 from Rattle.rings.specs.Queue use Sound as Queue-is-sound
-from Rattle.rings.types use port-Arrival as ArrivalOf, port-Port as PortOf
+from Rattle.rings.types use port-Arrival as ArrivalOf, port-Came as CameOf, port-Port as PortOf
 from Rattle.rings.types.port-Arrival use Bad, Frame, Nothing
+from Rattle.rings.types.port-Came use Bad as BadOne, Frame as OneFrame, Nothing as NoneCame
 from RattleGenerated.Prelude use ◌⊎◌
 from RattleOwnership.Model use Model
 from native.Bool use ltb
@@ -27,6 +28,9 @@ Port = PortOf Chunk State
 
 abbrev pub Arrival : Type 0
 Arrival = ArrivalOf Chunk
+
+abbrev pub Came : Type 0
+Came = CameOf Chunk
 
 pub record IsOurs (owner : Model) (chunks : ℕ) (c : Chunk) : Type 0 where
   pub home : c.home ≡ owner
@@ -139,6 +143,42 @@ pub record Receives (old new : Port) (result : Arrival) : Type 0 where
   pub seen : State
   pub renews : Renews old.received.ring seen
   pub arrives : Arrives old new seen result
+
+-- The same for `take`, which leaves the free chunks alone: only `received` moves on.
+abbrev pub Comes : (seen after : State) → Came → Type 0
+Comes seen after NoneCame = (seen.waiting ≡ []) × (after ≡ seen)
+Comes seen after (OneFrame f) =
+    let x = next_of seen.waiting in
+    0 < length seen.waiting
+    × (after ≡ prepares seen x)
+    × index_in x < seen.setup.chunks
+    × (f.chunk ≡ named seen.setup x)
+    × (f.start ≡ start_of x)
+    × (f.len ≡ x.rest)
+    × f.start + f.len ≤ chunk_bytes
+Comes seen after (BadOne none) =
+    let x = next_of seen.waiting in
+    0 < length seen.waiting × (after ≡ prepares seen x) × seen.setup.chunks ≤ index_in x
+Comes seen after (BadOne (some c)) =
+    let x = next_of seen.waiting in
+    0 < length seen.waiting
+    × (after ≡ prepares seen x)
+    × index_in x < seen.setup.chunks
+    × chunk_bytes < start_of x + x.rest
+    × (c ≡ named seen.setup x)
+
+-- The caller has the chunk now, and may send it or release it.
+abbrev pub Hands : Port → Came → Type 0
+Hands p (OneFrame f) = Ours p f.chunk × f.start + f.len ≤ chunk_bytes
+Hands p (BadOne (some c)) = Ours p c
+Hands _ _ = Unit {0}
+
+abbrev pub TakesOne : (old new : Queue) → Came → Type 0
+TakesOne old new came = (seen : State) × Renews old.ring seen × Comes seen new.ring came
+
+pub record Takes (old new : Port) (came : Came) : Type 0 where
+  pub others : new ≡ record old { received = new.received }
+  pub one : TakesOne old.received new.received came
 
 abbrev pub Goes : (new : Port) (seen : State) (c : Chunk) (start len : ℕ) → Option Chunk → Type 0
 Goes new seen c start len none = 0 < length seen.waiting × (new.sending.ring ≡ prepares seen (part c start len))

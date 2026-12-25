@@ -15,9 +15,12 @@
 //! `compare/stack` makes the same sequence for smoltcp.
 //! Buffers of 8 KiB always hold what is on its way. 4 KiB are enough for 256 connections or more, and need 160 MB for 10,000,
 //! as there are two at each end. One connection fills them, which counts as `lost`.
+//! With two more arguments, a mix has always that many messages on their way at once, up to 128, and a last argument of 1 has both
+//! hosts look up the connections of up to 32 packets before they receive them, as `drivers/xdp/line` does.
 
 #![targets("x86_64-linux")]
 
+use net::ahead::{AHEAD, Ahead};
 use net::interface::Interface;
 use net::key::Seed;
 use net::routes::Routes;
@@ -57,6 +60,47 @@ impl Wire {
     }
 }
 
+/// Looks up the connections of the first `count` packets.
+#[unconfined]
+#[inline(always)]
+fn look(it: &Interface, from: &Wire, count: usize, ahead: &mut Ahead)
+    requires { spec.Sound it.now }
+{
+    let mut at = from.first;
+    for _ in 0..count {
+        if let Some(packet) = from.packets.get(at) && let Some(len) = from.lens.get(at) && let Some(packet) = packet.get(..*len) {
+            it.notice(ahead, packet);
+        }
+        at = (at % SLOTS + 1) % SLOTS;
+    }
+    it.fetch(ahead);
+}
+
+/// Like `poll`, but looks up the connections of up to `AHEAD` packets before it receives them.
+#[unconfined]
+#[inline(always)]
+fn poll_ahead(it: &mut Interface, now: u64, from: &mut Wire, to: &mut Wire)
+    requires { spec.Sound it.old }
+    ensures { spec.Sound it.new }
+{
+    if now >= LATEST {
+        return;
+    }
+    let mut ahead = Ahead::new();
+    while from.count != 0 {
+        let count = if from.count < AHEAD { from.count } else { AHEAD };
+        look(it, from, count, &mut ahead);
+        for _ in 0..count {
+            if let Some(packet) = from.packets.get(from.first) && let Some(len) = from.lens.get(from.first) && let Some(packet) = packet.get(..*len) {
+                black_box(it.receive(now, 654321, packet));
+            }
+            from.first = (from.first % SLOTS + 1) % SLOTS;
+        }
+        from.count = from.count.saturating_sub(count);
+    }
+    send_all(it, now, to);
+}
+
 /// Takes all that has come, and sends what there is to send.
 #[unconfined]
 #[inline(always)]
@@ -74,6 +118,16 @@ fn poll(it: &mut Interface, now: u64, from: &mut Wire, to: &mut Wire)
         from.first = (from.first % SLOTS + 1) % SLOTS;
         from.count -= 1;
     }
+    send_all(it, now, to);
+}
+
+#[unconfined]
+#[inline(always)]
+fn send_all(it: &mut Interface, now: u64, to: &mut Wire)
+    requires { spec.Sound it.old }
+    requires soon { now < 4611686018427387904 }
+    ensures { spec.Sound it.new }
+{
     while to.count < SLOTS {
         let slot = (to.first % SLOTS + to.count) % SLOTS;
         let (Some(packet), Some(place)) = (to.packets.get_mut(slot), to.lens.get_mut(slot)) else {
@@ -99,6 +153,8 @@ struct World {
     now: u64,
     /// The clock goes on by a microsecond with every poll, or if this is set with every 16th.
     is_slow: bool,
+    /// Whether the connections of several packets are looked up before the first of them is received.
+    is_ahead: bool,
     polls: u64,
     /// Thousandths of a nanosecond that each connection took to open.
     opened: u64,
@@ -132,6 +188,9 @@ struct Case {
     count: usize,
     busy: usize,
     is_slow: bool,
+    /// How many messages of mixed traffic are on their way at once, or 0 for a few.
+    batch: usize,
+    is_ahead: bool,
 }
 
 fn config(mss: u16) -> Config
@@ -172,6 +231,7 @@ impl World {
             back: Wire::new(case.mtu),
             now: 0,
             is_slow: case.is_slow,
+            is_ahead: case.is_ahead,
             polls: 0,
             opened: 0,
         };
@@ -259,7 +319,11 @@ fn turn(world: &mut World, is_server: bool)
     } else {
         (&mut world.client, &mut world.back, &mut world.out)
     };
-    poll(it, now, from, to);
+    if world.is_ahead {
+        poll_ahead(it, now, from, to);
+    } else {
+        poll(it, now, from, to);
+    }
 }
 
 #[inline(always)]
@@ -442,7 +506,7 @@ fn sequence(case: &Case, is_udp: bool, is_both: bool) -> Vec<u32>
     for i in 0..MESSAGES {
         let r = random(&mut state);
         if left == 0 {
-            left = if r % 4 != 0 { 1 } else { 2 + (r >> 2) % 7 };
+            left = if case.batch != 0 { case.batch as u64 } else if r % 4 != 0 { 1 } else { 2 + (r >> 2) % 7 };
             has_long = false;
         }
         left -= 1;
@@ -568,10 +632,10 @@ fn number(at: usize) -> usize {
 fn main() {
     let kind = std::env::args().nth(1).unwrap_or(String::new());
     let is_mix = kind == "mix" || kind == "mix-udp" || kind == "mix-both";
-    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6), busy: number(7), is_slow: number(8) != 0 || is_mix };
+    let case = Case { is_v6: number(2) == 6, mtu: number(3), buffer: number(4), len: number(5), count: number(6), busy: number(7), is_slow: number(8) != 0 || is_mix, batch: number(9) % 129, is_ahead: number(10) != 0 };
     let case = Case { busy: if case.busy == 0 { case.count } else { case.busy }, ..case };
     if case.mtu < 1280 || case.mtu > 65535 || case.buffer == 0 || case.buffer > 1073741824 || case.count == 0 || case.count > 65536 || case.busy == 0 || case.busy > case.count {
-        println!("usage: whole (bulk | tcp | udp | rate | open) (4 | 6) MTU BUFFER LENGTH SOCKETS [BUSY [1]]");
+        println!("usage: whole (bulk | tcp | udp | rate | open) (4 | 6) MTU BUFFER LENGTH SOCKETS [BUSY [1 [BATCH [1]]]]");
         println!("       whole (mix | mix-udp | mix-both) (4 | 6) MTU BUFFER SEED SOCKETS [BUSY]");
         return;
     }
