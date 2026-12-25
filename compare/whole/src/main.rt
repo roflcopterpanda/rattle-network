@@ -76,10 +76,11 @@ fn look(it: &Interface, from: &Wire, count: usize, ahead: &mut Ahead)
     it.fetch(ahead);
 }
 
-/// Like `poll`, but looks up the connections of up to `AHEAD` packets before it receives them.
+/// Takes all that has come, but looks up the connections of up to `AHEAD` packets before it receives them. It isn't inlined, to leave
+/// the code of the others as it was.
 #[unconfined]
 #[inline(never)]
-fn poll_ahead(it: &mut Interface, now: u64, from: &mut Wire, to: &mut Wire)
+fn take_ahead(it: &mut Interface, now: u64, from: &mut Wire)
     requires { spec.Sound it.old }
     ensures { spec.Sound it.new }
 {
@@ -98,7 +99,6 @@ fn poll_ahead(it: &mut Interface, now: u64, from: &mut Wire, to: &mut Wire)
         }
         from.count = from.count.saturating_sub(count);
     }
-    send_all(it, now, to);
 }
 
 /// Takes all that has come, and sends what there is to send.
@@ -118,16 +118,6 @@ fn poll(it: &mut Interface, now: u64, from: &mut Wire, to: &mut Wire)
         from.first = (from.first % SLOTS + 1) % SLOTS;
         from.count -= 1;
     }
-    send_all(it, now, to);
-}
-
-#[unconfined]
-#[inline(always)]
-fn send_all(it: &mut Interface, now: u64, to: &mut Wire)
-    requires { spec.Sound it.old }
-    requires soon { now < 4611686018427387904 }
-    ensures { spec.Sound it.new }
-{
     while to.count < SLOTS {
         let slot = (to.first % SLOTS + to.count) % SLOTS;
         let (Some(packet), Some(place)) = (to.packets.get_mut(slot), to.lens.get_mut(slot)) else {
@@ -320,10 +310,9 @@ fn turn(world: &mut World, is_server: bool)
         (&mut world.client, &mut world.back, &mut world.out)
     };
     if world.is_ahead {
-        poll_ahead(it, now, from, to);
-    } else {
-        poll(it, now, from, to);
+        take_ahead(it, now, from);
     }
+    poll(it, now, from, to);
 }
 
 #[inline(always)]
