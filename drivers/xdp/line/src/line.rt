@@ -22,12 +22,13 @@ use link::host::Heard;
 use link::station;
 use multicast::look::Seen;
 use multicast::station::{Got, Station};
+use net::ahead::{AHEAD, Ahead};
 use net::datagrams;
-use net::interface::Received;
+use net::interface::{Interface, Received};
 use net::streams::Event;
 use random::Pool;
 use rings::{CHUNK, Chunk};
-use rings::port::{Arrival, Port};
+use rings::port::{Arrival, Came, Port};
 use std::hint::black_box;
 use std::os;
 use std::time::Instant;
@@ -39,6 +40,7 @@ ghost { from std.Bool use false, true };
 ghost { use Rattle.line.specs.Line as spec };
 ghost { use Rattle.line.specs.Linux as linux_spec };
 ghost { use Rattle.multicast.specs.Station as station_spec };
+ghost { use Rattle.net.specs.Interface as ip_spec };
 ghost { use Rattle.rings.specs.Port as port_spec };
 ghost { use Rattle.std.specs.System.Linux as calls };
 ghost { use Rattle.tcp.specs.Timer as timer_spec };
@@ -77,6 +79,8 @@ pub struct Counts {
 /// A socket's rings, and all else that a station needs of its driver. It can't be dropped, since the port can't.
 pub struct Line {
     port: Port,
+    /// Entries of the ring that the station hasn't got yet. Between two calls there are none.
+    came: Vec<Came>,
     woken: Woken,
     /// When `wait` calls the kernel again at the latest, to see whether the device is still there.
     ask_at: u64,
@@ -186,7 +190,7 @@ impl Line {
         port.flush();
         let woken = wake(&port);
         Line {
-            port, woken, ask_at: 0, is_due: false, is_stuck: false, start: Instant::now(), pool: Pool::new(), linux, filter, questions,
+            port, came: Vec::with_capacity(AHEAD), woken, ask_at: 0, is_due: false, is_stuck: false, start: Instant::now(), pool: Pool::new(), linux, filter, questions,
             buffer: vec![0; CHUNK], heard: 0, counts: Counts { received: 0, sent: 0, bad: 0, lost: 0, broken: 0 },
         }
     }
@@ -239,11 +243,125 @@ impl Line {
         ensures station { station_spec.Sound station.new }
         ensures done { spec.TakesAll self.old self.new station.old station.new now result }
     {
+        if station.link.host.ip.has_many() {
+            return self.take_many(now, station);
+        }
         let mut count = 0;
         while count < BATCH && self.take(now, station) {
             count += 1;
         }
         count
+    }
+
+    /// The same, but the connections of several frames are read into the cache before the station gets the first of them.
+    #[unconfined]
+    fn take_many(&mut self, now: u64, station: &mut Station) -> u32
+        requires numbers { spec.HasNumbers self.old 64 }
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+        ensures done { spec.TakesAll self.old self.new station.old station.new now result }
+    {
+        let first = self.take_some(now, station);
+        if first < AHEAD as u32 {
+            return first;
+        }
+        first + self.take_some(now, station)
+    }
+
+    /// Gives the station up to `AHEAD` frames, and says how many entries there were. With fewer, the ring has no more.
+    #[unconfined]
+    fn take_some(&mut self, now: u64, station: &mut Station) -> u32
+        requires numbers { spec.HasNumbers self.old 32 }
+        requires sound { spec.Sound self.old }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures spends { spec.Spends 32 self.old self.new }
+        ensures sound { spec.Sound self.new }
+        ensures station { station_spec.Sound station.new }
+        ensures done { spec.TakesSome self.old self.new station.old station.new now result }
+    {
+        self.gather(&station.link.host.ip);
+        for count in 0..AHEAD as u32 {
+            if self.came.is_empty() {
+                // This never happens, as the last one says that there is none.
+                return count;
+            }
+            let came = self.came.remove(0);
+            if !self.give(now, station, came) {
+                return count;
+            }
+        }
+        AHEAD as u32
+    }
+
+    /// Takes the next entries from the ring, until there is none or there are `AHEAD`, and reads their connections.
+    fn gather(&mut self, ip: &Interface)
+        requires sound { spec.Sound self.old }
+        requires ip { ip_spec.Sound ip.now }
+        ensures held { spec.Held self.new }
+        ensures same { self.new ≡ record self.old { port = record self.old.port { received = self.new.port.received }; came = self.new.came } }
+        ensures all { spec.Gathers 32 self.old.port.received self.new.came self.new.port.received }
+        ensures ours { spec.AreHanded self.new.port self.new.came }
+    {
+        let mut ahead = Ahead::new();
+        for i in 0..AHEAD {
+            let came = match self.port.take() {
+                Came::Nothing => {
+                    self.came.push(Came::Nothing);
+                    break;
+                }
+                Came::Bad(chunk) => Came::Bad(chunk),
+                Came::Frame(frame) => {
+                    let mut frame = frame;
+                    if let Some(packet) = frame.chunk.bytes_mut().get(frame.start as usize + 14..) {
+                        ip.notice(&mut ahead, packet);
+                    }
+                    Came::Frame(frame)
+                }
+            };
+            self.came.push(came);
+        }
+        ip.fetch(&mut ahead);
+    }
+
+    /// Gives the station a frame that was taken from the ring.
+    #[unconfined]
+    #[inline(always)]
+    fn give(&mut self, now: u64, station: &mut Station, came: Came) -> bool
+        requires numbers { spec.HasNumbers self.old 1 }
+        requires held { spec.Held self.old }
+        requires ours { port_spec.Hands self.old.port came }
+        requires soon { now < timer_spec.latest }
+        requires station { station_spec.Sound station.old }
+        ensures spends { spec.Spends 1 self.old self.new }
+        ensures held { spec.Held self.new }
+        ensures station { station_spec.Sound station.new }
+        ensures done { spec.Gives self.old self.new station.old station.new now came result }
+    {
+        match came {
+            Came::Nothing => return false,
+            Came::Bad(chunk) => {
+                self.counts.bad = self.counts.bad.wrapping_add(1);
+                if let Some(chunk) = chunk {
+                    self.port.release(chunk);
+                }
+            }
+            Came::Frame(frame) => {
+                let mut chunk = frame.chunk;
+                let bytes = chunk.bytes_mut();
+                let (start, end) = (frame.start as usize, frame.start as usize + frame.len as usize);
+                let got = station.receive(now, now, self.pool.next(), &bytes[start..end]);
+                if is_broken(&got) {
+                    self.counts.broken = self.counts.broken.wrapping_add(1);
+                }
+                self.counts.received = self.counts.received.wrapping_add(1);
+                self.port.release(chunk);
+            }
+        }
+        true
     }
 
     /// Gives the station the next frame, if one has come.

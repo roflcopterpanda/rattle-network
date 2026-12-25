@@ -1,0 +1,318 @@
+-- SPDX-License-Identifier: MIT
+
+-- To take several entries from the ring first, and give the station one after another, is the same as to do it one by one.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Batch ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌^◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.slice use between
+use Rattle.line.crate.needs as needs
+from Rattle.line.specs.Line use AreHanded, Gathers, Gives, Takes, TakesSo, as_if, is_broken, next
+from Rattle.line.types use line-Line as Line
+from Rattle.multicast.specs.Station use Receives as Station-receives
+from Rattle.multicast.types use station-Station as Station
+from Rattle.rings.specs.Port use Came, Hands, IsOurs, Port, TakesOne, with_free
+from Rattle.rings.specs.Queue use Queue
+from Rattle.rings.types.port-Arrival use Bad, Frame
+from Rattle.rings.types.port-Arrival use Nothing as NoFrame
+from Rattle.rings.types.port-Came use Bad as BadOne, Frame as OneFrame, Nothing as NoneCame
+from RattleLanguage.Target use address_space
+from native.List use drop, get_elem?
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One entry
+
+gives_takes : (old new : Line) (s s' : Station) (now : ℕ) (x : Came) (result : Bool) (r r' : Queue) → Gives old new s s' now x result
+    → TakesOne r r' x → Takes (as_if old r) (as_if new r') s s' now result
+gives_takes old new s s' now NoneCame result r r' (stops, same, is) (seen, renews, (empty, after)) = record {
+  mid = record old.port { received = r' }; arrival = NoFrame;
+  receives = record { others = refl; seen = seen; renews = renews; arrives = (empty, after, refl) };
+  does = (stops, same, ap (λ l. as_if l r') is);
+}
+gives_takes old new s s' now (BadOne none) result r r' (gives, same, is) (seen, renews, (some_left, after, which)) = record {
+  mid = record old.port { received = r' }; arrival = Bad;
+  receives = record { others = refl; seen = seen; renews = renews; arrives = (some_left, after, inl (which, refl)) };
+  does = (gives, same, ap (λ l. as_if l r') is);
+}
+gives_takes old new s s' now (BadOne (some c)) result r r' (gives, same, is) (seen, renews, (some_left, after, which, long, named)) = record {
+  mid = record old.port { received = r'; free = old.port.free ++ [ c ] }; arrival = Bad;
+  receives = record { others = refl; seen = seen; renews = renews; arrives = (some_left, after, inr (which, long, ap (λ c. old.port.free ++ [ c ]) named)) };
+  does = (gives, same, ap (λ l. as_if l r') is);
+}
+gives_takes old new s s' now (OneFrame f) result r r' (gives, random, draws, got, receives, is) (seen, renews, (some_left, after, which, chunk, start, len, fits)) = record {
+  mid = record old.port { received = r' }; arrival = Frame f;
+  receives = record { others = refl; seen = seen; renews = renews; arrives = (some_left, after, which, chunk, start, len, fits, refl) };
+  does = (gives, random, draws, got, receives, ap (λ l. as_if l r') is);
+}
+
+record Leaves (old new : Line) : Type 0 where
+  received : new.port.received ≡ old.port.received
+  fill : new.port.fill ≡ old.port.fill
+  came : new.came ≡ old.came
+
+leaves : (old new it : Line) → new ≡ it → Leaves old it → Leaves old new
+leaves old new it is same = subst (Leaves old) (sym is) same
+
+gives_leaves : (old new : Line) (s s' : Station) (now : ℕ) (x : Came) (result : Bool) → Gives old new s s' now x result → Leaves old new
+gives_leaves old new s s' now NoneCame result (_, _, is) = leaves old new _ is (record { received = refl; fill = refl; came = refl })
+gives_leaves old new s s' now (BadOne none) result (_, _, is) = leaves old new _ is (record { received = refl; fill = refl; came = refl })
+gives_leaves old new s s' now (BadOne (some c)) result (_, _, is) = leaves old new _ is (record { received = refl; fill = refl; came = refl })
+gives_leaves old new s s' now (OneFrame f) result (_, _, _, _, _, is) = leaves old new _ is (record { received = refl; fill = refl; came = refl })
+
+-- ---- A list of them
+
+abbrev IsEntry : Came → Type 0
+IsEntry NoneCame = ⊥
+IsEntry _ = Unit {0}
+
+gathers_more : (left : ℕ) (r mid r' : Queue) (x : Came) (rest : List Came) → IsEntry x → TakesOne r mid x → Gathers left mid rest r'
+    → Gathers (suc left) r (x ∷ rest) r'
+gathers_more left r mid r' NoneCame rest is one more = absurd is
+gathers_more left r mid r' (BadOne c) rest is one more = (mid, one, more)
+gathers_more left r mid r' (OneFrame f) rest is one more = (mid, one, more)
+
+gathers_next : (left : ℕ) (r r' : Queue) (x : Came) (rest : List Came) → IsEntry x → Gathers (suc left) r (x ∷ rest) r'
+    → (mid : Queue) × TakesOne r mid x × Gathers left mid rest r'
+gathers_next left r r' NoneCame rest is all = absurd is
+gathers_next left r r' (BadOne c) rest is all = all
+gathers_next left r r' (OneFrame f) rest is all = all
+
+gives_entry : (old new : Line) (s s' : Station) (now : ℕ) (x : Came) → Gives old new s s' now x true → IsEntry x
+gives_entry old new s s' now NoneCame (never, _, _) = true≢false never
+gives_entry old new s s' now (BadOne c) _ = tt
+gives_entry old new s s' now (OneFrame f) _ = tt
+
+gathers_last : (old new : Line) (s s' : Station) (now : ℕ) (left : ℕ) (r r' : Queue) (x : Came) (rest : List Came)
+    → Gives old new s s' now x false → Gathers (suc left) r (x ∷ rest) r' → (rest ≡ []) × TakesOne r r' x
+gathers_last old new s s' now left r r' NoneCame rest _ all = all
+gathers_last old new s s' now left r r' (BadOne none) rest (never, _, _) _ = absurd (true≢false (sym never))
+gathers_last old new s s' now left r r' (BadOne (some c)) rest (never, _, _) _ = absurd (true≢false (sym never))
+gathers_last old new s s' now left r r' (OneFrame f) rest (never, _, _, _, _, _) _ = absurd (true≢false (sym never))
+
+hands_in : (p q : Port) (x : Came) → p.fill ≡ q.fill → Hands p x → Hands q x
+hands_in p q NoneCame is ours = tt
+hands_in p q (BadOne none) is ours = tt
+hands_in p q (BadOne (some c)) is ours = subst (λ f. IsOurs f.ring.setup.home f.ring.setup.chunks c) is ours
+hands_in p q (OneFrame f) is (ours, fits) = (subst (λ it. IsOurs it.ring.setup.home it.ring.setup.chunks f.chunk) is ours, fits)
+
+handed_in : (p q : Port) (all : List Came) → p.fill ≡ q.fill → AreHanded p all → AreHanded q all
+handed_in p q [] is ours = tt
+handed_in p q (x ∷ rest) is (one, more) = (hands_in p q x is one, handed_in p q rest is more)
+
+handed_more : (p : Port) (all : List Came) (x : Came) → AreHanded p all → Hands p x → AreHanded p (all ++ [ x ])
+handed_more p [] x ours one = (one, tt)
+handed_more p (y ∷ rest) x (first, more) one = (first, handed_more p rest x more one)
+
+first_of : (all : List Came) (x : Came) → get_elem? all 0 ≡ some x → all ≡ x ∷ drop 1 all
+first_of [] x is = absurd (cc only is)
+first_of (y ∷ rest) x is = ap (λ y. y ∷ rest) (cc only is)
+
+-- ---- So many, and then more
+
+so_append : (m n k : ℕ) (a b c : Line) (s t u : Station) (now : ℕ) → k ≡ m + n → TakesSo m a b s t now → TakesSo n b c t u now → TakesSo k a c s u now
+so_append m zero k a b c s t u now sum one (is, same) =
+    subst (λ (it : Line × Station). TakesSo k a it.0 s it.1 now) (sym (λ i. (is i, same i))) (subst (λ m. TakesSo m a b s t now) omega one)
+so_append m (suc n) k a b c s t u now sum one (mid, v, more, last) =
+    let next : suc (m + n) ≡ k = omega in
+    subst (λ k. TakesSo k a c s u now) next (mid, v, so_append m n (m + n) a b mid s t v now refl one more, last)
+
+pub line-impl-Line-take_many-returns-clause-done {𝓁} : needs.line-impl-Line-take_many-returns-clause-done-goal {𝓁}
+line-impl-Line-take_many-returns-clause-done known =
+    let now = known.args.now in
+    let first = known.take_some-first.result in
+    let second = known.take_some.result in
+    let (a, s, so, end) = known.take_some-first.ensures.done in
+    let (b, t, so', end') = known.take_some.ensures.done in
+    let ended : (first ≡ 32) × (known.borrow-take_some-2.new ≡ a) × (known.borrow-take_some.new ≡ s) =
+        elim end [ | inl it ↦ it | inr it ↦ absurd (omega only (it.0, known.if-first.is)) ] in
+    let (full, is, same) = ended in
+    let so : TakesSo first known.args.self.old known.borrow-take_some-2.new known.args.station.old known.borrow-take_some.new now =
+        subst (λ (it : Line × Station). TakesSo first known.args.self.old it.0 known.args.station.old it.1 now) (sym (λ i. (is i, same i))) so in
+    let all = so_append first second (first + second) _ _ b _ _ t now refl so so' in
+    (b, t, all, elim end' [
+      | inl it ↦ inl (omega only (it.0, full), it.1, it.2)
+      | inr it ↦ inr it.1
+    ])
+
+pub line-impl-Line-take_some-loop-count-preserved {𝓁} : needs.line-impl-Line-take_some-loop-count-preserved-goal {𝓁}
+line-impl-Line-take_some-loop-count-preserved known =
+    let inv = known.loop-count.invariant in
+    let l = known.loop-count.self in
+    let n = known.loop-count.count in
+    let x = known.remove-came.result in
+    let rest = known.borrow-remove.new in
+    let new = known.borrow-give-2.new in
+    let old = record l { came = rest } in
+    let gives : Gives old new known.loop-count.station known.borrow-give.new known.args.now x true = rw known.if-not-give.is at known.give.ensures.done in
+    let same = gives_leaves old new _ _ _ x true gives in
+    let split : l.came ≡ x ∷ rest = first_of l.came x known.remove-came.ensures.value ∙ ap (λ r. x ∷ r) (sym known.remove-came.ensures.rest) in
+    let left : 32 - n ≡ suc (31 - n) = omega only known.loop-count-test.is in
+    let all : Gathers (suc (31 - n)) inv.at (x ∷ rest) l.port.received = subst (λ n. Gathers n inv.at (x ∷ rest) l.port.received) left
+        (subst (λ came. Gathers (32 - n) inv.at came l.port.received) split inv.left) in
+    let (mid, one, more) = gathers_next (31 - n) inv.at l.port.received x rest (gives_entry old new _ _ _ x gives) all in
+    let (_, ours) = subst (AreHanded l.port) split inv.ours in
+    let next : (n + 1) % (2 ^ 32) ≡ suc n = omega only known.loop-count-test.is in
+    record {
+      held = known.give.ensures.held;
+      station = known.give.ensures.station;
+      spent = omega (next, inv.spent, known.give.ensures.spends);
+      at = mid;
+      left = subst (λ came. Gathers (32 - (n + 1) % (2 ^ 32)) mid came new.port.received) (sym same.came)
+        (subst (λ r. Gathers (32 - (n + 1) % (2 ^ 32)) mid rest r) (sym same.received) (subst (λ n. Gathers n mid rest l.port.received) omega more));
+      so = subst (λ n. TakesSo n known.args.self.old (as_if new mid) known.args.station.old known.borrow-give.new known.args.now) (sym next)
+        (as_if l inv.at, known.loop-count.station, inv.so, gives_takes old new _ _ _ x true inv.at mid gives one);
+      ours = subst (AreHanded new.port) (sym same.came) (handed_in l.port new.port rest (sym same.fill) ours);
+    }
+
+pub line-impl-Line-take_some-returns-then-not-give-clause-done {𝓁} : needs.line-impl-Line-take_some-returns-then-not-give-clause-done-goal {𝓁}
+line-impl-Line-take_some-returns-then-not-give-clause-done known =
+    let inv = known.loop-count.invariant in
+    let l = known.loop-count.self in
+    let n = known.loop-count.count in
+    let x = known.remove-came.result in
+    let rest = known.borrow-remove.new in
+    let new = known.borrow-give-2.new in
+    let old = record l { came = rest } in
+    let gives : Gives old new known.loop-count.station known.borrow-give.new known.args.now x false = rw known.if-not-give.is at known.give.ensures.done in
+    let same = gives_leaves old new _ _ _ x false gives in
+    let split : l.came ≡ x ∷ rest = first_of l.came x known.remove-came.ensures.value ∙ ap (λ r. x ∷ r) (sym known.remove-came.ensures.rest) in
+    let left : 32 - n ≡ suc (31 - n) = omega only known.loop-count-test.is in
+    let all : Gathers (suc (31 - n)) inv.at (x ∷ rest) l.port.received = subst (λ n. Gathers n inv.at (x ∷ rest) l.port.received) left
+        (subst (λ came. Gathers (32 - n) inv.at came l.port.received) split inv.left) in
+    let (none_left, one) = gathers_last old new _ _ _ (31 - n) inv.at l.port.received x rest gives all in
+    let takes = gives_takes old new _ _ _ x false inv.at l.port.received gives one in
+    let whole : known.args.self.new ≡ as_if new l.port.received =
+        known.end-self ∙ λ i. record new { port = record new.port { received = same.received i }; came = (same.came ∙ none_left) i } in
+    (as_if l inv.at, known.loop-count.station, inv.so, inr (known.loop-count-test.is,
+      subst (λ (it : Line × Station). Takes (as_if l inv.at) it.0 known.loop-count.station it.1 known.args.now false)
+        (sym (λ i. (whole i, known.end-station i))) takes))
+
+pub line-impl-Line-take_some-returns-clause-done {𝓁} : needs.line-impl-Line-take_some-returns-clause-done-goal {𝓁}
+line-impl-Line-take_some-returns-clause-done known =
+    let inv = known.loop-count.invariant in
+    let l = known.loop-count.self in
+    let full : known.loop-count.count ≡ 32 = omega only (known.loop-count.is-between, known.loop-count-test.is) in
+    let (none_left, same) = subst (λ n. Gathers (32 - n) inv.at l.came l.port.received) full inv.left in
+    let whole : known.args.self.new ≡ as_if l inv.at =
+        known.end-self ∙ λ i. record l { port = record l.port { received = same i }; came = none_left i } in
+    (as_if l inv.at, known.loop-count.station,
+      subst (λ n. TakesSo n known.args.self.old (as_if l inv.at) known.args.station.old known.loop-count.station known.args.now) full inv.so,
+      inl (refl, whole, known.end-station))
+
+-- ---- Taking them from the ring
+
+pub line-impl-Line-gather-loop-i-preserved {𝓁} : needs.line-impl-Line-gather-loop-i-preserved-goal {𝓁}
+line-impl-Line-gather-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let old = known.args.self.old in
+    let p = known.loop-i.self-port in
+    let q = known.borrow-take.new in
+    let i = known.loop-i.i in
+    let x = known.match-take.came in
+    let takes = known.take.ensures.done in
+    let same : x ≡ known.take.result = elim known.match-take.branch [
+      | inl way ↦ way.came-is ∙ sym way.in-Bad.is
+      | inr way ↦ elim way.after-match-get.branch [
+        | inl it ↦ grind_qf only (way.came-is, way.in-Frame.is, way.bytes_mut.ensures, it.end-value)
+        | inr it ↦ grind_qf only (way.came-is, way.in-Frame.is, way.bytes_mut.ensures, it.end-value)
+      ]
+    ] in
+    let is_entry : IsEntry x = elim known.match-take.branch [
+      | inl way ↦ subst IsEntry (sym way.came-is) tt
+      | inr way ↦ subst IsEntry (sym way.came-is) tt
+    ] in
+    let one : TakesOne p.received q.received x = subst (TakesOne p.received q.received) (sym same) takes.one in
+    let next : (i + 1) % (address_space known.target) ≡ suc i = rw known.wide_words.address_space (omega only known.loop-i-test.is) in
+    let left : suc (32 - (i + 1) % (address_space known.target)) ≡ 32 - i = omega (next, known.loop-i-test.is) in
+    let pushed : known.borrow-push-2.new ≡ known.loop-i.self-came ++ [ x ] = known.push-2.ensures.value in
+    let fill : p.fill ≡ q.fill = sym (ap (λ p. p.fill) takes.others) in
+    let sending : q.sending ≡ p.sending = ap (λ p. p.sending) takes.others in
+    record {
+      held = record {
+        port = known.take.ensures.sound;
+        is_due = inv.held.is_due;
+        called = record {
+          told = ap (λ s. s.ring.prepared) sending ∙ inv.held.called.told;
+          since = inv.held.called.since ∙ sym (ap (λ s. s.ring.done) sending);
+          then = inv.held.called.then;
+        };
+        linux = inv.held.linux;
+      };
+      same = λ j. record old { port = (takes.others ∙ ap (λ (o : Port). record o { received = q.received }) (ap (λ l. l.port) inv.same)) j; came = known.borrow-push-2.new };
+      more = λ rest end more.
+        subst (λ came. Gathers 32 old.port.received came end) (sym (append_assoc known.loop-i.self-came [ x ] rest) ∙ ap (λ came. came ++ rest) (sym pushed))
+          (inv.more (x ∷ rest) end (subst (λ n. Gathers n p.received (x ∷ rest) end) left (gathers_more _ p.received q.received end x rest is_entry one more)));
+      ours = subst (AreHanded q) (sym pushed) (handed_more q known.loop-i.self-came x (handed_in p q known.loop-i.self-came fill inv.ours)
+        (subst (Hands q) (sym same) known.take.ensures.ours));
+    }
+
+pub line-impl-Line-gather-returns-clause-all {𝓁} : needs.line-impl-Line-gather-returns-clause-all-goal {𝓁}
+line-impl-Line-gather-returns-clause-all known =
+    let inv = known.loop-i.invariant in
+    let start = known.args.self.old.port.received in
+    let i = known.loop-i.i in
+    let done : Gathers 32 start known.after-loop-i.self-came known.after-loop-i.self-port.received = elim known.after-loop-i.branch [
+      | inl way ↦
+          let one : TakesOne known.loop-i.self-port.received way.borrow-take.new.received NoneCame =
+              subst (TakesOne known.loop-i.self-port.received way.borrow-take.new.received) way.in-Nothing.is way.take.ensures.done.one in
+          let left : suc (31 - i) ≡ 32 - i = omega only way.loop-i-test.is in
+          let all = inv.more [ NoneCame ] way.borrow-take.new.received
+              (subst (λ n. Gathers n known.loop-i.self-port.received [ NoneCame ] way.borrow-take.new.received) left (refl, one)) in
+          rw (way.self-port-is, way.self-came-is, way.push.ensures.value) all
+      | inr way ↦
+          let left : zero ≡ 32 - i = omega only way.loop-i-test.is in
+          let all = inv.more [] known.loop-i.self-port.received
+              (subst (λ n. Gathers n known.loop-i.self-port.received [] known.loop-i.self-port.received) left (refl, refl)) in
+          rw (way.self-port-is, way.self-came-is) (subst (λ came. Gathers 32 start came known.loop-i.self-port.received) (append-nil known.loop-i.self-came) all)
+    ] in
+    rw known.end-self done
+
+pub line-impl-Line-gather-returns-clause-ours {𝓁} : needs.line-impl-Line-gather-returns-clause-ours-goal {𝓁}
+line-impl-Line-gather-returns-clause-ours known =
+    let inv = known.loop-i.invariant in
+    let done : AreHanded known.after-loop-i.self-port known.after-loop-i.self-came = elim known.after-loop-i.branch [
+      | inl way ↦
+          let fill : known.loop-i.self-port.fill ≡ way.borrow-take.new.fill = sym (ap (λ p. p.fill) way.take.ensures.done.others) in
+          rw (way.self-port-is, way.self-came-is, way.push.ensures.value)
+            (handed_more way.borrow-take.new known.loop-i.self-came NoneCame (handed_in known.loop-i.self-port way.borrow-take.new known.loop-i.self-came fill inv.ours) tt)
+      | inr way ↦ rw (way.self-port-is, way.self-came-is) inv.ours
+    ] in
+    rw known.end-self done
+
+-- ---- Giving one to the station
+
+pub line-impl-Line-give-returns-clause-done {𝓁} : needs.line-impl-Line-give-returns-clause-done-goal {𝓁}
+line-impl-Line-give-returns-clause-done known =
+    let old = known.args.self.old in
+    elim known.match-came.branch [
+      | inl way ↦ elim way.after-match-chunk.branch [
+        | inl it ↦ rw (way.in-Bad.is, it.in-Some.is) (refl, way.end-station, grind_qf)
+        | inr it ↦ rw (way.in-Bad.is, it.in-None.is) (refl, way.end-station, grind_qf)
+      ]
+      | inr way ↦
+          let got = way.receive-got.result in
+          let received : way.wrapping_add-received.result ≡ next old.counts.received = grind_qf only (way.wrapping_add-received.ensures, known.target) in
+          let broken : way.if-is_broken.self-counts-broken ≡ cond (is_broken got) (next old.counts.broken) old.counts.broken = elim way.if-is_broken.branch [
+            | inl it ↦
+                let more : it.wrapping_add-broken.result ≡ next old.counts.broken = grind_qf only (it.wrapping_add-broken.ensures, known.target) in
+                it.self-counts-broken-is ∙ more
+                ∙ ap (λ b. cond b (next old.counts.broken) old.counts.broken) (sym it.if-is_broken.is ∙ way.is_broken.ensures.value)
+            | inr it ↦ it.self-counts-broken-is
+                ∙ ap (λ b. cond b (next old.counts.broken) old.counts.broken) (sym it.if-is_broken.is ∙ way.is_broken.ensures.value)
+          ] in
+          let chunk : way.borrow-bytes_mut.new ≡ way.in-Frame.field-0.chunk = grind_qf only (way.bytes_mut-bytes.ensures, way.end-bytes) in
+          let port : known.match-came.self-port ≡ with_free old.port [ way.in-Frame.field-0.chunk ] =
+              way.self-port-is ∙ way.release-in-Frame.ensures.done ∙ ap (λ c. with_free old.port [ c ]) chunk in
+          let pool : known.args.self.new.pool ≡ way.borrow-next.new = ap (λ l. l.pool) known.end-self ∙ way.self-pool-is in
+          let whole : known.args.self.new ≡ record old { port = with_free old.port [ way.in-Frame.field-0.chunk ]; pool = known.args.self.new.pool; counts = record old.counts {
+              received = next old.counts.received; broken = cond (is_broken got) (next old.counts.broken) old.counts.broken } } =
+              known.end-self ∙ λ i. record old {
+              port = port i; pool = (way.self-pool-is ∙ sym pool) i; counts = record old.counts {
+                received = (way.self-counts-received-is ∙ received) i; bad = way.self-counts-bad-is i; broken = (way.self-counts-broken-is ∙ broken) i } } in
+          rw way.in-Frame.is
+          (refl, way.next.result, rw pool way.next.ensures.value, got, subst (λ bytes. Station-receives known.args.station.old known.args.station.new known.args.now known.args.now way.next.result bytes got)
+            ((way.index.ensures.value ∙ ap (λ bytes. between bytes way.in-Frame.field-0.start (way.in-Frame.field-0.start + way.in-Frame.field-0.len)) way.bytes_mut-bytes.ensures.before)) way.receive-got.ensures.done, whole)
+    ]

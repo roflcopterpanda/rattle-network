@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MIT
+
+//! Looks up the connections of several packets before the first of them is received.
+//!
+//! With thousands of connections, most packets find theirs in no cache near, and wait for memory several times. If the
+//! connections of a batch are read first, these waits overlap. So a driver that has several packets gives each to
+//! `Interface::notice`, then calls `Interface::fetch` once, and then `receive` for each, in their order, as without this.
+//!
+//! None of it changes the interface, which the calls borrow by `&`. So nothing has to be proved of what they find, and a wrong
+//! guess costs only time. Rattle has no instruction for this, so it reads a field of each line. `black_box` keeps the
+//! reads, which nothing else needs.
+
+use crate::connection::Connection;
+use crate::interface::Interface;
+use crate::key::Key;
+use crate::packet::TCP;
+use crate::streams::Streams;
+use crate::table::{Slot, Table, home};
+use core::hint::black_box;
+use wire::pseudo::Addresses;
+
+ghost { use Rattle.net.specs.Interface as spec };
+ghost { use Rattle.net.specs.Table as table_spec };
+
+/// How many packets are looked up at once. The L1 cache holds what is read for so many.
+pub const AHEAD: usize = 32;
+/// With fewer connections the caches hold most of them, and to look ahead costs about as much as it saves.
+const MANY: usize = 8192;
+/// How many slots of the table are searched for a connection.
+const TRIES: usize = 4;
+
+/// The packets that were noted: where the table's search for each begins, and its ports.
+#[derive(Drop)]
+pub struct Ahead {
+    slots: [usize; AHEAD],
+    ports: [u64; AHEAD],
+    count: usize,
+}
+
+impl Ahead {
+    pub fn new() -> Ahead {
+        Ahead { slots: [0; AHEAD], ports: [0; AHEAD], count: 0 }
+    }
+}
+
+/// The key of a segment's connection, if the packet has the usual headers. `receive` checks them later.
+#[inline(always)]
+fn key_of(packet: &[u8]) -> Option<Key> {
+    if packet.len() < 40 {
+        return None;
+    }
+    if packet[0] == 69 && packet[9] == TCP {
+        let source = u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]);
+        let destination = u32::from_be_bytes([packet[16], packet[17], packet[18], packet[19]]);
+        let port = u16::from_be_bytes([packet[22], packet[23]]);
+        return Some(Key::exact(&Addresses::V4(source, destination), u16::from_be_bytes([packet[20], packet[21]]), port));
+    }
+    if packet[0] / 16 == 6 && packet[6] == TCP && packet.len() >= 60 {
+        let mut source = [0; 16];
+        source.copy_from_slice(&packet[8..24]);
+        let mut destination = [0; 16];
+        destination.copy_from_slice(&packet[24..40]);
+        let port = u16::from_be_bytes([packet[42], packet[43]]);
+        return Some(Key::exact(&Addresses::V6(source, destination), u16::from_be_bytes([packet[40], packet[41]]), port));
+    }
+    None
+}
+
+impl Table {
+    /// Reads the slot where the search for a key begins, and says which it is.
+    #[inline(always)]
+    fn begin(&self, key: &Key) -> usize
+        requires { table_spec.Sound self.now }
+    {
+        let at = home(self.slots.len(), key.hash(&self.seed));
+        black_box(match self.slots.get(at) {
+            Some(Slot::Live(other, _)) => other.ports,
+            _ => 0,
+        });
+        at
+    }
+
+    /// Whose these ports are, as far as one of the first slots says.
+    #[inline(always)]
+    fn guess(&self, from: usize, ports: u64) -> Option<u32> {
+        for i in 0..TRIES {
+            match self.slots.get(from.wrapping_add(i)) {
+                Some(Slot::Live(other, value)) => {
+                    if other.ports == ports {
+                        return Some(*value);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Connection {
+    /// Reads a field of each line that a segment needs.
+    #[inline(always)]
+    fn read_ahead(&self) -> u64 {
+        let end = &self.end;
+        let words = end.connection.unacked ^ end.send.len ^ end.edge ^ end.trip ^ end.receive.next ^ end.receive.runs[4].at
+            ^ end.receive.runs[12].at ^ end.congestion.window ^ end.congestion.recover;
+        let times = end.timer.at ^ end.timer.sent_at ^ end.timer.limits.challenge_at ^ end.stamps.recent_at ^ end.congestion.unused_at
+            ^ end.congestion.cubic.began_at ^ self.began_at ^ self.leave_at;
+        let is_any = self.is_used | end.receive.has_runs;
+        words as u64 ^ times ^ is_any as u64 ^ self.port as u64 ^ self.incoming.len() as u64 ^ self.outgoing.len() as u64
+    }
+}
+
+impl Streams {
+    /// Reads a connection, and where its timer is.
+    #[inline(always)]
+    fn read_ahead(&self, i: u32) -> u64 {
+        let Some(it) = self.connections.get(i as usize) else {
+            return 0;
+        };
+        let time = match self.deadlines.at.get(i as usize) {
+            Some(p) => match self.deadlines.tree.get(*p as usize) {
+                Some(entry) => entry.time,
+                None => 0,
+            },
+            None => 0,
+        };
+        it.read_ahead() ^ time
+    }
+}
+
+impl Interface {
+    /// Whether there may be so many connections that it pays to look ahead.
+    #[inline(always)]
+    pub fn has_many(&self) -> bool {
+        self.streams.connections.len() >= MANY
+    }
+
+    /// Notes a packet that will be received soon. Nothing comes of it if it isn't a TCP segment, or if `AHEAD` are noted.
+    #[inline(always)]
+    pub fn notice(&self, ahead: &mut Ahead, packet: &[u8])
+        requires { spec.Sound self.now }
+    {
+        let Some(key) = key_of(packet) else {
+            return;
+        };
+        let at = self.streams.known.begin(&key);
+        let n = ahead.count;
+        if n < AHEAD {
+            ahead.slots[n] = at;
+            ahead.ports[n] = key.ports;
+            ahead.count = n + 1;
+        }
+    }
+
+    /// Reads the connections of the packets that were noted, and forgets these.
+    #[inline(never)]
+    pub fn fetch(&self, ahead: &mut Ahead) {
+        let mut seen: u64 = 0;
+        for (slot, ports) in ahead.slots.iter().zip(ahead.ports.iter()).take(ahead.count) {
+            if let Some(i) = self.streams.known.guess(*slot, *ports) {
+                seen ^= self.streams.read_ahead(i);
+            }
+        }
+        black_box(seen);
+        ahead.count = 0;
+    }
+}

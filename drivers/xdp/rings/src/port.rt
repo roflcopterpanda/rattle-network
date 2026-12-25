@@ -36,6 +36,14 @@ pub enum Arrival {
     Bad,
 }
 
+/// The same, for who takes several entries before he gives the first chunk back.
+pub enum Came {
+    Nothing,
+    Frame(Frame),
+    /// The entry made no sense. If it named a chunk, the caller has that now.
+    Bad(Option<Chunk>),
+}
+
 impl Port {
     /// Everything that the C function gave. All chunks are free, and nothing went through the rings.
     pub fn start(handed: Handed, chunks: u32, slots: u32) -> Port
@@ -126,6 +134,26 @@ impl Port {
         } else {
             self.free.push(chunk);
             Arrival::Bad
+        }
+    }
+
+    /// The next entry that came, like `receive`, but nothing goes to the free chunks.
+    pub fn take(&mut self) -> Came
+        requires sound { spec.Sound self.old }
+        ensures sound { spec.Sound self.new }
+        ensures done { spec.Takes self.old self.new result }
+        ensures ours { spec.Hands self.new result }
+    {
+        if self.received.available() == 0 {
+            return Came::Nothing;
+        }
+        let entry = self.received.next();
+        let Some(chunk) = entry.chunk else { return Came::Bad(None) };
+        let start = entry.address % CHUNK as u64;
+        if entry.rest <= CHUNK as u64 - start {
+            Came::Frame(Frame { chunk, start: start as u32, len: entry.rest as u32 })
+        } else {
+            Came::Bad(Some(chunk))
         }
     }
 

@@ -22,14 +22,17 @@ from Rattle.line.types.line-Step use Done, Nothing, Stuck
 from Rattle.multicast.specs.Round use AllDrawn
 from Rattle.multicast.specs.Station use IsDeadline, Transmits
 from Rattle.multicast.specs.Station use Receives as Station-receives
+from Rattle.multicast.specs.Station use Sound as Station-is-sound
 from Rattle.multicast.types use station-Got as Got, station-Station as Station
 from Rattle.random.specs.Pool use Draws, Stocks
 from Rattle.random.types use Pool
 from Rattle.rings.specs.Data use Chunk
-from Rattle.rings.specs.Port use Arrival, Flushes, Lends, MakesRoom, Port, Reclaims, Refills, Sends, Starves, Unsent, with_free
+from Rattle.rings.specs.Port use Arrival, Came, Flushes, Hands, Lends, MakesRoom, Port, Reclaims, Refills, Sends, Starves, TakesOne, Unsent, with_free
 from Rattle.rings.specs.Port use Receives as Port-receives
+from Rattle.rings.specs.Queue use Queue
 from Rattle.rings.types.port-Arrival use Bad, Frame
 from Rattle.rings.types.port-Arrival use Nothing as NoFrame
+from Rattle.rings.types.port-Came use Bad as BadOne, Frame as OneFrame, Nothing as NoneCame
 from Rattle.rings.specs.Port use Sound as Port-is-sound
 from Rattle.std.specs.System.Io use Exchange
 from Rattle.std.specs.System.Linux use Appends, Gave, Made, request
@@ -49,18 +52,28 @@ pub record IsCalled (l : Line) : Type 0 where
   pub since : l.woken.ring.1.done ≡ l.port.sending.ring.done
   pub then : l.woken.ring.1.prepared ≡ []
 
+-- Between two frames that came.
+pub record Held (l : Line) : Type 0 where
+  pub port : Port-is-sound l.port
+  pub is_due : l.is_due ≡ false
+  pub called : IsCalled l
+  pub linux : Linux-is-sound l.linux
+
 -- Between two calls.
 pub record Sound (l : Line) : Type 0 where
   pub port : Port-is-sound l.port
   pub is_due : l.is_due ≡ false
   pub called : IsCalled l
   pub linux : Linux-is-sound l.linux
+  -- The station has got every frame that was taken from the ring.
+  pub came : l.came ≡ []
 
 -- While frames are being written.
 pub record Loose (l : Line) : Type 0 where
   pub port : Port-is-sound l.port
   pub called : l.is_due ≡ false → IsCalled l
   pub linux : Linux-is-sound l.linux
+  pub came : l.came ≡ []
 
 -- The kernel has entries that it hasn't taken, or no chunk to put a frame into, or we have something that didn't fit.
 pub record IsBehind (old new : Line) (result : Bool) : Type 0 where
@@ -205,6 +218,57 @@ TakesSo (suc n) old new s s' now = (mid : Line) × (t : Station) × TakesSo n ol
 abbrev pub TakesAll : (old new : Line) (s s' : Station) (now count : ℕ) → Type 0
 TakesAll old new s s' now count = (taken : Line) × (t : Station) × TakesSo count old taken s t now
     × (((count ≡ 64) × (new ≡ taken) × (s' ≡ t)) ⊎ Takes taken new t s' now false)
+
+-- ---- Several entries are taken from the ring before the station gets the first. `TakesAll` holds all the same.
+
+-- So many entries in the order of the ring, or fewer if a look at the kernel's index showed that there are no more. Then `Nothing` is
+-- the last.
+abbrev pub Gathers : (left : ℕ) (old : Queue) → List Came → (new : Queue) → Type 0
+Gathers zero old came new = (came ≡ []) × (new ≡ old)
+Gathers (suc left) old [] new = ⊥
+Gathers (suc left) old (NoneCame ∷ rest) new = (rest ≡ []) × TakesOne old new NoneCame
+Gathers (suc left) old (x ∷ rest) new = (mid : Queue) × TakesOne old mid x × Gathers left mid rest new
+
+abbrev pub AreHanded : Port → List Came → Type 0
+AreHanded p [] = Unit {0}
+AreHanded p (x ∷ rest) = Hands p x × AreHanded p rest
+
+-- The station gets a frame that was taken before, or its chunk is free again.
+abbrev pub Gives : (old new : Line) (s s' : Station) (now : ℕ) → Came → (result : Bool) → Type 0
+Gives old new s s' now NoneCame result = (result ≡ false) × (s' ≡ s) × (new ≡ old)
+Gives old new s s' now (BadOne none) result =
+    (result ≡ true) × (s' ≡ s) × (new ≡ record old { counts = record old.counts { bad = next old.counts.bad } })
+Gives old new s s' now (BadOne (some c)) result =
+    (result ≡ true) × (s' ≡ s) × (new ≡ record old { port = with_free old.port [ c ]; counts = record old.counts { bad = next old.counts.bad } })
+Gives old new s s' now (OneFrame f) result = (result ≡ true) × (random : ℕ) × Draws old.pool new.pool random × (got : Got)
+    × Station-receives s s' now now random (between f.chunk.bytes f.start (f.start + f.len)) got
+    × (new ≡ record old { port = with_free old.port [ f.chunk ]; pool = new.pool; counts = record old.counts {
+      received = next old.counts.received; broken = cond (is_broken got) (next old.counts.broken) old.counts.broken } })
+
+abbrev pub TakesSome : (old new : Line) (s s' : Station) (now count : ℕ) → Type 0
+TakesSome old new s s' now count = (taken : Line) × (t : Station) × TakesSo count old taken s t now
+    × (((count ≡ 32) × (new ≡ taken) × (s' ≡ t)) ⊎ (count < 32 × Takes taken new t s' now false))
+
+-- A line as it would be if only the entries up to here had been taken from the ring.
+abbrev pub as_if : Line → Queue → Line
+as_if l received = record l { port = record l.port { received = received }; came = [] }
+
+-- After `i` entries: whatever is gathered from here on is gathered from the start on.
+pub record Gathering (i : ℕ) (start now : Line) : Type 0 where
+  pub held : Held now
+  pub same : now ≡ record start { port = record start.port { received = now.port.received }; came = now.came }
+  pub more : (rest : List Came) (end : Queue) → Gathers (32 - i) now.port.received rest end → Gathers 32 start.port.received (now.came ++ rest) end
+  pub ours : AreHanded now.port now.came
+
+-- After the station has got `count` of the gathered entries.
+pub record Giving (count : ℕ) (start now : Line) (s t : Station) (time : ℕ) : Type 0 where
+  pub held : Held now
+  pub station : Station-is-sound t
+  pub spent : Spends count start now
+  pub at : Queue
+  pub left : Gathers (32 - count) at now.came now.port.received
+  pub so : TakesSo count start (as_if now at) s t time
+  pub ours : AreHanded now.port now.came
 
 -- A frame from a packet socket.
 abbrev pub HeardOne : (old new : Line) (s s' : Station) (now : ℕ) → ℤ → (result : Bool) → Type 0
