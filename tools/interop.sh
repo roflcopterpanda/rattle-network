@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 # Checks examples/host on a TAP device against Linux's own stack, and then runs tools/multicast.py, tools/tails.py and those in
-# tools/xdp. It needs root, ping, ip, curl, nc, python3 and a C compiler, and
+# tools/xdp. It needs root, ping, ip, ethtool, curl, nc, python3 and a C compiler, and
 # works in network namespaces of its own, so it changes nothing outside.
 # Usage: tools/interop.sh [bulk], where bulk times instead of checking.
 set -uo pipefail
@@ -440,7 +440,7 @@ cut_by_linux() {
   echo "$((after - before)) segments"
   [ $((after - before)) -ge $((50000000 / 1460)) ]
 }
-ip link set v0 gso_max_segs 1
+ethtool -K v0 tso off gso off
 GATEWAY=$LINUX4
 for OFFLOAD in send both; do
   WIRE=(--offload $OFFLOAD)
