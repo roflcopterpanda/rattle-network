@@ -110,12 +110,15 @@ class Place:
 class Ours:
     """Our program, by drivers/xdp/filter/start."""
 
-    def __init__(self, place, mode, directory, device="x0", number="0"):
+    def __init__(self, place, mode, directory, device="x0", number="0", stdin=None):
         # The program has a user of its own, who can't look into everybody's directories.
         os.chmod(directory, 0o755)
         if not os.path.exists(f"{directory}/shared"):
             shutil.copy(f"{ROOT}/bazel-bin/examples/shared/shared", directory)
         read, self.commands = os.pipe()
+        if stdin is not None:
+            os.dup2(stdin, read)
+            os.close(stdin)
         os.set_blocking(read, False)
         self.program = subprocess.Popen(
             [f"{directory}/start", mode, device, number, f"{directory}/ours.o", USER, ALLOWED, f"{directory}/shared", "@interface", "@queue",
