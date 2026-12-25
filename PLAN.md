@@ -556,6 +556,23 @@ At the two largest MTUs every byte comes from memory, as the packets on their wa
 - The search for our sole address keeps its place, not the address. Taking 16 bytes round a loop cost IPv6 11% of its rate.
 - An emptied datagram queue starts again at its front. Before, 256 sockets walked through all entries of all their
   queues, and nearly each one missed the cache.
+- What each segment needs of a connection is together: a round trip touches 6 cache lines of it in each host, and not 11. For that
+  the structs have `repr(C)`, since the compiler else sorts fields by alignment, and `Connection` is aligned to 64 bytes, which
+  makes it 768 bytes and not 728. The scoreboard, CUBIC, the runs that wait and the limits on replies are in lines of their own. No
+  check or contract changed. Best / median ns, at three places of the code each:
+
+  | | before | after |
+  |---|---|---|
+  | TCP round trip, 1000 connections | 366 / 393 | 350 / 370 |
+  | Mixed traffic, a message, 1000 connections | 260 / 284 | 254 / 275 |
+  | Mixed traffic, a message, 10,000 connections | 588 / 797 | 592 / 702 |
+  | TCP round trip, 1 connection | 204 / 218 | 207 / 215 |
+
+  At 10,000 it scatters too much to be sure: a second run had 628 / 884 before and 601 / 891 after. At 256 all is in the cache
+  in any case, and nothing changed. One connection alone takes 0.8% more instructions. Its best times are 1 to 1.5% longer,
+  and its medians within 1.5% either way. The order alone gives most of the gain, and the alignment alone none. With both, the
+  place in the array no longer matters. A UDP socket is 192 bytes, of which a round trip needs all three lines, so it stayed as
+  it was. The hash table's slots are 64 bytes and lie on cache lines already.
 
 ## 9. Design: Ethernet, ICMP and routes (M2, M2b)
 
