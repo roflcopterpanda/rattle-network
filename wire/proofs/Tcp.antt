@@ -14,13 +14,13 @@ from Rattle.wire.crate.needs use
     tcp-peek-read-requires-clause-starts-goal, tcp-peek-returns-goal, tcp-read-returns-goal,
     tcp-push-returns-goal, tcp-push_mss-returns-goal,
     tcp-push_sack-edges-preserved-goal, tcp-push_sack-push-end-2-requires-goal, tcp-push_timestamps-returns-goal,
-    tcp-write_options-returns-goal, tcp-emit-returns-goal, tcp-push_sack-returns-then-blocks-eq0-goal,
+    tcp-write_options-returns-goal, tcp-write_fixed-returns-goal, tcp-emit-returns-goal, tcp-push_sack-returns-then-blocks-eq0-goal,
     tcp-push_sack_permitted-returns-goal, tcp-push_window_scale-returns-goal, tcp-read_options-options-preserved-goal
 from Rattle.wire.crate.proofs.Transport use known_range
 from Rattle.wire.specs.Checksum use ones_add, ones_sum
 from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-back, Bytes-each, norm, norm-norm, ones_sum-norm, word_sum
 from Rattle.wire.specs.Lemmas.Tcp use
-    Fits, Written, WritesOptions, only_timestamps, all_true, and_then, assembled, emit-total, next_edge,
+    Fits, Written, WritesOptions, only_timestamps, all_true, and_then, assembled, emit-total, fixed_bytes, next_edge,
     nothing_written, pushed, sack-room, reads, reads-nop, reads-option
 from Rattle.wire.specs.Ipv4 use u16_at, u32_at
 from Rattle.wire.specs.Pseudo use bytes32, pseudo_header, segment_sum
@@ -30,7 +30,7 @@ from Rattle.wire.specs.Tcp use
 from native.Bool use eqb, leb
 from native.List use drop, get_elem?, get_or, get_or-append, get_or-eq_default, length, length-drop, length-take_of_le, take, take-append-drop
 from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from Rattle.wire.types use tcp-Header as Header
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -46,6 +46,14 @@ big_endian-bytes32 n fits = λ i. [ a i, b i, c i, d i ]
     c = refl
     d : n / 2 ^ (8 * 0) % 256 ≡ n % 256
     d = omega
+
+big_endian-bytes16 : (n : ℕ) → n < 2 ^ 16 → big_endian 2 n ≡ [ n / 256, n % 256 ]
+big_endian-bytes16 n fits = λ i. [ a i, b i ]
+  where
+    a : n / 2 ^ (8 * 1) % 256 ≡ n / 256
+    a = omega fits
+    b : n / 2 ^ (8 * 0) % 256 ≡ n % 256
+    b = omega
 
 Bytes-front : (l : List ℕ) (n : ℕ) → Bytes l → Bytes (take n l)
 Bytes-front _ zero _ = tt
@@ -312,9 +320,47 @@ tcp-peek-returns known =
         ∙ ap (λ s. eqb s 65535) (sym whole))
         (sym is) )
 
+-- What is written from the start to the end is all that is there.
+all_written : (old new parts part : List ℕ) (end n : ℕ) → length old ≡ n → length part ≡ n → parts ≡ part
+    → Written old new 0 end parts → new ≡ part
+all_written old new parts part end n size whole is w =
+    sym (take-append-drop end new) ∙ ap₂ (λ a b. a ++ b) w.holds (w.behind ∙ drop-all old end (omega (size, whole, ap length is, w.end_is)))
+    ∙ append-nil parts ∙ is
+  where
+    drop-all : (l : List ℕ) (k : ℕ) → length l ≤ k → drop k l ≡ []
+    drop-all [] zero _ = refl
+    drop-all [] (suc k) _ = refl
+    drop-all (x ∷ l) zero long = absurd (omega long)
+    drop-all (x ∷ l) (suc k) long = drop-all l k (omega long)
+
+pub tcp-write_fixed-returns {𝓁} : tcp-write_fixed-returns-goal {𝓁}
+tcp-write_fixed-returns known =
+    let whole = and_then _ _ _ _ _ _ _ _ known.push-end.ensures.value
+      (and_then _ _ _ _ _ _ _ _ known.push-end-2.ensures.value
+        (and_then _ _ _ _ _ _ _ _ known.push-end-3.ensures.value
+          (and_then _ _ _ _ _ _ _ _ known.push-end-4.ensures.value
+            (and_then _ _ _ _ _ _ _ _ known.push-end-5.ensures.value
+              (and_then _ _ _ _ _ _ _ _ known.push-end-6.ensures.value
+                (and_then _ _ _ _ _ _ _ _ known.push-end-7.ensures.value known.push.ensures.value)))))) in
+    let source_port = known.to_be_bytes.ensures.value ∙ big_endian-bytes16 known.args.header.now.source_port known.ranges.header-source_port in
+    let destination_port = known.to_be_bytes-2.ensures.value
+      ∙ big_endian-bytes16 known.args.header.now.destination_port known.ranges.header-destination_port in
+    let sequence = known.to_be_bytes-3.ensures.value ∙ big_endian-bytes32 known.args.header.now.sequence known.ranges.header-sequence in
+    let acknowledgment = known.to_be_bytes-4.ensures.value
+      ∙ big_endian-bytes32 known.args.header.now.acknowledgment known.ranges.header-acknowledgment in
+    let window = known.to_be_bytes-5.ensures.value ∙ big_endian-bytes16 known.args.header.now.window known.ranges.header-window in
+    let checksum = known.to_be_bytes-6.ensures.value ∙ big_endian-bytes16 known.args.checksum known.ranges.checksum in
+    let urgent = known.to_be_bytes-7.ensures.value ∙ big_endian-bytes16 known.args.header.now.urgent known.ranges.header-urgent in
+    known.end-bytes ∙ all_written known.args.bytes.old known.borrow-push-8.new _
+      (fixed_bytes known.args.header.now known.args.offset known.args.flags known.args.checksum) known.push.result 20
+      known.requires refl
+      (λ i. source_port i ++ (destination_port i ++ (sequence i ++ (acknowledgment i
+        ++ ([ known.args.offset, known.args.flags ] ++ (window i ++ (checksum i ++ urgent i)))))))
+      whole
+
 pub tcp-write_options-returns {𝓁} : tcp-write_options-returns-goal {𝓁}
 tcp-write_options-returns known =
-    let o = known.args.options.now in
+    let o = known.args.options in
     let end = known.push_sack-end.result in
     let whole = and_then _ _ _ _ _ _ _ _ known.push_mss-end.ensures.value
       (and_then _ _ _ _ _ _ _ _ known.push_window_scale-end.ensures.value
@@ -372,7 +418,7 @@ tcp-emit-returns known =
       urgent = known.ranges.header-urgent;
     } in
     let flags_is : known.flags.result ≡ flags h = known.flags.is in
-    let fixed_is = known.end-fixed ∙ known.copy_from_slice.ensures.value in
+    let fixed_is = known.end-fixed ∙ known.write_fixed.ensures.value in
     let parts = assembled known.args.packet.old known.args.packet.new known.split_at_mut-fixed.result.0.new rest part h.header_len
       (ap length fixed_is)
       (known.end-packet ∙ known.split_at_mut-fixed.ensures.writes_back

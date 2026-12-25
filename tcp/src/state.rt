@@ -360,12 +360,12 @@ impl Connection {
         control
     }
 
-    /// A segment with `len` bytes of text arrives.
-    pub fn arrives(&mut self, header: &Header, len: u32) -> Outcome
-        requires { len ≤ spec.longest_text }
-        ensures { spec.Arrives self.old header.now len self.new result }
+    /// Whether a segment is what most are in ESTABLISHED: the next text, an ACK or both.
+    #[inline(always)]
+    pub fn is_next(&self, header: &Header, len: u32) -> bool
+        ensures { len ≤ spec.longest_text → result ≡ true → parts.IsNext self.now header.now len }
     {
-        if let State::Established = self.state
+        matches!(self.state, State::Established)
             && header.sequence == self.expected
             && len <= self.receive_window
             && header.acknowledgment.wrapping_sub(self.unacked) <= self.next.wrapping_sub(self.unacked)
@@ -373,7 +373,14 @@ impl Connection {
             && header.ack
             && !(header.syn || header.fin || header.rst)
             && header.options.is_some()
-        {
+    }
+
+    /// A segment with `len` bytes of text arrives.
+    pub fn arrives(&mut self, header: &Header, len: u32) -> Outcome
+        requires { len ≤ spec.longest_text }
+        ensures { spec.Arrives self.old header.now len self.new result }
+    {
+        if self.is_next(header, len) {
             return self.in_order(header, len);
         }
         self.any_other(header, len)

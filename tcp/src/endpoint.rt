@@ -221,6 +221,13 @@ fn window(room: u32, promised: u32, step: u32, scale: u32) -> u16
 }
 
 impl Segment {
+    /// Whether it is what most are: text or an ACK, with no options but for timestamps.
+    #[inline(always)]
+    pub fn is_plain(&self) -> bool {
+        self.control.ack && !self.control.syn && !self.control.rst && self.mss.is_none() && self.window_scale.is_none()
+            && !self.sack_permitted && self.blocks == 0
+    }
+
     /// The wire's header for it.
     #[inline(always)]
     pub fn header(&self, source_port: u16, destination_port: u16) -> Header
@@ -489,6 +496,12 @@ impl Endpoint {
     }
 
     // ---- What arrives
+
+    /// Whether a segment is what most are on a connection that is open: the next text, an ACK or both.
+    #[inline(always)]
+    pub fn is_next(&self, header: &Header, len: u32) -> bool {
+        self.connection.is_next(header, len) && self.connection.syn_acked
+    }
 
     /// A segment arrives, whose text goes to the ring `incoming`. `outgoing` is the size of the other ring.
     #[inline(always)]
@@ -980,28 +993,31 @@ impl Endpoint {
         if out.heard {
             self.timer.heard(now, &config.timers);
         }
-        match out.reply {
-            Reply::NoReply => {}
-            Reply::Later => {
-                self.timer.received(now, &config.timers, readable, config.mss as u32);
-                // RFC 5681, 4.2: at once if it fills a gap, or part of one.
-                if self.receive.has_runs || readable != out.part.keep {
-                    self.timer.ack_now(now);
-                }
+        // Those that come often are asked for first, and only the rest are left to a table of jumps.
+        if let Reply::Later = out.reply {
+            self.timer.received(now, &config.timers, readable, config.mss as u32);
+            // RFC 5681, 4.2: at once if it fills a gap, or part of one.
+            if self.receive.has_runs || readable != out.part.keep {
+                self.timer.ack_now(now);
             }
-            Reply::Ack => {
-                // The ACK of an old segment is for a peer that lost the one before.
-                if out.heard || self.timer.may_repeat(now) {
-                    self.timer.ack_now(now);
+        } else if let Reply::NoReply = out.reply {
+        } else {
+            match out.reply {
+                Reply::NoReply | Reply::Later => {}
+                Reply::Ack => {
+                    // The ACK of an old segment is for a peer that lost the one before.
+                    if out.heard || self.timer.may_repeat(now) {
+                        self.timer.ack_now(now);
+                    }
                 }
-            }
-            Reply::Challenge => {
-                if self.timer.may_challenge(now) {
-                    self.timer.ack_now(now);
+                Reply::Challenge => {
+                    if self.timer.may_challenge(now) {
+                        self.timer.ack_now(now);
+                    }
                 }
+                Reply::Syn | Reply::SynAck => self.answer = Answer::Syn,
+                Reply::Reset(_) | Reply::ResetAck(_) => self.answer = Answer::Refusal(out.reply),
             }
-            Reply::Syn | Reply::SynAck => self.answer = Answer::Syn,
-            Reply::Reset(_) | Reply::ResetAck(_) => self.answer = Answer::Refusal(out.reply),
         }
         if out.time_wait {
             self.timer.start(now, &config.timers, Wait::Linger);
