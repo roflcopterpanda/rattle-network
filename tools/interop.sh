@@ -275,6 +275,12 @@ if [ "${1:-}" = bulk ]; then
       sleep 1
     fi
     curl -sS -o /dev/null -w 'from us  %{speed_download}\n' http://$OURS4/2000000000 | awk '{ printf "%s %s %.2f Gbit/s\n", $1, $2, $3 * 8 / 1e9 }'
+    if [ $stack != smoltcp ]; then  # Its example has one server for each port.
+      start=$(date +%s%N)
+      for i in 1 2 3 4; do curl -sS -o /dev/null http://$OURS4/500000000 & four[i]=$!; done
+      wait "${four[@]}"
+      awk -v t=$(($(date +%s%N) - start)) 'BEGIN { printf "from us, 4 at once  %.2f Gbit/s\n", 16e9 / t }'
+    fi
     python3 - $OURS4 <<'P'
 import socket, sys, time
 s = socket.create_connection((sys.argv[1], 9))
@@ -422,6 +428,27 @@ check "gateway: our ping to behind it" answered $FAR4 1000
 sleep 1
 check "gateway: we get a file of 10 MB from behind it" fetch $FAR4 8000 file "$DIR/www/file"
 check "gateway: nobody at the address" no_host 10.2.0.77
+
+# Here Linux has to cut our long frames, since the link to the second namespace takes only single segments.
+cut_by_linux() {
+  local before after
+  before=$(cat /sys/class/net/v0/statistics/tx_packets)
+  far curl -sS -m 60 -o "$DIR/got" http://$OURS4/50000000 && cmp "$DIR/got" <(body 50000000) || return 1
+  after=$(cat /sys/class/net/v0/statistics/tx_packets)
+  echo "$((after - before)) segments"
+  [ $((after - before)) -ge $((50000000 / 1460)) ]
+}
+ip link set v0 gso_max_segs 1
+GATEWAY=$LINUX4
+for OFFLOAD in send both; do
+  WIRE=(--offload $OFFLOAD)
+  device
+  serve
+  check "offload $OFFLOAD, gateway: a body of 50 MB, cut by Linux" cut_by_linux
+  stop
+done
+WIRE=() OFFLOAD= GATEWAY=
+device
 tools/multicast.py || FAILED=1
 check "the end of a message comes soon if its last segments get lost" tools/tails.py ours "$HOST"
 tools/xdp/check.sh || FAILED=1

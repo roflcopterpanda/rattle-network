@@ -24,8 +24,10 @@ ghost { use Rattle.tcp.specs.Timer as timer_spec };
 
 /// How many frames go in one direction before the other direction and the application have their turn.
 const BATCH: usize = 64;
-/// The same if segments are joined: enough for a few frames of 64 KiB.
-const JOINED: usize = 192;
+/// The same if segments are joined. It is enough for a few frames of 64 KiB, or for some segments of each of many connections.
+const JOINED: usize = 512;
+/// How many connections are joined at a time.
+const RUNS: usize = 32;
 /// It sleeps no longer than this, in microseconds.
 const LONGEST: u64 = 1_000_000;
 const EINTR: isize = -4;
@@ -41,8 +43,9 @@ pub struct Tap {
     /// The device is gone, so nothing more will come.
     pub is_over: bool,
     pool: Pool,
-    /// The segments that go to the device as one frame, if it cuts them.
-    run: Option<Run>,
+    /// The segments that go to the device as one frame, if it cuts them. Connections take turns, so there are several runs. Only open
+    /// ones are kept, and none when `send` returns.
+    runs: Vec<Run>,
     trusts: bool,
     /// Where a frame that came begins.
     start: usize,
@@ -61,7 +64,7 @@ impl Tap {
     #[unconfined]
     pub fn new(device: u32, mtu: usize) -> Tap {
         Tap { device, buffer: vec![0; mtu.saturating_add(14).max(1514)], epoch: Instant::now(), refused: 0, is_over: false, pool: Pool::new(),
-            run: None, trusts: false, start: 0 }
+            runs: Vec::new(), trusts: false, start: 0 }
     }
 
     /// For a device that was opened with IFF_VNET_HDR and has ten bytes in front of each frame (`offload`), as is Linux's default.
@@ -73,7 +76,9 @@ impl Tap {
     #[unconfined]
     pub fn joining(device: u32, mtu: usize, trusts: bool) -> Tap {
         let mut tap = Tap::new(device, mtu.max(if trusts { MOST } else { 0 }).saturating_add(HEADER));
-        tap.run = Some(Run::new());
+        for _ in 0..RUNS {
+            tap.runs.push(Run::new());
+        }
         tap.trusts = trusts;
         tap.start = HEADER;
         tap
@@ -103,7 +108,7 @@ impl Tap {
         let Some(bytes) = self.buffer.get_mut(..len as usize) else {
             return None;
         };
-        if self.run.is_some() && !offload::open(bytes, self.trusts) {
+        if self.runs.len() != 0 && !offload::open(bytes, self.trusts) {
             return Some(Got::Foreign);
         }
         let Some(frame) = self.buffer.get(self.start..len as usize) else {
@@ -120,6 +125,47 @@ impl Tap {
         self.buffer.get(self.start..).unwrap_or(&[])
     }
 
+    /// Puts the first `len` bytes of the buffer into a run, or writes them. What is in a run goes out before anything of the same
+    /// connection that can't join it.
+    #[unconfined]
+    #[inline(always)]
+    fn join(&mut self, len: usize) {
+        let Some(frame) = self.buffer.get(..len) else {
+            return;
+        };
+        let mut place = None;
+        for (i, run) in self.runs.iter_mut().enumerate() {
+            if run.is_empty() {
+                place = place.or(Some(i));
+            } else if run.add(frame) {
+                if !run.is_open() {
+                    write(self.device, run, &mut self.refused);
+                }
+                return;
+            } else if run.is_same(frame) {
+                write(self.device, run, &mut self.refused);
+                place = place.or(Some(i));
+            }
+        }
+        // With more connections than runs all but one run stay as they are, so that these still get long.
+        if let Some(run) = self.runs.get_mut(place.unwrap_or(0)) {
+            write(self.device, run, &mut self.refused);
+            if !run.add(frame) {
+                self.refused = self.refused.saturating_add(1);
+            }
+            if !run.is_open() {
+                write(self.device, run, &mut self.refused);
+            }
+        }
+    }
+
+    #[unconfined]
+    fn flush(&mut self) {
+        for run in self.runs.iter_mut() {
+            write(self.device, run, &mut self.refused);
+        }
+    }
+
     /// Sends what the station has to send, up to a batch. It says whether there may be more.
     #[unconfined]
     pub fn send(&mut self, station: &mut Station) -> bool
@@ -127,23 +173,18 @@ impl Tap {
         ensures { spec.Sound station.new }
     {
         let now = self.now();
-        if let Some(run) = &mut self.run {
+        if self.runs.len() != 0 {
             for _ in 0..JOINED {
                 if self.buffer.len() < 14 || self.buffer.len() - 14 < station.host.ip.mtu {
                     return false;
                 }
                 let Some(len) = station.transmit(now, &mut self.buffer) else {
-                    write(self.device, run, &mut self.refused);
+                    self.flush();
                     return false;
                 };
-                if let Some(frame) = self.buffer.get(..len) && !run.add(frame) {
-                    write(self.device, run, &mut self.refused);
-                    if !run.add(frame) {
-                        self.refused = self.refused.saturating_add(1);
-                    }
-                }
+                self.join(len);
             }
-            write(self.device, run, &mut self.refused);
+            self.flush();
             return true;
         }
         for _ in 0..BATCH {

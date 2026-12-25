@@ -729,6 +729,39 @@ that is sent to it, and has one second between any two questions, where we have 
 **The driver.** `drivers/tap` reads and writes one frame a call, and waits with `ppoll` until the station's `deadline`.
 Rattle's library can't attach to a TAP device, so `tools/tap.py` does and passes the descriptor.
 
+### Many segments in one frame
+
+Over TAP the system calls take most of the time, one for each frame. Linux can take many segments of one connection as one frame and cut
+them itself, or not cut them at all if they stay on this machine, as with TSO and GSO. Each frame then has a `struct virtio_net_hdr` in
+front (VIRTIO 1.2, 5.1.6). `Tap::joining` uses this, and `Tap::new` does as before. Whoever attaches the device chooses (`tools/tap.py --offload`):
+
+- `send`: we write joined frames. Whatever comes is one packet a frame, with its checksum.
+- `both`: Linux also gives us joined frames, and leaves the checksum to us for what comes from this machine.
+
+**How it fits.** All of it is in the driver, so no contract of the stack changes. The station makes the same segments as before, each within the
+congestion window and the peer's, with SACK as before, and a `Run` (`drivers/offload`) joins those that follow each other: the same IP header but
+for the length and its checksum, the same acknowledgment, window and options, and the next sequence number. Only the last may be shorter
+or have a FIN. PSH stays if the last has it (RFC 9293, 3.9.1.2). `Run::add` takes one frame at a time from anywhere, so a batch over
+many connections can call it. Connections take turns with the station, so the driver keeps 32 runs, and writes a run before anything of the same
+connection that can't join it. None is left when `Tap::send` returns, so nothing waits for more.
+
+On receiving, `offload::open` completes the checksum as a network card would, and the station takes the frame as one long segment, of
+which it checks the checksum as always. **ACKs:** a joined frame counts as one segment, so one ACK answers up to 64 KiB. RFC 5681, 4.2, wants one for at
+least every second full-sized segment, as a "SHOULD". A sender whose window grows with each ACK grows more slowly then, but Linux counts the
+bytes that an ACK covers, and answers what its own GRO joined in the same way. Without `both` nothing changes.
+
+**What is proved** (`drivers/offload/specs/Offload.antt`): what we write is a single frame as it was, or one that by VIRTIO's rules is cut into
+exactly the frames that were joined, in their order, with each byte of their text, their sequence numbers and flags (`StandsFor`, `Cuts`),
+except that PSH is only left on the last. The length, IPv4's checksum and the pseudo-header's sum are right. A frame whose checksum isn't
+complete is only taken with `trusts` (`Opens`).
+
+**What is trusted:** that Linux cuts as `Cuts` says and computes the checksums of what it cuts, and with `both` that a frame without
+a checksum came as it was sent. Between two programs of one machine only the kernel copies it, and Linux's own sockets trust the same. So `both` is off by
+default. When a run is written isn't proved: neither that frames of one connection go out in order nor that none is left. Both are only tested.
+
+**What is tested:** `tools/interop.sh` runs all that Linux asks and most of what we ask in both modes, and with loss, repeats and delays, of joined
+frames too.
+
 ## 10. Design: IP fragments (M4b)
 
 **The parts.** `fragments/` knows nothing of sockets, and `link::host::Host` uses it.

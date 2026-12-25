@@ -133,6 +133,25 @@ impl Run {
         self.count == 0
     }
 
+    /// Whether another frame may follow.
+    pub fn is_open(&self) -> bool
+        ensures { result ≡ self.now.is_open }
+    {
+        self.is_open
+    }
+
+    /// Whether a frame has the same addresses and ports as those in an open run. It mustn't overtake them.
+    #[inline(always)]
+    pub fn is_same(&self, frame: &[u8]) -> bool
+        ensures { result ≡ false → self.now.is_open ≡ true → spec.Differs self.now.shape.is_v6 (spec.part 10 self.now.end self.now.bytes) frame.now }
+    {
+        let (from, to) = if self.shape.is_v6 { (22, 58) } else { (26, 38) };
+        if !self.is_open || frame.len() < to {
+            return false;
+        }
+        self.bytes[HEADER + from..HEADER + to] == frame[from..to]
+    }
+
     /// Takes one more frame, if it is the first and not longer than `MOST`, or if it is the next segment of the same connection.
     #[inline(always)]
     pub fn add(&mut self, frame: &[u8]) -> bool

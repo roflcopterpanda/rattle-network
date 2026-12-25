@@ -14,7 +14,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<�
 from Rattle.offload.types use Run, Shape
 from Rattle.wire.specs.Checksum use ones_sum
 from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
-from RattleGenerated.Prelude use ◌⊎◌
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
 from native.Bool use eqb, leb, ltb
 from native.List use drop, length, take
 from std.Bool use Bool, cond, false, true, ◌&&◌
@@ -73,6 +73,11 @@ pub record IsPart (s : Shape) (first : List ℕ) (at : ℕ) (frame : List ℕ) :
   pub acknowledgment : part (s.tcp + 8) (s.tcp + 13) first ≡ part (s.tcp + 8) (s.tcp + 13) frame
   pub window : part (s.tcp + 14) (s.tcp + 16) first ≡ part (s.tcp + 14) (s.tcp + 16) frame
   pub options : part (s.tcp + 18) s.text first ≡ part (s.tcp + 18) s.text frame
+
+-- The frame is too short to have addresses and ports where `first` has them, or they are others.
+abbrev pub Differs : (is_v6 : Bool) → (first frame : List ℕ) → Type 0
+Differs false first frame = (length frame < 38) ⊎ (part 26 38 first ≢ part 26 38 frame)
+Differs true first frame = (length frame < 58) ⊎ (part 22 58 first ≢ part 22 58 frame)
 
 -- What the device cuts from the text of `whole`: pieces of `size` bytes, of which the last may be shorter, each with the headers of
 -- `whole` and its own sequence number. The last has the flags of `whole`. The device takes PSH and FIN from the others, so none of the
