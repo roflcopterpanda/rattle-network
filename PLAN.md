@@ -571,8 +571,10 @@ say that it is ours, and not the machine: section 9 has the numbers, the causes,
 The medians of bulk TCP move most. In one of the three runs smoltcp's best at MTU 9000 was ahead by 8%.
 At the two largest MTUs every byte comes from memory, as the packets on their way are more than the cache holds.
 
-**Against fastcp and Linux.** `sudo tools/compare.sh rivals` makes both tables below. The first has the best / median of 11 rounds in turns, 24 December 2026, before
-most of the changes below (`0bc61c1`): a TCP round trip of ours takes 11 to 13% less since.
+**Against fastcp and Linux.** `sudo tools/compare.sh rivals` makes both tables below. The first has the best / median of 11 rounds in turns at
+version 0.3.0, 25 December 2026. Seven rows had three such runs, and have the best of all / the middle one of the three medians: bulk with 64 KiB, with 1 MiB
+and with 256 sockets, and the round trips with 1 and 256. The machine was busier than for the tables above, and some medians are half of
+the best rate or twice the best time, whatever the stack. So compare the best ones first.
 
 *fastcp 0.13.2* is a fork of smoltcp 0.13.0 for low latency on x86-64 with DPDK. It leaves nothing out: checksums, timers and checks are
 smoltcp's. It adds a hash table for the TCP connections that segments come for (128 slots, of which it fills 64), sends up to 4 segments of a socket
@@ -585,30 +587,30 @@ stacks in memory. The same code gives all of them the same messages.
 
 | IPv4, one thread | smoltcp 0.14.0 | fastcp 0.13.2 | ours | ours, Ethernet | Linux, no offloads | Linux, offloads |
 |---|---|---|---|---|---|---|
-| TCP, MTU 1500, 64 KiB, Gbit/s | 44.5 / 43.9 | 22.0 / 21.5 | 54.5 / 53.9 | 49.5 / 47.5 | 20.3 / 19.9 | 96.0 / 94.3 |
-| TCP, MTU 1500, 1 MiB, Gbit/s | 23.3 / 21.0 | 14.3 / 12.6 | 31.5 / 28.5 | 28.0 / 25.3 | 7.8 / 6.5 | 41.9 / 32.3 |
-| TCP, MTU 9000, 1 MiB, Gbit/s | 32.4 / 31.7 | 18.6 / 18.3 | 32.0 / 31.6 | 32.2 / 31.0 | 19.5 / 13.0 | 34.1 / 30.2 |
-| TCP, MTU 65535, 1 MiB, Gbit/s | 29.8 / 29.1 | 18.7 / 17.7 | 31.6 / 30.1 | 32.1 / 30.4 | 23.0 / 19.6 | 28.0 / 27.3 |
-| TCP round trip, 64 bytes, 1 socket, µs | 0.32 / 0.32 | 0.44 / 0.44 | 0.21 / 0.21 | 0.30 / 0.30 | 2.10 / 2.11 | 1.89 / 1.92 |
-| TCP round trip, 64 bytes, 64 sockets, µs | 4.11 / 4.26 | 8.39 / 8.74 | 0.24 / 0.37 | 0.33 / 0.35 | 2.18 / 2.27 | 2.00 / 2.05 |
-| TCP round trip, 64 bytes, 256 sockets, µs | 15.1 / 15.6 | 30.9 / 32.0 | 0.27 / 0.39 | 0.36 / 0.49 | 2.46 / 2.88 | 2.23 / 2.55 |
-| TCP, MTU 1500, 16 KiB, 64 sockets, Gbit/s | 25.0 / 19.6 | 19.0 / 14.8 | 40.8 / 36.4 | 34.3 / 28.2 | 12.4 / 10.5 | 58.8 / 47.2 |
-| TCP, MTU 1500, 16 KiB, 256 sockets, Gbit/s | 12.0 / 10.6 | 17.8 / 15.3 | 27.2 / 22.4 | 26.3 / 22.2 | 11.3 / 9.1 | 40.2 / 32.8 |
-| UDP round trip, 18 bytes, 1 socket, µs | 0.20 / 0.21 | 0.21 / 0.21 | 0.10 / 0.11 | 0.17 / 0.17 | 1.39 / 1.41 | 1.40 / 1.42 |
-| UDP one way, 18 bytes, 1 socket, million/s | 11.1 / 10.3 | 10.2 / 10.0 | 22.7 / 22.3 | 16.1 / 15.9 | 1.4 / 1.4 | 1.4 / 1.4 |
-| UDP round trip, 18 bytes, 256 sockets, µs | 4.75 / 4.96 | 1.87 / 2.92 | 0.22 / 0.32 | 0.30 / 0.35 | 1.44 / 1.55 | 1.46 / 1.91 |
-| UDP one way, 18 bytes, 256 sockets, million/s | 1.1 / 1.1 | 2.6 / 2.5 | 20.0 / 19.0 | 14.8 / 13.7 | 1.5 / 1.4 | 1.4 / 1.4 |
-| opening each of 64 connections, µs | 3.14 / 3.46 | 2.96 / 3.17 | 0.89 / 1.01 |  | 6.23 / 6.95 | 6.45 / 6.80 |
-| opening each of 1000 connections, µs | 38.0 / 39.7 | 35.5 / 36.4 | 0.68 / 0.76 |  | 6.77 / 6.97 | 6.68 / 6.86 |
-| TCP, mixed, 1 socket, µs a message | 0.15 / 0.16 | 0.22 / 0.23 | 0.11 / 0.11 |  | 1.20 / 1.22 | 1.08 / 1.12 |
-| TCP, mixed, 64 sockets, µs a message | 1.57 / 1.65 | 3.03 / 3.86 | 0.21 / 0.22 |  | 1.31 / 1.34 | 1.20 / 1.23 |
-| TCP, mixed, 256 sockets, µs a message | 5.48 / 5.68 | 11.5 / 11.7 | 0.22 / 0.26 |  | 1.47 / 1.60 | 1.37 / 1.45 |
-| TCP, mixed, 1000 sockets, µs a message | 24.0 / 29.6 | 48.0 / 62.5 | 0.27 / 0.32 |  | 1.87 / 2.36 | 1.74 / 1.92 |
-| UDP, mixed, 1 socket, µs a message | 0.14 / 0.17 | 0.17 / 0.18 | 0.09 / 0.10 |  | 0.76 / 0.78 | 0.73 / 0.81 |
-| TCP and UDP, mixed, 1 socket, µs a message | 0.19 / 0.22 | 0.25 / 0.30 | 0.14 / 0.16 |  | 1.13 / 1.16 | 1.04 / 1.20 |
-| UDP, mixed, 256 sockets, µs a message | 1.61 / 2.33 | 0.71 / 1.13 | 0.13 / 0.18 |  | 0.80 / 1.12 | 0.77 / 1.03 |
-| TCP and UDP, mixed, 256 sockets, µs a message | 6.85 / 8.81 | 12.2 / 15.1 | 0.23 / 0.37 |  | 1.45 / 1.83 | 1.40 / 1.60 |
-| TCP, mixed, 10,000 sockets, µs a message | 380 / 468 | 522 / 596 | 0.83 / 1.00 |  |  |  |
+| TCP, MTU 1500, 64 KiB, Gbit/s | 44.3 / 32.4 | 21.9 / 19.0 | 58.7 / 53.1 | 53.0 / 43.6 | 20.7 / 18.3 | 97.6 / 87.8 |
+| TCP, MTU 1500, 1 MiB, Gbit/s | 32.7 / 21.2 | 18.6 / 12.1 | 43.8 / 29.9 | 40.3 / 27.6 | 9.3 / 6.5 | 57.6 / 28.3 |
+| TCP, MTU 9000, 1 MiB, Gbit/s | 32.3 / 27.0 | 18.6 / 16.7 | 30.1 / 27.6 | 28.2 / 26.1 | 14.1 / 11.3 | 41.6 / 16.8 |
+| TCP, MTU 65535, 1 MiB, Gbit/s | 30.8 / 28.0 | 18.0 / 16.7 | 31.7 / 28.3 | 30.8 / 28.3 | 31.8 / 18.1 | 28.5 / 25.2 |
+| TCP round trip, 64 bytes, 1 socket, µs | 0.32 / 0.34 | 0.44 / 0.47 | 0.18 / 0.20 | 0.26 / 0.28 | 2.02 / 2.26 | 1.86 / 2.05 |
+| TCP round trip, 64 bytes, 64 sockets, µs | 3.91 / 7.18 | 8.05 / 14.6 | 0.22 / 0.41 | 0.30 / 0.53 | 2.14 / 3.32 | 1.96 / 3.00 |
+| TCP round trip, 64 bytes, 256 sockets, µs | 13.9 / 15.3 | 30.9 / 33.1 | 0.25 / 0.44 | 0.32 / 0.50 | 2.38 / 2.71 | 2.19 / 3.07 |
+| TCP, MTU 1500, 16 KiB, 64 sockets, Gbit/s | 21.4 / 10.9 | 18.7 / 10.1 | 39.0 / 17.2 | 35.6 / 16.0 | 11.3 / 6.1 | 56.0 / 24.0 |
+| TCP, MTU 1500, 16 KiB, 256 sockets, Gbit/s | 13.9 / 11.2 | 19.0 / 16.9 | 31.0 / 21.5 | 29.1 / 20.2 | 12.3 / 9.3 | 42.1 / 32.4 |
+| UDP round trip, 18 bytes, 1 socket, µs | 0.20 / 0.21 | 0.21 / 0.22 | 0.11 / 0.11 | 0.15 / 0.16 | 1.38 / 1.42 | 1.38 / 1.44 |
+| UDP one way, 18 bytes, 1 socket, million/s | 10.8 / 8.6 | 9.9 / 9.4 | 21.6 / 19.3 | 16.2 / 13.1 | 1.5 / 1.4 | 1.5 / 1.3 |
+| UDP round trip, 18 bytes, 256 sockets, µs | 4.71 / 4.97 | 1.82 / 2.01 | 0.21 / 0.31 | 0.27 / 0.30 | 1.42 / 1.54 | 1.42 / 1.51 |
+| UDP one way, 18 bytes, 256 sockets, million/s | 1.1 / 0.7 | 2.5 / 1.5 | 19.4 / 10.5 | 14.3 / 8.0 | 1.4 / 0.9 | 1.4 / 1.1 |
+| opening each of 64 connections, µs | 3.15 / 4.66 | 3.16 / 3.81 | 0.89 / 1.62 |  | 6.49 / 9.43 | 6.15 / 7.15 |
+| opening each of 1000 connections, µs | 40.7 / 65.0 | 34.6 / 61.4 | 0.76 / 1.21 |  | 6.91 / 8.55 | 6.74 / 8.80 |
+| TCP, mixed, 1 socket, µs a message | 0.15 / 0.16 | 0.22 / 0.23 | 0.10 / 0.10 |  | 1.18 / 1.20 | 1.07 / 1.08 |
+| TCP, mixed, 64 sockets, µs a message | 1.50 / 1.95 | 3.00 / 3.74 | 0.19 / 0.20 |  | 1.28 / 1.32 | 1.17 / 1.20 |
+| TCP, mixed, 256 sockets, µs a message | 5.31 / 5.75 | 11.5 / 12.6 | 0.20 / 0.22 |  | 1.46 / 1.53 | 1.32 / 1.40 |
+| TCP, mixed, 1000 sockets, µs a message | 22.4 / 25.4 | 45.3 / 46.4 | 0.24 / 0.31 |  | 1.81 / 1.88 | 1.66 / 1.76 |
+| UDP, mixed, 1 socket, µs a message | 0.14 / 0.22 | 0.17 / 0.28 | 0.09 / 0.16 |  | 0.75 / 1.10 | 0.73 / 1.06 |
+| TCP and UDP, mixed, 1 socket, µs a message | 0.18 / 0.18 | 0.24 / 0.24 | 0.13 / 0.13 |  | 1.10 / 1.11 | 1.01 / 1.01 |
+| UDP, mixed, 256 sockets, µs a message | 1.53 / 1.59 | 0.71 / 0.84 | 0.13 / 0.15 |  | 0.78 / 0.80 | 0.76 / 0.78 |
+| TCP and UDP, mixed, 256 sockets, µs a message | 6.49 / 7.87 | 12.1 / 13.3 | 0.21 / 0.29 |  | 1.40 / 1.58 | 1.30 / 1.58 |
+| TCP, mixed, 10,000 sockets, µs a message | 359 / 527 | 422 / 497 | 0.65 / 0.82 |  |  |  |
 
 What the numbers include:
 
@@ -619,15 +621,15 @@ What the numbers include:
   congestion control here. Timestamps and SACK are off for all. It did not open 10,000 connections, for want of open files.
 - *No offloads*: Linux makes 171,683 packets of 1500 bytes for 250 MB, and sums each, as the others do. *Offloads* is a veth pair as it comes. Then
   the same bytes pass in 7642 packets, and nobody makes or checks a checksum. That is no like for like, but it is what two containers get.
-  **With it Linux is much faster than we are at bulk with an MTU of 1500**, by three quarters with 64 KiB at a time.
+  **With it Linux is much faster than we are at bulk with an MTU of 1500**, by two thirds with 64 KiB at a time.
 - *Opening*: smoltcp and fastcp need a listening socket for each connection, and look through all. We have one for all. Linux's time is that of
   `socket`, `connect` and `accept`.
 
 fastcp is slower than smoltcp 0.14 with TCP, which made us look for a mistake of ours. The bulk rates are the checksum: smoltcp 0.13.0, from which it comes, gets
 13 Gbit/s with 64 KiB in the same program. With many connections its table finds the socket at once, but each poll still asks every socket
 whether it has something to send. In samples of a round trip with 256 connections that was about 30 of 32 µs, and one such question costs more than
-smoltcp's whole look at an idle socket. With UDP the same shortcut helps, and there it beats smoltcp by far. Its way without the copy (`fastcp, borrows` in the output, for bulk and round trips) got 21 / 21 Gbit/s
-with 64 KiB, 17 / 15 with 1 MiB and 0.54 / 0.54 µs, so it doesn't pay here. It may with a card that writes to memory, which we can't test.
+smoltcp's whole look at an idle socket. With UDP the same shortcut helps, and there it beats smoltcp by far. Its way without the copy (`fastcp, borrows` in the output, for bulk and round trips) got 21.2 / 18.6 Gbit/s
+with 64 KiB, 19.5 / 11.8 with 1 MiB and 0.53 / 0.59 µs, so it doesn't pay here. It may with a card that writes to memory, which we can't test.
 
 **On one path.** `sudo tools/compare.sh path 16` has the same client on Linux's sockets ask each server, at an MTU of 1500, with a processor for each
 of the two. Linux's server is on a veth pair, ours, smoltcp and fastcp on a TAP device, and ours also on AF_XDP in native mode (copies, on a veth

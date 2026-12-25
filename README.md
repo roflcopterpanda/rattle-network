@@ -45,12 +45,28 @@ with 256 connections.
   smoltcp's 59.1, and 8000 bytes in 6 at 68.8 against 78.6. With 65507 bytes in 45 we lead a little: 58.0 against 54.5.
 - **Many connections:** smoltcp looks through a list of its sockets, which is fine for the few that it is mostly used with.
   We have a hash table.
-- **Linux's own TCP** takes 2.1 µs of work for a round trip of 64 bytes that takes us 0.27 over Ethernet, system calls included (one thread, both hosts, a veth
-  pair). But **with its offloads Linux is faster at bulk**: 94 Gbit/s against our 48. And on one path with TAP or AF_XDP, where each side has system calls, Linux
-  needs less CPU time for a byte than we do, and smoltcp answers slightly sooner. PLAN.md, section 8, has both tables, and says what they can't.
-- **fastcp** 0.13.2, a fork of smoltcp for low latency, was slower than smoltcp 0.14.0 with TCP in memory, and faster with many UDP sockets.
 - **With a real device** the system calls outweigh the stack: over a Linux TAP device both were level when we last measured,
   on 22 December. Now ours can write many segments as one frame (`Tap::joining`): 24 instead of 7 Gbit/s for one connection.
+
+**With fastcp and Linux's own TCP and UDP** beside them, IPv4 at an MTU of 1500, best / median:
+
+| | smoltcp 0.14.0 | fastcp 0.13.2 | ours | ours, Ethernet | Linux, no offloads | Linux, offloads |
+|---|---|---|---|---|---|---|
+| TCP round trip, 64 bytes, µs | 0.32 / 0.34 | 0.44 / 0.47 | 0.18 / 0.20 | 0.26 / 0.28 | 2.02 / 2.26 | 1.86 / 2.05 |
+| the same with 256 connections | 13.9 / 15.3 | 30.9 / 33.1 | 0.25 / 0.44 | 0.32 / 0.50 | 2.38 / 2.71 | 2.19 / 3.07 |
+| UDP round trip, 18 bytes, µs | 0.20 / 0.21 | 0.21 / 0.22 | 0.11 / 0.11 | 0.15 / 0.16 | 1.38 / 1.42 | 1.38 / 1.44 |
+| the same with 256 sockets | 4.71 / 4.97 | 1.82 / 2.01 | 0.21 / 0.31 | 0.27 / 0.30 | 1.42 / 1.54 | 1.42 / 1.51 |
+| TCP bulk, 64 KiB buffers, Gbit/s | 44.3 / 32.4 | 21.9 / 19.0 | 58.7 / 53.1 | 53.0 / 43.6 | 20.7 / 18.3 | 97.6 / 87.8 |
+| TCP bulk, 1 MiB buffers, Gbit/s | 32.7 / 21.2 | 18.6 / 12.1 | 43.8 / 29.9 | 40.3 / 27.6 | 9.3 / 6.5 | 57.6 / 28.3 |
+| TCP bulk, 256 connections, Gbit/s | 13.9 / 11.2 | 19.0 / 16.9 | 31.0 / 21.5 | 29.1 / 20.2 | 12.3 / 9.3 | 42.1 / 32.4 |
+
+- **Linux** has system calls and Ethernet headers in its times, so *ours, Ethernet* is the one to put beside it, and it does more than we do. Its two hosts are
+  network namespaces with a veth pair, used by one thread. **With its offloads it is much faster than we are at bulk**, since nobody makes or checks a checksum then.
+- **[fastcp](https://crates.io/crates/fastcp)** is a fork of smoltcp 0.13 for low latency.
+- **How it was measured:** `sudo tools/compare.sh rivals`, 25 December 2026, version 0.3.0, on the same machine: the best of three runs of 11 rounds, and the middle
+  one of their medians. It was busier then, and medians are up to twice as bad as the best, whatever the stack.
+- **On one path** with TAP or AF_XDP, where each side has system calls, we gain little: Linux needs less CPU time for a byte than we do, and smoltcp
+  answers TCP slightly sooner. PLAN.md, section 8, has the numbers, and says what they can't.
 
 [PLAN.md](PLAN.md) has all numbers, in sections 8 to 11.
 
