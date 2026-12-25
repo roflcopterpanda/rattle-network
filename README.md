@@ -19,39 +19,38 @@ the interface had allowed. They are fixed, and the specifications now forbid the
 
 ## Speed
 
-We compare with [smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.14.0, as we want to be no slower. Version 0.2.0 is well
-ahead with UDP, with TCP in packets of 1500 bytes, with many connections, and with small TCP messages over IP. Over Ethernet
-these lead by little. It is level with big packets, and **behind with datagrams in few fragments**.
+We compare with [smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.14.0, as we want to be no slower. Version 0.3.0 is well
+ahead with UDP, with TCP in packets of 1500 bytes, with small TCP messages and with many connections. It is level with big packets, and
+**behind with datagrams in few fragments**.
 
 | IPv4, median | smoltcp, IP | ours, IP | smoltcp, Ethernet | ours, Ethernet |
 |---|---|---|---|---|
-| TCP round trip, 64 bytes, ns | 320 | 207 | 368 | 353 |
-| UDP round trip, 18 bytes, ns | 204 | 106 | 261 | 185 |
-| UDP one way, 18 bytes, million/s | 10.8 | 22.3 | 8.2 | 15.6 |
-| TCP bulk, MTU 1500, Gbit/s | 31.2 | 40.8 | 30.4 | 39.0 |
-| TCP bulk, MTU 9000, Gbit/s | 32.5 | 32.2 | 28.2 | 28.3 |
-| TCP bulk, MTU 65535, Gbit/s | 29.1 | 31.6 | 27.4 | 28.1 |
-| 256 connections: TCP round trip, 64 bytes, µs | 14.0 | 0.27 | 14.2 | 0.39 |
-| 256 connections: TCP bulk, MTU 1500, Gbit/s | 12.4 | 25.7 | 13.2 | 27.0 |
+| TCP round trip, 64 bytes, ns | 321 | 186 | 366 | 268 |
+| UDP round trip, 18 bytes, ns | 199 | 107 | 261 | 154 |
+| UDP one way, 18 bytes, million/s | 11.0 | 21.9 | 8.5 | 16.5 |
+| TCP bulk, MTU 1500, Gbit/s | 33.1 | 44.2 | 32.2 | 41.7 |
+| TCP bulk, MTU 9000, Gbit/s | 33.2 | 32.9 | 33.4 | 32.8 |
+| TCP bulk, MTU 65535, Gbit/s | 31.4 | 33.5 | 31.2 | 33.1 |
+| 256 connections: TCP round trip, 64 bytes, µs | 13.8 | 0.25 | 13.7 | 0.31 |
+| 256 connections: TCP bulk, MTU 1500, Gbit/s | 13.8 | 29.9 | 13.5 | 28.6 |
 
 Less is better for round trips, and more for the rest. IPv6 looks much the same, but we didn't time it
 with 256 connections.
 
-- **How it was measured:** `tools/compare.sh whole` and `ethernet`, 24 December 2026, on a virtual machine with 4 cores of an
+- **How it was measured:** `tools/compare.sh whole` and `ethernet`, 25 December 2026, on a virtual machine with 4 cores of an
   Intel Xeon at 2.3 GHz. Both sides do the same work with packets in memory, in processes of their own that take turns.
-  Ours is the proved program. Each number is the middle one of three runs' medians. Runs differ, by a third for some bulk rates.
-- **TCP round trips over Ethernet** vary most: ours was behind by the median in one of the three runs, and ahead by 10% by best times.
+  Ours is the proved program. Each number is the middle one of three runs' medians. These three runs were within 6% of each other in all rows here.
 - **Big packets:** at MTU 9000 and 65535 both wait for memory, and the differences are within the noise.
-- **Fragments:** with UDP over IPv4 at an MTU of 1500, called through C, 2000 bytes in 2 fragments go at 36.8 Gbit/s against
-  smoltcp's 58.7, and 8000 bytes in 6 at 62.9 against 78.1. With 65507 bytes in 45 we are level: 57.6 against 54.4.
+- **Fragments:** with UDP over IPv4 at an MTU of 1500, called through C, 2000 bytes in 2 fragments go at 47.1 Gbit/s against
+  smoltcp's 59.1, and 8000 bytes in 6 at 68.8 against 78.6. With 65507 bytes in 45 we lead a little: 58.0 against 54.5.
 - **Many connections:** smoltcp looks through a list of its sockets, which is fine for the few that it is mostly used with.
   We have a hash table.
-- **Linux's own TCP** takes 2.1 µs of work for a round trip of 64 bytes that takes us 0.30 over Ethernet, system calls included (one thread, both hosts, a veth
+- **Linux's own TCP** takes 2.1 µs of work for a round trip of 64 bytes that takes us 0.27 over Ethernet, system calls included (one thread, both hosts, a veth
   pair). But **with its offloads Linux is faster at bulk**: 94 Gbit/s against our 48. And on one path with TAP or AF_XDP, where each side has system calls, Linux
   needs less CPU time for a byte than we do, and smoltcp answers slightly sooner. PLAN.md, section 8, has both tables, and says what they can't.
 - **fastcp** 0.13.2, a fork of smoltcp for low latency, was slower than smoltcp 0.14.0 with TCP in memory, and faster with many UDP sockets.
 - **With a real device** the system calls outweigh the stack: over a Linux TAP device both were level when we last measured,
-  on 22 December. Since then ours can write many segments as one frame (`Tap::joining`): 24 instead of 7 Gbit/s for one connection.
+  on 22 December. Now ours can write many segments as one frame (`Tap::joining`): 24 instead of 7 Gbit/s for one connection.
 
 [PLAN.md](PLAN.md) has all numbers, in sections 8 to 11.
 
@@ -101,7 +100,7 @@ Bazel, and the unofficial registry [Rattle on Legs](https://rattle.onle.gs), whi
 `MODULE.bazel`:
 
 ```starlark
-bazel_dep(name = "rattle_network", version = "0.2.0")
+bazel_dep(name = "rattle_network", version = "0.3.0")
 bazel_dep(name = "rattle")
 local_path_override(module_name = "rattle", path = "../rattle/rattle")   # with its compiler, see Building
 ```

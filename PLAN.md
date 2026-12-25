@@ -20,12 +20,12 @@ As of 23 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `udp/`: queues of whole datagrams, and the socket | Proved, and tested in smoltcp's scenarios and by random operations next to its queue |
 | `net/`: the interface over raw IPv4 and IPv6 packets, with UDP sockets, TCP connections and listeners, and the hash table that finds them | Proved, and tested by random packets given to it and smoltcp, and by streams and datagrams at once over a simulated bad network, with itself and with smoltcp |
 | `link/`: Ethernet, ARP, neighbor discovery, ICMP and ICMPv6, and `net`'s routes and several addresses | Proved, and tested by random frames given to it and smoltcp, in smoltcp's scenarios, and with smoltcp over a simulated bad Ethernet |
-| `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. IPv6 is tested against smoltcp only, as our test machine's kernel has none |
+| `drivers/tap`, and `examples/host` with servers and clients | Works with Linux over IPv4 (`tools/interop.sh`). That the driver doesn't panic is proved, and what Linux does is outside of the proof. What a joined frame stands for is proved in `drivers/offload` (section 9). IPv6 is tested against smoltcp only, as our test machine's kernel has none |
 | `fragments/`: splitting and joining for IPv4 and IPv6, and `link`'s host with them | Proved (section 10), and tested against smoltcp over IPv4 both ways, against itself over a simulated bad network, against a model with random and hostile fragments, and with Linux over IPv4 |
 | `multicast/`: groups for IPv4 and IPv6 with IGMPv3, IGMPv2, MLDv2 and MLDv1, for any source or named ones, many sockets for one group, and sending | Proved (section 11), and tested over IPv4 with Linux and with a switch that drops what isn't reported, and over both IP versions against a model of a router and smoltcp. Over IPv6 it is tested with Linux through `drivers/xdp` only: MLDv2 and MLDv1 beside Linux's own groups, and Linux's bridge as the switch |
 | `drivers/xdp`: our side of the rings that an AF_XDP socket shares with Linux, and frames through them | Proved but for one axiom, about what Linux does (section 13). `drivers/xdp/line` joins them to `multicast`, `link` and `net`. `drivers/netlink`, which takes routes and neighbors from Linux, is proved without an axiom. Tested over IPv4 with Linux 6.18 on a veth pair, and over IPv4 and IPv6 with five kernels from 6.8 to 7.0 on virtio_net in an emulator. Never with a card of hardware, and not timed on virtio_net |
 | `ffi/`: the C interface, with `rattle_network.h` and wrappers for Rust and Python | The functions that C calls are proved for any arguments (section 14). What joins them to C is trusted, and tested with every misuse that we could think of, with arbitrary calls, and with Linux over IPv4 |
-| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Met at version 0.2.0 over IP packets and Ethernet frames in memory, for both IP versions (sections 8 and 9), but for fragments: round trips and packet rates are well ahead, but for TCP round trips over Ethernet, which lead by 4 to 16%, and bulk TCP at MTU 1500 is too. At MTU 9000 and 65535 both are level within the noise. UDP over IPv4 in 2 to 6 fragments, called through C, is 19 to 37% behind (section 10). Over TAP both were level on 22 December. Ours is a proved program in all of these but the fragments |
+| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Met at version 0.3.0 over IP packets and Ethernet frames in memory, for both IP versions (sections 8 and 9), but for fragments: round trips and packet rates are well ahead, and bulk TCP at MTU 1500 is too. At MTU 9000 and 65535 both are level within the noise. UDP over IPv4 in 2 to 6 fragments, called through C, is 12 to 20% behind (section 10). Over TAP, called through C, smoltcp answers TCP 0.1 to 0.4 µs sooner, and we send faster (section 8). Ours is a proved program in all of these but the fragments |
 
 ## 1. What Rattle gives us, and what it doesn't
 
@@ -522,22 +522,22 @@ and hold nobody else up. ICMP gets a line of its own beside UDP's and TCP's in `
 
 **Numbers.** `tools/compare.sh whole` runs our side as a proved program and smoltcp's in a process of its own, in turns.
 Both do the same: parse and check IP, find the socket, and copy the application's bytes in and out. smoltcp's side starts
-a new process for each round too, as ours does. Three runs of 11 rounds at version 0.2.0, 24 December 2026, on a shared machine: the
+a new process for each round too, as ours does. Three runs of 11 rounds at version 0.3.0, 25 December 2026, on a shared machine: the
 best of all / the middle one of the three medians. There is no run of 256 connections over IPv6:
 
 | Medium IP | smoltcp, IPv4 | ours, IPv4 | smoltcp, IPv6 | ours, IPv6 |
 |---|---|---|---|---|
-| TCP, MTU 1500, 64 KiB buffers, Gbit/s | 44.9 / 44.3 | 56.5 / 53.9 | 42.4 / 39.9 | 57.1 / 54.2 |
-| TCP, MTU 1500, 1 MiB | 33.3 / 31.2 | 42.9 / 40.8 | 31.2 / 29.5 | 42.8 / 39.3 |
-| TCP, MTU 9000, 1 MiB | 33.6 / 32.5 | 33.2 / 32.2 | 32.8 / 31.8 | 32.9 / 32.2 |
-| TCP, MTU 65535, 1 MiB | 31.5 / 29.1 | 33.6 / 31.6 | 31.8 / 30.6 | 33.6 / 32.7 |
-| TCP round trip, 64 bytes, ns | 316 / 320 | 206 / 207 | 321 / 328 | 215 / 218 |
-| UDP round trip, 18 bytes, ns | 198 / 204 | 102 / 106 | 234 / 240 | 126 / 132 |
-| UDP one way, 18 bytes, M/s | 11.0 / 10.8 | 22.7 / 22.3 | 9.3 / 8.9 | 17.6 / 17.0 |
-| UDP one way, 1024 bytes, M/s | 5.9 / 5.8 | 8.5 / 8.4 | 5.1 / 5.0 | 7.7 / 7.6 |
-| 256 connections: TCP, MTU 1500, 16 KiB, Gbit/s | 13.7 / 12.4 | 29.5 / 25.7 |  |  |
-| 256 connections: TCP round trip, 64 bytes, µs | 13.8 / 14.0 | 0.27 / 0.27 |  |  |
-| 256 sockets: UDP round trip, 18 bytes, ns | 4633 / 4707 | 200 / 207 |  |  |
+| TCP, MTU 1500, 64 KiB buffers, Gbit/s | 46.1 / 45.0 | 59.4 / 59.1 | 45.2 / 41.4 | 62.4 / 59.6 |
+| TCP, MTU 1500, 1 MiB | 34.2 / 33.1 | 46.0 / 44.2 | 33.0 / 30.9 | 44.9 / 43.6 |
+| TCP, MTU 9000, 1 MiB | 33.9 / 33.2 | 33.4 / 32.9 | 33.3 / 32.3 | 33.4 / 33.0 |
+| TCP, MTU 65535, 1 MiB | 32.7 / 31.4 | 34.4 / 33.5 | 32.7 / 31.6 | 34.3 / 33.7 |
+| TCP round trip, 64 bytes, ns | 304 / 321 | 178 / 186 | 310 / 316 | 188 / 195 |
+| UDP round trip, 18 bytes, ns | 189 / 199 | 103 / 107 | 235 / 238 | 128 / 132 |
+| UDP one way, 18 bytes, M/s | 11.5 / 11.0 | 23.2 / 21.9 | 9.5 / 9.1 | 18.3 / 17.4 |
+| UDP one way, 1024 bytes, M/s | 6.2 / 5.9 | 8.9 / 8.6 | 5.4 / 5.2 | 8.1 / 7.8 |
+| 256 connections: TCP, MTU 1500, 16 KiB, Gbit/s | 14.1 / 13.8 | 31.7 / 29.9 |  |  |
+| 256 connections: TCP round trip, 64 bytes, µs | 13.2 / 13.8 | 0.23 / 0.25 |  |  |
+| 256 sockets: UDP round trip, 18 bytes, ns | 4,421 / 4,567 | 205 / 213 |  |  |
 
 **Mixed traffic.** The rows above repeat one pattern, which the branch predictor learns, and with few connections all of it stays in the
 L1 cache. `compare/whole mix` passes a fixed random sequence of 262,144 messages instead (`tools/compare.sh whole mixed`): the
@@ -545,18 +545,18 @@ connection, the direction and the size are random, with 1, 64 or 300 bytes and o
 quarter of the steps have 2 to 8 messages on their way at once. `mix-udp` does the same with datagrams, and `mix-both` with a quarter of
 them. The sequence is made before the clock starts, and a first pass that isn't timed compares every byte, at both
 stacks. Buffers are 8 KiB, and 4 KiB with 10,000 connections, which are 160 MB. The clock goes on by 1 µs in 16 polls. ns a message, one way,
-over IPv4, best / median of 11 rounds, 24 December 2026:
+over IPv4, from the same three runs:
 
 | Mixed traffic | smoltcp | ours |
 |---|---|---|
-| TCP, 1 connection | 157 / 159 | 108 / 112 |
-| TCP, 256 connections | 5201 / 5285 | 226 / 261 |
-| TCP, 1000 connections | 22,102 / 26,681 | 292 / 324 |
-| TCP, 10,000 connections | 395,533 / 461,571 | 776 / 991 |
-| UDP, 1 socket | 140 / 154 | 90 / 99 |
-| UDP, 256 sockets | 1598 / 1657 | 143 / 163 |
-| TCP and UDP, 1 of each | 182 / 184 | 137 / 139 |
-| TCP and UDP, 256 of each | 6483 / 6665 | 247 / 256 |
+| TCP, 1 connection | 147 / 154 | 97 / 102 |
+| TCP, 256 connections | 4,934 / 5,196 | 192 / 202 |
+| TCP, 1000 connections | 20,874 / 21,984 | 222 / 235 |
+| TCP, 10,000 connections | 321,099 / 339,758 | 456 / 478 |
+| UDP, 1 socket | 133 / 140 | 88 / 92 |
+| UDP, 256 sockets | 1,415 / 1,490 | 121 / 126 |
+| TCP and UDP, 1 of each | 171 / 177 | 119 / 125 |
+| TCP and UDP, 256 of each | 6,082 / 6,281 | 194 / 203 |
 
 smoltcp looks through all of its sockets in every poll. So it got the best of 3 passes with 256 sockets and not of 12, and with
 1000 and 10,000 connections one pass over the first 65,536 and 4096 messages. Ours always gets 12 whole passes. From 256 connections on, its time
@@ -571,7 +571,8 @@ say that it is ours, and not the machine: section 9 has the numbers, the causes,
 The medians of bulk TCP move most. In one of the three runs smoltcp's best at MTU 9000 was ahead by 8%.
 At the two largest MTUs every byte comes from memory, as the packets on their way are more than the cache holds.
 
-**Against fastcp and Linux.** `sudo tools/compare.sh rivals` makes both tables below. The first has the best / median of 11 rounds in turns, 24 December 2026.
+**Against fastcp and Linux.** `sudo tools/compare.sh rivals` makes both tables below. The first has the best / median of 11 rounds in turns, 24 December 2026, before
+most of the changes below (`0bc61c1`): a TCP round trip of ours takes 11 to 13% less since.
 
 *fastcp 0.13.2* is a fork of smoltcp 0.13.0 for low latency on x86-64 with DPDK. It leaves nothing out: checksums, timers and checks are
 smoltcp's. It adds a hash table for the TCP connections that segments come for (128 slots, of which it fills 64), sends up to 4 segments of a socket
@@ -765,17 +766,17 @@ after that. An application calls `host.ip` for its sockets and `host.ping` for a
 
 | Ethernet | smoltcp, IPv4 | ours, IPv4 | smoltcp, IPv6 | ours, IPv6 |
 |---|---|---|---|---|
-| TCP, MTU 1500, 64 KiB buffers, Gbit/s | 42.4 / 40.8 | 49.2 / 44.3 | 39.1 / 37.2 | 51.1 / 50.2 |
-| TCP, MTU 1500, 1 MiB | 32.1 / 30.4 | 40.3 / 39.0 | 29.8 / 28.2 | 39.7 / 38.0 |
-| TCP, MTU 9000, 1 MiB | 33.1 / 28.2 | 32.1 / 28.3 | 32.5 / 31.6 | 32.9 / 32.1 |
-| TCP, MTU 65535, 1 MiB | 31.2 / 27.4 | 33.0 / 28.1 | 31.1 / 29.8 | 33.1 / 31.6 |
-| TCP round trip, 64 bytes, ns | 360 / 368 | 323 / 353 | 380 / 386 | 322 / 325 |
-| UDP round trip, 18 bytes, ns | 256 / 261 | 182 / 185 | 321 / 326 | 202 / 204 |
-| UDP one way, 18 bytes, M/s | 8.5 / 8.2 | 15.9 / 15.6 | 6.6 / 6.6 | 13.5 / 13.4 |
-| UDP one way, 1024 bytes, M/s | 5.0 / 4.9 | 7.4 / 7.3 | 4.2 / 4.1 | 6.8 / 6.7 |
-| 256 connections: TCP, MTU 1500, 16 KiB, Gbit/s | 13.8 / 13.2 | 28.8 / 27.0 |  |  |
-| 256 connections: TCP round trip, 64 bytes, µs | 13.8 / 14.2 | 0.37 / 0.39 |  |  |
-| 256 sockets: UDP round trip, 18 bytes, ns | 4343 / 4411 | 279 / 287 |  |  |
+| TCP, MTU 1500, 64 KiB buffers, Gbit/s | 44.4 / 43.5 | 56.2 / 54.4 | 41.7 / 38.1 | 57.8 / 55.0 |
+| TCP, MTU 1500, 1 MiB | 33.8 / 32.2 | 43.5 / 41.7 | 31.5 / 29.3 | 43.3 / 41.5 |
+| TCP, MTU 9000, 1 MiB | 33.7 / 33.4 | 33.3 / 32.8 | 33.2 / 32.4 | 33.2 / 32.7 |
+| TCP, MTU 65535, 1 MiB | 32.3 / 31.2 | 34.2 / 33.1 | 31.7 / 31.2 | 33.8 / 33.2 |
+| TCP round trip, 64 bytes, ns | 349 / 366 | 256 / 268 | 362 / 383 | 262 / 276 |
+| UDP round trip, 18 bytes, ns | 247 / 261 | 145 / 154 | 312 / 325 | 168 / 173 |
+| UDP one way, 18 bytes, M/s | 9.0 / 8.5 | 17.4 / 16.5 | 6.7 / 6.5 | 14.2 / 13.7 |
+| UDP one way, 1024 bytes, M/s | 5.3 / 5.1 | 7.8 / 7.5 | 4.4 / 4.2 | 7.2 / 6.9 |
+| 256 connections: TCP, MTU 1500, 16 KiB, Gbit/s | 14.1 / 13.5 | 30.1 / 28.6 |  |  |
+| 256 connections: TCP round trip, 64 bytes, µs | 13.0 / 13.7 | 0.30 / 0.31 |  |  |
+| 256 sockets: UDP round trip, 18 bytes, ns | 4,094 / 4,262 | 264 / 278 |  |  |
 
 At MTU 9000 and 65535 both wait for memory, and which is ahead changes from run to run. On 22 December our round trips were
 shorter: 236 ns by best times for TCP over IPv4, 227 over IPv6, and 145 and 143 for UDP. Old and new programs side by side, in turns
@@ -991,16 +992,16 @@ can be joined at a time and wait to be split, and nothing is allocated after tha
   for later. Until then, lower the MTU by hand for a path that needs it. Many paths drop fragments (RFC 8900), so an application
   does better with datagrams that fit.
 
-**Numbers.** One way over IP packets in memory at an MTU of 1500, the median of 9 rounds in turns, and of three such runs, 24 December 2026
+**Numbers.** One way over IP packets in memory at an MTU of 1500, the median of 9 rounds in turns, and of three such runs, 25 December 2026
 (`cargo run --release --features frames -- fragments-bench` in `compare/stack`, with `RATTLE_SO`). Ours is called through C there:
 
 | UDP over IPv4 | smoltcp | ours |
 |---|---|---|
-| 2000 bytes, 2 fragments | 58.7 Gbit/s | 36.8 Gbit/s |
-| 8000 bytes, 6 fragments | 78.1 | 62.9 |
-| 65507 bytes, 45 fragments | 54.4 | 57.6 |
+| 2000 bytes, 2 fragments | 59.1 Gbit/s | 47.1 Gbit/s |
+| 8000 bytes, 6 fragments | 78.6 | 68.8 |
+| 65507 bytes, 45 fragments | 54.5 | 58.0 |
 
-There we are 19 to 37% behind with a few fragments. On 22 December it was 12 to 17%, with 49.5 Gbit/s for 2000 bytes: a fixed
+There we are 12 to 20% behind with a few fragments. At 0.2.0 it was 19 to 37%, and on 22 December 12 to 17%, with 49.5 Gbit/s for 2000 bytes: a fixed
 22 to 25 ns for each fragment, and not the bytes. Section 9 says what was added, and most of that is gone since. Leaving out the second
 reading of the header, or summing while copying, gained nothing. But that is our library, compiled apart. In a proved
 program, a round trip of datagrams over Ethernet in fragments is faster than smoltcp's, best / median of 9 rounds, 22 December 2026 (`compare/ethernet`
