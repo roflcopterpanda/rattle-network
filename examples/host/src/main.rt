@@ -3,7 +3,8 @@
 //! A host on a TAP device, with some servers, or as a client. README.md says how to run it.
 //!
 //! The first arguments are the descriptor of the open device (`tools/tap.py` adds it), our addresses, each with the
-//! length of its prefix, and a gateway for each version, or `-`. Then comes what to do.
+//! length of its prefix, and a gateway for each version, or `-`. Then comes what to do. The descriptor is followed by `:send` or
+//! `:both` for a device that takes many segments as one frame, or also gives them so (`Tap::joining`).
 
 #![targets("x86_64-linux")]
 
@@ -534,7 +535,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |i: usize| args.get(i).map_or("", |it| it.as_str());
     let number = |i: usize| arg(i).parse::<u64>().unwrap_or(0);
-    let (Ok(device), Some(routes)) = (arg(1).parse::<u32>(), routes(arg(2), [arg(3), arg(4)])) else {
+    let (device, offload) = arg(1).split_once(':').unwrap_or((arg(1), ""));
+    let (Ok(device), Some(routes)) = (device.parse::<u32>(), routes(arg(2), [arg(3), arg(4)])) else {
         println!("{USAGE}");
         std::process::exit(2);
     };
@@ -542,7 +544,7 @@ fn main() {
     // A locally administered address (IEEE 802).
     let mac = [2, id[1], id[2], id[3], id[4], id[5]];
     let mut it = start(routes, mac, [seed(), seed(), seed()]);
-    let mut tap = Tap::new(device, MTU);
+    let mut tap = if offload == "" { Tap::new(device, MTU) } else { Tap::joining(device, MTU, offload == "both") };
     if arg(5) == "serve" {
         run_servers(&mut tap, &mut it);
         return;

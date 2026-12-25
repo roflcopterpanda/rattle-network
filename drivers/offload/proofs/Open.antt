@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Open ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.offload.crate.needs use complete-returns-goal, complete-returns-then-len-goal
+from Rattle.offload.specs.Lemmas.Parts use item-is
+from Rattle.offload.specs.Offload use with_u16
+from Rattle.wire.specs.Checksum use ones_sum
+from Rattle.wire.specs.Ipv4 use u8_at
+from native.Bool use eqb
+from native.List use drop
+from RattleGenerated.Prelude use inl, inr
+from std.Bool use cond
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+pub complete-returns-then-len {𝓁} : complete-returns-then-len-goal {𝓁}
+complete-returns-then-len known =
+  let l = known.args.bytes.old in
+  let field : known.field.result ≡ 10 + u8_at l 6 + u8_at l 7 * 256 + u8_at l 8 + u8_at l 9 * 256 =
+    omega (known.field.is, known.start.is, item-is l _ _ known.element-bytes.is, item-is l _ _ known.element-bytes-2.is
+      , item-is l _ _ known.element-bytes-3.is, item-is l _ _ known.element-bytes-4.is) in
+  inl (refl, elim known.after-if-field-len-2.branch [
+    | inl way ↦ inl (omega (known.len.ensures.value, way.if-field-len.is, field))
+    | inr way ↦ inr (omega (way.if-len.is, way.len-else-field-len.ensures.value)) ], known.end-bytes)
+
+pub complete-returns {𝓁} : complete-returns-goal {𝓁}
+complete-returns known =
+  let l = known.args.bytes.old in
+  let start : known.start.result ≡ 10 + u8_at l 6 + u8_at l 7 * 256 =
+    omega (known.start.is, item-is l _ _ known.element-bytes.is, item-is l _ _ known.element-bytes-2.is) in
+  let field : known.field.result ≡ 10 + u8_at l 6 + u8_at l 7 * 256 + u8_at l 8 + u8_at l 9 * 256 =
+    omega (known.field.is, start, item-is l _ _ known.element-bytes-3.is, item-is l _ _ known.element-bytes-4.is) in
+  let total : known.sum-total.result ≡ ones_sum (drop (10 + u8_at l 6 + u8_at l 7 * 256) l) =
+    known.sum-total.ensures.value ∙ ap ones_sum (known.index.ensures.value ∙ ap (λ n. drop n l) start) in
+  let value : known.if-total-eq65535.value ≡ cond (eqb known.sum-total.result 65535) 65535 (65535 - known.sum-total.result) = grind in
+  inr (refl, omega (known.if-field-len.is, known.len.ensures.value, field)
+    , known.end-bytes ∙ known.put.ensures.value ∙ ap₂ (with_u16 l) field (value ∙ ap (λ t. cond (eqb t 65535) 65535 (65535 - t)) total))

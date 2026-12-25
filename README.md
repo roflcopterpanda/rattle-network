@@ -51,7 +51,7 @@ with 256 connections.
   needs less CPU time for a byte than we do, and smoltcp answers slightly sooner. PLAN.md, section 8, has both tables, and says what they can't.
 - **fastcp** 0.13.2, a fork of smoltcp for low latency, was slower than smoltcp 0.14.0 with TCP in memory, and faster with many UDP sockets.
 - **With a real device** the system calls outweigh the stack: over a Linux TAP device both were level when we last measured,
-  on 22 December.
+  on 22 December. Since then ours can write many segments as one frame (`Tap::joining`): 23 instead of 7 Gbit/s for one connection.
 
 [PLAN.md](PLAN.md) has all numbers, in sections 8 to 11.
 
@@ -176,6 +176,10 @@ echo hello | nc -u -w 1 10.1.0.2 7        # UDP and TCP echo on port 7
 IPv4 and IPv6. Instead of `serve` it also takes `ping ADDRESS BYTES COUNT`, `get ADDRESS PORT PATH`,
 `send ADDRESS PORT BYTES`, `udp ADDRESS PORT TEXT` and `datagram ADDRESS PORT BYTES`. `sudo tools/interop.sh` runs all of it with checks, over a network with
 loss too, and `sudo tools/interop.sh bulk` times it next to smoltcp.
+
+Linux can take many TCP segments in one system call, and cut them itself. With `ip tuntap add tap0 mode tap vnet_hdr` and
+`tools/tap.py --offload send tap0 …` we send so. With `--offload both` Linux also gives us such frames, without checksums for what comes
+from the same machine. PLAN.md, section 9, says what is trusted then.
 
 With AF_XDP, Linux keeps the address, and we take only our ports and groups. `examples/shared` has echo servers on port 7, and joins
 groups as it is told line by line. A starter attaches the XDP program. It needs clang to compile that, root, and Linux 6.6 or later:

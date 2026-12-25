@@ -1,0 +1,54 @@
+-- SPDX-License-Identifier: MIT
+
+-- What `shape` says about a frame.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.offload.specs.Offload use IsShape, flags, shape, shape_at
+from Rattle.offload.types use Shape
+from Rattle.wire.specs.Checksum use Bytes
+from Rattle.wire.specs.Ipv4 use u8_at
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, subst, ◌≡◌
+
+pub record Fits (frame : List ℕ) (s : Shape) : Type 0 where
+  pub shape : IsShape s
+  pub text : s.text < length frame
+  pub plain : (flags s frame / 16 ≡ 1) × (flags s frame % 8 < 2)
+
+chosen : (b : Bool) (x s : Shape) → cond b (some x) none ≡ some s → (b ≡ true) × (x ≡ s)
+chosen true x s is = (refl, grind_qf only (is))
+chosen false x s is = absurd (grind_qf only (is))
+
+pub byte : (frame : List ℕ) (i : ℕ) → Bytes frame → u8_at frame i < 256
+byte [] i _ = omega
+byte (x ∷ rest) zero h = h.0
+byte (x ∷ rest) (suc i) h = byte rest i h.1
+
+fits-at : (frame : List ℕ) (v : Bool) (tcp : ℕ) (s : Shape) → Bytes frame → ((v ≡ false) × (tcp ≡ 34)) ⊎ ((v ≡ true) × (tcp ≡ 54))
+    → shape_at frame v tcp ≡ some s → Fits frame s
+fits-at frame v tcp s bytes version is =
+  let text = tcp + u8_at frame (tcp + 12) / 16 * 4 in
+  let two = chosen _ (record { is_v6 = v; tcp = tcp; text = text }) s is in
+  let small : u8_at frame (tcp + 12) < 256 = byte frame (tcp + 12) bytes in
+  let test : (tcp + 20 ≤ text) × (text < length frame) × (u8_at frame (tcp + 13) / 16 ≡ 1) × (u8_at frame (tcp + 13) % 8 < 2) = grind_qf only (two.0) in
+  subst (Fits frame) two.1 (record {
+    shape = record { version = version; long = test.0; short = omega (small) };
+    text = test.1; plain = (test.2, test.3);
+  })
+
+pub fits : (frame : List ℕ) (s : Shape) → Bytes frame → shape frame ≡ some s → Fits frame s
+fits frame s bytes is = go (ltb (length frame) 74) _ _ is where
+  last : (b : Bool) → cond b (shape_at frame true 54) none ≡ some s → Fits frame s
+  last true is = fits-at frame true 54 s bytes (inr (refl, refl)) is
+  last false is = absurd (grind_qf only (is))
+  next : (a b : Bool) → cond a (shape_at frame false 34) (cond b (shape_at frame true 54) none) ≡ some s → Fits frame s
+  next true b is = fits-at frame false 34 s bytes (inl (refl, refl)) is
+  next false b is = last b is
+  go : (c a b : Bool) → cond c none (cond a (shape_at frame false 34) (cond b (shape_at frame true 54) none)) ≡ some s → Fits frame s
+  go true a b is = absurd (grind_qf only (is))
+  go false a b is = next a b is

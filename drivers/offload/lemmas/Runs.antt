@@ -1,0 +1,115 @@
+-- SPDX-License-Identifier: MIT
+
+-- A run with its first frame, and with one more.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.offload.specs.Lemmas.Cuts use cuts-more
+from Rattle.offload.specs.Lemmas.Parts use Keeps, flags-set, keeps-part, keeps-set, text-set
+from Rattle.offload.specs.Lemmas.Shapes use Fits, byte
+from Rattle.offload.specs.Offload use Cuts, HoldsIn, IsPart, IsShape, SameIp, flags, last, part
+from Rattle.offload.types use Shape
+from Rattle.wire.specs.Checksum use Bytes
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.List use drop, elements, ext_get_or, get_or, get_or-append, get_or-set-ne, get_or-set_same, length, length-append, length-drop, length-set, lengths, set, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+itself : (v : Bool) (frame : List ℕ) → SameIp v frame frame
+itself false frame = (refl, refl, refl)
+itself true frame = (refl, refl)
+
+part-itself : (s : Shape) (frame : List ℕ) → Bytes frame → IsPart s frame 0 frame
+part-itself s frame bytes = record {
+  ip = itself s.is_v6 frame;
+  sequence = omega (byte frame (s.tcp + 4) bytes, byte frame (s.tcp + 4 + 1) bytes, byte frame (s.tcp + 4 + 2) bytes, byte frame (s.tcp + 4 + 2 + 1) bytes);
+  acknowledgment = refl; window = refl; options = refl;
+}
+
+-- The first frame may be of any kind. Then the run is closed.
+pub begins-closed : (bytes frame : List ℕ) (s : Shape) (size : ℕ) → part 10 (10 + length frame) bytes ≡ frame
+    → HoldsIn bytes (10 + length frame) 1 s size false [ frame ]
+begins-closed bytes frame s size is = record {
+  alone = λ _. ap (λ f. [ f ]) (sym is);
+  cuts = λ way. absurd (grind_qf);
+  full = λ on. absurd (grind_qf);
+}
+
+pub begins : (bytes frame : List ℕ) (s : Shape) (size : ℕ) (is_open : Bool) → part 10 (10 + length frame) bytes ≡ frame → Bytes frame → Fits frame s
+    → size ≡ length frame - s.text → (is_open ≡ true → flags s frame % 2 ≡ 0)
+    → HoldsIn bytes (10 + length frame) 1 s size is_open [ frame ]
+begins bytes frame s size is_open is each f sized even =
+  let len : length (drop s.text frame) ≡ size = length-drop s.text frame ∙ sym sized in
+  let long : 0 < size = omega (sized, f.text) in
+  let cuts : Cuts s frame size 0 (drop s.text frame) [ frame ] = last 0 frame (part-itself s frame each) (omega (len, long), omega len) refl in
+  record {
+    alone = λ _. ap (λ f. [ f ]) (sym is);
+    cuts = λ _. subst (λ p. Cuts s p size 0 (drop s.text p) [ frame ]) (sym is) cuts;
+    full = λ on. subst (λ p. (length (drop s.text p) ≡ size * length [ frame ]) × (flags s p / 16 ≡ 1) × (flags s p % 8 ≡ 0)) (sym is)
+      (omega len, f.plain.0, omega (f.plain.1, even on));
+  }
+
+pub follows : (old new frame : List ℕ) (end count : ℕ) (s : Shape) (size done : ℕ) (is_open : Bool) (frames : List (List ℕ))
+    → IsShape s → 0 < count → 10 + s.text < end → end + length (drop s.text frame) ≤ length old
+    → part 10 (end + length (drop s.text frame)) new ≡ set (part 10 end old) (s.tcp + 13) (flags s frame) ++ drop s.text frame
+    → done ≡ end - 10 - s.text → IsPart s (part 10 end old) done frame
+    → (flags s frame / 16 ≡ 1) × (flags s frame % 8 < 2)
+    → (0 < length (drop s.text frame)) × (length (drop s.text frame) ≤ size)
+    → (is_open ≡ true → (length (drop s.text frame) ≡ size) × (flags s frame % 2 ≡ 0))
+    → HoldsIn old end count s size true frames
+    → HoldsIn new (end + length (drop s.text frame)) (count + 1) s size is_open (frames ++ [ frame ])
+follows old new frame end count s size done is_open frames shape some fits room is is_done next plain long opens h =
+  let p : List ℕ = part 10 end old in
+  let more : List ℕ = drop s.text frame in
+  let whole : List ℕ = set p (s.tcp + 13) (flags s frame) ++ more in
+  let len : length p ≡ end - 10 = omega lengths in
+  let below : s.text ≤ length p = omega (len, fits) in
+  let place : s.tcp + 13 < length p = omega (below, shape.long) in
+  let keeps = keeps-set s p more (flags s frame) shape below in
+  let text : drop s.text whole ≡ drop s.text p ++ more = text-set p more (s.tcp + 13) (flags s frame) s.text (omega shape.long) below in
+  let marks : flags s whole ≡ flags s frame = flags-set p more (s.tcp + 13) (flags s frame) place in
+  let was = h.full refl in
+  let so_far : length (drop s.text p) ≡ done = omega (length-drop s.text p, len, is_done) in
+  let cuts : Cuts s whole size 0 (drop s.text p ++ more) (frames ++ [ frame ]) =
+    cuts-more s p whole size 0 (drop s.text p) frames frame keeps (h.cuts (inl refl)) was.0 (was.1, was.2)
+      (keeps-next (0 + length (drop s.text p)) (omega (so_far)) keeps) long (sym marks) in
+  record {
+    alone = λ e. absurd (omega (e, some));
+    cuts = λ _. subst (λ w. Cuts s w size 0 (drop s.text w) (frames ++ [ frame ])) (sym is) (subst (λ t. Cuts s whole size 0 t (frames ++ [ frame ])) (sym text) cuts);
+    full = λ on. subst (λ w. (length (drop s.text w) ≡ size * length (frames ++ [ frame ])) × (flags s w / 16 ≡ 1) × (flags s w % 8 ≡ 0)) (sym is)
+      ( ap length text ∙ length-append (drop s.text p) more ∙ (let e : length (drop s.text p) + length more ≡ size * (length frames + 1) = omega (was.0, (opens on).0) in e)
+        ∙ ap (λ n. size * n) (sym (length-append frames [ frame ]))
+      , ap (λ n. n / 16) marks ∙ plain.0
+      , ap (λ n. n % 8) marks ∙ omega (plain.1, (opens on).1) );
+  }
+ where
+  keeps-next : (n : ℕ) → n ≡ done → Keeps s (part 10 end old) (set (part 10 end old) (s.tcp + 13) (flags s frame) ++ drop s.text frame)
+      → IsPart s (set (part 10 end old) (s.tcp + 13) (flags s frame) ++ drop s.text frame) n frame
+  keeps-next n e k = subst (λ m. IsPart s (set (part 10 end old) (s.tcp + 13) (flags s frame) ++ drop s.text frame) m frame) (sym e)
+    (keeps-part s (part 10 end old) _ done frame k next)
+
+-- ---- As the code writes it
+
+pub begun : (old new frame : List ℕ) → 10 + length frame ≤ length old
+    → new ≡ (take 10 (take (10 + length frame) old) ++ frame) ++ drop (10 + length frame) old → part 10 (10 + length frame) new ≡ frame
+begun old new frame room is = rw is (ext_get_or 0 _ _ (grind lengths) (λ i lt. grind (lengths, elements)))
+
+pub followed : (old between new text : List ℕ) (end p v : ℕ) → 10 + p < end → end + length text ≤ length old
+    → between ≡ (take end (take (end + length text) old) ++ text) ++ drop (end + length text) old → new ≡ set between (10 + p) v
+    → part 10 (end + length text) new ≡ set (part 10 end old) p v ++ text
+followed old between new text end p v h room a b = rw b (rw a (ext_get_or 0 _ _ (grind lengths) (λ i lt. at i (omega (lt, lengths)) either)))
+ where
+  left : List ℕ
+  left = (take end (take (end + length text) old) ++ text) ++ drop (end + length text) old
+  either : {i : ℕ} → (i ≡ p) ⊎ ((i ≢ p) × (i < end - 10)) ⊎ ((i ≢ p) × (end - 10 ≤ i))
+  either = omega h
+  at : (i : ℕ) → i < end - 10 + length text → (i ≡ p) ⊎ ((i ≢ p) × (i < end - 10)) ⊎ ((i ≢ p) × (end - 10 ≤ i))
+      → get_or (part 10 (end + length text) (set left (10 + p) v)) i 0 ≡ get_or (set (part 10 end old) p v ++ text) i 0
+  at i lt way =
+    let len : length (part 10 end old) ≡ end - 10 = omega lengths in
+    let whole : length left ≡ length old = grind lengths in
+    let first : get_or (part 10 (end + length text) (set left (10 + p) v)) i 0 ≡ get_or (set left (10 + p) v) (10 + i) 0 = grind (lengths, elements) in
+    elim way [
+    | inl same ↦ first ∙ rw same (get_or-set_same left (10 + p) v 0 (omega (whole, room)) ∙ sym (get_or-append (set (part 10 end old) p v) text 0 p (omega (length-set (part 10 end old) p v, len, h)) ∙ get_or-set_same (part 10 end old) p v 0 (omega (len, h))))
+    | inr (inl on) ↦ first ∙ get_or-set-ne left (10 + p) (10 + i) v 0 (λ e. on.0 omega) ∙ grind (lengths, elements)
+    | inr (inr on) ↦ first ∙ get_or-set-ne left (10 + p) (10 + i) v 0 (λ e. on.0 omega) ∙ grind (lengths, elements) ]

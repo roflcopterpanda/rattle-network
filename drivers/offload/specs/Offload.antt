@@ -1,0 +1,162 @@
+-- SPDX-License-Identifier: MIT
+
+-- What a frame with a device's header in front stands for (VIRTIO 1.2, 5.1.6).
+--
+-- In short:
+-- * What goes to the device is one frame as it is, or a longer one that it cuts. What it cuts from that are the frames that were
+--   joined, in their order, with every byte of their text (`StandsFor`, `Cuts`). Only checksums are left to the device, and PSH stays
+--   on the last alone, as with any sender that cuts late (RFC 9293, 3.9.1.2).
+-- * What comes from the device stays as it is, unless its header asks for a checksum. That is computed only if the caller trusts
+--   the device, over the bytes as they are now (`Opens`).
+-- That the device cuts as `Cuts` says is trusted. So is, with `trusts`, that a frame without a checksum came as it was sent.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.offload.types use Run, Shape
+from Rattle.wire.specs.Checksum use ones_sum
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The bytes from `a` up to `b`.
+abbrev pub part : (a b : ℕ) → List ℕ → List ℕ
+part a b bytes = drop a (take b bytes)
+
+abbrev pub number : List ℕ → ℕ → ℕ
+number = u32_at
+
+-- The bytes with a number of two bytes at `at`.
+abbrev pub with_u16 : List ℕ → (at value : ℕ) → List ℕ
+with_u16 bytes at value = take at bytes ++ value / 256 ∷ value % 256 ∷ drop (at + 2) bytes
+
+-- ---- Frames with TCP
+
+-- ACK is set, PSH and FIN may be, and nothing else is.
+abbrev pub are_plain : ℕ → Bool
+are_plain flags = eqb (flags / 16) 1 && ltb (flags % 8) 2
+
+abbrev pub shape_at : List ℕ → Bool → (tcp : ℕ) → Option Shape
+shape_at frame is_v6 tcp =
+    let text = tcp + u8_at frame (tcp + 12) / 16 * 4 in
+    cond (leb (tcp + 20) text && ltb text (length frame) && are_plain (u8_at frame (tcp + 13)))
+      (some (record { is_v6 = is_v6; tcp = tcp; text = text })) none
+
+-- IPv4 without options, or IPv6, with TCP next. A shorter frame than 74 bytes is left alone.
+abbrev pub shape : List ℕ → Option Shape
+shape frame =
+    cond (ltb (length frame) 74) none
+    (cond (eqb (u8_at frame 12) 8 && eqb (u8_at frame 13) 0 && eqb (u8_at frame 14) 69 && eqb (u8_at frame 23) 6) (shape_at frame false 34)
+    (cond (eqb (u8_at frame 12) 134 && eqb (u8_at frame 13) 221 && eqb (u8_at frame 20) 6) (shape_at frame true 54) none))
+
+pub record IsShape (s : Shape) : Type 0 where
+  pub version : ((s.is_v6 ≡ false) × (s.tcp ≡ 34)) ⊎ ((s.is_v6 ≡ true) × (s.tcp ≡ 54))
+  pub long : s.tcp + 20 ≤ s.text
+  pub short : s.text ≤ s.tcp + 60
+
+abbrev pub flags : Shape → List ℕ → ℕ
+flags s frame = u8_at frame (s.tcp + 13)
+
+-- The same Ethernet and IP header, but for the packet's length and, in IPv4, the header's checksum.
+abbrev pub SameIp : (is_v6 : Bool) → (first frame : List ℕ) → Type 0
+SameIp false first frame = (part 0 16 first ≡ part 0 16 frame) × (part 18 24 first ≡ part 18 24 frame) × (part 26 38 first ≡ part 26 38 frame)
+SameIp true first frame = (part 0 18 first ≡ part 0 18 frame) × (part 20 58 first ≡ part 20 58 frame)
+
+-- `frame` is a segment of the same connection, `at` bytes behind `first`: the ports, the acknowledgment, the window and the
+-- options are the same.
+pub record IsPart (s : Shape) (first : List ℕ) (at : ℕ) (frame : List ℕ) : Type 0 where
+  pub ip : SameIp s.is_v6 first frame
+  pub sequence : u32_at frame (s.tcp + 4) ≡ (u32_at first (s.tcp + 4) + at) % 4294967296
+  pub acknowledgment : part (s.tcp + 8) (s.tcp + 13) first ≡ part (s.tcp + 8) (s.tcp + 13) frame
+  pub window : part (s.tcp + 14) (s.tcp + 16) first ≡ part (s.tcp + 14) (s.tcp + 16) frame
+  pub options : part (s.tcp + 18) s.text first ≡ part (s.tcp + 18) s.text frame
+
+-- The frame is too short to have addresses and ports where `first` has them, or they are others.
+abbrev pub Differs : (is_v6 : Bool) → (first frame : List ℕ) → Type 0
+Differs false first frame = (length frame < 38) ⊎ (part 26 38 first ≢ part 26 38 frame)
+Differs true first frame = (length frame < 58) ⊎ (part 22 58 first ≢ part 22 58 frame)
+
+-- What the device cuts from the text of `whole`: pieces of `size` bytes, of which the last may be shorter, each with the headers of
+-- `whole` and its own sequence number. The last has the flags of `whole`. The device takes PSH and FIN from the others, so none of the
+-- frames behind them has a FIN.
+pub data Cuts (s : Shape) (whole : List ℕ) (size : ℕ) : (at : ℕ) (text : List ℕ) (frames : List (List ℕ)) → Type 0 where
+  last : (at : ℕ) (frame : List ℕ)
+      → IsPart s whole at frame
+      → (0 < length (drop s.text frame)) × (length (drop s.text frame) ≤ size)
+      → flags s frame ≡ flags s whole
+      → Cuts s whole size at (drop s.text frame) [ frame ]
+  more : (at : ℕ) (frame text : List ℕ) (frames : List (List ℕ))
+      → IsPart s whole at frame
+      → length (drop s.text frame) ≡ size
+      → (flags s frame / 16 ≡ 1) × (flags s frame % 8 ≡ 0)
+      → Cuts s whole size (at + size) text frames
+      → Cuts s whole size at (drop s.text frame ++ text) (frame ∷ frames)
+
+-- ---- To the device
+
+-- The sum of the pseudo-header for a segment of `len` bytes (RFC 9293, 3.1, and RFC 8200, 8.1).
+abbrev pub pseudo_sum : Bool → List ℕ → (len : ℕ) → ℕ
+pseudo_sum false frame len = ones_sum (part 26 34 frame ++ [ 0, 6, len / 256, len % 256 ])
+pseudo_sum true frame len = ones_sum (part 22 54 frame ++ [ 0, 0, len / 256, len % 256, 0, 0, 0, 6 ])
+
+abbrev pub HasLength : Bool → List ℕ → Type 0
+HasLength false frame = (u16_at frame 16 ≡ length frame - 14) × (ones_sum (part 14 34 frame) ≡ 65535)
+HasLength true frame = u16_at frame 18 ≡ length frame - 54
+
+-- VIRTIO_NET_HDR_F_NEEDS_CSUM, how to cut, the headers' length, the size of a piece, where the checksum begins, and where in that
+-- it goes. Linux wants the sum of the pseudo-header there.
+pub record IsJoined (bytes : List ℕ) (s : Shape) (size : ℕ) (frames : List (List ℕ)) : Type 0 where
+  pub shape : IsShape s
+  pub head : take 10 bytes ≡ [ 1, cond s.is_v6 4 1, s.text % 256, s.text / 256, size % 256, size / 256, s.tcp, 0, 16, 0 ]
+  pub len : HasLength s.is_v6 (drop 10 bytes)
+  pub sum : u16_at (drop 10 bytes) (s.tcp + 16) ≡ pseudo_sum s.is_v6 (drop 10 bytes) (length (drop 10 bytes) - s.tcp)
+  pub cuts : Cuts s (drop 10 bytes) size 0 (drop s.text (drop 10 bytes)) frames
+
+-- A header of zeros asks for nothing.
+abbrev pub StandsFor : (bytes : List ℕ) (frames : List (List ℕ)) → Type 0
+StandsFor bytes frames =
+    ((frame : List ℕ) × (bytes ≡ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ++ frame) × (frames ≡ [ frame ]))
+    ⊎ ((s : Shape) × (size : ℕ) × IsJoined bytes s size frames)
+
+-- ---- A run
+
+pub record IsSound (bytes : List ℕ) (end count : ℕ) (s : Shape) (size : ℕ) (is_open : Bool) : Type 0 where
+  pub room : length bytes ≡ 65559
+  pub inside : (10 ≤ end) × (end ≤ 65559)
+  pub few : count ≤ end
+  pub some : is_open ≡ true → 0 < count
+  pub shape : IsShape s
+  pub fits : ((is_open ≡ true) ⊎ (1 < count)) → 10 + s.text < end
+  pub sized : ((is_open ≡ true) ⊎ (1 < count)) → size ≤ 65535
+
+-- The frames in a run whose fields are these.
+pub record HoldsIn (bytes : List ℕ) (end count : ℕ) (s : Shape) (size : ℕ) (is_open : Bool) (frames : List (List ℕ)) : Type 0 where
+  pub alone : count ≡ 1 → frames ≡ [ part 10 end bytes ]
+  pub cuts : ((is_open ≡ true) ⊎ (1 < count)) → Cuts s (part 10 end bytes) size 0 (drop s.text (part 10 end bytes)) frames
+  -- The last one was full, and had no FIN.
+  pub full : is_open ≡ true
+      → (length (drop s.text (part 10 end bytes)) ≡ size * length frames) × (flags s (part 10 end bytes) / 16 ≡ 1)
+          × (flags s (part 10 end bytes) % 8 ≡ 0)
+
+abbrev pub Holds : Run → List (List ℕ) → Type 0
+Holds r = HoldsIn r.bytes r.end r.count r.shape r.size r.is_open
+
+-- ---- From the device
+
+-- The checksum over all bytes from where the header says, put where it says. The field had the sum of the pseudo-header.
+abbrev pub Completes : (old new : List ℕ) (result : Bool) → Type 0
+Completes old new result =
+    let start = 10 + u8_at old 6 + u8_at old 7 * 256 in
+    let field = start + u8_at old 8 + u8_at old 9 * 256 in
+    let total = ones_sum (drop start old) in
+    ((result ≡ false) × ((length old < field + 2) ⊎ (65559 < length old)) × (new ≡ old))
+    ⊎ ((result ≡ true) × (field + 2 ≤ length old) × (new ≡ with_u16 old field (cond (eqb total 65535) 65535 (65535 - total))))
+
+-- Either nothing changes, or the header asks for a checksum and the caller trusts the device.
+abbrev pub Opens : (trusts : Bool) (old new : List ℕ) (result : Bool) → Type 0
+Opens trusts old new result =
+    ((new ≡ old) × (result ≡ true → u8_at old 0 % 2 ≡ 0))
+    ⊎ ((trusts ≡ true) × (10 ≤ length old) × (u8_at old 0 % 2 ≡ 1) × Completes old new result)

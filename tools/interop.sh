@@ -30,7 +30,7 @@ body() { python3 -c "import sys; sys.stdout.buffer.write((bytes(range(251)) * ($
 
 device() {
   ip link del t0 2> /dev/null
-  ip tuntap add t0 mode tap
+  ip tuntap add t0 mode tap ${OFFLOAD:+vnet_hdr}
   ip addr add $LINUX4/24 dev t0
   has_v6 && ip -6 addr add $LINUX6/64 dev t0 nodad
   ip link set t0 txqueuelen 1000 up
@@ -260,12 +260,14 @@ stops_without_random() {
 }
 
 ip link set lo up
-WIRE=()
+WIRE=() OFFLOAD=
 if [ "${1:-}" = bulk ]; then
-  device
-  for round in 1 2 3 4 5; do for stack in smoltcp ours; do
+  for round in 1 2 3 4 5; do for stack in smoltcp ours ours:send ours:both; do
     echo "$round, $stack"
-    if [ $stack = ours ]; then
+    OFFLOAD=${stack#ours} OFFLOAD=${OFFLOAD#smoltcp} OFFLOAD=${OFFLOAD#:}
+    WIRE=(${OFFLOAD:+--offload $OFFLOAD})
+    device
+    if [ $stack != smoltcp ]; then
       serve
     else
       compare/stack/target/release/tap t0 $OURS4 &
@@ -273,6 +275,12 @@ if [ "${1:-}" = bulk ]; then
       sleep 1
     fi
     curl -sS -o /dev/null -w 'from us  %{speed_download}\n' http://$OURS4/2000000000 | awk '{ printf "%s %s %.2f Gbit/s\n", $1, $2, $3 * 8 / 1e9 }'
+    if [ $stack != smoltcp ]; then  # Its example has one server for each port.
+      start=$(date +%s%N)
+      for i in 1 2 3 4; do curl -sS -o /dev/null http://$OURS4/500000000 & four[i]=$!; done
+      wait "${four[@]}"
+      awk -v t=$(($(date +%s%N) - start)) 'BEGIN { printf "from us, 4 at once  %.2f Gbit/s\n", 16e9 / t }'
+    fi
     python3 - $OURS4 <<'P'
 import socket, sys, time
 s = socket.create_connection((sys.argv[1], 9))
@@ -304,6 +312,20 @@ check "errors are limited" limited
 if has_v6; then serving IPv6 "[$OURS6]" $OURS6; else echo "skip  IPv6: this kernel has none"; fi
 stop
 asking IPv4 $LINUX4 "3 3"
+
+# The device cuts our long frames, and with `both` it also gives us long ones and leaves checksums to us.
+for OFFLOAD in send both; do
+  WIRE=(--offload $OFFLOAD)
+  device
+  serve
+  serving "offload $OFFLOAD, IPv4" $OURS4 $OURS4
+  if has_v6; then serving "offload $OFFLOAD, IPv6" "[$OURS6]" $OURS6; fi
+  stop
+  asking "offload $OFFLOAD, IPv4" $LINUX4 "3 3"
+done
+WIRE=() OFFLOAD=
+device
+
 if command -v strace > /dev/null; then
   check "no random bytes: we stop and say so" stops_without_random
   check "random bytes come late: we ask again" without_random EINTR 1..3
@@ -352,13 +374,16 @@ blocks_used() {  # Both sides sent blocks, and Linux recovered from losses by ou
   [ "$ours" -gt 0 ] && [ "$theirs" -gt 0 ] && [ $recovered -gt 0 ]
 }
 
-for WIRE_NAME in "1% lost" "5% lost" "5% twice" "10% overtaken" "all of these" "1% lost in 20 ms" "bursts of 8 in 20 ms"; do
+for WIRE_NAME in "1% lost" "5% lost" "5% twice" "10% overtaken" "all of these" "1% lost in 20 ms" "bursts of 8 in 20 ms" \
+  "all of these, offload send" "all of these, offload both"; do
   case $WIRE_NAME in
     *lost*20*) WIRE=(--loss 1 --delay 10) ;;
     1*lost) WIRE=(--loss 1) ;; 5*lost) WIRE=(--loss 5) ;; *twice) WIRE=(--copy 5) ;; 10*) WIRE=(--late 10) ;;
     all*) WIRE=(--loss 2 --copy 2 --late 5) ;;
     bursts*) WIRE=(--loss 0.3 --burst 8 --delay 10) ;;
   esac
+  OFFLOAD=
+  case $WIRE_NAME in *offload*) OFFLOAD=${WIRE_NAME##* }; WIRE+=(--offload $OFFLOAD) ;; esac
   rm -f "$DIR/blocks"
   WIRE+=(--count "$DIR/blocks")
   RECOVERED=$(linux_count TCPSackRecovery)
@@ -375,7 +400,7 @@ for WIRE_NAME in "1% lost" "5% lost" "5% twice" "10% overtaken" "all of these" "
     *lost*|bursts*) check "$WIRE_NAME: selective acknowledgments both ways" blocks_used "$RECOVERED"; cat "$DIR/log" ;;
   esac
 done
-WIRE=()
+WIRE=() OFFLOAD=
 
 # Linux is a gateway to a second namespace.
 device
@@ -403,6 +428,27 @@ check "gateway: our ping to behind it" answered $FAR4 1000
 sleep 1
 check "gateway: we get a file of 10 MB from behind it" fetch $FAR4 8000 file "$DIR/www/file"
 check "gateway: nobody at the address" no_host 10.2.0.77
+
+# Here Linux has to cut our long frames, since the link to the second namespace takes only single segments.
+cut_by_linux() {
+  local before after
+  before=$(cat /sys/class/net/v0/statistics/tx_packets)
+  far curl -sS -m 60 -o "$DIR/got" http://$OURS4/50000000 && cmp "$DIR/got" <(body 50000000) || return 1
+  after=$(cat /sys/class/net/v0/statistics/tx_packets)
+  echo "$((after - before)) segments"
+  [ $((after - before)) -ge $((50000000 / 1460)) ]
+}
+ip link set v0 gso_max_segs 1
+GATEWAY=$LINUX4
+for OFFLOAD in send both; do
+  WIRE=(--offload $OFFLOAD)
+  device
+  serve
+  check "offload $OFFLOAD, gateway: a body of 50 MB, cut by Linux" cut_by_linux
+  stop
+done
+WIRE=() OFFLOAD= GATEWAY=
+device
 tools/multicast.py || FAILED=1
 check "the end of a message comes soon if its last segments get lost" tools/tails.py ours "$HOST"
 tools/xdp/check.sh || FAILED=1

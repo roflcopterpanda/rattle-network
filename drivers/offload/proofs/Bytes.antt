@@ -1,0 +1,78 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Bytes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.offload.crate.needs use is_part-returns-goal, put-returns-goal, shape-returns-goal, shape_at-returns-goal, u32_of-returns-goal
+from Rattle.offload.specs.Lemmas.Parts use item-is
+from Rattle.offload.specs.Offload use IsPart, SameIp, part, with_u16
+from Rattle.wire.specs.Ipv4 use u32_at, u8_at
+from native.List use drop, take, take-take
+from RattleGenerated.Prelude use inl, inr
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌, append_assoc
+from std.Path use ap, ap₂, subst, sym, ◌∙◌, ◌≡◌
+
+pub shape_at-returns {𝓁} : shape_at-returns-goal {𝓁}
+shape_at-returns known =
+  let frame = known.args.frame.now in
+  let a : u8_at frame (known.args.tcp + 12) ≡ known.element-frame.value = item-is frame _ _ known.element-frame.is in
+  let b : u8_at frame (known.args.tcp + 13) ≡ known.element-frame-2.value = item-is frame _ _ known.element-frame-2.is in
+  rw (a, b) (grind)
+
+pub shape-returns {𝓁} : shape-returns-goal {𝓁}
+shape-returns known = grind (item-is known.args.frame.now)
+
+pub u32_of-returns {𝓁} : u32_of-returns-goal {𝓁}
+u32_of-returns known =
+  let l = known.args.bytes.now in
+  let last : u8_at l (known.args.at + 2 + 1) ≡ known.element-bytes-4.value =
+    ap (u8_at l) (let e : known.args.at + 2 + 1 ≡ known.args.at + 3 = omega in e) ∙ item-is l _ _ known.element-bytes-4.is in
+  omega (known.from_be_bytes.ensures.value.0, item-is l _ _ known.element-bytes.is, item-is l _ _ known.element-bytes-2.is
+    , item-is l _ _ known.element-bytes-3.is, last)
+
+pub put-returns {𝓁} : put-returns-goal {𝓁}
+put-returns known =
+  let old = known.args.bytes.old in
+  let at = known.args.at in
+  let two : known.index.result.new ≡ [ known.args.value / 256, known.args.value % 256 ] =
+    known.copy_from_slice.ensures.value ∙ known.to_be_bytes-two.ensures.value ∙ ap₂ (λ a b. [ a, b ]) omega omega in
+  known.end-bytes ∙ known.index.ensures.value.1 ∙ append_assoc (take at (take (at + 2) old)) known.index.result.new (drop (at + 2) old)
+    ∙ ap₂ (λ a b. a ++ (b ++ drop (at + 2) old)) (take-take at (at + 2) old ∙ ap (λ n. take n old) omega) two
+
+pub is_part-returns {𝓁} : is_part-returns-goal {𝓁}
+is_part-returns known on =
+  let shape = known.args.shape.now in
+  let first = known.args.first.now in
+  let frame = known.args.frame.now in
+  let flags : u8_at frame (shape.tcp + 13) ≡ known.element-frame.value = item-is frame _ _ known.element-frame.is in
+  elim known.after-if-is_same.branch [
+  | inr way ↦ absurd (grind_qf only (on, way.value-is))
+  | inl way ↦
+    let ip : SameIp shape.is_v6 first frame =
+      elim known.if-is_v6.branch [
+      | inl six ↦ elim six.after-if-eq.branch [
+        | inl all ↦ subst (λ v. SameIp v first frame) (sym six.if-is_v6.is)
+          ( sym six.index.ensures.value ∙ same_if_list_eq _ _ _ (sym six.eq.ensures.value ∙ all.if-eq.is) (λ x y e. grind_qf only e) ∙ six.index-then-is_v6.ensures.value
+          , sym all.index-then-eq.ensures.value ∙ same_if_list_eq _ _ _ (sym all.eq-then-eq.ensures.value ∙ all.if-eq-then-eq.is) (λ x y e. grind_qf only e) ∙ all.index-then-eq-2.ensures.value )
+        | inr off ↦ absurd (grind_qf only (way.if-is_same.is, six.is_same-is, off.is_same-is)) ]
+      | inr four ↦ elim four.after-if-eq-else-is_v6.branch [
+        | inl all ↦ subst (λ v. SameIp v first frame) (sym four.if-is_v6.is)
+          ( sym four.index-else-is_v6.ensures.value ∙ same_if_list_eq _ _ _ (sym four.eq-else-is_v6.ensures.value ∙ all.if-eq-else-is_v6.is) (λ x y e. grind_qf only e) ∙ four.index-else-is_v6-2.ensures.value
+          , sym all.index-then-eq-3.ensures.value ∙ same_if_list_eq _ _ _ (sym all.eq-then-eq-2.ensures.value ∙ all.if-eq-then-eq-2.is) (λ x y e. grind_qf only e) ∙ all.index-then-eq-4.ensures.value
+          , sym all.index-then-eq-5.ensures.value ∙ same_if_list_eq _ _ _ (sym all.eq-then-eq-3.ensures.value ∙ all.if-eq-then-eq-3.is) (λ x y e. grind_qf only e) ∙ all.index-then-eq-6.ensures.value )
+        | inr off ↦ absurd (grind_qf only (way.if-is_same.is, four.is_same-is, off.is_same-is)) ] ] in
+    ( record {
+        ip = ip;
+        sequence = sym way.u32_of.ensures.value ∙ way.if-u32_of-wrapping_add.is ∙ way.wrapping_add.ensures.value
+          ∙ ap (λ n. (n + known.args.done) % 4294967296) way.u32_of-then-is_same.ensures.value;
+        acknowledgment = sym way.index-then-u32_of-wrapping_add.ensures.value
+          ∙ same_if_list_eq _ _ _ (sym way.eq-then-u32_of-wrapping_add.ensures.value ∙ way.if-eq-then-u32_of-wrapping_add.is) (λ x y e. grind_qf only e) ∙ way.index-then-u32_of-wrapping_add-2.ensures.value;
+        window = sym way.index-then-flags-lt2.ensures.value ∙ same_if_list_eq _ _ _ (sym way.eq-then-flags-lt2.ensures.value ∙ way.if-eq-then-flags-lt2.is) (λ x y e. grind_qf only e)
+          ∙ way.index-then-flags-lt2-2.ensures.value;
+        options = sym way.index-then-eq-7.ensures.value ∙ same_if_list_eq _ _ _ (sym way.eq-then-eq-4.ensures.value ∙ way.if-eq-then-eq-4.is) (λ x y e. grind_qf only e) ∙ way.index-then-eq-8.ensures.value;
+      }
+    , ap (λ n. n / 16) flags ∙ way.if-flags-eq1.is
+    , subst (λ n. n % 8 < 2) (sym flags) way.if-flags-lt2.is ) ]

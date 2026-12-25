@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: MIT
+
+-- One more frame behind those that a device cuts, and other headers for all of them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.offload.specs.Lemmas.Parts use Keeps, keeps-part
+from Rattle.offload.specs.Offload use Cuts, IsPart, flags, last, more
+from Rattle.offload.types use Shape
+from native.List use drop, length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub cuts-keep : (s : Shape) (old new : List ℕ) (size at : ℕ) (text : List ℕ) (frames : List (List ℕ))
+    → Keeps s old new → flags s new ≡ flags s old → Cuts s old size at text frames → Cuts s new size at text frames
+cuts-keep s old new size at text frames k f (last _ frame p len same) = last at frame (keeps-part s old new at frame k p) len (same ∙ sym f)
+cuts-keep s old new size at text frames k f (more _ frame rest others p len plain c) =
+  more at frame rest others (keeps-part s old new at frame k p) len plain (cuts-keep s old new size (at + size) rest others k f c)
+
+pub cuts-more : (s : Shape) (old new : List ℕ) (size at : ℕ) (text : List ℕ) (frames : List (List ℕ)) (next : List ℕ)
+    → Keeps s old new → Cuts s old size at text frames → length text ≡ size * length frames → (flags s old / 16 ≡ 1) × (flags s old % 8 ≡ 0)
+    → IsPart s new (at + length text) next → (0 < length (drop s.text next)) × (length (drop s.text next) ≤ size) → flags s next ≡ flags s new
+    → Cuts s new size at (text ++ drop s.text next) (frames ++ [ next ])
+cuts-more s old new size at text frames next k (last _ frame p len same) full plain q long f =
+  let one : length (drop s.text frame) ≡ size = omega full in
+  more at frame (drop s.text next) [ next ] (keeps-part s old new at frame k p) one
+    (ap (λ n. n / 16) same ∙ plain.0, ap (λ n. n % 8) same ∙ plain.1)
+    (last (at + size) next (subst (λ n. IsPart s new (at + n) next) one q) long f)
+cuts-more s old new size at text frames next k (more _ frame rest others p len rested c) full plain q long f =
+  let both : length (drop s.text frame ++ rest) ≡ length (drop s.text frame) + length rest = length-append (drop s.text frame) rest in
+  let left : length rest ≡ size * length others = omega (full, both, len) in
+  let place : at + length (drop s.text frame ++ rest) ≡ at + size + length rest = omega (both, len) in
+  subst (λ t. Cuts s new size at t (frame ∷ (others ++ [ next ]))) (sym (append_assoc (drop s.text frame) rest (drop s.text next)))
+    (more at frame (rest ++ drop s.text next) (others ++ [ next ]) (keeps-part s old new at frame k p) len rested
+      (cuts-more s old new size (at + size) rest others next k c left plain (subst (λ n. IsPart s new n next) place q) long f))
