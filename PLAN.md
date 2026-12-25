@@ -677,6 +677,20 @@ as F-Stack or Demikernel, or for ours with zero-copy AF_XDP. Loopback isn't in t
   Together: 11 to 13% off a TCP round trip (208 to 184 ns over plain IP, 308 to 267 over Ethernet), the same with 256
   sockets, and 5 to 9% off mixed traffic with up to 1000. UDP takes 9% less over Ethernet, but 3 to 4% more over plain IP.
 
+**Tried and left out:** a connection's fields in the order of their use, so that a segment touches 6 of its cache lines and not 11 (branch
+`speed-layout`, which passes all proofs and tests). On top of the above, best / median ns of 24 rounds in turns, at one place of the code:
+
+| | as it is | with it |
+|---|---|---|
+| TCP round trip, 1000 connections | 337 / 543 | 326 / 490 |
+| Mixed traffic, a message, 1000 connections | 257 / 368 | 263 / 329 |
+| TCP round trip, 256 connections | 245 / 356 | 247 / 357 |
+| TCP round trip, 1 connection | 179 / 189 | 175 / 189 |
+| TCP round trip over Ethernet, 1 connection | 260 / 269 | 268 / 277 |
+
+The last row was 3% worse at best in an earlier run too. Few connections over Ethernet matter more than a thousand. It may only be where the code
+lies, so it is worth another look if many connections get more important.
+
 ## 9. Design: Ethernet, ICMP and routes (M2, M2b)
 
 **The parts.** `Interface` (section 8) holds the `Routes`. `link::host::Host` puts ICMP around it, and works alone with
