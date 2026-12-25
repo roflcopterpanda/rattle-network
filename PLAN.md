@@ -653,8 +653,10 @@ the others don't. The other columns' best values were alike:
   neighbors. So compare the best ones, where nobody is more than 0.7 µs from another.
 - **Here a stack in user space gains little or nothing.** Over TAP it makes a system call for each frame. Linux needs the least CPU time
   for bulk even without offloads, and about half of that with them. At their best, the stacks over TAP answer UDP up to 0.2 µs sooner than Linux, and ours has a somewhat
-  higher rate to the server than Linux without offloads. smoltcp answers TCP 0.25 µs sooner than we do, though our stack alone takes less time in memory. We went
-  through the C interface, and didn't look for where the rest goes. In CPU time the three are close over TAP.
+  higher rate to the server than Linux without offloads. smoltcp answers TCP 0.25 µs sooner than we do, though our stack alone takes less time in memory. Between
+  reading a frame and writing the answer our program takes about 1200 cycles, and smoltcp's 990, which is 0.1 of the 0.25 µs. Of ours, `rn_receive` and `rn_transmit` take
+  270 each, a read that finds nothing 250, and the calls to accept, to serve and to ask UDP 240 together, each through the C interface of a shared library. Timestamps, SACK and
+  congestion control cost at most 0.04 µs. The rest of the difference isn't explained. In CPU time the three are close over TAP.
 - *AF_XDP* has no system call for each frame. From the server its rate is that of Linux without offloads, with somewhat more CPU time. To the server Linux is better.
 
 What this can't say: there is no card here, and so no DMA, interrupt or offload of hardware. Nothing follows for stacks that drive a card themselves, such
@@ -895,6 +897,22 @@ default. When a run is written isn't proved: neither that frames of one connecti
 
 **What is tested:** `tools/interop.sh` runs all that Linux asks and most of what we ask in both modes, and with loss, repeats and delays, of joined
 frames too.
+
+Best / median, with `examples/host` and Linux as the other side, at an MTU of 1500. One connection has 11 rounds in turns, and several have 5:
+
+| | before | now, without | `send` | `both` |
+|---|---|---|---|---|
+| From us, 1 connection, Gbit/s | 7.6 / 6.3 | 7.8 / 7.1 | 29.1 / 24.3 | 27.4 / 23.8 |
+| From us, 4 at once | | 1.07 / 1.03 | 19.5 / 17.9 | 18.7 / 18.1 |
+| From us, 32 at once | | 1.07 / 1.06 | 8.2 / 7.4 | 7.8 / 7.0 |
+| To us, 1 connection | 11.7 / 10.5 | 11.5 / 11.2 | 11.4 / 10.7 | 17.9 / 16.6 |
+| To us, 4 at once | | 6.9 / 6.4 | 7.2 / 6.8 | 23.3 / 19.8 |
+| To us, 32 at once | | 4.4 / 2.8 | 4.1 / 3.2 | 14.4 / 13.1 |
+| Round trip, 64 bytes, asleep, µs | 28.6 / 29.6 | 28.3 / 28.6 | 28.5 / 30.7 | 28.4 / 28.7 |
+
+**Several downloads at once without `send`** get 1 Gbit/s together, where one gets 7. Nothing is dropped. The station lets connections take turns, so each
+segment is for another socket than the last, and Linux answers each with an ACK: 820,000 for 829,000 segments with 4, and 98,000 for 207,000 with one.
+Probably each also wakes its reader up, which we didn't measure. `send` avoids most of it.
 
 ## 10. Design: IP fragments (M4b)
 

@@ -51,7 +51,7 @@ with 256 connections.
   needs less CPU time for a byte than we do, and smoltcp answers slightly sooner. PLAN.md, section 8, has both tables, and says what they can't.
 - **fastcp** 0.13.2, a fork of smoltcp for low latency, was slower than smoltcp 0.14.0 with TCP in memory, and faster with many UDP sockets.
 - **With a real device** the system calls outweigh the stack: over a Linux TAP device both were level when we last measured,
-  on 22 December. Since then ours can write many segments as one frame (`Tap::joining`): 23 instead of 7 Gbit/s for one connection.
+  on 22 December. Since then ours can write many segments as one frame (`Tap::joining`): 24 instead of 7 Gbit/s for one connection.
 
 [PLAN.md](PLAN.md) has all numbers, in sections 8 to 11.
 
