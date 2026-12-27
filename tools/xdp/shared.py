@@ -32,15 +32,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.dont_write_bytecode = True
 import multicast  # noqa: E402
-from multicast import Wrong, checksum, ip4, ip_frame, need, query, read_igmp  # noqa: E402
+from multicast import Wrong, checksum, ip4, ip_frame, need, read_igmp  # noqa: E402
 
 ROOT = os.path.join(HERE, "../..")
-US, PEER, ROUTER = "10.7.0.2", "10.7.0.1", multicast.ROUTER
+US, PEER, ROUTER = "10.7.0.2", "10.7.0.1", "10.7.0.9"
 multicast.OURS = US
 # Who runs the program, and what it may take. The one group is left out.
 USER, ALLOWED = "4242:4243", "tcp:1-9999,tcp:20000-20099,udp:7,udp:20-9999,224.0.0.0/5,232.0.0.0/7,239.0.0.0/8,ff00::/8"
 libc = ctypes.CDLL(None, use_errno=True)
 CLONE_NEWNET = 0x40000000
+
+
+def query(*what):
+    """A router on this link asks. Linux drops questions from elsewhere if rp_filter is on, which a new namespace takes over."""
+    return multicast.query(*what, source=ROUTER)
 
 
 def run(command, **options):
